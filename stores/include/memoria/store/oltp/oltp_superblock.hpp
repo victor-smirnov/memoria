@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,7 @@
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/profiles/common/block.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/reflection/typehash.hpp>

@@ -1,5 +1,6 @@
 
 // Copyright 2014-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -70,70 +71,85 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
     using CtrInputBuffer = typename Types::CtrInputBuffer;
 
 
+    // The container API. TEMPORARY: it still throws; each mutation runs
+    // through ctr_mutate(), which reserves space first and fails the
+    // snapshot if the B-tree returns an error halfway.
+
     bool upsert_key(const KeyView& key, const ValueView& value)
     {
-      auto& self = this->self();
-      auto iter = self.ctr_map_find(key);
+      return self().ctr_mutate([&]() -> Expected<bool> {
+        auto& self = this->self();
+        LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
-      if (iter->is_found(key))
-      {
-        self.ctr_update_map_entry(std::move(iter), value);
-        return true;
-      }
-      else {
-        self.ctr_insert_map_entry(std::move(iter), key, value);
-        return false;
-      }
+        if (iter->is_found(key))
+        {
+          LOGOS_TRY_VOID(self.ctr_update_map_entry(std::move(iter), value));
+          return true;
+        }
+        else {
+          LOGOS_TRY_VOID(self.ctr_insert_map_entry(std::move(iter), key, value));
+          return false;
+        }
+      });
     }
 
 
 
     bool remove_key(const KeyView& key)
     {
-      auto& self = this->self();
-      auto iter = self.ctr_map_find(key);
+      return self().ctr_mutate([&]() -> Expected<bool> {
+        auto& self = this->self();
+        LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
-      if (iter->is_found(key))
-      {
-        self.ctr_remove_map_entry(std::move(iter));
-        return true;
-      }
+        if (iter->is_found(key))
+        {
+          LOGOS_TRY_VOID(self.ctr_remove_map_entry(std::move(iter)));
+          return true;
+        }
 
-      return false;
+        return false;
+      });
     }
 
 
     ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(self.size());
+            LOGOS_TRY(auto size, self.ctr_size());
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(size));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<ChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<ChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto iter = self.ctr_seek_entry(0);
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<ChunkImplT>(jj);
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<ChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr insert(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
         auto& self = this->self();
 
-        auto iter = self.ctr_map_find(before);
+        auto iter = value_or_throw(self.ctr_map_find(before));
 
         if (iter->is_found(before))
         {
             MEMORIA_MAKE_GENERIC_ERROR("Requested key is found. Can't insert enties this way.").do_throw();
         }
         else {
-            auto jj = self.ctr_insert_batch(std::move(iter), producer);
-            return memoria_static_pointer_cast<ChunkImplT>(jj);
+            return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+                LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+                return memoria_static_pointer_cast<ChunkImplT>(jj);
+            });
         }
     }
 
@@ -144,37 +160,41 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
 
     Optional<DTView<Value>> remove_and_return(const KeyView& key)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_map_find(key);
+            LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
-        if (iter->is_found(key))
-        {
-            auto val = iter->current_value();
-            self.ctr_remove_map_entry(std::move(iter));
-            return val;
-        }
-        else {
-            return {};
-        }
+            if (iter->is_found(key))
+            {
+                auto val = iter->current_value();
+                LOGOS_TRY_VOID(self.ctr_remove_map_entry(std::move(iter)));
+                return Optional<DTView<Value>>{val};
+            }
+            else {
+                return Optional<DTView<Value>>{};
+            }
+        });
     }
 
     Optional<DTView<Value>> replace_and_return(const KeyView& key, const ValueView& value)
     {
-      auto& self = this->self();
+      return self().ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
+        auto& self = this->self();
 
-      auto iter = self.ctr_map_find(key);
+        LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
-      if (iter->is_found(key))
-      {
-        auto prev = iter->current_value();
-        self.ctr_update_map_entry(std::move(iter), value);
-        return prev;
-      }
-      else {
-        self.ctr_insert_map_entry(std::move(iter), key, value);
-        return {};
-      }
+        if (iter->is_found(key))
+        {
+          auto prev = iter->current_value();
+          LOGOS_TRY_VOID(self.ctr_update_map_entry(std::move(iter), value));
+          return Optional<DTView<Value>>{prev};
+        }
+        else {
+          LOGOS_TRY_VOID(self.ctr_insert_map_entry(std::move(iter), key, value));
+          return Optional<DTView<Value>>{};
+        }
+      });
     }
 
 
@@ -186,57 +206,70 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
       using OptionalValue = Optional<DTView<Value>>;
       auto& self = this->self();
 
-      auto iter = self.ctr_map_find(key);
+      auto iter = value_or_throw(self.ctr_map_find(key));
       if (iter->is_found(key))
       {
         auto new_value = value_fn(iter->current_value());
-        if (new_value) {
-          self.ctr_update_map_entry(std::move(iter), new_value.value());
-        }
-        else {
-          self.ctr_remove_map_entry(std::move(iter));
-        }
+        self.ctr_mutate([&]() -> Expected<void> {
+          if (new_value) {
+            return self.ctr_update_map_entry(std::move(iter), new_value.value());
+          }
+          else {
+            return self.ctr_remove_map_entry(std::move(iter));
+          }
+        });
       }
       else {
         auto value = value_fn(OptionalValue{});
         if (value) {
-          self.ctr_insert_map_entry(std::move(iter), key, value.value());
+          self.ctr_mutate([&]() -> Expected<void> {
+            return self.ctr_insert_map_entry(std::move(iter), key, value.value());
+          });
         }
       }
     }
 
     void remove(CtrSizeT from, CtrSizeT to)
     {
-        self().ctr_remove(from, to);
+        self().ctr_mutate([&]{
+            return self().ctr_remove(from, to);
+        }, 2);
     }
 
     void remove_from(CtrSizeT from) {
-        self().ctr_remove_from(from);
+        self().ctr_mutate([&]{
+            return self().ctr_remove_from(from);
+        }, 2);
     }
 
     void remove_up_to(CtrSizeT pos) {
-        self().ctr_remove_up_to(pos);
+        self().ctr_mutate([&]{
+            return self().ctr_remove_up_to(pos);
+        }, 2);
     }
 
     template <typename IterT>
-    void ctr_remove_map_entry(IterT&& iter)
+    Expected<void> ctr_remove_map_entry(IterT&& iter)
     {
       auto idx = iter->iter_leaf_position();
-      self().ctr_remove_entry(iter->path(), idx);
+      LOGOS_TRY_VOID(self().ctr_remove_entry(iter->path(), idx));
+      return {};
     }
 
     template <typename IterT>
-    void ctr_insert_map_entry(IterT&& iter, KeyView key, ValueView value) {
-      self().ctr_insert_entry(
+    Expected<void> ctr_insert_map_entry(IterT&& iter, KeyView key, ValueView value) {
+      LOGOS_TRY_VOID(self().ctr_insert_entry(
           std::move(iter),
           map::KeyValueEntry<KeyView, ValueView, CtrSizeT>(key, value)
-      );
+      ));
+      return {};
     }
 
     template <typename IterT>
-    void ctr_update_map_entry(IterT&& iter, ValueView value)
+    Expected<void> ctr_update_map_entry(IterT&& iter, ValueView value)
     {
-      self().template ctr_update_entry2<ValuesPath>(std::move(iter), map::ValueBuffer<ValueView>(value));
+      LOGOS_TRY_VOID(self().template ctr_update_entry2<ValuesPath>(std::move(iter), map::ValueBuffer<ValueView>(value)));
+      return {};
     }
 
 

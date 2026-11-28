@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,15 +14,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/strings/format.hpp>
 
 #include <memoria/core/tools/time.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/regexp/icu_regexp.hpp>
 #include <memoria/core/memory/memory.hpp>
 
 #include <codegen.hpp>
 #include <codegen_ast_tools.hpp>
+#include <logos/writ/text_parser.hpp>
 
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/RecursiveASTVisitor.h>
@@ -34,6 +37,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <vector>
+#include <algorithm>
 #include <unordered_set>
 #include <cctype>
 #include <filesystem>
@@ -78,7 +82,7 @@ class ProjectImpl: public Project, public std::enable_shared_from_this<ProjectIm
     std::vector<ShPtr<TypeFactory>> type_factories_;
     std::unordered_map<U8String, ShPtr<FileGenerator>> file_generators_;
 
-    hermes::HermesCtr config_;
+    SdnDoc config_;
 
     friend class ConfigVisitor;
 
@@ -99,7 +103,7 @@ public:
     }
 
     U8String config_string(const U8String& sdn_path) const override {
-        return get_value(config_.root(), sdn_path).as_varchar();
+        return sdn_string(get_value(config_.root_object(), sdn_path), sdn_path);
     }
 
     void add_cxx_option(const U8String& opt) override {
@@ -132,18 +136,19 @@ public:
         visitor.TraverseAST(config_unit_->ast_unit().getASTContext());
 
         auto profiles = config_map().get("profiles");
-        if (profiles)
+        if (profiles && profiles->is_map())
         {
-            auto map = profiles->as_object_map();
-            map.for_each([&](auto profile_name, auto value){
+            auto map = *profiles->try_map();
+            map.for_each([&](std::string_view key, logos::writ::AnyVal av){
+                U8String profile_name(key);
+                SdnObject value(av, map.holder());
                 profiles_.insert(profile_name);
 
-                if (value.value().is_map()) {
-                    auto map = value->as_object_map();
-                    auto enabled = map.get("enabled");
-                    if (enabled && enabled->is_boolean())
+                if (value.is_map()) {
+                    auto enabled = value.get("enabled");
+                    if (enabled && enabled->is_bool())
                     {
-                        if (enabled->as_boolean())
+                        if (*enabled->as_bool())
                         {
                             enabled_profiles_.insert(profile_name);
                         }
@@ -161,16 +166,14 @@ public:
             MEMORIA_MAKE_GENERIC_ERROR("No profiles are defined for this configuration").do_throw();
         }
 
-        for_each_value(config_.root(), [&](const std::vector<U8String>& path, const hermes::Object& value) -> bool {
-            if (value.is_typed_value())
+        for_each_value(config_.root_object(), [&](const std::vector<U8String>& path, const SdnObject& value) -> bool {
+            if (auto tvv = value.try_typed_value())
             {
-                auto tvv = value.as_typed_value();
-                if (tvv.datatype().type_name() == "FileGenerator")
+                if (tvv->type_name().as_str() == std::string_view("FileGenerator"))
                 {
                     U8String full_path = join_sdn_path(path);
-                    auto cfg = value.clone();
-
-                    file_generators_[full_path] = FileGenerator::create(self(), full_path, std::move(cfg));
+                    // A view into config_: this Project outlives its generators.
+                    file_generators_[full_path] = FileGenerator::create(self(), full_path, value);
                     return false;
                 }
             }
@@ -222,41 +225,45 @@ public:
 
 
 
-    hermes::HermesCtr dry_run()  override
+    SdnDoc dry_run()  override
     {
-        auto doc = HermesCtrView::make_new();
-        auto map = doc.make_object_map();
-        doc.set_root(map);
+        auto doc = logos::writ::make_doc(65536);
+        if (!doc) MEMORIA_MAKE_GENERIC_ERROR("out of memory making the dry-run document").do_throw();
+        auto map = doc->make_object_map();
+        if (!map) MEMORIA_MAKE_GENERIC_ERROR("out of memory making the dry-run document").do_throw();
+        doc->set_root(map->to_anyval());
 
-        auto profiles = get_or_add_array(map, "active_profiles");
+        auto profiles = get_or_add_array(*map, "active_profiles");
 
-        for (const auto& profile: enabled_profiles_) {
-            profiles.push_back_t<Varchar>(profile);
+        std::vector<U8String> enabled(enabled_profiles_.begin(), enabled_profiles_.end());
+        std::sort(enabled.begin(), enabled.end());
+        for (const auto& profile: enabled) {
+            sdn_push(profiles, profile);
         }
 
-        auto byproducts = get_or_add_array(map, "byproducts");
+        auto byproducts = get_or_add_array(*map, "byproducts");
 
         U8String file_path = project_output_folder_ + "/" + codegen_config_file_name_;
 
-        byproducts.push_back_t<Varchar>(file_path);
-        byproducts.push_back_t<Varchar>(file_path + ".pch");
+        sdn_push(byproducts, file_path);
+        sdn_push(byproducts, file_path + ".pch");
 
         for (auto& tf: type_factories_)
         {
-            tf->dry_run(map);
+            tf->dry_run(*map);
         }
 
         for (auto& ti: type_instances_)
         {
-            ti->dry_run(map);
+            ti->dry_run(*map);
         }
 
         for (auto& tg: file_generators_)
         {
-            tg.second->dry_run(map);
+            tg.second->dry_run(*map);
         }
 
-        return std::move(doc);
+        return std::move(*doc);
     }
 
 
@@ -308,12 +315,12 @@ public:
         return config_unit_;
     }
 
-    hermes::HermesCtr config() const noexcept override {
-        return config_;
+    SdnObject config() const noexcept override {
+        return config_.root_object();
     }
 
-    ObjectMap config_map() const override {
-        return config_.root().value().cast_to<hermes::TypedValue>().constructor().as_object_map();
+    SdnObject config_map() const override {
+        return sdn_constructor(config_.root_object(), "CodegenConfig");
     }
 
     std::vector<U8String> profiles() const override
@@ -324,6 +331,9 @@ public:
             pp.push_back(profile);
         }
 
+        // Sorted: generated code iterates the profiles, and a hash set's order is
+        // an artifact (it changed with the SDN map's own order, Hermes -> Writ).
+        std::sort(pp.begin(), pp.end());
         return pp;
     }
 
@@ -341,13 +351,14 @@ public:
     std::vector<U8String> profile_includes(const U8String& profile) const override
     {
         U8String path = U8String("$/profiles/") + profile + "/includes";
-        auto ii = get_value(config_.root(), path).as_object_array();
+        auto ii = get_value(config_.root_object(), path);
+        if (!ii.is_array()) MEMORIA_MAKE_GENERIC_ERROR("'{}' is not an SDN array", path).do_throw();
 
         std::vector<U8String> incs;
 
-        ii.for_each([&](auto value){
-            incs.push_back(value.value().to_str());
-        });
+        for (uint64_t c = 0; c < ii.size(); c++) {
+            incs.push_back(sdn_string(*ii.at(c), path));
+        }
 
         return incs;
     }
@@ -388,7 +399,7 @@ bool ConfigVisitor::VisitCXXRecordDecl(CXXRecordDecl* RD)
 
     if (RD->getNameAsString() == "CodegenConfig") {
         for (const auto& ann: get_annotations(RD)) {
-            project_.config_ = hermes::HermesCtrView::parse_document(ann);
+            project_.config_ = parse_sdn(ann);
         }
     }
     else if (RD->getNameAsString() == "TypeInstance") {
@@ -433,7 +444,7 @@ U8String get_profile_id(U8String profile_name)
 {
     U8String str;
 
-    auto pattern = ICURegexPattern::compile(u"[^a-zA-Z0-9]+");
+    auto pattern = value_or_throw(ICURegexPattern::compile(u"[^a-zA-Z0-9]+"));
     auto tokens = pattern.split(profile_name);
 
     for (auto& token: tokens) {
@@ -473,24 +484,57 @@ U8String get_same_level_path(U8String path, U8String step)
     }
 }
 
+SdnDoc parse_sdn(U8StringView text)
+{
+    logos::writ::TextParseError err;
+    auto doc = logos::writ::text_parse(std::string_view(text.data(), text.size()), &err);
+    if (!doc) {
+        MEMORIA_MAKE_GENERIC_ERROR("SDN parse error at byte {}: {}", err.pos, err.msg).do_throw();
+    }
+    return std::move(*doc);
+}
+
+U8String sdn_string(const SdnObject& obj, U8StringView what)
+{
+    auto s = obj.as_str();
+    if (!s) {
+        MEMORIA_MAKE_GENERIC_ERROR("SDN value for '{}' is not a string", what).do_throw();
+    }
+    return U8String(*s);
+}
+
+SdnObject sdn_constructor(const SdnObject& obj, U8StringView what)
+{
+    auto tv = obj.try_typed_value();
+    if (!tv) {
+        MEMORIA_MAKE_GENERIC_ERROR("SDN value for '{}' is not a typed value (@Type = ...)", what).do_throw();
+    }
+    return tv->constructor();
+}
+
+void sdn_push(SdnArray& arr, U8StringView value)
+{
+    if (!arr.push_str(std::string_view(value.data(), value.size()))) {
+        MEMORIA_MAKE_GENERIC_ERROR("out of memory adding '{}' to an SDN array", value).do_throw();
+    }
+}
+
 void for_each_value(
         std::vector<U8String>& path,
-        const hermes::Object& elem,
-        const std::function<bool (const std::vector<U8String>&, const hermes::Object&)>& consumer)
+        const SdnObject& elem,
+        const std::function<bool (const std::vector<U8String>&, const SdnObject&)>& consumer)
 {
     if (consumer(path, elem))
     {
-        if (elem.is_typed_value()) {
+        if (auto tv = elem.try_typed_value()) {
             path.push_back("$");
-            auto next = elem.as_typed_value().constructor();
-            for_each_value(path, next, consumer);
+            for_each_value(path, tv->constructor(), consumer);
             path.pop_back();
         }
-        else if (elem.is_object_map()) {
-            auto map = elem.as_object_map();
-            map.for_each([&](auto key, auto value) {
-                path.push_back(key);
-                for_each_value(path, value, consumer);
+        else if (auto map = elem.try_map()) {
+            map->for_each([&](std::string_view key, logos::writ::AnyVal value) {
+                path.push_back(U8String(key));
+                for_each_value(path, SdnObject(value, map->holder()), consumer);
                 path.pop_back();
             });
         }
@@ -498,8 +542,8 @@ void for_each_value(
 }
 
 void for_each_value(
-        const hermes::Object& elem,
-        const std::function<bool(const std::vector<U8String>&, const hermes::Object&)>& consumer
+        const SdnObject& elem,
+        const std::function<bool(const std::vector<U8String>&, const SdnObject&)>& consumer
 )
 {
     std::vector<U8String> path;
@@ -507,70 +551,46 @@ void for_each_value(
 }
 
 
-ObjectArray get_or_add_array(ObjectMap map, const U8String& name)
+SdnArray get_or_add_array(SdnMap map, const U8String& name)
 {
-    auto res = map.get(name);
+    SdnObject res(map.get(name.to_std_string()), map.holder());
 
-    if (res) {
-        return res->as_object_array();
+    if (!res.is_null()) {
+        if (auto arr = res.try_array()) return *arr;
+        MEMORIA_MAKE_GENERIC_ERROR("'{}' is not an SDN array", name).do_throw();
     }
 
-    auto arr = map.ctr().make_object_array(500);
-    map.put(name, arr.as_object());
+    auto arr = map.put_array(name.to_std_string(), 500);
+    if (!arr) {
+        MEMORIA_MAKE_GENERIC_ERROR("out of memory adding '{}' to an SDN map", name).do_throw();
+    }
 
-    return arr;
+    return *arr;
 }
 
 
-std::string build_output_list(const hermes::HermesCtr& doc)
+static void output_list(const SdnObject& root, std::string_view key, std::string_view prefix, std::vector<U8String>& files)
+{
+    auto list = root.get(key);
+    if (!list) return;
+    if (!list->is_array()) {
+        MEMORIA_MAKE_GENERIC_ERROR("{} list is not an SDN array", key).do_throw();
+    }
+    for (uint64_t c = 0; c < list->size(); c++) {
+        files.push_back(U8String(prefix) + sdn_string(*list->at(c), key));
+    }
+}
+
+std::string build_output_list(const SdnObject& root)
 {
     std::stringstream ss;
     std::vector<U8String> files;
 
-    if (doc.root().value().is_object_map())
+    if (root.is_map())
     {
-        auto mm = doc.root()->as_object_map();
-        auto byproducts = mm.get("byproducts");
-        if (byproducts) {
-            if (byproducts->is_object_array())
-            {
-                auto arr = byproducts->as_object_array();
-                for (size_t c = 0; c < arr.size(); c++) {
-                    files.push_back(U8String("BYPRODUCT:") + arr.get(c).value().as_varchar());
-                }
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("byproducts list is not an SDN array").do_throw();
-            }
-        }
-
-        auto sources = mm.get("sources");
-        if (sources) {
-            if (sources->is_object_array())
-            {
-                auto arr = sources->as_object_array();
-                for (size_t c = 0; c < arr.size(); c++) {
-                    files.push_back(U8String("SOURCE:") + arr.get(c).value().as_varchar());
-                }
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("sources list is not an SDN array").do_throw();
-            }
-        }
-
-        auto profiles = mm.get("active_profiles");
-        if (profiles) {
-            if (profiles->is_object_array())
-            {
-                auto arr = profiles->as_object_array();
-                for (size_t c = 0; c < arr.size(); c++) {
-                    files.push_back(U8String("PROFILE:") + arr.get(c).value().as_varchar());
-                }
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("active_profiles list is not an SDN array").do_throw();
-            }
-        }
+        output_list(root, "byproducts", "BYPRODUCT:", files);
+        output_list(root, "sources", "SOURCE:", files);
+        output_list(root, "active_profiles", "PROFILE:", files);
     }
 
     for (size_t c = 0; c < files.size(); c++)
@@ -586,11 +606,11 @@ std::string build_output_list(const hermes::HermesCtr& doc)
 }
 
 std::vector<U8String> parse_path_expression1(U8StringView path) {
-    auto pattern = ICURegexPattern::compile(u"(/)+");
+    auto pattern = value_or_throw(ICURegexPattern::compile(u"(/)+"));
     return pattern.split(path);
 }
 
-bool find_value(hermes::Object& res, U8StringView path_str)
+bool find_value(SdnObject& res, U8StringView path_str)
 {
     auto path = parse_path_expression1(path_str);
 
@@ -600,9 +620,8 @@ bool find_value(hermes::Object& res, U8StringView path_str)
         if (!step.is_empty())
         {
             if (step == "$") {
-                if (res.is_typed_value()) {
-                    auto res2 = res.as_typed_value().constructor();
-                    res = std::move(res2);
+                if (auto tv = res.try_typed_value()) {
+                    res = tv->constructor();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("Value has invalid type for step {} in path expression '{}'", c, step).do_throw();
@@ -610,12 +629,12 @@ bool find_value(hermes::Object& res, U8StringView path_str)
             }
             else if (res.is_map())
             {
-                auto res2 = res.as_object_map().get(step);
+                auto res2 = res.get(step.to_std_string());
                 if (!res2) {
                     return false;
                 }
                 else {
-                    res = std::move(*res2);
+                    res = *res2;
                 }
             }
             else {
@@ -630,7 +649,7 @@ bool find_value(hermes::Object& res, U8StringView path_str)
     return true;
 }
 
-hermes::Object get_value(hermes::Object src, U8StringView path) {
+SdnObject get_value(SdnObject src, U8StringView path) {
     if (find_value(src, path)) {
         return src;
     }

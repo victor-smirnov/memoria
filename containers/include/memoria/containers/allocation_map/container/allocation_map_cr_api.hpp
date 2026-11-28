@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -61,7 +62,6 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     using Base::LEVELS;
 
     using ALCMeta           = AllocationMetadata<ApiProfileT>;
-    using CtrSizeTResult    = Result<CtrSizeT>;
     using AllocationPoolT   = AllocationPool<ApiProfileT, LEVELS>;
 
     using ChunkT = AllocationMapChunk<ApiProfile<Profile>>;
@@ -85,7 +85,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
 
     }
 
-    ChunkImplPtr ctr_alcmap_seek(CtrSizeT pos) const
+    Expected<ChunkImplPtr> ctr_alcmap_seek(CtrSizeT pos) const
     {
         auto& self = this->self();
         return self.ctr_descend(
@@ -96,10 +96,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     }
 
     ChunkPtr seek(CtrSizeT pos) const {
-        return ctr_alcmap_seek(pos);
+        return value_or_throw(ctr_alcmap_seek(pos));
     }
 
-    ChunkImplPtr ctr_alcmap_select0(size_t level, CtrSizeT rank) const
+    Expected<ChunkImplPtr> ctr_alcmap_select0(size_t level, CtrSizeT rank) const
     {
         auto& self = this->self();
         return self.ctr_descend(
@@ -109,17 +109,76 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
         );
     }
 
-    ChunkImplPtr ctr_alcmap_seek_end() const
+    Expected<ChunkImplPtr> ctr_alcmap_seek_end() const
     {
         auto& self = this->self();
-        return self.ctr_alcmap_seek(self.size());
+        LOGOS_TRY(auto size, self.ctr_size());
+        return self.ctr_alcmap_seek(size);
     }
 
 
 
     virtual CtrSizeT rank(size_t level, CtrSizeT pos) const
     {
-        return self().ctr_alcmap_seek(pos)->rank(level);
+        return value_or_throw([&]() -> Expected<CtrSizeT> {
+            LOGOS_TRY(auto ii, self().ctr_alcmap_seek(pos));
+            return ii->rank(level);
+        }());
+    }
+
+    virtual CtrSizeT count_leaves(Span<const ALCMeta> allocations) const
+    {
+        return value_or_throw([&]() -> Expected<CtrSizeT> {
+            auto& self = this->self();
+
+            CtrSizeT leaves = 0;
+            size_t idx = 0;
+
+            if (allocations.size() > 0)
+            {
+                // Start of the first part of the allocations not yet counted.
+                CtrSizeT pos = allocations[0].position();
+                while (true)
+                {
+                    LOGOS_TRY(auto ii, self.ctr_alcmap_seek(pos));
+                    if (!is_valid_chunk(ii)) {
+                        MEMORIA_MAKE_GENERIC_ERROR(
+                            "Position {} is out of the allocation map range", pos
+                        ).do_throw();
+                    }
+
+                    CtrSizeT leaf_limit = ii->level0_pos() - ii->iter_leaf_position() + ii->chunk_size();
+                    leaves++;
+
+                    while (idx < allocations.size() && allocations[idx].limit() <= leaf_limit) {
+                        idx++;
+                    }
+
+                    if (idx == allocations.size()) {
+                        break;
+                    }
+
+                    // Either the next allocation starts in a later leaf, or the
+                    // current one continues past this leaf.
+                    pos = std::max(leaf_limit, static_cast<CtrSizeT>(allocations[idx].position()));
+                }
+            }
+
+            return leaves;
+        }());
+    }
+
+    // A run of `len` units of `level` at `level0_pos`, as allocations of at
+    // most ALC_SIZE_MAX - 1 units each.
+    static void push_pieces(ArenaBuffer<ALCMeta>& buffer, CtrSizeT level0_pos, CtrSizeT len, int32_t level)
+    {
+        constexpr CtrSizeT max_units = ALCMeta::ALC_SIZE_MAX - 1;
+        while (len > 0) {
+            CtrSizeT n = len < max_units ? len : max_units;
+            buffer.push_back(ALCMeta::from_ln(level0_pos, n, level));
+            level0_pos += n << level;
+            len -= n;
+        }
     }
 
     virtual CtrSizeT find_unallocated(
@@ -128,34 +187,37 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
         ArenaBuffer<ALCMeta>& buffer
     )
     {
-        auto& self = this->self();
-        auto ii = self.ctr_alcmap_select0(level, 0);
+        return value_or_throw([&]() -> Expected<CtrSizeT> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_alcmap_select0(level, 0));
 
 
-        CtrSizeT sum{};
-        while (is_valid_chunk(ii))
-        {
-            auto level0_pos = ii->level0_pos();
-            CtrSizeT available;
-            std::tie(available, ii) = ii->iter_count_fw();
-
-            auto len = available;
-
-            if (sum + len < required)
+            CtrSizeT sum{};
+            while (is_valid_chunk(ii))
             {
-                buffer.push_back(ALCMeta::from_ln(level0_pos, len, level));
-                ii = ii->iter_select_fw(level, 0);
-                sum += len;
-            }
-            else {
-                auto remainder = required - sum;
-                buffer.push_back(ALCMeta::from_ln(level0_pos, remainder, level));
-                sum += remainder;
-                break;
-            }
-        }
+                auto level0_pos = ii->level0_pos();
+                CtrSizeT available;
+                LOGOS_TRY(auto count, ii->iter_count_fw());
+                std::tie(available, ii) = std::move(count);
 
-        return sum;
+                auto len = available;
+
+                if (sum + len < required)
+                {
+                    push_pieces(buffer, level0_pos, len, level);
+                    LOGOS_TRY(ii, ii->iter_select_fw(level, 0));
+                    sum += len;
+                }
+                else {
+                    auto remainder = required - sum;
+                    push_pieces(buffer, level0_pos, remainder, level);
+                    sum += remainder;
+                    break;
+                }
+            }
+
+            return sum;
+        }());
     }
 
 
@@ -186,8 +248,12 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
                             if (!meta.size_at_level()) {
                                 meta = ALCMeta::from_ln((c << lvl) + offset, 1, lvl);
                             }
-                            else {
+                            else if (meta.fits(1)) {
                                 meta.enlarge1(1);
+                            }
+                            else {
+                                arena.push_back(meta);
+                                meta = ALCMeta::from_ln((c << lvl) + offset, 1, lvl);
                             }
                         }
                         else if (meta.size_at_level()) {
@@ -207,42 +273,45 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
 
     virtual void scan(const std::function<bool (Span<ALCMeta>)>& fn) const
     {
-        auto& self = this->self();
+        return value_or_throw([&]() -> Expected<void> {
+            auto& self = this->self();
 
-        int32_t level = 0;
-        auto iter = self.ctr_alcmap_select0(level, 0);
+            int32_t level = 0;
+            LOGOS_TRY(auto iter, self.ctr_alcmap_select0(level, 0));
 
-        ArenaBuffer<ALCMeta> arena;
+            ArenaBuffer<ALCMeta> arena;
 
-        while (is_valid_chunk(iter))
-        {
-            CtrSizeT offset = iter->level0_pos();
+            while (is_valid_chunk(iter))
+            {
+                CtrSizeT offset = iter->level0_pos();
 
-            arena.clear();
-            self.leaf_dispatcher().dispatch(
-                        iter->path().leaf(),
-                        ScanUnallocatedFn(),
-                        arena,
-                        offset
-            );
+                arena.clear();
+                self.leaf_dispatcher().dispatch(
+                            iter->path().leaf(),
+                            ScanUnallocatedFn(),
+                            arena,
+                            offset
+                );
 
-            if (arena.size()) {
-                if (!fn(arena.span())) {
-                    return;
+                if (arena.size()) {
+                    if (!fn(arena.span())) {
+                        return {};
+                    }
+                }
+
+
+                LOGOS_TRY(iter, iter->iter_next_chunk());
+
+                if (is_valid_chunk(iter)) {
+                    LOGOS_TRY(iter, iter->iter_select_fw(level, 0));
+                }
+                else {
+                    break;
                 }
             }
 
-
-            iter = iter->iter_next_chunk();
-
-            if (is_valid_chunk(iter)) {
-                iter = iter->iter_select_fw(level, 0);
-            }
-            else {
-                break;
-            }
-        }
-
+            return {};
+        }());
     }
 
 
@@ -285,32 +354,39 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
 
     virtual CtrSizeT unallocated_at(int32_t level) const
     {
-        auto& self = this->self();
-        auto root_node = self.ctr_get_root_node();
-        return self.node_dispatcher().dispatch(root_node, UnallocatedFn(), level);
+        return value_or_throw([&]() -> Expected<CtrSizeT> {
+            auto& self = this->self();
+            LOGOS_TRY(auto root_node, self.ctr_get_root_node());
+            return self.node_dispatcher().dispatch(root_node, UnallocatedFn(), level);
+        }());
     }
 
     virtual void unallocated(Span<CtrSizeT> ranks) const
     {
-        auto& self = this->self();
-        auto root_node = self.ctr_get_root_node();
-        return self.node_dispatcher().dispatch(root_node, UnallocatedFn(), ranks);
+        return value_or_throw([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto root_node, self.ctr_get_root_node());
+            self.node_dispatcher().dispatch(root_node, UnallocatedFn(), ranks);
+            return {};
+        }());
     }
 
     virtual Optional<AllocationMapEntryStatus> get_allocation_status(int32_t level, CtrSizeT position) const
     {
-        auto& self = this->self();
+        return value_or_throw([&]() -> Expected<Optional<AllocationMapEntryStatus>> {
+            auto& self = this->self();
 
-        auto ii = self.ctr_alcmap_seek(position);
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(position));
 
-        if (is_valid_chunk(ii))
-        {
-            auto bit_status = ii->iter_get_bit(level);
-            AllocationMapEntryStatus status = static_cast<AllocationMapEntryStatus>(bit_status);
-            return status;
-        }
+            if (is_valid_chunk(ii))
+            {
+                auto bit_status = ii->iter_get_bit(level);
+                AllocationMapEntryStatus status = static_cast<AllocationMapEntryStatus>(bit_status);
+                return status;
+            }
 
-        return Optional<AllocationMapEntryStatus>{};
+            return Optional<AllocationMapEntryStatus>{};
+        }());
     }
 
 

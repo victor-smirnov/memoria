@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +17,13 @@
 
 #pragma once
 
+#include <memoria/core/tools/assert.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/types/fn_traits.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/types/list/typelist.hpp>
 #include <memoria/core/types/algo/select.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <type_traits>
 #include <utility>
@@ -140,7 +142,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", parent->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", parent->block_type_hash()));
         }
     }
 };
@@ -241,7 +243,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", child->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", child->block_type_hash()));
         }
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -240,6 +241,31 @@ public:
     void init() noexcept
     {
         init(empty_size(), TupleSize);
+    }
+
+    // Load-time validation, for a tuple with `available` bytes (its slot):
+    // the allocator has a slot per element, and each non-empty slot of an
+    // element type stored in place holds the element. Fails with
+    // ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PackedTuple";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(TupleSize, NAME));
+
+        return ForEach<0, TupleSize>::process_expected_fn([&](auto idx) -> Expected<void> {
+            using T = std::tuple_element_t<idx, Tuple>;
+            if constexpr (HasFieldFactory<T>::Value && !std::is_same_v<T, std::tuple<>>) {
+                size_t size = Base::element_size(idx);
+                if (size > 0 && size < sizeof(T)) {
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "{}: element {} has {} bytes, it needs {}", NAME, size_t{idx}, size, sizeof(T)
+                    );
+                }
+            }
+            return {};
+        });
     }
 
 

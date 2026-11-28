@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/format.hpp>
@@ -168,120 +170,86 @@ U8String ReplaceAll(U8StringRef str, U8StringRef txt) {
 
 
 
-int32_t getValueMultiplier(const char* chars, const char* ptr)
+namespace {
+
+Expected<int32_t> value_multiplier(const char* chars, const char* ptr)
 {
-    if (*ptr == 0) {
-        return 1;
-    }
-    else if (*ptr == 'K') {
-        return 1024;
-    }
-    else if (*ptr == 'M') {
-        return 1024*1024;
-    }
-    else if (*ptr == 'G') {
-        return 1024*1024*1024;
-    }
-    else if (*ptr == 'k') {
-        return 1000;
-    }
-    else if (*ptr == 'm') {
-        return 1000*1000;
-    }
-    else if (*ptr == 'g') {
-        return 1000*1000*1000;
-    }
-    else {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid number format: {}", chars));
+    switch (*ptr) {
+        case 0:   return 1;
+        case 'K': return 1024;
+        case 'M': return 1024*1024;
+        case 'G': return 1024*1024*1024;
+        case 'k': return 1000;
+        case 'm': return 1000*1000;
+        case 'g': return 1000*1000*1000;
+        default:  return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
     }
 }
 
-void checkError(const char* chars, const char* ptr)
+Expected<void> check_end(const char* chars, const char* ptr)
 {
     if (*ptr != 0) {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid number format: {}", chars));
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
     }
+    return {};
 }
 
-
-long int ConvertToLongInt(U8StringRef str)
+template <typename T, typename Fn>
+Expected<T> convert_integer(U8StringRef str, Fn&& strto)
 {
     const char* chars = str.data();
     char* endptr;
-
-    long int value = strtol(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
+    T value = strto(chars, &endptr, 0);
+    LOGOS_TRY(int32_t multiplier, value_multiplier(chars, endptr));
+    return value * multiplier;
 }
 
-unsigned long int ConvertToULongInt(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    unsigned long int value = strtoul(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
 }
 
 
-long long ConvertToLongLong(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    long long int value = strtoll(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
+Expected<long int> ConvertToLongInt(U8StringRef str) {
+    return convert_integer<long int>(str, strtol);
 }
 
-unsigned long long ConvertToULongLong(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    unsigned long long int value = strtoull(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
+Expected<unsigned long int> ConvertToULongInt(U8StringRef str) {
+    return convert_integer<unsigned long int>(str, strtoul);
 }
 
-double ConvertToDouble(U8StringRef str)
+Expected<long long> ConvertToLongLong(U8StringRef str) {
+    return convert_integer<long long>(str, strtoll);
+}
+
+Expected<unsigned long long> ConvertToULongLong(U8StringRef str) {
+    return convert_integer<unsigned long long>(str, strtoull);
+}
+
+Expected<double> ConvertToDouble(U8StringRef str)
 {
     const char* chars = str.data();
     char* endptr;
-
     double value = strtod(chars, &endptr);
-
-    checkError(chars, endptr);
-
+    LOGOS_TRY_VOID(check_end(chars, endptr));
     return value;
 }
 
-long double ConvertToLongDouble(U8StringRef str)
+Expected<long double> ConvertToLongDouble(U8StringRef str)
 {
     const char* chars = str.data();
     char* endptr;
-
     long double value = strtod(chars, &endptr);
-
-    checkError(chars, endptr);
-
+    LOGOS_TRY_VOID(check_end(chars, endptr));
     return value;
 }
 
-bool ConvertToBool(U8StringRef str)
+Expected<bool> ConvertToBool(U8StringRef str)
 {
-    if (str == "true" || str == "True" || str == "Yes" || str == "yes" || str == "1")
-    {
+    if (str == "true" || str == "True" || str == "Yes" || str == "yes" || str == "1") {
         return true;
     }
-    else if (str == "false" || str == "False" || str == "No" || str == "no" || str == "0")
-    {
+    else if (str == "false" || str == "False" || str == "No" || str == "no" || str == "0") {
         return false;
     }
-    else {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid boolean format: {}", str));
-    }
+    return make_error(ErrorCode::PARSE_ERROR, "invalid boolean format: {}", str);
 }
 
 }

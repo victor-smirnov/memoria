@@ -1,5 +1,6 @@
 
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set_target_properties(DSLEngine PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(DSLEngine PROPERTIES OUTPUT_NAME dsl_engine)
 
 target_link_libraries(DSLEngine PUBLIC Core)
+target_link_libraries(DSLEngine PUBLIC Logos::writ)
 
 target_include_directories(DSLEngine PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

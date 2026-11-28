@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <iostream>
 
 #include <memoria/core/container/macros.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/common/container_operations.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
@@ -36,7 +37,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkWName)
     using typename Base::BlockID;
 
 
-    CtrID ctr_clone(const CtrID& new_name) const
+    // A copy of the tree under a new name (not used by the containers yet:
+    // their clone() is not supported).
+    Expected<CtrID> ctr_clone(CtrID new_name)
     {
         if (new_name.is_null()) {
             new_name = IDTools<CtrID>::make_random();
@@ -44,46 +47,43 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkWName)
 
         auto& self = this->self();
 
-        auto root_id = self.store().getRootID(new_name);
-        if (root_id.is_null())
-        {
-            TreeNodeConstPtr root = self.ctr_get_root_node();
-
-            TreeNodePtr new_root = self.ctr_clone_tree(root, root->parent_id());
-
-            auto new_meta = self.ctr_get_ctr_root_metadata(new_root.as_immutable());
-
-            new_meta.model_name() = new_name;
-
-            self.ctr_set_ctr_root_metadata(new_root, new_meta);
-
-            self.store().setRoot(new_name, new_root->id());
-
-            return new_name;
+        LOGOS_TRY(auto root_id, self.store().getRootID(new_name));
+        if (!root_id.is_null()) {
+            return make_error(ErrorCode::CONFLICT, "Requested container name of {} is already in use.", new_name);
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Requested container name of {} is already in use.", new_name).do_throw();
-        }
+
+        LOGOS_TRY(TreeNodeConstPtr root, self.ctr_get_root_node());
+
+        LOGOS_TRY(TreeNodePtr new_root, self.ctr_clone_tree(root));
+
+        auto new_meta = self.ctr_get_ctr_root_metadata(new_root.as_immutable());
+        new_meta.model_name() = new_name;
+
+        LOGOS_TRY_VOID(self.ctr_set_ctr_root_metadata(new_root, new_meta));
+        LOGOS_TRY_VOID(self.store().setRoot(new_name, new_root->id()));
+
+        return new_name;
     }
 
 
 private:
 
-    TreeNodePtr ctr_clone_tree(const TreeNodeConstPtr& node, const BlockID& parent_id) const
+    Expected<TreeNodePtr> ctr_clone_tree(const TreeNodeConstPtr& node)
     {
         auto& self = this->self();
 
-        TreeNodePtr new_node = self.store().cloneBlock(node.shared());
-        new_node->parent_id() = parent_id;
+        LOGOS_TRY(auto new_block, self.store().cloneBlock(node.shared(), self.name()));
+        TreeNodePtr new_node = new_block;
 
         if (!node->is_leaf())
         {
-            self.ctr_for_all_ids(node, 0, self.ctr_get_node_size(node, 0), [&](const BlockID& id, size_t idx)
+            auto ids = self.ctr_get_child_ids(node);
+            for (size_t idx = 0; idx < ids.size(); idx++)
             {
-                auto child = self.ctr_get_block(id);
-                TreeNodePtr new_child = self.ctr_clone_tree(child, new_node->id());
-                self.ctr_set_child_id(new_node, idx, new_child->id());
-            });
+                LOGOS_TRY(auto child, self.ctr_get_block(ids[idx]));
+                LOGOS_TRY(TreeNodePtr new_child, self.ctr_clone_tree(child));
+                LOGOS_TRY_VOID(self.ctr_set_child_id(new_node, idx, new_child->id()));
+            }
         }
 
         return new_node;

@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +25,7 @@
 
 #include <memoria/core/memory/ptr_cast.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <type_traits>
 #include <functional>

@@ -1,0 +1,13 @@
+# Fails if `http_tests --list` and the HTTP_TESTS list of CMakeLists.txt differ.
+execute_process(COMMAND ${HTTP_TESTS_BIN} --list OUTPUT_VARIABLE listed RESULT_VARIABLE status)
+if (NOT status EQUAL 0)
+  message(FATAL_ERROR "http_tests --list failed: ${status}")
+endif()
+string(STRIP "${listed}" listed)
+string(REPLACE "\n" ";" listed "${listed}")
+list(SORT listed)
+set(expected ${HTTP_TESTS})
+list(SORT expected)
+if (NOT "${listed}" STREQUAL "${expected}")
+  message(FATAL_ERROR "the tests in the sources: ${listed}\nthe tests in CMakeLists.txt: ${expected}")
+endif()

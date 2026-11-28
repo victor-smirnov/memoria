@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -71,7 +72,7 @@ public:
     }
 
     virtual ChunkPtr select_fw(size_t level, CtrSizeT rank) const {
-        return iter_select_fw(level, rank);
+        return value_or_throw(iter_select_fw(level, rank));
     }
 
     auto iter_select_fw(size_t level, CtrSizeT rank) const
@@ -85,15 +86,15 @@ public:
     {
         CtrSizeT cnt;
         ChunkImplPtr next;
-        std::tie(cnt, next) = iter_count_fw();
+        std::tie(cnt, next) = value_or_throw(iter_count_fw());
         return std::tuple<CtrSizeT, ChunkPtr>{cnt, next};
     }
 
-    std::tuple<CtrSizeT, ChunkImplPtr> iter_count_fw() const
+    Expected<std::tuple<CtrSizeT, ChunkImplPtr>> iter_count_fw() const
     {
         using ShuttleT = bt::CountForwardShuttle<ShuttleTypes, LeafPath, ChunkImpl>;
         ShuttleT shuttle(0);
-        auto tgt = Base::ctr().ctr_ride_fw(this, shuttle);
+        LOGOS_TRY(auto tgt, Base::ctr().ctr_ride_fw(this, shuttle));
         return std::tuple<CtrSizeT, ChunkImplPtr>{
             shuttle.sum(),
             tgt
@@ -135,7 +136,7 @@ public:
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
-        return iter_next(num);
+        return value_or_throw(iter_next(num));
     }
 
     auto iter_next(CtrSizeT num = 1) const
@@ -145,7 +146,7 @@ public:
     }
 
     virtual ChunkPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     auto iter_next_chunk() const {
@@ -156,11 +157,11 @@ public:
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept
@@ -212,9 +213,11 @@ public:
 
 
 
-    void iter_clone_path()
+    Expected<void> iter_clone_path()
     {
-        Base::ctr().ctr_cow_clone_path(Base::path(), 0);
+        LOGOS_TRY_VOID(Base::ctr().ctr_cow_clone_path(Base::path(), 0));
+
+        return {};
     }
 
 
@@ -246,7 +249,7 @@ public:
 
     struct PopulateLeafFn {
         template <typename T>
-        void treeNode(T&& node_so, Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT base) const noexcept
+        void treeNode(T&& node_so, Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT base) const
         {
             auto bitmap = node_so.template substream<IntList<0, 1>>();
 
@@ -277,10 +280,12 @@ public:
         }
     };
 
-    void iter_populate_leaf(Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT leaf_base)
+    Expected<void> iter_populate_leaf(Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT leaf_base)
     {
         Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), PopulateLeafFn(), leaf_allocations, set_bits, leaf_base);
-        Base::ctr().ctr_update_path(Base::path(), 0);
+        LOGOS_TRY_VOID(Base::ctr().ctr_update_path(Base::path(), 0));
+
+        return {};
     }
 
     virtual CtrSizeT level0_pos() const {

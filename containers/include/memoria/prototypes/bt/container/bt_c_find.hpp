@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,36 +44,37 @@ public:
     using TargetType = typename Types::template TargetType<LeafPath>;
 
     MEMORIA_V1_DECLARE_NODE_FN(SizesFn, size_sums);
-    Position sizes() const
+    Expected<Position> ctr_sizes() const
     {
-        auto node = self().ctr_get_root_node();
+        LOGOS_TRY(auto node, self().ctr_get_root_node());
         return self().node_dispatcher().dispatch(node, SizesFn());
     }
 
 public:
 
     template <typename StateTypeT, typename ShuttleT, typename... Args>
-    IterSharedPtr<StateTypeT> ctr_descend(TypeTag<StateTypeT> state_tag, TypeTag<ShuttleT>, Args&&... args) const {
+    Expected<IterSharedPtr<StateTypeT>> ctr_descend(TypeTag<StateTypeT> state_tag, TypeTag<ShuttleT>, Args&&... args) const {
         ShuttleT shuttle(std::forward<Args>(args)...);
         return ctr_descend(state_tag, shuttle);
     }
 
 
     template <typename StateTypeT, template <typename> class ShuttleT, typename... Args>
-    IterSharedPtr<StateTypeT> ctr_descend(TypeTag<StateTypeT> state_tag, bt::ShuttleTag<ShuttleT>, Args&&... args) const {
+    Expected<IterSharedPtr<StateTypeT>> ctr_descend(TypeTag<StateTypeT> state_tag, bt::ShuttleTag<ShuttleT>, Args&&... args) const {
         ShuttleT<ShuttleTypes> shuttle(std::forward<Args>(args)...);
         return ctr_descend(state_tag, shuttle);
     }
 
     template <typename StateTypeT>
-    IterSharedPtr<StateTypeT> ctr_next_leaf(const StateTypeT* current) const
+    Expected<IterSharedPtr<StateTypeT>> ctr_next_leaf(const StateTypeT* current) const
     {
         auto& self = this->self();
 
         IterSharedPtr<StateTypeT> state = self.make_block_iterator_state(TypeTag<StateTypeT>{});
         state->prepare_ride(*current);
         auto tmp = current->prepare_next_leaf();
-        if (self.ctr_get_next_node(state->path(), 0)) {
+        LOGOS_TRY(auto has_next, self.ctr_get_next_node(state->path(), 0));
+        if (has_next) {
             state->on_next_leaf(tmp);
             return std::move(state);
         }
@@ -82,7 +84,7 @@ public:
     }
 
     template <typename StateTypeT>
-    IterSharedPtr<StateTypeT> ctr_prev_leaf(const StateTypeT* current) const
+    Expected<IterSharedPtr<StateTypeT>> ctr_prev_leaf(const StateTypeT* current) const
     {
         auto& self = this->self();
 
@@ -90,7 +92,8 @@ public:
         state->prepare_ride(*current);
         auto tmp = current->prepare_prev_leaf();
 
-        if (self.ctr_get_prev_node(state->path(), 0)) {
+        LOGOS_TRY(auto has_prev, self.ctr_get_prev_node(state->path(), 0));
+        if (has_prev) {
             state->on_prev_leaf(tmp);
             return std::move(state);
         }
@@ -121,16 +124,17 @@ public:
 private:
 
     template <typename StateTypeT, typename ShuttleTypesT>
-    IterSharedPtr<StateTypeT> ctr_descend(
+    Expected<IterSharedPtr<StateTypeT>> ctr_descend(
             TypeTag<StateTypeT> state_tag,
             bt::ForwardShuttleBase<ShuttleTypesT>& shuttle
     ) const {
         IterSharedPtr<StateTypeT> state = self().make_block_iterator_state(state_tag);
-        return memoria_static_pointer_cast<StateTypeT>(ctr_descend(std::move(state), shuttle));
+        LOGOS_TRY(auto result, ctr_descend(std::move(state), shuttle));
+        return memoria_static_pointer_cast<StateTypeT>(std::move(result));
     }
 
     template <typename ShuttleTypesT>
-    BlockIteratorStatePtr ctr_descend(
+    Expected<BlockIteratorStatePtr> ctr_descend(
             BlockIteratorStatePtr&& iter,
             bt::ForwardShuttleBase<ShuttleTypesT>& shuttle
     ) const;
@@ -223,7 +227,7 @@ public:
 
 
     template <typename IterState, typename ShuttleType, typename... Args>
-    IterSharedPtr<IterState> ctr_ride_fw(const IterState* current, TypeTag<ShuttleType>, Args&&... args) const
+    Expected<IterSharedPtr<IterState>> ctr_ride_fw(const IterState* current, TypeTag<ShuttleType>, Args&&... args) const
     {
         ShuttleType shuttle(std::forward<Args>(args)...);
         return ctr_ride_fw(current, shuttle);
@@ -231,7 +235,7 @@ public:
 
 
     template <typename IterState, typename ShuttleType>
-    IterSharedPtr<IterState> ctr_ride_fw(const IterState* current, ShuttleType& shuttle) const
+    Expected<IterSharedPtr<IterState>> ctr_ride_fw(const IterState* current, ShuttleType& shuttle) const
     {
         auto& self = this->self();
 
@@ -254,7 +258,7 @@ public:
                 shuttle
             };
 
-            ctr_ride_fw(RideNodeChain(self, current->path().leaf()), params);
+            LOGOS_TRY_VOID(ctr_ride_fw(RideNodeChain(self, current->path().leaf()), params));
 
             shuttle.finish(*next);
 
@@ -267,7 +271,7 @@ public:
 
 
     template <typename IterState, typename ShuttleType, typename... Args>
-    IterSharedPtr<IterState> ctr_ride_bw(const IterState* current, TypeTag<ShuttleType>, Args&&... args) const
+    Expected<IterSharedPtr<IterState>> ctr_ride_bw(const IterState* current, TypeTag<ShuttleType>, Args&&... args) const
     {
         ShuttleType shuttle(std::forward<Args>(args)...);
         return ctr_ride_bw(current, shuttle);
@@ -275,7 +279,7 @@ public:
 
 
     template <typename IterState, typename ShuttleType>
-    IterSharedPtr<IterState> ctr_ride_bw(const IterState* current, ShuttleType& shuttle) const
+    Expected<IterSharedPtr<IterState>> ctr_ride_bw(const IterState* current, ShuttleType& shuttle) const
     {
         auto& self = this->self();
 
@@ -298,7 +302,7 @@ public:
                 shuttle
             };
 
-            ctr_ride_bw(RideNodeChain(self, current->path().leaf()), params);
+            LOGOS_TRY_VOID(ctr_ride_bw(RideNodeChain(self, current->path().leaf()), params));
             shuttle.finish(*next);
 
             return next;
@@ -311,7 +315,7 @@ public:
 private:
 
     template <typename ShuttleTypesT>
-    RideResult ctr_ride_fw(
+    Expected<RideResult> ctr_ride_fw(
             RideNodeChain node_chain,
             ForwardRideParameters<ShuttleTypesT>& params,
             int level = 0
@@ -319,7 +323,7 @@ private:
 
 
     template <typename ShuttleTypesT>
-    RideResult ctr_ride_bw(
+    Expected<RideResult> ctr_ride_bw(
             RideNodeChain node_chain,
             BackwardRideParameters<ShuttleTypesT>& params,
             size_t level = 0
@@ -330,33 +334,14 @@ public:
 
 
 
-    template <typename Walker>
-    void ctr_walk_tree_up(TreeNodeConstPtr node, size_t idx, Walker&& walker) const
-    {
-        if (node->is_leaf())
-        {
-            self().leaf_dispatcher().dispatch(node, walker, WalkCmd::LAST_LEAF, 0, idx);
-        }
-        else {
-            self().branch_dispatcher().dispatch(node, walker, WalkCmd::PREFIXES, 0, idx);
-        }
-
-        while (!node->is_root())
-        {
-            idx = node->parent_idx();
-            node = self().ctr_get_node_parent(node);
-
-            self().node_dispatcher().dispatch(node, walker, WalkCmd::PREFIXES, 0, idx);
-        }
-    }
-
 protected:
 
+    // A path with a hole is a caller bug.
     void ctr_check_path_td(const TreePathT& path, size_t up_to) const
     {
         for (size_t c = path.size(); c > up_to; c--) {
-            if (!path[c - 1]) {
-                MEMORIA_MAKE_GENERIC_ERROR("Null path element at {}", c - 1).do_throw();
+            if (MMA_UNLIKELY(!path[c - 1])) {
+                panic("Null path element at {}", c - 1);
             }
         }
     }
@@ -372,7 +357,7 @@ MEMORIA_V1_CONTAINER_PART_END
 
 M_PARAMS
 template <typename ShuttleTypesT>
-typename M_TYPE::BlockIteratorStatePtr M_TYPE::ctr_descend(
+Expected<typename M_TYPE::BlockIteratorStatePtr> M_TYPE::ctr_descend(
         BlockIteratorStatePtr&& state,
         bt::ForwardShuttleBase<ShuttleTypesT>& shuttle
 ) const
@@ -381,10 +366,10 @@ typename M_TYPE::BlockIteratorStatePtr M_TYPE::ctr_descend(
 
     shuttle.set_descending(true);
 
-    auto node = self.ctr_get_root_node();
+    LOGOS_TRY(auto node, self.ctr_get_root_node());
 
     if (MMA_UNLIKELY(!node->is_root())) {
-        MEMORIA_MAKE_GENERIC_ERROR("The node {} is not root", node->id()).do_throw();
+        return make_error(ErrorCode::CORRUPT_DATA, "The root node {} of container {} is not marked as root", node->id(), self.name());
     }
 
     TreePathT& path = state->path();
@@ -412,8 +397,7 @@ typename M_TYPE::BlockIteratorStatePtr M_TYPE::ctr_descend(
                 self.branch_dispatcher().dispatch(node, shuttle, WalkCmd::PREFIXES, 0, idx);
             }
 
-            auto child = self.ctr_get_node_child(node, idx);
-            node = child;
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(node, idx, node));
 
             --level;
         }
@@ -434,7 +418,7 @@ typename M_TYPE::BlockIteratorStatePtr M_TYPE::ctr_descend(
 
 M_PARAMS
 template <typename ShuttleTypesT>
-typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
+Expected<typename M_TYPE::RideResult> M_TYPE::ctr_ride_fw(
         RideNodeChain node_chain,
         ForwardRideParameters<ShuttleTypesT>& params,
         int level
@@ -469,7 +453,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
                 }
             }
             else {
-                auto child = self.ctr_get_node_child(node, result.position());
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node, result.position()));
                 params.end_path.set(level - 1, child);
 
                 // Switch to Descending...
@@ -489,11 +473,11 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
                 auto parent_idx = self.ctr_get_child_idx(parent, node->id());
 
                 // Still Ascending...
-                auto find_up = ctr_ride_fw(                            
+                LOGOS_TRY(auto find_up, ctr_ride_fw(                            
                             RideNodeChain(self, parent, parent_idx + 1, &node_chain),
                             params,
                             level + 1
-                );
+                ));
 
                 if (find_up.pass) {
                     return find_up;
@@ -515,7 +499,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
                 self.branch_dispatcher().dispatch(node, params.shuttle, WalkCmd::FIX_TARGET, node_chain.start, result.position() - 1);
                 node_chain.end = result.position() - 1;
 
-                auto child = self.ctr_get_node_child(node, result.position() - 1);
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node, result.position() - 1));
                 params.end_path.set(level - 1, child);
 
                 // Swithc to Descending...
@@ -546,7 +530,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
     else if (result.is_found())
     {
         // Descending...
-        auto child = self.ctr_get_node_child(node_chain.node, result.position());
+        LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, result.position()));
 
         params.end_path.set(level - 1, child);
 
@@ -562,7 +546,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
         self.branch_dispatcher().dispatch(node, params.shuttle, WalkCmd::FIX_TARGET, node_chain.start, result.position() - 1);
         node_chain.end = result.position() - 1;
 
-        auto child = self.ctr_get_node_child(node_chain.node, result.position() - 1);
+        LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, result.position() - 1));
 
         params.end_path.set(level - 1, child);
 
@@ -577,7 +561,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_fw(
 
 M_PARAMS
 template <typename ShuttleTypesT>
-typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
+Expected<typename M_TYPE::RideResult> M_TYPE::ctr_ride_bw(
         RideNodeChain node_chain,
         BackwardRideParameters<ShuttleTypesT>& params,
         size_t level
@@ -613,7 +597,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
                 }
             }
             else {
-                auto child = self.ctr_get_node_child(node_chain.node, result.position());
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, result.position()));
                 params.end_path.set(level - 1, child);
 
                 // Switch to Descending...
@@ -635,11 +619,11 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
 
                 size_t tgt_parent_idx = parent_idx ? parent_idx - 1 : std::numeric_limits<size_t>::max();
 
-                auto find_up = ctr_ride_bw(
+                LOGOS_TRY(auto find_up, ctr_ride_bw(
                             RideNodeChain(self, parent, tgt_parent_idx, &node_chain),
                             params,
                             level + 1
-                );
+                ));
 
                 if (find_up.pass) {
                     return find_up;
@@ -661,7 +645,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
                 self.branch_dispatcher().dispatch(node_chain.node, params.shuttle, WalkCmd::FIX_TARGET, node_chain.start, 0);
                 node_chain.end = 0;
 
-                auto child = self.ctr_get_node_child(node_chain.node, 0);
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, 0));
                 params.end_path.set(level - 1, child);
 
                 // Switch to Descending...
@@ -692,7 +676,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
     else if (result.is_found())
     {
         // Descending...
-        auto child = self.ctr_get_node_child(node_chain.node, result.position());
+        LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, result.position()));
         params.end_path.set(level - 1, child);
 
         return ctr_ride_bw(
@@ -707,7 +691,7 @@ typename M_TYPE::RideResult M_TYPE::ctr_ride_bw(
         self.branch_dispatcher().dispatch(node_chain.node, params.shuttle, WalkCmd::FIX_TARGET, node_chain.start, 0);
         node_chain.end = 0;
 
-        auto child = self.ctr_get_node_child(node_chain.node, 0);
+        LOGOS_TRY(auto child, self.ctr_get_node_child(node_chain.node, 0));
 
         return ctr_ride_bw(
                     RideNodeChain(self, child, max, &node_chain),

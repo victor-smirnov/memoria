@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,7 +47,7 @@ public:
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl,
+            const TypeSignature& decl,
             const CtrID& ctr_id
     ){
         return this->create_ctr_instance(decl, ctr_id);

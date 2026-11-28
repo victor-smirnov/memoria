@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,15 +21,16 @@
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/core/datatypes/traits.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/checks.hpp>
 
 #include <memoria/api/store/memory_store_common.hpp>
 
 #include <memoria/api/common/ctr_api.hpp>
 #include <memoria/api/store/store_api_common.hpp>
+#include <memoria/api/store/store_inspect_api.hpp>
 
-#include <boost/filesystem.hpp>
+#include <filesystem>
 
 namespace memoria {
 
@@ -155,6 +157,15 @@ public:
     virtual PairPtr& pair() = 0;
 
     virtual SharedPtr<SnapshotMemoryStat<Profile>> memory_stat() = 0;
+
+    // Inspection: every block reachable in the snapshot, each once, in preorder
+    // per container: the root map (system_kind directory, no ctr_id), then the
+    // containers in root map order; with ctr_id, that container's blocks only.
+    // No file positions; refcount is the block's reference count. A block that
+    // can't be read is a record with the error, and its children are not walked.
+    virtual InspectCursorPtr<InspectBlockInfo<Profile>> inspect_blocks(const Optional<CtrID>& ctr_id) {
+        MEMORIA_MAKE_GENERIC_ERROR("Block inspection is not supported by this store").do_throw();
+    }
 };
 
 
@@ -165,9 +176,7 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
         const ApiProfileCtrID<Profile>& ctr_id
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
 
     auto ctr_ref = alloc->create(decl, ctr_id);
     (void)ctr_ref;
@@ -180,9 +189,7 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
         const CtrName& ctr_type_name
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
     auto ctr_ref = alloc->create(decl);
     (void)ctr_ref;
     return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));

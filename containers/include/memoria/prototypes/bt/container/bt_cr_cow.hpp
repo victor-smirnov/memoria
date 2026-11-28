@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,10 +42,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsRName)
     using typename Base::BlockType;
     using typename Base::ContainerTypeName;
 
-    void ctr_unref_block(const BlockID& block_id)
+    Expected<void> ctr_unref_block(const BlockID& block_id)
     {
         auto& self = this->self();
-        self.store().unref_block(block_id);
+        return self.store().unref_block(block_id);
     }
 
 MEMORIA_V1_CONTAINER_PART_END

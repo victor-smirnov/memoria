@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,10 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/strings/u8_string.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memory>
 #include <type_traits>
@@ -123,11 +125,11 @@ T cast_to(const AnyID& id)
             return val;
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't cast value of type '{}' to type '{}'", id.id_->type_info().name(), typeid(T).name()).do_throw();
+            panic("can't cast an AnyID of type '{}' to type '{}'", id.id_->type_info().name(), typeid(T).name());
         }
     }
     else {
-        MEMORIA_MAKE_GENERIC_ERROR("AnyID holder is empty").do_throw();
+        panic("AnyID holder is empty");
     }
 }
 

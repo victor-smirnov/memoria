@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -85,10 +86,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrRApiName)
     virtual ChunkSharedPtr seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
-        return self.ctr_seek_entry(num);
+        return value_or_throw(self.ctr_seek_entry(num));
     }
 
-    IterSharedPtr<ChunkImplT> ctr_seek_entry(CtrSizeT num) const
+    Expected<IterSharedPtr<ChunkImplT>> ctr_seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
         return self.ctr_descend(
@@ -98,7 +99,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrRApiName)
         );
     }
 
-    IterSharedPtr<ChunkImplT> ctr_map_find(const KeyView& k) const
+    Expected<IterSharedPtr<ChunkImplT>> ctr_map_find(const KeyView& k) const
     {
         return self().ctr_descend(
             TypeTag<ChunkImplT>{},
@@ -110,7 +111,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrRApiName)
 
     virtual IterSharedPtr<MapChunk<Key, Value, ApiProfileT>> find(const KeyView& key) const
     {
-        return self().ctr_map_find(key);
+        return value_or_throw(self().ctr_map_find(key));
     }
 
 MEMORIA_V1_CONTAINER_PART_END

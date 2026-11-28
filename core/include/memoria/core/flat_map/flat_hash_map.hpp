@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
+
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -1341,14 +1343,14 @@ public:
     {
         auto found = this->find(key);
         if (found == this->end())
-            throw std::out_of_range("Argument passed to at() was not in the map.");
+            ::memoria::panic("flat_hash_map::at(): the key is not in the map");   // a precondition; find() for a key that may be missing
         return found->second;
     }
     const V & at(const K & key) const
     {
         auto found = this->find(key);
         if (found == this->end())
-            throw std::out_of_range("Argument passed to at() was not in the map.");
+            ::memoria::panic("flat_hash_map::at(): the key is not in the map");   // a precondition; find() for a key that may be missing
         return found->second;
     }
 

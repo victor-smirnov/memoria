@@ -2,19 +2,18 @@ set (SRCS )
 
 add_executable(tests-rr)
 
+# Not under BUILD_TESTS_REACTOR (no such option is set): ADR 0062 R11h.
+set (SRCS ${SRCS} reactor/socket_waiters_test.cpp)
+set (SRCS ${SRCS} reactor/socket_fd_test.cpp)
+set (SRCS ${SRCS} reactor/socket_close_test.cpp)
+set (SRCS ${SRCS} reactor/udp_socket_test.cpp)
+
 if(BUILD_TESTS_REACTOR)
     set (SRCS ${SRCS} reactor/file_stream_test.cpp)
     set (SRCS ${SRCS} reactor/pipe_test.cpp)
     set (SRCS ${SRCS} reactor/socket_test.cpp)
     set (SRCS ${SRCS} reactor/file_block_test.cpp)
     set (SRCS ${SRCS} reactor/file_unbuffered_block_test.cpp)
-endif()
-
-if(BUILD_TESTS_SDN OR BUILD_TESTS_HERMES)
-    set (SRCS ${SRCS} hermes/document_tests.cpp)
-    set (SRCS ${SRCS} hermes/document_compaction_tests.cpp)
-    set (SRCS ${SRCS} hermes/array_tests.cpp)
-    set (SRCS ${SRCS} hermes/map_tests.cpp)
 endif()
 
 if(BUILD_TESTS_PACKED)
@@ -48,9 +47,17 @@ if(BUILD_TESTS_STORES)
 endif()
 
 
-set_target_properties(tests-rr PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 target_link_libraries(tests-rr PUBLIC Stores Containers AppInit ReactorTests2 )
 target_sources(tests-rr PRIVATE tests2.cpp ${SRCS})
+
+# The runner distributes the tests over worker processes itself and writes
+# per-test output to tests-rr.out in its working directory.
+add_test(
+  NAME tests-rr
+  COMMAND tests-rr --coverage tiny
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+set_tests_properties(tests-rr PROPERTIES TIMEOUT 1800 LABELS "containers;stores")
 
 #install(TARGETS
 #  tests-rr

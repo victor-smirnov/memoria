@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <iostream>
 
 #include <memoria/core/container/macros.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/common/container_operations.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
@@ -36,11 +37,11 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
     using typename Base::BlockID;
 
 
-    void ctr_walk_tree(ContainerWalker<Profile>* walker) const
+    Expected<void> ctr_walk_tree(ContainerWalker<Profile>* walker) const
     {
         auto& self = this->self();
 
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
 
         walker->beginCtr(
             TypeNameFactory<typename Types::ContainerTypeName>::name().data(),
@@ -48,9 +49,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
             root->id()
         );
 
-        this->ctr_traverse_tree(root, walker);
+        LOGOS_TRY_VOID(this->ctr_traverse_tree(root, walker));
 
         walker->endCtr();
+        return {};
     }
 
     // FIXME: error handling
@@ -95,7 +97,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
 
 private:
 
-    void ctr_traverse_tree(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    Expected<void> ctr_traverse_tree(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
     {
         auto& self = this->self();
 
@@ -103,15 +105,14 @@ private:
 
         if (!node->is_leaf())
         {
-            auto node_size = self.ctr_get_node_size(node, 0);
-
-            self.ctr_for_all_ids(node, 0, node_size, [&self, walker](const BlockID& id) {
-                auto child = self.ctr_get_block(id);
-                return self.ctr_traverse_tree(child, walker);
-            });
+            for (const BlockID& id: self.ctr_get_child_ids(node)) {
+                LOGOS_TRY(auto child, self.ctr_get_block(id));
+                LOGOS_TRY_VOID(self.ctr_traverse_tree(child, walker));
+            }
         }
 
         self.ctr_end_node(node, walker);
+        return {};
     }
 
 MEMORIA_V1_CONTAINER_PART_END

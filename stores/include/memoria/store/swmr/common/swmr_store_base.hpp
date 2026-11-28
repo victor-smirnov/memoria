@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +30,8 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
+#include <logos/writ/stringify.hpp>
+
 #include <mutex>
 #include <unordered_set>
 #include <functional>
@@ -41,7 +44,12 @@ struct FileLockHandler {
     virtual ~FileLockHandler() noexcept;
     virtual void unlock() = 0;
 
-    static Result<std::unique_ptr<FileLockHandler>> lock_file(const char* name, bool create) ;
+    // An exclusive lock for a writer, opening the file O_RDWR.
+    static std::unique_ptr<FileLockHandler> lock_file(const char* name, bool create);
+
+    // A shared lock for an inspector, opening the file O_RDONLY. It
+    // conflicts with a writer's exclusive lock and not with other inspectors.
+    static std::unique_ptr<FileLockHandler> lock_file_shared(const char* name);
 };
 
 }
@@ -107,13 +115,22 @@ protected:
 
     SWMRBlockCounters<Profile> block_counters_;
 
+    // Inspection open (SWMRParams::inspect()): nothing may write to the
+    // store's buffer, and the buffer may be mapped read-only.
     bool read_only_{false};
+
+    // The header superblock was not clean when the store was opened.
+    bool needs_recovery_{false};
+
+    // In an inspection open block counters are loaded only from a clean
+    // store; a writable open always has them.
+    bool has_block_counters_{true};
 
     uint64_t cp_allocation_threshold_{100 * 1024 * 1024 / 4096};
     uint64_t cp_snapshots_threshold_{10000};
     uint64_t cp_timeout_{1000}; // 1 second
 
-    hermes::HermesCtr store_params_;
+    logos::writ::WritCtr store_params_;
 
     bool active_writer_{false};
 
@@ -123,7 +140,7 @@ public:
     using Base::flush;
 
     SWMRStoreBase() {
-        store_params_ = hermes::HermesCtrView::make_new();
+        store_params_ = writ_ok(logos::writ::WritCtr::make(), "store parameters");
 
         history_tree_.set_superblock_fn([&](uint64_t file_pos){
             return this->get_superblock(file_pos * BASIC_BLOCK_SIZE);
@@ -211,6 +228,7 @@ public:
     {
         LockGuard lock(writer_mutex_);
         check_if_open();
+        throw_if_read_only();
 
         bool clean;
         {
@@ -356,7 +374,7 @@ public:
                 return open_readonly(snapshot.get());
             }
             else {
-                make_generic_error_with_source(MA_SRC, "Can't find snapshot {}", snapshot_id).do_throw();
+                MEMORIA_MAKE_GENERIC_ERROR("Can't find snapshot {}", snapshot_id).do_throw();
             }
         }
     }
@@ -376,11 +394,11 @@ public:
                 return open_readonly(snapshot.get());
             }
             else {
-                make_generic_error_with_source(MA_SRC, "Requested snapshot {} is not persistent", snapshot_id).do_throw();
+                MEMORIA_MAKE_GENERIC_ERROR("Requested snapshot {} is not persistent", snapshot_id).do_throw();
             }
         }
         else {
-            make_generic_error_with_source(MA_SRC, "Can't find snapshot {}", snapshot_id).do_throw();
+            MEMORIA_MAKE_GENERIC_ERROR("Can't find snapshot {}", snapshot_id).do_throw();
         }
     }
 
@@ -395,7 +413,7 @@ public:
     {
         check_if_open();
 
-        auto descr = get_branch_head_read_sync("main");
+        auto descr = get_branch_head_read_sync(branch);
 
         if (descr) {
             return do_open_readonly(descr.get());
@@ -422,8 +440,18 @@ public:
     }
 
 
-    virtual WritableSnapshotPtr begin(U8StringView branch) override {
-        return branch_from("main", branch);
+    // Continues the branch from its head. A branch that does not exist yet
+    // starts from main's head.
+    virtual WritableSnapshotPtr begin(U8StringView branch) override
+    {
+        check_if_open();
+
+        if (get_branch_head_read_sync(branch)) {
+            return branch_from(branch, branch);
+        }
+        else {
+            return branch_from("main", branch);
+        }
     }
 
     CDescrPtr create_snapshot_descriptor(U8StringView branch_name)
@@ -451,9 +479,16 @@ public:
         active_writer_ = 1;
     }
 
-    void unlock_writer() {
-        active_writer_ = 0;
-        writer_mutex_.unlock();
+    // Releases the writer lock taken by check_no_writers(). A writable
+    // snapshot releases it when it is committed, rolled back or destroyed,
+    // and the creation paths release it when creating the snapshot fails,
+    // so a second release is a no-op.
+    void unlock_writer()
+    {
+        if (active_writer_) {
+            active_writer_ = 0;
+            writer_mutex_.unlock();
+        }
     }
 
     virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) override
@@ -484,7 +519,7 @@ public:
                 return ptr;
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested branch '{}' does not exist", branch_name).do_throw();
+                MEMORIA_MAKE_GENERIC_ERROR("Requested branch '{}' does not exist", source).do_throw();
             }
         }
         catch (...) {
@@ -527,7 +562,7 @@ public:
                 }
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested branch '{}' does not exist", branch_name).do_throw();
+                MEMORIA_MAKE_GENERIC_ERROR("Requested snapshot '{}' does not exist", snapshot_id).do_throw();
             }
         }
         catch (...) {
@@ -576,7 +611,8 @@ public:
             CDescrPtr snapshot_descriptor,
             ConsistencyPoint cp,
             bool do_consistency_point,
-            SharedSBPtr<SuperblockT> sb
+            SharedSBPtr<SuperblockT> sb,
+            WritableSnapshotT* snapshot
     )
     {
         if (do_consistency_point)
@@ -584,8 +620,18 @@ public:
             sb->inc_consistency_point_sequence_id();
             snapshot_descriptor->refresh_descriptor(sb.get());
 
-            if (cp == ConsistencyPoint::FULL) {
-                store_counters(sb.get());
+            if (cp == ConsistencyPoint::FULL)
+            {
+                // The snapshot's own counter changes are applied to the
+                // store's counters only by do_commit(), and a rollback after
+                // prepare() must not see them. The counters stored here are
+                // the ones of this snapshot, so they include its changes.
+                SWMRBlockCounters<Profile> counters = block_counters_;
+                for (const auto& entry: snapshot->counters()) {
+                    counters.apply(entry.first, entry.second.value);
+                }
+
+                store_counters(sb.get(), counters);
                 sb->set_clean_status();
             }
 
@@ -681,7 +727,126 @@ public:
 
     virtual Optional<SequenceID> check(const CheckResultConsumerFn& consumer) override {
         check_if_open();
-        return do_check(consumer);
+        return do_check(consumer, StoreCheckScopeFn<ApiProfileT>{});
+    }
+
+    Optional<SequenceID> check_scoped(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<ApiProfileT>& scope) override {
+        check_if_open();
+        return do_check(consumer, scope);
+    }
+
+    uint64_t basic_block_size() const override {
+        return BASIC_BLOCK_SIZE;
+    }
+
+    U8String profile_name() const override {
+        return TypeNameFactory<Profile>::name();
+    }
+
+    Optional<SWMRSuperblockInfo<ApiProfileT>> superblock_info(uint64_t file_pos) override
+    {
+        check_if_open();
+        if (file_pos % BASIC_BLOCK_SIZE != 0 || file_pos + BASIC_BLOCK_SIZE > buffer_size()) {
+            return Optional<SWMRSuperblockInfo<ApiProfileT>>{};
+        }
+
+        auto sb = get_superblock(file_pos);
+        auto id_text = [](const BlockID& id) -> U8String {
+            return id.is_set() ? id.as_any_id().to_u8() : U8String{};
+        };
+
+        SWMRSuperblockInfo<ApiProfileT> info;
+        info.file_pos = file_pos;
+        info.magic_ok = sb->match_magick();
+        info.profile_ok = sb->match_profile_hash();
+        info.snapshot_id = sb->snapshot_id();
+        info.sequence_id = sb->sequence_id();
+        info.cp_sequence_id = sb->consistency_point_sequence_id();
+        info.clean = sb->is_clean();
+        info.version = sb->version();
+        info.profile_hash = sb->profile_hash();
+        info.file_size = sb->file_size();
+        info.superblock_size = sb->superblock_size();
+        info.history_root = id_text(sb->history_root_id());
+        info.directory_root = id_text(sb->directory_root_id());
+        info.allocator_root = id_text(sb->allocator_root_id());
+        info.blockmap_root = id_text(sb->blockmap_root_id());
+        info.counters_pos = sb->global_block_counters_file_pos();
+        info.counters_size = sb->global_block_counters_size();
+        info.counters_blocks = sb->global_block_counters_blocks();
+
+        const char* desc = sb->magic_buffer();
+        size_t desc_len = 0;
+        while (desc_len < 512 && desc[desc_len]) {
+            desc_len++;
+        }
+        info.description = U8String(std::string(desc, desc_len));
+
+        if (info.magic_ok) {
+            try {
+                auto text = logos::writ::try_stringify(sb->metadata_doc());
+                if (text) {
+                    info.metadata = U8String(*text);
+                }
+                else {
+                    info.metadata_error = U8String(text.error());
+                }
+            }
+            catch (const std::exception& ex) {
+                info.metadata_error = U8String(std::string(ex.what()));
+            }
+            catch (...) {
+                info.metadata_error = "unreadable metadata";
+            }
+        }
+        else {
+            info.metadata_error = "not a superblock: magic numbers mismatch";
+        }
+
+        return info;
+    }
+
+    std::vector<SWMRSnapshotInfo<ApiProfileT>> history_info() override
+    {
+        check_if_open();
+        LockGuard lock(history_mutex_);
+
+        std::unordered_map<SnapshotID, SWMRSnapshotMetadata<ApiProfileT>> metas;
+        if (auto cp = history_tree_.consistency_point1()) {
+            auto snp = do_open_readonly(cp);
+            snp->for_each_history_entry([&](const SnapshotID& id, const SWMRSnapshotMetadata<ApiProfileT>& meta) {
+                metas[id] = meta;
+            });
+        }
+
+        std::vector<SWMRSnapshotInfo<ApiProfileT>> result;
+        history_tree_.traverse_tree_preorder([&](CDescrPtr descr) {
+            SWMRSnapshotInfo<ApiProfileT> info;
+            info.snapshot_id = descr->snapshot_id();
+            if (descr->parent()) {
+                info.parent_id = descr->parent()->snapshot_id();
+            }
+            info.branch = descr->branch();
+            info.sequence_id = descr->sequence_id();
+            info.cp_sequence_id = descr->consistency_point_sequence_id();
+            info.superblock_pos = descr->superblock_ptr();
+            info.transient = descr->is_transient();
+            info.system = descr->is_system_snapshot();
+
+            auto ii = metas.find(info.snapshot_id);
+            if (ii != metas.end()) {
+                info.has_metadata = true;
+                info.flags = ii->second.flags();
+                info.timestamp = ii->second.timestamp();
+                if (ii->second.has_ttl()) {
+                    info.ttl = ii->second.ttl();
+                }
+            }
+
+            result.push_back(std::move(info));
+        });
+
+        return result;
     }
 
     void for_all_evicting_snapshots(std::function<void (SnapshotDescriptorT*)> fn)
@@ -716,7 +881,7 @@ protected:
         return snapshot;
     }
 
-    Optional<SequenceID> do_check(const CheckResultConsumerFn& consumer)
+    Optional<SequenceID> do_check(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<ApiProfileT>& scope)
     {
         // FIXME:
         // Writer mutex is needed because we are touching counters here.
@@ -736,11 +901,25 @@ protected:
             for (auto& snapshot: snapshots)
             {
                 snapshot->add_superblock(*allocations_.get());
-                snapshot->check(consumer);
+                if (scope) {
+                    SnapshotID snapshot_id = snapshot->snapshot_id();
+                    snapshot->check_scoped(consumer, [&](const Optional<CtrID>& ctr_id) {
+                        scope(snapshot_id, ctr_id);
+                    });
+                }
+                else {
+                    snapshot->check(consumer);
+                }
                 snapshot->build_block_refcounters(check_state.counters);
             }
 
-            check_refcounters(check_state.counters, consumer);
+            if (scope) {
+                scope(Optional<SnapshotID>{}, Optional<CtrID>{});
+            }
+
+            if (has_block_counters_) {
+                check_refcounters(check_state.counters, consumer);
+            }
             do_check_allocations(consumer);
 
             allocations_->close();
@@ -766,13 +945,12 @@ protected:
 
         if (counters.size() != block_counters_.size())
         {
-            auto doc = hermes::HermesCtrView::make_pooled();
-            doc.set_dataobject<Varchar>(fmt::format(
+            auto msg = format_u8(
                         "Check failure: mismatched number of counters. Expected: {}, actual: {}",
                         block_counters_.size(),
-                        counters.size()));
+                        counters.size());
 
-            return consumer(CheckSeverity::ERROR, doc);
+            return consumer(CheckSeverity::ERROR, msg);
         }
 
         counters.for_each([&](const BlockID& block_id, uint64_t counter) {
@@ -780,24 +958,22 @@ protected:
 
             if (res) {
                 if (*res != counter) {
-                    auto doc = hermes::HermesCtrView::make_pooled();
-                    doc.set_dataobject<Varchar>(fmt::format(
+                    auto msg = format_u8(
                                 "Counter values mismatch for the block ID {}. Expected: {}, actual: {}",
                                 block_id,
                                 *res,
-                                counter));
+                                counter);
 
-                    return consumer(CheckSeverity::ERROR, doc);
+                    return consumer(CheckSeverity::ERROR, msg);
                 }
             }
             else {
-                auto doc = hermes::HermesCtrView::make_pooled();
-                doc.set_dataobject<Varchar>(fmt::format(
+                auto msg = format_u8(
                             "Actual counter for the block ID {} is not found in the store's block_counters structure.",
                             block_id
-                ));
+                );
 
-                return consumer(CheckSeverity::ERROR, doc);
+                return consumer(CheckSeverity::ERROR, msg);
             }
         });
     }
@@ -811,11 +987,11 @@ protected:
 
 
 
-    virtual void ref_block(const BlockID& block_id) override {
+    virtual void ref_block_legacy(const BlockID& block_id) override {
         block_counters_.inc(block_id);
     }
 
-    virtual void unref_block(const BlockID& block_id, const std::function<void ()>& on_zero) override {
+    virtual void unref_block_legacy(const BlockID& block_id, const std::function<void ()>& on_zero) override {
         auto zero = block_counters_.dec(block_id);
         if (zero) {
             return on_zero();
@@ -842,9 +1018,23 @@ protected:
         }
     }
 
+    bool needs_recovery() const override {
+        return needs_recovery_;
+    }
+
+    bool has_block_counters() const override {
+        return has_block_counters_;
+    }
+
     uint64_t count_refs(const AnyID& block_id) override
     {
         LockGuard lock(writer_mutex_);
+
+        if (!has_block_counters_) {
+            MEMORIA_MAKE_GENERIC_ERROR(
+                "Block counters are not available: the store needs recovery and was opened for inspection"
+            ).do_throw();
+        }
 
         BlockID id = cast_to<BlockID>(block_id);
         auto val = block_counters_.get(id);
@@ -855,6 +1045,40 @@ protected:
         else {
             return 0;
         }
+    }
+
+    InspectCursorPtr<SWMRBlockCounter> inspect_block_counters() override
+    {
+        check_if_open();
+        if (!has_block_counters_) {
+            MEMORIA_MAKE_GENERIC_ERROR(
+                "Block counters are not available: the store needs recovery and was opened for inspection"
+            ).do_throw();
+        }
+
+        // The counters don't change in an inspection open; a writable open
+        // must not commit while the cursor is read.
+        class Cursor final: public IInspectCursor<SWMRBlockCounter> {
+            SharedPtr<SWMRStoreBase> keep_;
+            decltype(std::declval<const SWMRBlockCounters<Profile>&>().begin()) ii_;
+            decltype(std::declval<const SWMRBlockCounters<Profile>&>().end()) end_;
+        public:
+            Cursor(SharedPtr<SWMRStoreBase> keep, const SWMRBlockCounters<Profile>& counters):
+                keep_(std::move(keep)), ii_(counters.begin()), end_(counters.end())
+            {}
+
+            bool next(SWMRBlockCounter& out) override {
+                if (ii_ == end_) {
+                    return false;
+                }
+                out.block_id = ii_->first.as_any_id().to_u8();
+                out.refcount = static_cast<uint64_t>(ii_->second.value);
+                ++ii_;
+                return true;
+            }
+        };
+
+        return std::make_unique<Cursor>(self_ptr(), block_counters_);
     }
 
     void traverse(SWMRStoreGraphVisitor<ApiProfileT>& visitor) override
@@ -914,13 +1138,17 @@ protected:
 
 
 protected:
-    virtual void store_counters(SuperblockT* superblock)
+    void store_counters(SuperblockT* superblock) {
+        store_counters(superblock, block_counters_);
+    }
+
+    void store_counters(SuperblockT* superblock, const SWMRBlockCounters<Profile>& block_counters)
     {
         uint64_t counters_block_pos = superblock->global_block_counters_file_pos();
         uint64_t counter_block_size = BASIC_BLOCK_SIZE * 1 << (ALLOCATION_MAP_LEVELS - 1);
 
         SharedSBPtr<CounterBlockT> last;
-        for (auto cntr_ii = block_counters_.begin(); cntr_ii != block_counters_.end();)
+        for (auto cntr_ii = block_counters.begin(); cntr_ii != block_counters.end();)
         {
             if (last) {
                 last->set_next_block_pos(counters_block_pos);
@@ -930,7 +1158,7 @@ protected:
             auto blk = get_counter_block(counters_block_pos);
             blk->init(counter_block_size);
 
-            while (blk->available() && cntr_ii != block_counters_.end())
+            while (blk->available() && cntr_ii != block_counters.end())
             {
                 blk->add_counter(CounterStorageT{
                     cntr_ii->first,
@@ -948,13 +1176,17 @@ protected:
             last.flush();
         }
 
-        superblock->set_global_block_counters_size(block_counters_.size());
+        superblock->set_global_block_counters_size(block_counters.size());
     }
 
 
 
     virtual void prepare_to_close()
     {
+        if (read_only_) {
+            return;
+        }
+
         if (!this->active_writer_)
         {
             // Creating a system snapshot in a case,
@@ -963,7 +1195,7 @@ protected:
             flush(FlushType::DEFAULT);
 
             CDescrPtr head_ptr = history_tree_.consistency_point1();
-            if (head_ptr && !read_only_)
+            if (head_ptr)
             {
                 auto sb_slot = head_ptr->consistency_point_sequence_id() % 2;
                 SharedSBPtr<SuperblockT> sb0 = get_superblock(sb_slot * BASIC_BLOCK_SIZE);
@@ -1021,7 +1253,14 @@ protected:
             ).do_throw();
         }
 
-        if (sb0->snapshot_id().is_null() && sb1->snapshot_id().is_null()) {
+        if (sb0->snapshot_id().is_null() && sb1->snapshot_id().is_null())
+        {
+            if (read_only_) {
+                MEMORIA_MAKE_GENERIC_ERROR(
+                    "The SWMR store was only partially initialized and has no snapshots to inspect"
+                ).do_throw();
+            }
+
             // the file was only partially initialized, continue
             // the process with full initialization.
             return init_store();
@@ -1041,7 +1280,7 @@ protected:
                         ""
             );
 
-            store_params_ = sb0->cmetadata_doc().clone();
+            store_params_ = sb0->metadata_doc();
 
             if (sb1->snapshot_id().is_set())
             {
@@ -1061,7 +1300,7 @@ protected:
                         ""
             );
 
-            store_params_ = sb1->cmetadata_doc().clone();
+            store_params_ = sb1->metadata_doc();
 
             if (sb0->snapshot_id().is_set())
             {
@@ -1089,8 +1328,19 @@ protected:
 
         history_tree_.load(metas, consistency_point1_ptr.get(), consistency_point2_ptr.get());
 
-        if (!read_only_)
+        needs_recovery_ = !main_sb->is_clean();
+
+        if (read_only_)
         {
+            // The allocation pool is needed only for writing. Rebuilding the
+            // counters of an unclean store would walk every snapshot; an
+            // inspector that wants them can compute them itself.
+            has_block_counters_ = !needs_recovery_;
+            if (has_block_counters_) {
+                read_block_counters(main_sb);
+            }
+        }
+        else {
             allocation_pool_.load(
                 cp1_sb->allocation_pool_data()
             );
@@ -1148,6 +1398,7 @@ protected:
         auto snapshot_descriptor_ptr = history_tree_.new_snapshot_descriptor("main");
 
         writer_mutex_.lock();
+        check_no_writers();
 
         auto ptr = do_create_writable_for_init(snapshot_descriptor_ptr);
         ptr->finish_store_initialization();

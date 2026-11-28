@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,7 +43,6 @@ protected:
     using typename Base::CDescrPtr;
     using typename Base::Superblock;
     using typename Base::CtrID;
-    using typename Base::CtrReferenceableResult;
     using typename Base::StoreT;
     using typename Base::BlockID;
     using typename Base::SharedBlockPtr;
@@ -117,6 +117,8 @@ public:
     {
         BlockType* block = ptr_cast<BlockType>(buffer_.data() + block_id.value().value() * BASIC_BLOCK_SIZE);
 
+        this->validate_device_block(block, block_id.value().metadata(), block_id);
+
         Shared* shared = shared_pool_.construct(block_id, block);
 
         shared->set_store(this);
@@ -133,7 +135,7 @@ public:
     }
 
 
-    virtual void updateBlock(Shared* block) {
+    virtual void update_block_legacy(Shared* block) {
     }
 
     virtual void releaseBlock(Shared* block) noexcept {
@@ -158,7 +160,7 @@ public:
         size_t expected_block_size = (1 << block->id().value().metadata()) * BASIC_BLOCK_SIZE;
 
         if (block_size != expected_block_size) {
-            consumer(CheckSeverity::ERROR, make_string_document("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
+            consumer(CheckSeverity::ERROR, format_u8("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
         }
     }
 };

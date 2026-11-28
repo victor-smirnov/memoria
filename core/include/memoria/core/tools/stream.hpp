@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +17,12 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/cow.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <fstream>
 #include <limits>
@@ -28,7 +30,32 @@
 
 namespace memoria {
 
-struct InputStreamHandler {
+// A stream remembers its first failure instead of throwing, as std::iostream
+// does: after it, reads give zeros and writes do nothing. take_status() hands
+// the failure over; check it where a sequence of reads or writes ends, and
+// before acting on what was read.
+class StreamStatus {
+    Error error_;
+public:
+    bool failed() const noexcept { return !error_.empty(); }
+
+    // The first failure, moved out (the stream is good again), or success.
+    Expected<void> take_status() noexcept {
+        if (error_.empty()) {
+            return {};
+        }
+        return std::unexpected(std::move(error_));
+    }
+
+    // Records a failure; a stream that has failed keeps its first one.
+    void fail(Error&& error) noexcept {
+        if (error_.empty()) {
+            error_ = std::move(error);
+        }
+    }
+};
+
+struct InputStreamHandler: StreamStatus {
 
     virtual int32_t available()                             = 0;
     virtual void close()                                = 0;
@@ -65,11 +92,9 @@ struct InputStreamHandler {
             int32_t r = read(mem, ptr, size);
             if (r < 0) {
                 if (size != size0) {
-                    MMA_THROW(Exception()) << WhatCInfo("End Of File");
+                    fail(make_error(ErrorCode::END_OF_FILE, "end of stream after {} of {} bytes", size0 - size, size0));
                 }
-                else {
-                    return false;
-                }
+                return false;
             }
             else {
                 size -= r;
@@ -82,7 +107,7 @@ struct InputStreamHandler {
 
 
 
-struct OutputStreamHandler {
+struct OutputStreamHandler: StreamStatus {
 
     virtual int32_t bufferSize() = 0;
     virtual void flush() = 0;
@@ -106,18 +131,24 @@ struct OutputStreamHandler {
 
 class FileOutputStreamHandler: public OutputStreamHandler {
 public:
-    static std::unique_ptr<FileOutputStreamHandler> create(const char* file);
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileOutputStreamHandler>> create(const char* file);
     
-    static std::unique_ptr<FileOutputStreamHandler> create_buffered(const boost::filesystem::path& file);
+    // The reactor's buffered file (ReactorLib), for a fiber of a reactor.
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileOutputStreamHandler>> create_buffered(const std::filesystem::path& file);
 
     virtual ~FileOutputStreamHandler() noexcept {}
 };
 
 class FileInputStreamHandler: public InputStreamHandler {
 public:
-    static std::unique_ptr<FileInputStreamHandler> create(const char* file);
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileInputStreamHandler>> create(const char* file);
     
-    static std::unique_ptr<FileInputStreamHandler> create_buffered(const boost::filesystem::path& file);
+    // The reactor's buffered file (ReactorLib), for a fiber of a reactor.
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileInputStreamHandler>> create_buffered(const std::filesystem::path& file);
     
     virtual ~FileInputStreamHandler() noexcept {}
 };

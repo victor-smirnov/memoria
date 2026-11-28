@@ -1,4 +1,5 @@
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,17 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <memoria/asio/reactor.hpp>
-#include <memoria/asio/round_robin.hpp>
+#include <memoria/reactor/application.hpp>
+#include <memoria/reactor/reactor.hpp>
 #include <memoria/tests/runner/process.hpp>
 #include <memoria/core/strings/format.hpp>
 
 #include "scroller.hpp"
 
-#include <boost/fiber/all.hpp>
-#include <boost/bind.hpp>
-
-#include <boost/date_time/posix_time/posix_time.hpp>
+#include <chrono>
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/loop.hpp>
@@ -34,15 +32,9 @@
 #include <memory>
 
 using namespace memoria;
-using namespace memoria::asio;
 using namespace memoria::tests;
 
 using namespace ftxui;
-
-
-namespace ba    = boost::asio;
-namespace bf    = boost::fibers;
-namespace bsys  = boost::system;
 
 class Worker {
     int num_;
@@ -52,7 +44,7 @@ class Worker {
     bool selected_{};
 public:
     Worker(int num): num_(num), total_(1), progress_(0) {
-        task_name_ = U8String("Task ") + std::to_string(num);
+        task_name_ = U8String("Task " + std::to_string(num));
     }
 
     size_t num() const {return num_;}
@@ -121,37 +113,15 @@ public:
 
 std::shared_ptr<Execution> execution;
 
-boost::posix_time::milliseconds refresh_timeout(10);
+constexpr std::chrono::milliseconds refresh_timeout{10};
 
-void refresh_loop(
-        const bsys::error_code err,
-        ba::deadline_timer* ftxiu_timer,
-        ftxui::Loop* loop
-) {
-    if (!loop->HasQuitted()) {
-        loop->RunOnce();
+namespace {
 
-        ftxiu_timer->expires_at(ftxiu_timer->expires_at() + refresh_timeout);
-        ftxiu_timer->async_wait(boost::bind(
-            refresh_loop,
-            boost::asio::placeholders::error,
-            ftxiu_timer,
-            loop
-        ));
-    }
-    else {
-        memoria::asio::io_context().stop();
-    }
-}
-
-
-int tests_main(int argc, const char* argv[], const char* envp[])
+int run_ui()
 {
-    IOContextPtr io_ctx = std::make_shared<IOContext>();
-    set_io_context(io_ctx);
+    reactor::ShutdownOnScopeExit shutdown;
 
     execution = std::make_shared<Execution>(std::thread::hardware_concurrency());
-    boost::fibers::use_scheduling_algorithm< memoria::asio::round_robin>(io_ctx);
 
     auto to_text = [](int number) {
         return text(std::to_string(number)) | size(WIDTH, EQUAL, 3);
@@ -259,16 +229,21 @@ int tests_main(int argc, const char* argv[], const char* envp[])
     auto screen = ScreenInteractive::Fullscreen();
     Loop loop(&screen, component);
 
-    ba::deadline_timer ftxiu_timer(*io_ctx, refresh_timeout);
-    ftxiu_timer.async_wait(boost::bind(
-        refresh_loop,
-        boost::asio::placeholders::error,
-        &ftxiu_timer,
-        &loop
-    ));
-
-    io_ctx->run();
+    // The UI fiber sleeps between refreshes; the reactor keeps serving
+    // other fibers meanwhile.
+    while (!loop.HasQuitted()) {
+        loop.RunOnce();
+        reactor::engine().sleep_for(refresh_timeout);
+    }
 
     return EXIT_SUCCESS;
+}
+
+}
+
+int tests_main(int argc, const char* argv[], const char* envp[])
+{
+    (void)envp;
+    return reactor::Application::run(argc, const_cast<char**>(argv), run_ui);
 }
 

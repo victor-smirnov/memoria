@@ -1,5 +1,5 @@
-
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,12 +21,23 @@ namespace memoria::reactor::hrpc {
 
 using namespace memoria::hrpc;
 
-PoolSharedPtr<st::Session> open_tcp_session(
+// An HRPC server over TCP: a session per accepted connection.
+class TCPServer: public st::Server {
+public:
+    // The port the server is bound to (the configured one, or the one the
+    // system chose for port 0).
+    virtual uint16_t port() const = 0;
+};
+
+// Connects to an HRPC server over TCP. ErrorCode::PARSE_ERROR for a host that
+// is not an IPv4 address, ErrorCode::IO when the connection fails.
+[[nodiscard]] Expected<PoolSharedPtr<st::Session>> open_tcp_session(
     const TCPClientSocketConfig& cfg,
     const PoolSharedPtr<st::EndpointRepository>& endpoints
 );
 
-PoolSharedPtr<st::Server> make_tcp_server(
+// A server bound to the configured host and port; listen() starts it.
+[[nodiscard]] Expected<PoolSharedPtr<TCPServer>> make_tcp_server(
     const TCPServerSocketConfig& cfg,
     const PoolSharedPtr<st::EndpointRepository>& endpoints
 );

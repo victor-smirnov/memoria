@@ -1,5 +1,6 @@
 
 // Copyright 2013-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -62,22 +63,26 @@ public:
 
     ChunkSharedPtr insert(CtrSizeT at, CtrInputBuffer& buffer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(at);
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), buffer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), buffer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr insert(CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(at);
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
 
@@ -95,30 +100,38 @@ public:
 
     void set(CtrSizeT pos, ViewType view)
     {
-        auto& self = this->self();
-        auto iter = self.ctr_seek_entry(pos);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(pos));
 
-        self.template ctr_update_entry2<ValuesPath>(std::move(iter), ValueBuffer<ViewType>(view));
+            LOGOS_TRY_VOID(self.template ctr_update_entry2<ValuesPath>(std::move(iter), ValueBuffer<ViewType>(view)));
+
+            return {};
+        });
     }
 
     ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(0);
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(self.size());
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
 MEMORIA_V1_CONTAINER_PART_END

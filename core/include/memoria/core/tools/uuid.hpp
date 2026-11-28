@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -178,19 +179,6 @@ inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const UUID& val
     return out;
 }
 
-template <typename T> struct FromString;
-
-template <>
-struct FromString<UUID> {
-    static UUID convert(U16StringRef str) {
-        return convert(str.to_u8().to_std_string());
-    }
-
-    static UUID convert(U8StringRef str)
-    {
-        return UUID::parse(str.data());
-    }
-};
 
 template <>
 struct DataTypeTraits<UUID>: FixedSizeDataTypeTraits<UUID, UUID> {};

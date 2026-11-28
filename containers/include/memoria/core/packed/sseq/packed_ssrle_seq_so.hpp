@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -157,20 +158,22 @@ public:
     }
 
 
-    void check() const
+    Expected<void> check() const
     {
         if (data_->has_size_index()) {
-            size_index().check();
+            LOGOS_TRY_VOID(size_index().check());
         }
 
         if (data_->has_sum_index()) {
-            sum_index().check();
+            LOGOS_TRY_VOID(sum_index().check());
         }
 
         if (data_->has_size_index() || data_->has_sum_index()) {
             ssrleseq::ReindexFn<MyType> reindex_fn;
             return reindex_fn.check(*this);
         }
+
+        return {};
     }
 
     void reindex(bool compactify = true) {
@@ -191,7 +194,7 @@ public:
             case SeqOpType::GT : return rank_gt(pos, symbol);
             case SeqOpType::GE : return rank_ge(pos, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -204,7 +207,7 @@ public:
             case SeqOpType::GT : return rank_gt(start, end, symbol);
             case SeqOpType::GE : return rank_ge(start, end, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -217,7 +220,7 @@ public:
             case SeqOpType::GT : return rank_gt(symbol);
             case SeqOpType::GE : return rank_ge(symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -325,7 +328,7 @@ public:
         const auto* meta = data_->metadata();
         SeqSizeT size = meta->size();
 
-        MEMORIA_V1_ASSERT_TRUE(pos <= size);
+        MEMORIA_ASSERT(pos, <=, size);
 
         size_t atom_pos;
         SeqSizeT size_sum;
@@ -375,7 +378,7 @@ public:
             case SeqOpType::GE : return select_fw_ge(rank, symbol);
             case SeqOpType::EQ_NLT : return select_fw_eq_nlt(rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -389,7 +392,7 @@ public:
             case SeqOpType::GE : return select_fw_ge(idx, rank, symbol);
             case SeqOpType::EQ_NLT : return select_fw_eq_nlt(idx, rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -402,7 +405,7 @@ public:
             case SeqOpType::GT : return select_bw_gt(rank, symbol);
             case SeqOpType::GE : return select_bw_ge(rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -415,7 +418,7 @@ public:
             case SeqOpType::GT : return select_bw_gt(idx, rank, symbol);
             case SeqOpType::GE : return select_bw_ge(idx, rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)op_type).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
     }
 
@@ -716,8 +719,8 @@ public:
         std::vector<SymbolsRunT> right;
 
         SeqSizeT size = this->size();
+        MEMORIA_ASSERT(idx, <=, size);
 
-        if (idx <= size)
         {
             split_buffer(left, right, idx);
 
@@ -736,9 +739,6 @@ public:
             size_t existing_block_size = data_->block_size();
 
             return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Range check in SSRLE sequence insert: idx={}, size={}", idx, size).do_throw();
         }
     }
 
@@ -771,8 +771,8 @@ public:
         std::vector<SymbolsRunT> right;
 
         SeqSizeT size = this->size();
+        MEMORIA_ASSERT(idx, <=, size);
 
-        if (idx <= size)
         {
             SeqSizeT run_size = count_symbols(runs);
 
@@ -793,9 +793,6 @@ public:
             size_t existing_block_size = data_->block_size();
 
             return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Range check in SSRLE sequence update: idx={}, size={}", idx, size).do_throw();
         }
     }
 
@@ -930,8 +927,8 @@ public:
 
             return reindex();
         }
-        else if (idx > meta->size()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Split index is out of range: {} :: {}", idx, meta->size()).do_throw();
+        else {
+            MEMORIA_ASSERT(idx, ==, meta->size());
         }
     }
 
@@ -1382,7 +1379,7 @@ private:
     template <typename Fn>
     SelectResult select_fw_fn(SeqSizeT rank, SymbolT symbol, Fn&& fn) const
     {
-        MEMORIA_V1_ASSERT_TRUE(symbol < AlphabetSize);
+        MEMORIA_ASSERT(symbol, <, AlphabetSize);
 
         size_t unit_pos;
         SeqSizeT rank_sum;
@@ -1546,9 +1543,7 @@ private:
                 sum = res.prefix();
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR(
-                    "SSRLESequence index: position {} is out of index rage: {}", pos, index.sum(0)
-                ).do_throw();
+                panic("SSRLE sequence: position {} is out of the size index's range {}", pos, index.sum(0));
             }
         }
         else {
@@ -1576,7 +1571,7 @@ private:
             return ii;
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid SSRLE sequence").do_throw();
+            panic("SSRLE sequence: no run at position {} of {}", pos, size);
         }
     }
 

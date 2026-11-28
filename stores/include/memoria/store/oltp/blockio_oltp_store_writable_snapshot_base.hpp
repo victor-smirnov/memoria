@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -96,7 +97,6 @@ protected:
     static constexpr size_t MAX_BLOCK_SIZE               = (1ull << (ALLOCATION_MAP_LEVELS - 1)) * BASIC_BLOCK_SIZE;
 
     using CtrID = ProfileCtrID<Profile>;
-    using CtrReferenceableResult = Result<CtrReferenceable<ApiProfile<Profile>>>;
 
     using AllocationMetadataT = AllocationMetadata<ApiProfileT>;
     using ParentCommit        = SnpSharedPtr<OLTPStoreReadOnlySnapshotBase<Profile>>;
@@ -152,7 +152,6 @@ protected:
     CDescrPtr head_snapshot_descriptor_{};
     CDescrPtr consistency_point_snapshot_descriptor_{};
 
-    hermes::HermesCtr metadata_doc_;
 
     enum class State {
         ACTIVE, PREPARED, COMMITTED, ROLLED_BACK
@@ -236,7 +235,7 @@ public:
             {
                 consumer(
                     CheckSeverity::ERROR,
-                    make_string_document("AllocationMap entry check failure: {}", meta)
+                    format_u8("AllocationMap entry check failure: {}", meta)
                 );
             }
         });
@@ -270,7 +269,7 @@ public:
     {
         init_allocator_ctr();
         allocation_map_ctr_->compare_with(allocations.ctr(), [&](auto& helper){
-            consumer(CheckSeverity::ERROR, make_string_document(
+            consumer(CheckSeverity::ERROR, format_u8(
                          "Allocation map mismatch at {} :: {}/{} :: {}, level {}. Expected: {}, actual: {}",
                          helper.my_base(),
                          helper.my_idx(),
@@ -327,13 +326,13 @@ public:
             if (status.value() == AllocationMapEntryStatus::FREE) {
                 consumer(
                     CheckSeverity::ERROR,
-                    make_string_document("Missing allocation info for {}", alc));
+                    format_u8("Missing allocation info for {}", alc));
             }
         }
         else {
             consumer(
                 CheckSeverity::ERROR,
-                make_string_document("Missing allocation info for {}", alc));
+                format_u8("Missing allocation info for {}", alc));
         }
 
         register_allocation(alc);
@@ -424,13 +423,18 @@ public:
         preallocated_ = AllocationMetadataT::from_l0(base_pos, blocks_4K, 0);
         allocation_map_ctr_->expand(blocks_4K);
 
-        if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level)) {
+        if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level, LEAF_UPDATE_COST)) {
             MEMORIA_MAKE_GENERIC_ERROR("Can't populate allocation pool.").do_throw();
         }
 
         allocation_map_ctr_->setup_bits(awaiting_init_allocations_.span(), 1);
         awaiting_init_allocations_.clear();
     }
+
+    // The refill does not charge the allocation map's leaf updates to the pool
+    // (0, as before SWMR's reserve accounting, see refill_allocation_pool()
+    // in swmr_store_writable_snapshot_base.hpp). TODO: adopt SWMR's reserve.
+    static constexpr CtrSizeT LEAF_UPDATE_COST = 0;
 
     void populate_allocation_pool(size_t level)
     {
@@ -440,7 +444,7 @@ public:
 
         FlagScope scope0(populating_allocation_pool_);
 
-        if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level))
+        if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level, LEAF_UPDATE_COST))
         {
             io::DevSizeT base_pos = allocation_map_ctr_->size();
             io::DevSizeT blocks_4K = enlarge_file(
@@ -458,7 +462,7 @@ public:
                 else {
                     allocation_map_ctr_->expand(blocks_4K);
 
-                    if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level)) {
+                    if (!allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level, LEAF_UPDATE_COST)) {
                         MEMORIA_MAKE_GENERIC_ERROR("Can't populate allocation pool.").do_throw();
                     }
                 }

@@ -1,6 +1,7 @@
 
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,11 +19,11 @@
 
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/tools/perror.hpp>
-#include <memoria/core/types.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 #include <memoria/core/tools/pimpl_base.hpp>
 
+#include <functional>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -32,11 +33,15 @@
 
 namespace memoria {
 
+// Byte streams of the reactor (sockets, pipes, files, the console). A failed
+// read or write is an error, ErrorCode::IO with the system's message; the end
+// of the stream, or a peer that closed the connection, is a read or write of
+// 0 bytes.
 class IBinaryInputStream: public Referenceable {
 public:
     virtual ~IBinaryInputStream() noexcept {}
-    virtual size_t read(uint8_t* data, size_t size) = 0;
-    virtual void close() = 0;
+    [[nodiscard]] virtual Expected<size_t> read(uint8_t* data, size_t size) = 0;
+    [[nodiscard]] virtual Expected<void> close() = 0;
     virtual bool is_closed() const = 0;
 };
 
@@ -44,9 +49,9 @@ public:
 class IBinaryOutputStream: public Referenceable {
 public:
     virtual ~IBinaryOutputStream() noexcept {}
-    virtual size_t write(const uint8_t* data, size_t size) = 0;
-    virtual void flush() = 0;
-    virtual void close() = 0;
+    [[nodiscard]] virtual Expected<size_t> write(const uint8_t* data, size_t size) = 0;
+    [[nodiscard]] virtual Expected<void> flush() = 0;
+    [[nodiscard]] virtual Expected<void> close() = 0;
     virtual bool is_closed() const = 0;
 };
 
@@ -63,15 +68,17 @@ struct BinaryInputStream final: PimplBase<IBinaryInputStream> {
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(BinaryInputStream)
 
 
-    size_t read(uint8_t* data, size_t size) {
+    [[nodiscard]] Expected<size_t> read(uint8_t* data, size_t size) {
         return ptr_->read(data, size);
     }
 
-    size_t read_fully(uint8_t* data, size_t size, std::function<void()> yield_fn = []{})
+    // Reads until `size` bytes are read or the stream ends; returns the
+    // number of bytes read.
+    [[nodiscard]] Expected<size_t> read_fully(uint8_t* data, size_t size, std::function<void()> yield_fn = []{})
     {
         size_t cnt = 0;
         while (cnt < size) {
-            auto rr = read(data + cnt, size - cnt);
+            LOGOS_TRY(size_t rr, read(data + cnt, size - cnt));
             if (MMA_UNLIKELY(rr == 0)) {
                 break;
             }
@@ -87,7 +94,7 @@ struct BinaryInputStream final: PimplBase<IBinaryInputStream> {
         return this->ptr_->is_closed();
     }
 
-    void close() {
+    [[nodiscard]] Expected<void> close() {
         return this->ptr_->close();
     }
 
@@ -99,16 +106,18 @@ struct BinaryOutputStream final: PimplBase<IBinaryOutputStream>{
     using Base = PimplBase<IBinaryOutputStream>;
 
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(BinaryOutputStream)
-    
-    size_t write(const uint8_t* data, size_t size) {
+
+    [[nodiscard]] Expected<size_t> write(const uint8_t* data, size_t size) {
         return ptr_->write(data, size);
     }
 
-    size_t write_fully(const uint8_t* data, size_t size, std::function<void()> yield_fn = []{})
+    // Writes until `size` bytes are written or the stream is closed; returns
+    // the number of bytes written.
+    [[nodiscard]] Expected<size_t> write_fully(const uint8_t* data, size_t size, std::function<void()> yield_fn = []{})
     {
         size_t cnt = 0;
         while (cnt < size) {
-            auto rr = write(data + cnt, size - cnt);
+            LOGOS_TRY(size_t rr, write(data + cnt, size - cnt));
             if (rr == 0) {
                 if (!is_closed()) {
                     yield_fn();
@@ -122,12 +131,12 @@ struct BinaryOutputStream final: PimplBase<IBinaryOutputStream>{
         return cnt;
     }
 
-    void flush() {
+    [[nodiscard]] Expected<void> flush() {
         return ptr_->flush();
     }
 
-    void close() {
-        ptr_->close();
+    [[nodiscard]] Expected<void> close() {
+        return ptr_->close();
     }
 
 
@@ -136,5 +145,5 @@ struct BinaryOutputStream final: PimplBase<IBinaryOutputStream>{
     }
 };
 
-    
+
 }

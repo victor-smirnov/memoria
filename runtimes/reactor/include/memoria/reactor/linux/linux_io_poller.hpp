@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -58,7 +59,6 @@ public:
     int epoll_fd() const {return epoll_fd_;}
     int event_fd() const {return event_fd_;}
 
-    void sleep_for(const std::chrono::milliseconds& time);
     
     aio_context_t aio_context() const {return aio_context_;}
 

@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,11 +18,12 @@
 #include <memoria/core/types.hpp>
 #include <memoria/memoria_core.hpp>
 #include <memoria/core/tools/time.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include "compiler.hpp"
 #include "codegen.hpp"
-#include "inja_generators.hpp"
+#include <logos/writ/text_parser.hpp>
+#include "trama_generators.hpp"
 
 //#include "mbt_config.hpp"
 
@@ -46,7 +48,6 @@ pid_t forkpty(int *amaster, char *name,
 
 using namespace memoria;
 using namespace memoria::codegen;
-using namespace memoria::hermes;
 
 namespace po = boost::program_options;
 
@@ -77,7 +78,7 @@ int main(int argc, char** argv)
   InitMemoriaCoreExplicit();
 
   try {
-    register_inja_generator_factories();
+    register_trama_generator_factories();
 
     po::options_description options;
 
@@ -109,7 +110,7 @@ int main(int argc, char** argv)
         add_parser_clang_option(U8String("-std=c++") + map["std"].as<std::string>());
     }
     else {
-        add_parser_clang_option("-std=c++17");
+        add_parser_clang_option("-std=c++23");
     }
 
     bool verbose = map.count("verbose");
@@ -169,13 +170,23 @@ int main(int argc, char** argv)
 
     if (map.count("dry-run"))
     {
+      // The state file is a cache of the last dry run. One this MBT cannot read
+      // (a Hermes-era file: single-quoted strings, which Writ SDN has not) is
+      // recomputed, not fatal.
+      bool reused = false;
       if (map.count("reuse-config") && list_exists)
       {
         std::string text = load_text_file(file_name);
-        auto doc = HermesCtrView::parse_document(text);
-        std::cout << build_output_list(doc);
+        auto doc = logos::writ::text_parse(text);
+        if (doc) {
+          std::cout << build_output_list(doc->root_object());
+          reused = true;
+        }
+        else {
+          std::cerr << "mbt: " << file_name << " is not readable SDN; recomputing the dry run" << std::endl;
+        }
       }
-      else {
+      if (!reused) {
         add_parser_clang_option("-Wno-everything");
 
         auto project = Project::create(config_files, project_output_folder, components_output_base);
@@ -199,9 +210,9 @@ int main(int argc, char** argv)
         }
 
         auto doc = project->dry_run();
-        write_text_file(file_name, doc.root().value().to_pretty_string());
+        write_text_file(file_name, doc.root_object().to_pretty_string());
 
-        std::cout << build_output_list(doc);
+        std::cout << build_output_list(doc.root_object());
       }
     }
     else if (map.count("reuse-config") && list_exists) {
@@ -231,7 +242,7 @@ int main(int argc, char** argv)
 
       println("Generating reusable configuration");
       auto doc = project->dry_run();
-      write_text_file(file_name, doc.to_pretty_string());
+      write_text_file(file_name, doc.root_object().to_pretty_string());
 
       println("Generating artifacts");
       project->generate_artifacts();

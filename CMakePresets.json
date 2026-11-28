@@ -1,0 +1,153 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-21",
+        "CMAKE_CXX_COMPILER": "clang++-21",
+        "MEMORIA_LLVM_VERSION": "21"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "optimized-checked",
+      "hidden": true,
+      "inherits": "base",
+      "description": "-O2 with debug info and without NDEBUG: assertions and debug checks stay on. Memoria's tests are too slow at -O0.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Development: -O2, debug info, assertions on (Clang 21)",
+      "inherits": "optimized-checked"
+    },
+    {
+      "name": "gcc-dev",
+      "displayName": "Experimental: like dev, but GCC 16 and -std=c++26 (MBT stays on Clang 21)",
+      "inherits": "optimized-checked",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc-16",
+        "CMAKE_CXX_COMPILER": "g++-16",
+        "MEMORIA_CXX_STANDARD": "26",
+        "MBT_C_COMPILER": "clang-21",
+        "MBT_CXX_COMPILER": "clang++-21",
+        "LogosWrit_DIR": "$env{LogosWrit_DIR}"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug -O0, for stepping in a debugger; too slow for the tests (Clang 21)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (Clang 21)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "-O2 with AddressSanitizer and UBSan (Clang 21)",
+      "inherits": "optimized-checked",
+      "cacheVariables": {
+        "USE_ASAN": "ON",
+        "USE_USAN": "ON",
+        "MEMORIA_REPLACE_MALLOC": "OFF"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "-O2 with ThreadSanitizer (Clang 21)",
+      "inherits": "optimized-checked",
+      "cacheVariables": {
+        "USE_TSAN": "ON",
+        "MEMORIA_REPLACE_MALLOC": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "gcc-dev",
+      "configurePreset": "gcc-dev"
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "test-base",
+      "hidden": true,
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "test-base",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "gcc-dev",
+      "inherits": "test-base",
+      "configurePreset": "gcc-dev"
+    },
+    {
+      "name": "release",
+      "inherits": "test-base",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan",
+      "inherits": "test-base",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "inherits": "test-base",
+      "configurePreset": "tsan"
+    }
+  ]
+}

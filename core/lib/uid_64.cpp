@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,34 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//#define BOOST_SPIRIT_QI_DEBUG
-
+#include <memoria/core/error.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/tools/uid_64.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
 
 #include <boost/uuid/uuid.hpp>
 
-#include <boost/spirit/include/qi.hpp>
-#include <boost/spirit/include/qi_int.hpp>
-#include <boost/phoenix/core.hpp>
-#include <boost/phoenix/operator.hpp>
-#include <boost/phoenix/fusion.hpp>
-#include <boost/phoenix/stl.hpp>
-#include <boost/phoenix/object.hpp>
-
-#include <boost/spirit/include/qi_operator.hpp>
-#include <boost/spirit/include/qi_char.hpp>
-#include <boost/spirit/include/qi_string.hpp>
-#include <boost/spirit/include/qi_numeric.hpp>
-#include <boost/spirit/include/qi_auxiliary.hpp>
-#include <boost/spirit/include/qi_nonterminal.hpp>
-#include <boost/spirit/include/qi_action.hpp>
-
-#include <boost/fusion/include/adapt_struct.hpp>
-#include <boost/fusion/include/io.hpp>
+#include "uid_parse.hpp"
 
 #include <string.h>
 #include <chrono>
@@ -50,11 +33,6 @@
 #include <random>
 
 namespace memoria {
-
-namespace qi = boost::spirit::qi;
-namespace enc = qi::standard;
-namespace bf = boost::fusion;
-namespace bp = boost::phoenix;
 
 using AtomT = UID64::AtomT;
 
@@ -71,62 +49,11 @@ U16String UID64::to_u16() const
     return to_u8().to_u16();
 }
 
-namespace {
-
-struct UID64Content {
-    AtomT value{0};
-    Optional<AtomT> metadata;
-};
-
-
-thread_local UID64Content* parser_data{};
-
-template <typename Iterator>
-struct UID64Parser : qi::grammar<Iterator, qi::space_type>
+static Expected<UID64> UID64_parse(std::string_view text)
 {
-    UID64Parser() : UID64Parser::base_type(uuid)
-    {
-        using qi::long_;
-        using qi::lit;
-        using qi::standard::char_;
-        using qi::_1;
-        using qi::_val;
-
-        auto set_value = [](const auto& tt){
-            parser_data->value = tt;
-        };
-
-        auto set_metadata = [](const auto& tt){
-            parser_data->metadata = tt;
-        };
-
-        uuid %= lit("{") >> -content >> lit("}");
-        content %= qi::ulong_long [set_value] >> -('|' >> qi::ulong_long[set_metadata]);
-
-        BOOST_SPIRIT_DEBUG_NODE(uuid);
-        BOOST_SPIRIT_DEBUG_NODE(content);
-    }
-
-    qi::rule<Iterator, qi::space_type> uuid;
-    qi::rule<Iterator, qi::space_type> content;
-};
-
-
-
-}
-
-template <typename Iterator>
-UID64 UID64_parse(Iterator first, Iterator last)
-{
-    static thread_local UID64Parser<Iterator> const grammar;
-
     UID64Content content;
-    parser_data = &content;
-
-    bool r = qi::phrase_parse(first, last, grammar, qi::standard::space_type());
-
-    if (!r || first != last) {
-        MEMORIA_MAKE_GENERIC_ERROR("Invalid UID64 string format: {}", std::string(first, last)).do_throw();
+    if (!parse_uid64_text(text, content)) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid UID64 text: {}", text);
     }
 
     UID64 uuid;
@@ -146,9 +73,9 @@ UID64 UID64_parse(Iterator first, Iterator last)
 }
 
 
-UID64 UID64::parse(U8StringView in)
+Expected<UID64> UID64::parse(U8StringView in)
 {
-    return UID64_parse(in.begin(), in.end());
+    return UID64_parse(std::string_view(in.data(), in.size()));
 }
 
 AnyID UID64::as_any_id() const {
@@ -178,10 +105,18 @@ std::ostream& operator<<(std::ostream& out, const UID64& uuid)
 
 std::istream& operator>>(std::istream& in, UID64& uuid)
 {
-    using Iter = boost::spirit::istream_iterator;
-
-    Iter begin(in), end;
-    uuid = UID64_parse(begin, end);
+    // The rest of the stream, read as Qi read it: by `>>`, so skipws applies.
+    std::string text;
+    char ch;
+    while (in >> ch) text += ch;
+    // The loop ends on a failed read; the stream fails only if the text does.
+    in.clear(in.rdstate() & ~std::ios_base::failbit);
+    if (auto r = UID64_parse(text)) {
+        uuid = *r;
+    }
+    else {
+        in.setstate(std::ios_base::failbit);
+    }
 
     return in;
 }

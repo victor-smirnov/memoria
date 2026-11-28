@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +18,6 @@
 
 
 using namespace memoria;
-using namespace memoria::hermes;
 
 int main(int, char**)
 {

@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -224,7 +225,7 @@ public:
 
     U8String getResourcePath(const U8String& resource)
     {
-        boost::filesystem::path path = this->working_directory_;
+        std::filesystem::path path = this->working_directory_;
         path.append(resource.to_std_string());
 
         return path.string();

@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -87,35 +88,41 @@ public:
 
     ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(self.size());
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto iter = self.ctr_seek_entry(0);
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
     ChunkSharedPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_set_find(before);
+            LOGOS_TRY(auto iter, self.ctr_set_find(before));
 
-        if (iter->is_found(before)) {
-            MEMORIA_MAKE_GENERIC_ERROR("Requested key is found. Can't insert enties this way.").do_throw();
-        }
-        else {
-            auto jj = self.ctr_insert_batch(std::move(iter), producer);
-            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
-        }
+            if (iter->is_found(before)) {
+                MEMORIA_MAKE_GENERIC_ERROR("Requested key is found. Can't insert enties this way.").do_throw();
+            }
+            else {
+                LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+                return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            }
+        });
     }
 
     /**
@@ -123,19 +130,21 @@ public:
      */
     bool upsert(const KeyView& k)
     {
-        auto iter = self().ctr_set_find(k);
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            LOGOS_TRY(auto iter, self().ctr_set_find(k));
 
-        if (iter->is_found(k)) {
-            return true;
-        }
-        else {
-            self().ctr_insert_entry(
-                std::move(iter),
-                set::KeyEntry<KeyView, CtrSizeT>(k)
-            );
+            if (iter->is_found(k)) {
+                return true;
+            }
+            else {
+                LOGOS_TRY_VOID(self().ctr_insert_entry(
+                    std::move(iter),
+                    set::KeyEntry<KeyView, CtrSizeT>(k)
+                ));
 
-            return false;
-        }
+                return false;
+            }
+        });
     }
 
     /**
@@ -143,44 +152,48 @@ public:
      */
     bool remove(const KeyView& key)
     {
-        auto& self = this->self();
-        auto iter = self.ctr_set_find(key);
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto iter, self.ctr_set_find(key));
 
-        if (iter->is_found(key))
-        {
-            auto idx = iter->iter_leaf_position();
-            self.ctr_remove_entry(iter->path(), idx);
+            if (iter->is_found(key))
+            {
+                auto idx = iter->iter_leaf_position();
+                LOGOS_TRY_VOID(self.ctr_remove_entry(iter->path(), idx));
 
-            return true;
-        }
+                return true;
+            }
 
-        return false;
+            return false;
+        });
     }
 
     ChunkSharedPtr insert(CtrSizeT at, const CtrInputBuffer& buffer, size_t start, size_t size)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
+            auto& self = this->self();
 
-        if (start + size > buffer.size()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Vector insert_buffer range check error: {}, {}, {}", start, size, buffer.size()).do_throw();
-        }
-
-        CtrSizeT appended_size{};
-
-        auto producer = [&](auto& values){
-            size_t batch_size = 8192;
-            size_t limit = (appended_size + batch_size <= size) ? batch_size : size - appended_size;
-
-            for (size_t c = 0; c < limit; c++) {
-                values.append(buffer[start + appended_size + c]);
+            if (start + size > buffer.size()) {
+                MEMORIA_MAKE_GENERIC_ERROR("Vector insert_buffer range check error: {}, {}, {}", start, size, buffer.size()).do_throw();
             }
 
-            return limit != batch_size;
-        };
+            CtrSizeT appended_size{};
 
-        auto ii = self.ctr_seek_entry(at);
-        auto jj = self.ctr_insert_batch(std::move(ii), producer);
-        return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+            auto producer = [&](auto& values){
+                size_t batch_size = 8192;
+                size_t limit = (appended_size + batch_size <= size) ? batch_size : size - appended_size;
+
+                for (size_t c = 0; c < limit; c++) {
+                    values.append(buffer[start + appended_size + c]);
+                }
+
+                return limit != batch_size;
+            };
+
+            LOGOS_TRY(auto ii, self.ctr_seek_entry(at));
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(ii), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
+        });
     }
 
 MEMORIA_V1_CONTAINER_PART_END

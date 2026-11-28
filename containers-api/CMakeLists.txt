@@ -1,5 +1,6 @@
 
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,7 +17,6 @@
 
 add_library(ContainersApi STATIC)
 
-set_target_properties(ContainersApi PROPERTIES CXX_STANDARD ${MEMORIA_API_CXX_STANDARD})
 set_target_properties(ContainersApi PROPERTIES OUTPUT_NAME memoria_containers_api)
 
 target_link_libraries(ContainersApi PUBLIC Core)

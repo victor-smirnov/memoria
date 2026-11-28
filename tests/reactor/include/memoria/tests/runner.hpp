@@ -1,5 +1,6 @@
 
 // Copyright 2018-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,15 +23,20 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <vector>
+
 namespace memoria {
 namespace tests {
 
 class NOOPConfigurator: public TestConfigurator {
     YAML::Node configuration_;
-    boost::filesystem::path config_base_path_;
+    std::filesystem::path config_base_path_;
 public:
 
-    NOOPConfigurator(YAML::Node configuration, boost::filesystem::path config_base_path):
+    NOOPConfigurator(YAML::Node configuration, std::filesystem::path config_base_path):
         configuration_(configuration),
         config_base_path_(config_base_path)
     {}
@@ -39,7 +45,7 @@ public:
         return configuration_;
     }
 
-    boost::filesystem::path config_base_path() const {
+    std::filesystem::path config_base_path() const {
         return config_base_path_;
     }
 };
@@ -47,7 +53,7 @@ public:
 
 class DefaultTestContext: public TestContext {
     NOOPConfigurator configurator_;
-    boost::filesystem::path data_directory_;
+    std::filesystem::path data_directory_;
 
     TestStatus status_{TestStatus::PASSED};
 
@@ -62,8 +68,8 @@ class DefaultTestContext: public TestContext {
 public:
     DefaultTestContext(
             YAML::Node configuration,
-            boost::filesystem::path config_base_path,
-            boost::filesystem::path data_directory,
+            std::filesystem::path config_base_path,
+            std::filesystem::path data_directory,
             TestCoverage coverage,
             bool replay,
             int64_t seed
@@ -88,7 +94,7 @@ public:
         return reactor::engine().cout();
     }
 
-    virtual boost::filesystem::path data_directory() noexcept {
+    virtual std::filesystem::path data_directory() noexcept {
         return data_directory_;
     }
 
@@ -109,20 +115,32 @@ public:
 };
 
 void dump_exception(std::ostream& out, std::exception_ptr& ex);
-TestStatus run_single_test(const U8String& test_path);
+/// Runs one test in this process. The seed, if given, overrides the one the
+/// configuration selects (see select_test_seed()).
+TestStatus run_single_test(const U8String& test_path, std::optional<int64_t> seed = std::nullopt);
+
+/// The seed a test runs with: the test's own `seed:` in the configuration,
+/// else the top-level `seed:`, else a fresh random one.
+int64_t select_test_seed(const YAML::Node& config, const U8String& test_path);
+
+/// Prints the signal and a stack trace to stderr when the process dies on
+/// SIGSEGV, SIGBUS, SIGFPE, SIGILL or SIGABRT. Not installed under sanitizers,
+/// which print their own reports.
+void install_crash_handler();
 TestStatus replay_single_test(const U8String& test_path);
 
 void run_tests();
-void run_tests2(size_t threads);
+/// Runs all tests in worker processes. Returns the number of failed tests.
+size_t run_tests2(size_t threads);
 
 class Worker {
     reactor::ClientSocket socket_;
     reactor::IPAddress server_address_;
     uint16_t port_;
     size_t worker_num_;
-    boost::filesystem::path output_folder_;
+    std::filesystem::path output_folder_;
 public:
-    Worker(reactor::IPAddress server_address, uint16_t port, size_t worker_num, boost::filesystem::path output_folder):
+    Worker(reactor::IPAddress server_address, uint16_t port, size_t worker_num, std::filesystem::path output_folder):
         server_address_(server_address),
         port_(port),
         worker_num_(worker_num),
@@ -142,17 +160,18 @@ class WorkerProcess: public std::enable_shared_from_this<WorkerProcess> {
 
     reactor::IPAddress socket_addr_;
     uint16_t port_;
-    boost::filesystem::path output_folder_;
+    std::filesystem::path output_folder_;
     size_t worker_num_;
 public:
 
-    using StatusListener = std::function<void (reactor::Process::Status, int32_t)>;
+    /// Status, exit code (-1 unless exited) and terminating signal (0 if none).
+    using StatusListener = std::function<void (reactor::Process::Status, int32_t, int32_t)>;
 private:
 
     StatusListener status_listener_;
 
 public:
-    WorkerProcess(reactor::IPAddress socket_addr, uint16_t port, boost::filesystem::path output_folder, size_t num):
+    WorkerProcess(reactor::IPAddress socket_addr, uint16_t port, std::filesystem::path output_folder, size_t num):
         socket_addr_(socket_addr),
         port_(port),
         output_folder_(output_folder),
@@ -167,7 +186,7 @@ public:
 
     reactor::Process::Status status() const;
 
-    boost::fibers::fiber start();
+    fibers::fiber start();
 
     void join() {
         process_.join();
@@ -190,10 +209,39 @@ class MultiProcessRunner: public std::enable_shared_from_this<MultiProcessRunner
     reactor::IPAddress address_;
     uint16_t port_;
 
-    size_t crashes_{};
-    std::map<size_t, U8String> heads_;
+    struct TaskHead {
+        U8String test_path;
+        int64_t seed;
+    };
 
-    std::list<std::pair<U8String, boost::fibers::fiber>> fibers_;
+    /// What the runner keeps about a failed or crashed test, under
+    /// <output>/failures/<run timestamp>-<suite>.<test>/.
+    struct FailureRecord {
+        U8String test_path;
+        int64_t seed{};
+        size_t worker{};
+        U8String result;
+        U8String detail;
+        U8String rerun;
+        std::filesystem::path dir;
+        std::vector<std::string> artifacts;
+    };
+
+    size_t crashes_{};
+    size_t failures_{};
+    std::map<size_t, TaskHead> heads_;
+
+    YAML::Node config_;
+    std::filesystem::path config_path_;
+    std::filesystem::path output_dir_;
+    U8String coverage_;
+    std::string run_stamp_;
+
+    std::vector<FailureRecord> failure_records_;
+    /// Failures whose logs are taken when the worker process exits.
+    std::map<size_t, std::vector<size_t>> pending_artifacts_;
+
+    std::list<std::pair<U8String, fibers::fiber>> fibers_;
 
     bool respawn_workers_{true};
 
@@ -206,8 +254,20 @@ public:
 
     void start();
 
+    /// Number of tests that failed or crashed their worker process.
+    size_t failed_tests() const noexcept {
+        return failures_ + crashes_;
+    }
+
 private:
     std::shared_ptr<WorkerProcess> create_worker(size_t num);
+    std::filesystem::path worker_output_dir(size_t num) const;
+
+    void on_worker_exit(size_t num, reactor::Process::Status status, int32_t exit_code, int32_t signal);
+    void record_failure(size_t worker, const TaskHead& head, const U8String& result, const U8String& detail);
+    void write_failure_info(const FailureRecord& rec);
+    void collect_worker_artifacts(size_t worker);
+    void print_failure_summary();
 
     void handle_connections();
 

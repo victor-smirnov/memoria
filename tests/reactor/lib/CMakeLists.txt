@@ -1,5 +1,6 @@
 
 # Copyright 2016-2025 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +19,6 @@ find_package(yaml-cpp REQUIRED)
 file(GLOB TOOLS_LIB_SRC *.cpp)
 
 add_library(ReactorTests2 STATIC )
-set_target_properties(ReactorTests2 PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(ReactorTests2 PROPERTIES OUTPUT_NAME memoria_tests2_reactor)
 
 target_link_libraries(ReactorTests2 StoresApi ReactorLib yaml-cpp)

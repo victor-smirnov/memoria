@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,7 @@
 #include <memoria/core/strings/format.hpp>
 
 #include <memoria/core/tools/time.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/memory/memory.hpp>
 
 #include <codegen.hpp>
@@ -40,7 +41,7 @@ class TypeFactoryImpl: public TypeFactory, public std::enable_shared_from_this<T
 
     U8String id_;
     U8String name_;
-    hermes::HermesCtr config_;
+    SdnDoc config_;
 
     ShPtr<PreCompiledHeader> precompiled_header_;
     std::vector<U8String> includes_;
@@ -51,7 +52,7 @@ public:
     {
         auto anns = get_annotations(tf_decl_);
         if (anns.size()) {
-            config_ = hermes::HermesCtrView::parse_document(anns[anns.size() - 1]);
+            config_ = parse_sdn(anns[anns.size() - 1]);
         }
 
         for (auto dd: tf_decl_->decls())
@@ -75,7 +76,7 @@ public:
     }
 
     U8String config_string(const U8String& sdn_path) const override {
-        return get_value(config_.root(), sdn_path).as_varchar();
+        return sdn_string(get_value(config_.root_object(), sdn_path), sdn_path);
     }
 
     U8String name() const override {
@@ -123,8 +124,8 @@ public:
         }
     }
 
-    hermes::HermesCtr config() const override {
-        return config_;
+    SdnObject config() const override {
+        return config_.root_object();
     }
 
     ShPtr<Project> project() const noexcept override {
@@ -147,7 +148,7 @@ public:
     {
         auto gen = ld_config().get("generator");
         if (gen) {
-            return gen->as_varchar();
+            return sdn_string(*gen, "generator");
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("TypeFactory for {} has no generator attribute defined. Skipping: ", type_pattern()).do_throw();
@@ -155,24 +156,20 @@ public:
     }
 
     virtual U8String type() const override {
-        return get_value(config_.root(), "$/type").as_varchar();
+        return sdn_string(get_value(config_.root_object(), "$/type"), "$/type");
     }
 
     ShPtr<TypeFactory> self() {
         return shared_from_this();
     }
 
-    ObjectMap ld_config() {
-        return config_.root().value().as_typed_value().constructor().as_object_map();
-    }
-
-    ObjectMap ld_config() const {
-        return config_.root().value().as_typed_value().constructor().as_object_map();
+    SdnObject ld_config() const {
+        return sdn_constructor(config_.root_object(), "TypeFactory");
     }
 
     void generate_artifacts() override {}
 
-    void dry_run(ObjectMap map) override
+    void dry_run(SdnMap map) override
     {
         auto sources = get_or_add_array(map, "sources");
         auto byproducts = get_or_add_array(map, "byproducts");
@@ -192,10 +189,9 @@ public:
         auto includes = ld_config().get("includes");
         if (includes)
         {
-            auto arr = includes->as_object_array();
-            for (size_t c = 0; c < arr.size(); c++)
+            for (uint64_t c = 0; c < includes->size(); c++)
             {
-                U8String file_name = arr.get(c).value().as_varchar();
+                U8String file_name = sdn_string(*includes->at(c), "includes");
                 includes_.push_back(file_name);
             }
         }
@@ -205,7 +201,7 @@ public:
 
         auto name = ld_config().get("name");
         if (name) {
-            name_ = name->as_varchar();
+            name_ = sdn_string(*name, "name");
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("TypeFactory for {} must define 'name' config attribute", type_pattern()).do_throw();

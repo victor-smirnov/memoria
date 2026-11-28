@@ -1,4 +1,5 @@
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,7 +16,6 @@
 file(GLOB TESTS_SOURCES *.cpp *.hpp)
 
 add_executable(MainTests)
-set_target_properties(MainTests PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(MainTests PROPERTIES OUTPUT_NAME tests)
 target_link_libraries(MainTests TestsRunnerLib)
 

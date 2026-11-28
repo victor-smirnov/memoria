@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,12 +18,13 @@
 #pragma once
 
 #include <memoria/core/types.hpp>
+#include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/pimpl_base.hpp>
 
 #include <memoria/reactor/pipe_streams.hpp>
 #include <memoria/reactor/pipe_streams_reader.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <ostream>
 #include <map>
@@ -31,8 +33,9 @@ namespace memoria {
 namespace reactor {
 
 
-boost::filesystem::path get_program_path();
-boost::filesystem::path get_image_name();
+// The path this program was started with (/proc/self/cmdline).
+[[nodiscard]] Expected<std::filesystem::path> get_program_path();
+[[nodiscard]] Expected<std::filesystem::path> get_image_name();
 
 using EnvironmentMap  = std::map<U8String, U8String>;
 using EnvironmentList = std::vector<U8String>;
@@ -52,6 +55,8 @@ public:
     void kill();
 
     int32_t exit_code() const;
+    /// The signal that terminated the process, or 0 if it exited normally.
+    int32_t term_signal() const;
     Status status() const;
 
     PipeInputStream out_stream();
@@ -71,7 +76,7 @@ public:
 	MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(ProcessBuilder)
 
 
-    static ProcessBuilder create(boost::filesystem::path exe_path);
+    static ProcessBuilder create(std::filesystem::path exe_path);
 	
     ProcessBuilder& with_args(U8String args);
     ProcessBuilder& with_args(std::vector<U8String> args);
@@ -81,7 +86,9 @@ public:
 
     ProcessBuilder& with_vfork(bool use_vfork);
 
-	Process run();
+    // Starts the process. ErrorCode::IO if the pipes can't be made or the
+    // fork fails; a program that can't be executed exits with -1.
+    [[nodiscard]] Expected<Process> run();
 };
 
 

@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,6 +24,7 @@
 #include <memoria/store/memory_cow/common/store_stat_cow.hpp>
 
 #include <memoria/core/container/store.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/container/ctr_impl.hpp>
 
 #include <memoria/core/exceptions/exceptions.hpp>
@@ -114,6 +116,15 @@ struct IDValueHolderH<CowBlockID<UID256>> {
 
 }
 
+// A new snapshot object, initialized (post_init() reads or creates its root map).
+template <typename T, typename... Args>
+SnpSharedPtr<T> make_snapshot(Args&&... args)
+{
+    auto snp = snp_make_shared<T>(std::forward<Args>(args)...);
+    snp->post_init();
+    return snp;
+}
+
 template <typename Profile, typename PersistentAllocator, typename SnapshotType>
 class SnapshotBase:
         public ProfileStoreType<Profile>,
@@ -197,10 +208,14 @@ protected:
     bool snapshot_removal_{false};
     bool remove_cascade_{false};
 
+    // Set when a mutating container operation failed (mark_failed()): the
+    // snapshot can then only be dropped (rolled back).
+    bool failed_{false};
+    std::string failure_;
+
 public:
 
     SnapshotBase(
-            MaybeError& maybe_error,
             HistoryNode* history_node,
             const PersistentAllocatorPtr& history_tree,
             bool remove_cascade
@@ -221,7 +236,6 @@ public:
     }
 
     SnapshotBase(
-            MaybeError& maybe_error,
             HistoryNode* history_node,
             PersistentAllocator* history_tree,
             bool remove_cascade
@@ -255,9 +269,7 @@ public:
             root_map_ = memoria_static_pointer_cast<CommonCtrT<RootMapType>>(ctr_ref);
         }
         else {
-            U8String signature = make_datatype_signature(RootMapType{}).name();
-            auto doc = TypeSignature::parse(signature.to_std_string());
-            auto decl = doc.root().value().as_datatype();
+            auto decl = make_datatype_signature(RootMapType{});
             auto ctr_ref = create_ctr_instance(decl, CtrID{});
 
             root_map_ = memoria_static_pointer_cast<CommonCtrT<RootMapType>>(ctr_ref);
@@ -273,10 +285,10 @@ public:
     virtual ~SnapshotBase() noexcept {}
 
     CtrSharedPtr<CtrReferenceable<ApiProfileT>> create_ctr_instance(
-        const hermes::Datatype& decl, const CtrID& ctr_id
+        const TypeSignature& decl, const CtrID& ctr_id
     )
     {
-        auto factory = ProfileMetadata<ProfileT>::local()->get_container_factories(decl.to_cxx_string());
+        auto factory = ProfileMetadata<ProfileT>::local()->get_container_factories(decl.name());
 
         if (!instance_pool_->contains(ctr_id))
         {
@@ -398,7 +410,7 @@ public:
 
     bool drop_ctr(const CtrID& ctr_id)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         auto ctr = find(ctr_id);
         if (ctr) {
@@ -413,9 +425,9 @@ public:
 
     Optional<U8String> ctr_type_name_for(const CtrID& name)
     {
-        auto root_id = this->getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
 
-        auto block = this->getBlock(root_id);
+        auto block = this->get_block_legacy(root_id);
 
         if (block)
         {
@@ -460,8 +472,8 @@ public:
 
     void for_each_ctr_node(const CtrID& name, typename ContainerOperations<Profile>::BlockCallbackFn fn)
     {
-        auto root_id = this->getRootID(name);
-        auto block = this->getBlock(root_id);
+        auto root_id = this->get_root_id_legacy(name);
+        auto block = this->get_block_legacy(root_id);
 
         if (block)
     	{
@@ -479,18 +491,18 @@ public:
 
     void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
 
         txn->checkIfExportAllowed();
-        auto root_id = this->getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
 
     	auto txn_id = snaphsot_Id();
 
         if (root_id.is_null())
     	{
-            auto root_id = txn->getRootID(name);
+            auto root_id = txn->get_root_id_legacy(name);
 
             if (root_id.is_set())
             {
@@ -507,17 +519,17 @@ public:
 
     void import_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
 
         txn->checkIfExportAllowed();
 
-        auto root_id = this->getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
 
         if (!root_id.is_null())
         {
-            auto root_id = txn->getRootID(name);
+            auto root_id = txn->get_root_id_legacy(name);
             if (root_id.is_set())
             {
                 root_map_->upsert_key(name, root_id);
@@ -536,9 +548,9 @@ public:
     {
         SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
 
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
-        auto root_id = this->getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
 
     	auto txn_id = snaphsot_Id();
 
@@ -548,7 +560,7 @@ public:
                 return clone_foreign_block(ptr_cast<const BlockType>(block_data));
             });
 
-            auto root_id1 = txn->getRootID(name);
+            auto root_id1 = txn->get_root_id_legacy(name);
 
             if (root_id1.is_set()) {
                 root_map_->upsert_key(name, root_id1);
@@ -570,16 +582,16 @@ public:
     {
         SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
 
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
-        auto root_id = this->getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
 
     	auto txn_id = snaphsot_Id();
 
         if (!root_id.is_null())
     	{
             txn->for_each_ctr_node(name, [&, this](const BlockID& uid, const BlockID& id, const void* block_data) {
-                auto block = this->getBlock(id);
+                auto block = this->get_block_legacy(id);
                 if (block && block->uid() == uid)
                 {
                     return;
@@ -588,7 +600,7 @@ public:
                 return clone_foreign_block(ptr_cast<const BlockType>(block_data));
             });
 
-            auto root_id1 = txn->getRootID(name);
+            auto root_id1 = txn->get_root_id_legacy(name);
             if (root_id1.is_set())
             {
                 root_map_->upsert_key(name, root_id1);
@@ -609,8 +621,8 @@ public:
 
     CtrID clone_ctr(const CtrID& ctr_name, const CtrID& new_ctr_name)
     {
-        auto root_id = this->getRootID(ctr_name);
-        auto block = this->getBlock(root_id);
+        auto root_id = this->get_root_id_legacy(ctr_name);
+        auto block = this->get_block_legacy(root_id);
 
         if (block)
         {
@@ -622,6 +634,126 @@ public:
         else {
             MEMORIA_MAKE_GENERIC_ERROR("Container with name {} does not exist in snapshot {} ", ctr_name, history_node_->snapshot_id()).do_throw();
         }
+    }
+
+    // Inspection (IMemorySnapshot::inspect_blocks()). Reads the blocks through
+    // their ids, which hold their addresses, so no reference is taken.
+    class InspectBlocksCursor final: public IInspectCursor<InspectBlockInfo<ApiProfileT>> {
+        struct Item {
+            BlockID id;
+            size_t root;
+        };
+    public:
+        struct Root {
+            BlockID id;
+            U8String ctr_id;
+            U8String system_kind;
+        };
+
+    private:
+        SnpSharedPtr<SnapshotType> keep_;
+        std::vector<Root> roots_;
+        size_t next_root_{};
+        std::vector<Item> stack_;
+        std::unordered_set<BlockID> visited_;
+        // The roots of every container: the root map's leaves reference them,
+        // and they belong to their own containers.
+        std::unordered_set<BlockID> all_roots_;
+
+    public:
+        InspectBlocksCursor(SnpSharedPtr<SnapshotType> keep, std::vector<Root> roots, std::unordered_set<BlockID> all_roots):
+            keep_(std::move(keep)), roots_(std::move(roots)), all_roots_(std::move(all_roots))
+        {}
+
+        bool next(InspectBlockInfo<ApiProfileT>& out) override
+        {
+            while (true)
+            {
+                while (stack_.empty()) {
+                    if (next_root_ == roots_.size()) {
+                        return false;
+                    }
+                    stack_.push_back(Item{roots_[next_root_].id, next_root_});
+                    next_root_++;
+                }
+
+                Item item = stack_.back();
+                stack_.pop_back();
+                if (!visited_.insert(item.id).second) {
+                    continue;
+                }
+
+                auto& root = roots_[item.root];
+                out = InspectBlockInfo<ApiProfileT>{};
+                out.block_id = item.id.as_any_id().to_u8();
+                out.ctr_id = root.ctr_id;
+                out.system_kind = root.system_kind;
+
+                try {
+                    const BlockType* blk = value_cast<const BlockType*>(detail::IDValueHolderH<BlockID>::from_id(item.id));
+                    if (!blk) {
+                        out.error = "the block id holds no block";
+                        return true;
+                    }
+
+                    out.size = blk->memory_block_size();
+                    out.block_uid = blk->uid().as_any_id().to_u8();
+                    out.ctr_type_hash = blk->ctr_type_hash();
+                    out.block_type_hash = blk->block_type_hash();
+                    out.header_snapshot_id = blk->snapshot_id();
+                    out.refcount = static_cast<uint64_t>(blk->references());
+
+                    if (blk->id() != item.id) {
+                        out.error = format_u8("the block's header has id {}", blk->id());
+                        return true;
+                    }
+
+                    auto blk_intf = ProfileMetadata<Profile>::local()
+                            ->get_block_operations(blk->ctr_type_hash(), blk->block_type_hash());
+
+                    size_t mark = stack_.size();
+                    blk_intf->for_each_child(blk, [&](const BlockID& child_id){
+                        if (child_id.is_set() && !all_roots_.count(child_id)) {
+                            stack_.push_back(Item{child_id, item.root});
+                        }
+                    });
+                    std::reverse(stack_.begin() + mark, stack_.end());
+                }
+                catch (const std::exception& ex) {
+                    out.error = U8String(std::string(ex.what()));
+                }
+                catch (...) {
+                    out.error = "unknown exception";
+                }
+
+                return true;
+            }
+        }
+    };
+
+    InspectCursorPtr<InspectBlockInfo<ApiProfileT>> inspect_blocks(const Optional<CtrID>& ctr_id) override
+    {
+        std::vector<typename InspectBlocksCursor::Root> roots;
+        auto root_map_id = history_node_->root_id();
+        if (root_map_id.is_set()) {
+            roots.push_back({root_map_id, U8String{}, U8String("directory")});
+        }
+        root_map_->for_each([&](auto ctr_name, auto root_id){
+            CtrID id = ctr_name.value_t();
+            roots.push_back({root_id, id.to_u8(), U8String{}});
+        });
+
+        std::unordered_set<BlockID> all_roots;
+        for (auto& r: roots) {
+            all_roots.insert(r.id);
+        }
+
+        if (ctr_id) {
+            U8String text = ctr_id->to_u8();
+            std::erase_if(roots, [&](const auto& r) { return r.ctr_id.is_empty() || r.ctr_id != text; });
+        }
+
+        return std::make_unique<InspectBlocksCursor>(this->shared_from_this(), std::move(roots), std::move(all_roots));
     }
 
     SharedBlockConstPtr findBlock(const BlockID& id)
@@ -639,7 +771,83 @@ public:
         }
     }
 
-    virtual SharedBlockConstPtr getBlock(const BlockID& id)
+    // The block interface of IStoreBase/ICowStore (docs/error-model.md).
+    // TEMPORARY: the snapshot's internals still throw; the *_legacy methods
+    // are caught here, at the boundary, until the store layer is converted.
+    //
+    // Space: the memory store has no fixed capacity, blocks are allocated
+    // from the heap and running out of memory terminates. So reserve_blocks()
+    // succeeds on a writable snapshot, and createBlock()/cloneBlock() fail
+    // only on a snapshot that is not writable.
+
+    Expected<SharedBlockConstPtr> getBlock(const BlockID& id) override {
+        return catch_as_error([&]{ return this->SnapshotBase::get_block_legacy(id); });
+    }
+
+    Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->create_block_legacy(initial_size, ctr_id); });
+    }
+
+    Expected<SharedBlockPtr> cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->clone_block_legacy(block, ctr_id); });
+    }
+
+    Expected<BlockID> getRootID(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->get_root_id_legacy(ctr_id); });
+    }
+
+    Expected<void> setRoot(const CtrID& ctr_id, const BlockID& root) override {
+        return catch_as_error([&]{ return this->set_root_legacy(ctr_id, root); });
+    }
+
+    Expected<bool> hasRoot(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->has_root_legacy(ctr_id); });
+    }
+
+    Expected<void> ref_block(const BlockID& block_id) override {
+        return catch_as_error([&]{ return this->ref_block_legacy(block_id); });
+    }
+
+    Expected<void> unref_block(const BlockID& block_id) override {
+        return catch_as_error([&]{ return this->unref_block_legacy(block_id); });
+    }
+
+    Expected<void> updateBlock(Shared* block) override {
+        return catch_as_error([&]{ return this->update_block_legacy(block); });
+    }
+
+    Expected<void> check_updates_allowed() override {
+        return catch_as_error([&]{ return this->check_updates_allowed_legacy(); });
+    }
+
+    // Called by every mutation (ctr_mutate()): the check that the snapshot
+    // can be updated, without the adapter on the path that passes.
+    Expected<void> reserve_blocks(const CtrID&, uint64_t, int32_t) override
+    {
+        bool allowed = (history_node_->is_active() && !failed_) || snapshot_removal_;
+        if (MMA_UNLIKELY(!allowed)) {
+            return catch_as_error([&]{ return this->check_updates_allowed_legacy(); });
+        }
+        return {};
+    }
+
+    bool reserves_space() const noexcept override {
+        return false;
+    }
+
+    void mark_failed(const Error& cause) noexcept override
+    {
+        if (history_node_->is_active() && !failed_) {
+            failed_ = true;
+            failure_ = to_string(cause);
+        }
+    }
+
+    bool is_failed() const noexcept {
+        return failed_;
+    }
+
+    virtual SharedBlockConstPtr get_block_legacy(const BlockID& id)
     {
         if (id.isSet())
         {
@@ -710,22 +918,22 @@ public:
       }
     }
 
-    virtual void ref_block(const BlockID& block_id)
+    virtual void ref_block_legacy(const BlockID& block_id)
     {
-        auto block = getBlock(block_id);
+        auto block = get_block_legacy(block_id);
         block->ref_block(1);
     }
 
 
-    virtual void unref_block(const BlockID& block_id) {
-      auto block = getBlock(block_id);
+    virtual void unref_block_legacy(const BlockID& block_id) {
+      auto block = get_block_legacy(block_id);
       block->unref_block();
     }
 
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID&)
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID&)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         if (initial_size == -1) {
             initial_size = DEFAULT_BLOCK_SIZE;
@@ -754,9 +962,9 @@ public:
     }
 
 
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID&)
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID&)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         auto new_block = this->clone_block(block.block());
 
@@ -789,7 +997,7 @@ public:
         free_system(ptr);
     }
 
-    virtual BlockID getRootID(const CtrID& name)
+    virtual BlockID get_root_id_legacy(const CtrID& name)
     {
         if (!name.is_null())
         {
@@ -806,7 +1014,7 @@ public:
         return BlockID{};
     }
 
-    virtual void setRoot(const CtrID& name, const BlockID& root)
+    virtual void set_root_legacy(const CtrID& name, const BlockID& root)
     {
         if (root.is_null())
         {
@@ -814,7 +1022,7 @@ public:
             {
                 auto prev_id = root_map_->remove_and_return(name);
                 if (prev_id) {
-                    unref_block(*prev_id);
+                    unref_block_legacy(*prev_id);
                 }
             }
             else {
@@ -831,20 +1039,20 @@ public:
 
                 if (prev_id)
                 {
-                    unref_block(*prev_id);
+                    unref_block_legacy(*prev_id);
                 }
             }
             else {
                 auto root_id_to_remove = history_node_->update_directory_root(root);
                 if (root_id_to_remove.isSet())
                 {
-                    unref_block(root_id_to_remove);
+                    unref_block_legacy(root_id_to_remove);
                 }
             }
         }
     }
 
-    virtual bool hasRoot(const CtrID& name)
+    virtual bool has_root_legacy(const CtrID& name)
     {
         if (MMA_UNLIKELY(!root_map_)) {
             return false;
@@ -868,7 +1076,7 @@ public:
     virtual void check(const CheckResultConsumerFn& consumer)
     {
       root_map_->for_each([&](auto ctr_name, auto root_id){
-        auto block = this->getBlock(root_id);
+        auto block = this->get_block_legacy(root_id);
 
         auto ctr_intf = ProfileMetadata<Profile>::local()
                 ->get_container_operations(block->ctr_type_hash());
@@ -894,7 +1102,7 @@ public:
         }
 
         root_map_->for_each([&](auto ctr_name, auto root_id){
-          auto block = this->getBlock(root_id);
+          auto block = this->get_block_legacy(root_id);
 
           auto ctr_hash   = block->ctr_type_hash();
           auto ctr_intf   = ProfileMetadata<Profile>::local()
@@ -912,13 +1120,13 @@ public:
     }
 
 
-    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const hermes::Datatype& decl, const CtrID& ctr_id)
+    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl, const CtrID& ctr_id)
     {
         checkIfConainersCreationAllowed();
         return this->create_ctr_instance(decl, ctr_id);
     }
 
-    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const hermes::Datatype& decl)
+    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl)
     {
         checkIfConainersCreationAllowed();
         auto ctr_id = this->createCtrName();
@@ -929,10 +1137,10 @@ public:
     {
         checkIfConainersOpeneingAllowed();
 
-        auto root_id = getRootID(ctr_id);
+        auto root_id = get_root_id_legacy(ctr_id);
         if (root_id.is_set())
         {
-            auto block = this->getBlock(root_id);
+            auto block = this->get_block_legacy(root_id);
             return find_ctr_instance(ctr_id, block);
         }
         else {
@@ -947,10 +1155,10 @@ public:
 
     virtual U8String ctr_type_name(const CtrID& name)
     {
-        auto root_id = getRootID(name);
+        auto root_id = get_root_id_legacy(name);
         if (root_id.is_set())
         {
-            auto block = this->getBlock(root_id);
+            auto block = this->get_block_legacy(root_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -966,7 +1174,7 @@ public:
     {
         if (root_block_id.is_set())
         {
-            auto block = this->getBlock(root_block_id);
+            auto block = this->get_block_legacy(root_block_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -982,7 +1190,7 @@ public:
 
     CtrBlockDescription<ApiProfileT> describe_block(const CtrID& block_id)
     {
-        auto block = this->getBlock(block_id);
+        auto block = this->get_block_legacy(block_id);
         return describe_block(block);
     }
 
@@ -1080,11 +1288,15 @@ protected:
 
 
 
-    void check_updates_allowed()
+    void check_updates_allowed_legacy()
     {
         if (!(history_node_->is_active() || snapshot_removal_))
         {
             MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has been already committed. No updates permitted.", uuid()).do_throw();
+        }
+
+        if (MMA_UNLIKELY(failed_ && !snapshot_removal_)) {
+            throw_error(make_error(ErrorCode::CONFLICT, "Snapshot {} has failed, only rollback is allowed: {}", uuid(), failure_));
         }
     }
 
@@ -1098,7 +1310,7 @@ protected:
             std::cout << "MEMORIA: DROP snapshot's DATA: " << history_node_->snapshot_id() << std::endl;
         }
 
-        unref_block(history_node_->root_id());
+        unref_block_legacy(history_node_->root_id());
         history_node_->reset_root_id();
     }
 
@@ -1112,7 +1324,7 @@ protected:
                 ->get_block_operations(blk->ctr_type_hash(), blk->block_type_hash());
 
         blk_intf->for_each_child(blk, [&](const BlockID& child_id){
-          this->unref_block(child_id);
+          this->unref_block_legacy(child_id);
         });
 
         ::free(blk);
@@ -1121,7 +1333,7 @@ protected:
       shared_pool_.destroy(block);
     }
 
-    virtual void updateBlock(Shared* block) {
+    virtual void update_block_legacy(Shared* block) {
         //make_generic_error("updateBlock is not implemented!!!").do_throw();
     }
 

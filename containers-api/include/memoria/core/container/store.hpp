@@ -1,5 +1,6 @@
 
 // Copyright 2013-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +26,8 @@
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/profiles/common/container_operations.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/memory/object_pool.hpp>
 #include <memoria/core/tools/checks.hpp>
 
@@ -51,17 +53,41 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
     using SharedBlockPtr        = typename ProfileTraits<Profile>::SharedBlockPtr;
     using SharedBlockConstPtr   = typename ProfileTraits<Profile>::SharedBlockConstPtr;
     
-    virtual BlockID getRootID(const CtrID& ctr_id) = 0;
-    virtual void setRoot(const CtrID& ctr_id, const BlockID& root) = 0;
+    // The block interface of the B-tree (docs/error-model.md). Reading a
+    // block fails with I/O errors and with CORRUPT_DATA: a block is validated
+    // when it enters memory (validate_loaded_block()). A mutating container
+    // operation reserves its blocks first (reserve_blocks()); after that
+    // createBlock() and cloneBlock() do not fail for lack of space.
+    virtual Expected<BlockID> getRootID(const CtrID& ctr_id) = 0;
+    virtual Expected<void> setRoot(const CtrID& ctr_id, const BlockID& root) = 0;
 
-    virtual bool hasRoot(const CtrID& ctr_id) = 0;
+    virtual Expected<bool> hasRoot(const CtrID& ctr_id) = 0;
     virtual CtrID createCtrName() = 0;
 
-    virtual SharedBlockConstPtr getBlock(const BlockID& id) = 0;
+    virtual Expected<SharedBlockConstPtr> getBlock(const BlockID& id) = 0;
 
+    virtual Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) = 0;
+    virtual Expected<SharedBlockPtr> cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) = 0;
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID& ctr_id) = 0;
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) = 0;
+    // Space for a mutation of container `ctr_id` that may create up to
+    // `blocks` blocks of `block_size` bytes (-1: the store's default size).
+    // OUT_OF_SPACE before the mutation changes anything; once it succeeds,
+    // createBlock() and cloneBlock() of the mutation do not fail for lack of
+    // space. What it means per store is documented with each store.
+    virtual Expected<void> reserve_blocks(const CtrID& ctr_id, uint64_t blocks, int32_t block_size) = 0;
+
+    // False for a store that has nothing to reserve (no fixed capacity):
+    // mutations then call reserve_blocks() with no blocks, which only checks
+    // that the snapshot can be updated, and skip the root read the count
+    // needs.
+    virtual bool reserves_space() const noexcept {
+        return true;
+    }
+
+    // A mutating container operation returned an error: the trees may be
+    // changed halfway. A writable snapshot becomes FAILED, and the only
+    // operation left on it is rollback. Read-only snapshots ignore it.
+    virtual void mark_failed(const Error& cause) noexcept = 0;
 
     virtual BlockID newId() = 0;
     virtual SnapshotID snaphsot_Id() const = 0;
@@ -119,6 +145,16 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
         }
     }
 
+    // with_no_reentry() for a function that returns Expected.
+    template <typename Fn>
+    auto with_no_reentry_expected(const CtrID& ctr_id, Fn&& fn) -> std::invoke_result_t<Fn>
+    {
+        start_no_reentry(ctr_id);
+        auto result = std::forward<Fn>(fn)();
+        finish_no_reentry(ctr_id);
+        return result;
+    }
+
     virtual bool is_allocated(const BlockID& block_id) {
         return true;
     }
@@ -142,10 +178,10 @@ struct IStore: IStoreBase<Profile> {
 
     virtual SnpSharedPtr<IStore> self_ptr() = 0;
 
-    virtual void updateBlock(Shared* block) = 0;
-    virtual void resizeBlock(Shared* block, int32_t new_size) = 0;
+    virtual Expected<void> updateBlock(Shared* block) = 0;
+    virtual Expected<void> resizeBlock(Shared* block, int32_t new_size) = 0;
     virtual void releaseBlock(Shared* block) noexcept = 0;
-    virtual void removeBlock(const BlockID& id) = 0;
+    virtual Expected<void> removeBlock(const BlockID& id) = 0;
 };
 
 
@@ -163,18 +199,18 @@ struct ICowStore: IStoreBase<Profile> {
 
     virtual SnpSharedPtr<ICowStore> self_ptr() = 0;
 
-    virtual void ref_block(const BlockID& block_id) = 0;
-    virtual void unref_block(const BlockID& block_id) = 0;
+    virtual Expected<void> ref_block(const BlockID& block_id) = 0;
+    virtual Expected<void> unref_block(const BlockID& block_id) = 0;
 
     virtual void releaseBlock(Shared* block) noexcept = 0;
-    virtual void updateBlock(Shared* block) = 0;
+    virtual Expected<void> updateBlock(Shared* block) = 0;
 
     virtual void traverse_ctr(
             const BlockID& root_block,
             BTreeTraverseNodeHandler<Profile>& node_handler
     ) = 0;
 
-    virtual void check_updates_allowed() = 0;
+    virtual Expected<void> check_updates_allowed() = 0;
 
     virtual bool cow_has_counters() const {return true;}
 };

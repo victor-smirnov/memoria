@@ -1,21 +1,14 @@
 @PACKAGE_INIT@
 
-find_package(absl CONFIG REQUIRED)
-find_package(fmt CONFIG REQUIRED)
-find_package(unofficial-lmdb CONFIG REQUIRED)
-find_package(unofficial-hash-library CONFIG REQUIRED)
-find_package(ICU 60.2 COMPONENTS i18n uc data REQUIRED)
+include(CMakeFindDependencyMacro)
 
-find_package(Boost 1.74.0
-  COMPONENTS
-    filesystem
-    program_options
-    serialization
-    program_options
-    context
-    fiber
-  REQUIRED
-)
+set(Boost_USE_STATIC_LIBS ON)
+find_dependency(Boost 1.83 CONFIG COMPONENTS program_options serialization)
+find_dependency(fmt CONFIG)
+find_dependency(ICU 70 COMPONENTS i18n uc data)
+
+find_dependency(PkgConfig)
+pkg_check_modules(LMDB REQUIRED IMPORTED_TARGET lmdb)
 
 include("${CMAKE_CURRENT_LIST_DIR}/MemoriaTargets.cmake")
 

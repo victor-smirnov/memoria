@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,11 +20,6 @@
 #include <iostream>
 
 namespace memoria {
-
-void terminate(const char* msg) noexcept {
-    std::cout << msg << std::endl;
-    std::terminate();
-}
 
 const char* ExtractMemoriaPath(const char* path) {
 

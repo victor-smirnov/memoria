@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,6 @@
 
 #include <memoria/core/memory/ptr_cast.hpp>
 
-#include <exception>
 
 namespace memoria {
 namespace reactor {
@@ -36,9 +36,12 @@ class FileStrembuf: public std::basic_streambuf<Char> {
     std::unique_ptr<Char[]> buffer_;
     size_t buffer_size_;
     
-    uint64_t processed_;
+    uint64_t processed_{};
     bool flushed_{false};
-    
+
+    // The first failure of the file; writes after it are dropped.
+    Error status_;
+        
 public:
     using typename Base::int_type;
     using typename Base::traits_type;
@@ -49,40 +52,45 @@ public:
         buffer_size_(buffer_size)
     {
         reset();
-        
-        if (pos == FilePos::BEGIN) {
-            processed_ = 0;
-        }
-        else {
-            processed_ = file_.size();
+
+        if (pos == FilePos::END)
+        {
+            auto size = file_.size();
+            if (size) {
+                processed_ = *size;
+            }
+            else {
+                status_ = std::move(size.error());
+            }
         }
     }
-    
+
+    // A destructor can't return the error; flush() first to see it.
     ~FileStrembuf() noexcept {
-        try {
-            bflush();
-        }
-        catch(std::exception& ex) {
-            std::cerr << "Exception flushing file stream buffer :" << ex.what() << std::endl; 
-        }
-        catch(...) {
-            std::cerr << "Unknown exception flushing file stream buffer" << std::endl; 
-        }
+        (void)bflush();
+    }
+
+    // The first failure, which the stream that owns this buffer sees as
+    // badbit.
+    Error take_status() noexcept {
+        return std::move(status_);
     }
     
     virtual int_type
     overflow(int_type c = traits_type::eof())
     { 
         *this->pptr() = c;
-        
-        bflush(1);
-        
-        return traits_type::not_eof(c); 
+
+        if (!bflush(1)) {
+            return traits_type::eof();
+        }
+
+        return traits_type::not_eof(c);
     }
-    
-    void fsync() {
+
+    [[nodiscard]] Expected<void> fsync() {
         sync();
-        flush();
+        LOGOS_TRY_VOID(flush());
         return file_.fdsync();
     }
     
@@ -91,20 +99,34 @@ public:
         return 0;
     }
     
-    void flush() {
-        bflush();
+    [[nodiscard]] Expected<void> flush() {
+        if (!bflush()) {
+            return make_error(ErrorCode::IO, "file stream {}: {}", file_.path().string(), status_);
+        }
+        return {};
     }
-        
+
 private:
-    void bflush(size_t add = 0) 
+    bool bflush(size_t add = 0)
     {
         ptrdiff_t size = (this->pptr() - this->pbase()) + add;
-        
-        if (size > 0) 
+
+        if (size > 0)
         {
-            processed_ += file_.write(ptr_cast<uint8_t>(this->pbase()), processed_, size * sizeof(Char));
+            if (status_.empty())
+            {
+                auto written = file_.write(ptr_cast<uint8_t>(this->pbase()), processed_, size * sizeof(Char));
+                if (written) {
+                    processed_ += *written;
+                }
+                else {
+                    status_ = std::move(written.error());
+                }
+            }
             reset();
         }
+
+        return status_.empty();
     }
     
     void reset() {
@@ -126,12 +148,12 @@ public:
         this->init(&buffer_);
     }
     
-    void flush() {
-        buffer_.flush();
+    [[nodiscard]] Expected<void> flush() {
+        return buffer_.flush();
     }
-    
-    void fsync() {
-        buffer_.fsync();
+
+    [[nodiscard]] Expected<void> fsync() {
+        return buffer_.fsync();
     }
 };
 

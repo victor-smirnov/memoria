@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,29 +42,29 @@ public:
 
 template <typename Key, typename Value>
 class MultimapInputBuffer: public FLCtrBatchInput<TL<
-        TL<HermesDTBuffer<Key>>,
-        TL<HermesDTBuffer<Value>>
+        TL<BatchDTBuffer<Key>>,
+        TL<BatchDTBuffer<Value>>
 >>{
     using Base = FLCtrBatchInput<TL<
-        TL<HermesDTBuffer<Key>>,
-        TL<HermesDTBuffer<Value>>
+        TL<BatchDTBuffer<Key>>,
+        TL<BatchDTBuffer<Value>>
     >>;
 public:
     MultimapInputBuffer(): Base() {}
 
-    HermesDTBuffer<Key>& keys() {
+    BatchDTBuffer<Key>& keys() {
         return Base::template get<0, 1>();
     }
 
-    const HermesDTBuffer<Key>& keys() const {
+    const BatchDTBuffer<Key>& keys() const {
         return Base::template get<0, 1>();
     }
 
-    HermesDTBuffer<Value>& values() {
+    BatchDTBuffer<Value>& values() {
         return Base::template get<1, 1>();
     }
 
-    const HermesDTBuffer<Value>& values() const {
+    const BatchDTBuffer<Value>& values() const {
         return Base::template get<1, 1>();
     }
 };

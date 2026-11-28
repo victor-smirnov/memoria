@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,7 +47,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
     }
 
 
-    void ctr_cow_clone_path(TreePathT& path, size_t level)
+    Expected<void> ctr_cow_clone_path(TreePathT& path, size_t level)
     {
         auto& self = this->self();
 
@@ -54,37 +55,38 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
 
         if (level < path_size && !self.ctr_is_mutable_node(path[level].as_immutable()))
         {
-            ctr_cow_clone_path(path, level + 1);
+            LOGOS_TRY_VOID(ctr_cow_clone_path(path, level + 1));
 
-            auto new_node = ctr_clone_block(path[level].as_immutable());
+            LOGOS_TRY(auto new_node, ctr_clone_block(path[level].as_immutable()));
 
             if (level + 1 < path_size)
             {
-                self.ctr_ref_block(new_node);
+                LOGOS_TRY_VOID(self.ctr_ref_block(new_node));
 
                 auto parent_idx = self.ctr_get_parent_idx(path, level);
-                auto old_child_id = self.ctr_set_child_id(path[level + 1].as_mutable(), parent_idx, new_node->id());
+                LOGOS_TRY(auto old_child_id, self.ctr_set_child_id(path[level + 1].as_mutable(), parent_idx, new_node->id()));
 
-                self.ctr_unref_block(old_child_id);
+                LOGOS_TRY_VOID(self.ctr_unref_block(old_child_id));
             }
             else {
-                self.set_root(new_node->id());
+                LOGOS_TRY_VOID(self.set_root(new_node->id()));
             }
 
             path[level] = new_node.as_immutable();
         }
 
         self.ctr_check_path(path, level);
+        return {};
     }
 
-    void ctr_ref_block(TreeNodeConstPtr block)
+    Expected<void> ctr_ref_block(TreeNodeConstPtr block)
     {
         auto& self = this->self();
         block.clear_orphan();
         return self.store().ref_block(block->id());
     }
 
-    void ctr_ref_block(TreeNodePtr block)
+    Expected<void> ctr_ref_block(TreeNodePtr block)
     {
         auto& self = this->self();
         block.clear_orphan();
@@ -94,27 +96,14 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
 
 
     MEMORIA_V1_DECLARE_NODE_FN(RefLeafChildren, cow_ref_children);
-    TreeNodePtr ctr_clone_block(const TreeNodeConstPtr& src)
+    Expected<TreeNodePtr> ctr_clone_block(const TreeNodeConstPtr& src)
     {
         auto& self = this->self();
 
-        auto new_block_tmp = self.store().cloneBlock(src, self.name());
+        LOGOS_TRY(auto new_block_tmp, self.store().cloneBlock(src, self.name()));
         TreeNodePtr new_block = new_block_tmp;
 
-        // FIXME: This code looks identical with
-        // ctr_cow_ref_children_after_merge
-        if (self.store().cow_has_counters())
-        {
-            if (!new_block->is_leaf())
-            {
-                self.ctr_for_all_ids(new_block.as_immutable(), [&](const BlockID& block_id) {
-                    return self.store().ref_block(block_id);
-                });
-            }
-            else {
-                self.leaf_dispatcher().dispatch(new_block, RefLeafChildren(), self);
-            }
-        }
+        LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(new_block));
 
         return new_block;
     }
@@ -122,49 +111,54 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
 
 
     MEMORIA_V1_DECLARE_NODE_FN(CopyDataToFn, copy_node_data_to);
-    void ctr_resize_block(TreePathT& path, size_t level, int32_t new_size)
+    Expected<void> ctr_resize_block(TreePathT& path, size_t level, int32_t new_size)
     {
         auto& self = this->self();
 
-        self.ctr_cow_clone_path(path, level);
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
         bool root = path[level]->is_root();
         bool leaf = path[level]->is_leaf();
 
-        auto new_node = self.ctr_create_node(level, root, leaf, new_size);
+        LOGOS_TRY(auto new_node, self.ctr_create_node(level, root, leaf, new_size));
 
         self.leaf_dispatcher().dispatch_1st_const(path[level], new_node, CopyDataToFn());
 
         if (MMA_UNLIKELY(root))
         {
-            self.set_root(new_node->id());
+            LOGOS_TRY_VOID(self.set_root(new_node->id()));
         }
         else {
             auto parent_idx = self.ctr_get_parent_idx(path, level);
-            auto old_child = self.ctr_set_child_id(path[level + 1].as_mutable(), parent_idx, new_node->id());
-            self.ctr_ref_block(new_node);
-            self.ctr_unref_block(old_child);
+            LOGOS_TRY(auto old_child, self.ctr_set_child_id(path[level + 1].as_mutable(), parent_idx, new_node->id()));
+            LOGOS_TRY_VOID(self.ctr_ref_block(new_node));
+            LOGOS_TRY_VOID(self.ctr_unref_block(old_child));
         }
 
         path[level] = new_node.as_immutable();
+        return {};
     }
 
-    void ctr_update_block_guard(const TreeNodePtr& node)
+    // Updating a node of an older snapshot is a bug of the update code: it
+    // must clone the path first. That the snapshot can be updated at all is
+    // checked once per mutation, by ctr_mutate()'s reservation, and by the
+    // store's createBlock()/cloneBlock(), not per node here.
+    Expected<void> ctr_update_block_guard(const TreeNodePtr& node)
     {
-        if (!ctr_is_mutable_node(node.as_immutable())) {
-            MEMORIA_MAKE_GENERIC_ERROR("CoW Error: trying to update immutable node").do_throw();
+        if (MMA_UNLIKELY(!ctr_is_mutable_node(node.as_immutable()))) {
+            panic("CoW error: trying to update immutable node {}", node->id());
         }
 
-        return self().store().check_updates_allowed();
+        return {};
     }
 
-    void ctr_update_block_guard(const TreeNodeConstPtr& node)
+    Expected<void> ctr_update_block_guard(const TreeNodeConstPtr& node)
     {
-        if (!ctr_is_mutable_node(node)) {
-            MEMORIA_MAKE_GENERIC_ERROR("CoW Error: trying to update immutable node").do_throw();
+        if (MMA_UNLIKELY(!ctr_is_mutable_node(node))) {
+            panic("CoW error: trying to update immutable node {}", node->id());
         }
 
-        return self().store().check_updates_allowed();
+        return {};
     }
 
 
@@ -174,16 +168,16 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
 
 
 public:
-    void ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
+    Expected<void> ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
     {
         auto& self = this->self();
 
         start_path.clear();
         stop_path.clear();
 
-        auto new_root = self.ctr_create_root_node(0, true, -1);
+        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, -1));
 
-        self.set_root(new_root->id());
+        LOGOS_TRY_VOID(self.set_root(new_root->id()));
 
         start_path.add_root(new_root.as_immutable());
 
@@ -191,6 +185,8 @@ public:
         {
             stop_path.add_root(new_root.as_immutable());
         }
+
+        return {};
     }
 
 
@@ -204,7 +200,7 @@ public:
                     self.store().drop_ctr(ctr_id);
             });
 
-            self.set_root(BlockID{});
+            self.mutation_value_or_throw(self.set_root(BlockID{}));
 
             self.store().on_ctr_drop(self.name());
         }
@@ -216,16 +212,18 @@ public:
 
     void cleanup()
     {
-        auto& self = this->self();
-        auto metadata = self.ctr_get_root_metadata();
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
 
-        TreeNodePtr new_root = self.ctr_create_node(0, true, true, metadata.memory_block_size());
+            LOGOS_TRY(TreeNodePtr new_root, self.ctr_create_node(0, true, true, metadata.memory_block_size()));
 
-        self.set_root(new_root->id());
+            return self.set_root(new_root->id());
+        });
     }
 
 
-    void ctr_remove_redundant_root(TreePathT& path, size_t level)
+    Expected<void> ctr_remove_redundant_root(TreePathT& path, size_t level)
     {
         auto& self = this->self();
 
@@ -235,7 +233,7 @@ public:
 
             if (!parent->is_root())
             {
-                ctr_remove_redundant_root(path, level + 1);
+                LOGOS_TRY_VOID(ctr_remove_redundant_root(path, level + 1));
             }
 
             if (parent->is_root())
@@ -248,38 +246,44 @@ public:
                     // FIXME redesign it to use tryConvertToRoot(node) instead
                     if (self.ctr_can_convert_to_root(node, parent->root_metadata_size()))
                     {
-                        self.ctr_cow_clone_path(path, level);
+                        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
-                        self.ctr_update_block_guard(node);
-                        self.ctr_node_to_root(node.as_mutable());
+                        node = path[level];
 
-                        self.set_root(node->id());
+                        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
+                        LOGOS_TRY_VOID(self.ctr_node_to_root(node.as_mutable()));
+
+                        LOGOS_TRY_VOID(self.set_root(node->id()));
 
                         path.remove_root();
                     }
                 }
             }
         }
+
+        return {};
     }
 
-    void ctr_cow_ref_children_after_merge(const TreeNodePtr& block)
+    Expected<void> ctr_cow_ref_children_after_merge(const TreeNodePtr& block)
     {
         auto& self = this->self();
 
-        // FIXME: This code looks identical with
-        // ctr_clone_block
         if (self.store().cow_has_counters())
         {
             if (!block->is_leaf())
             {
-                self.ctr_for_all_ids(block.as_immutable(), [&](const BlockID& child_id) {
-                    return self.store().ref_block(child_id);
-                });
+                for (const BlockID& child_id: self.ctr_get_child_ids(block.as_immutable())) {
+                    LOGOS_TRY_VOID(self.store().ref_block(child_id));
+                }
             }
             else {
-                self.leaf_dispatcher().dispatch(block, RefLeafChildren(), self);
+                Expected<void> result;
+                self.leaf_dispatcher().dispatch(block, RefLeafChildren(), self, &result);
+                return result;
             }
         }
+
+        return {};
     }
 
 MEMORIA_V1_CONTAINER_PART_END

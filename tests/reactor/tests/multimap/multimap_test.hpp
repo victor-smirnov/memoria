@@ -1,5 +1,6 @@
 
 // Copyright 2012 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -77,6 +78,7 @@ public:
         MMA_CLASS_TEST(suite, testBatchOps);
         MMA_CLASS_TEST(suite, testUpsert);
         MMA_CLASS_TEST(suite, testRemove);
+        MMA_CLASS_TEST(suite, testAllNullBranchKeys);
     }
 
     std::vector<Entry> build_entries(size_t entries, size_t mean_value_size)
@@ -240,6 +242,29 @@ public:
         }
 
         commit();
+    }
+
+    // Regression: a leaf that holds only values of one entry has no keys, so
+    // its branch entry key is null, and a branch node whose children are all
+    // such leaves has only null keys. PackedDataTypeOptBufferSO::max_element_idx()
+    // wrapped around on that node and the tree update died on `pos < size`
+    // (about 1 in 40 runs of testRemove, 1 in 60 of testBatchOps). These seeds
+    // reached that node before the fix: 45, 57 and 174 in remove(), 5089 in
+    // upsert(). They depend on the RNG seeding in core/lib/random.cpp.
+    void testAllNullBranchKeys()
+    {
+        for (int64_t seed: {45, 57, 174})
+        {
+            println("remove() with seed {}", seed);
+            Seed(seed);
+            SeedBI(seed);
+            testRemove();
+        }
+
+        println("upsert() with seed {}", 5089);
+        Seed(5089);
+        SeedBI(5089);
+        testUpsert();
     }
 
     void testUpsert()

@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,9 +38,15 @@ public:
     using Base::Streams;
 
 public:
+    // The container API (TEMPORARY boundary).
     CtrSizeT size() const
     {
-        auto sizes = self().sizes();
+        return value_or_throw(self().ctr_size());
+    }
+
+    Expected<CtrSizeT> ctr_size() const
+    {
+        LOGOS_TRY(auto sizes, self().ctr_sizes());
         return sizes[0];
     }
 

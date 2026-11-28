@@ -1,0 +1,100 @@
+// Copyright 2026 Ralph Montague
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// UID64, UID256 and IPv4 texts, read by core/lib/uid_parse.cpp and by the parser
+// peg_gen_cpp generates from runtimes/reactor/grammars/ip_address.peg, against
+// what C++ Memoria's Boost Spirit Qi parsers read from the same texts
+// (data/uid_ipv4_qi.tsv, made by the floor; see its header).
+
+#include <memoria/core/tools/uid_64.hpp>
+#include <memoria/core/tools/uid_256.hpp>
+#include <memoria/reactor/socket.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+using namespace memoria;
+
+namespace {
+
+std::string unescape(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char c = s[++i];
+            o += c == 't' ? '\t' : c == 'n' ? '\n' : c == 'r' ? '\r' : c == 'v' ? '\v' : c == 'f' ? '\f' : c;
+        }
+        else o += s[i];
+    }
+    return o;
+}
+
+std::string uid64_result(const UID64& u) {
+    std::ostringstream ss;
+    ss << u.to_u8() << " v=" << u.value() << " m=" << u.metadata();
+    return ss.str();
+}
+
+std::string uid256_result(const UID256& u) {
+    std::string s = u.to_u8().to_std_string();
+    char buf[24];
+    for (size_t c = 0; c < UID256::NUM_ATOMS; c++) {
+        std::snprintf(buf, sizeof buf, " %016llx", (unsigned long long)u.atom(c));
+        s += buf;
+    }
+    return s;
+}
+
+std::string read(const std::string& kind, const std::string& in) {
+    try {
+        if (kind == "U64") { auto u = UID64::parse(U8StringView(in)); return u ? uid64_result(*u) : "ERROR"; }
+        if (kind == "U256") { auto u = UID256::parse(U8StringView(in)); return u ? uid256_result(*u) : "ERROR"; }
+        if (kind == "U64S") { std::istringstream ss(in); UID64 u; if (!(ss >> u)) return "ERROR"; return uid64_result(u); }
+        if (kind == "U256S") { std::istringstream ss(in); UID256 u; if (!(ss >> u)) return "ERROR"; return uid256_result(u); }
+        if (kind == "IP4") { auto a = reactor::parse_ipv4(U8StringView(in)); return a ? a->to_string() : "ERROR"; }
+        return "UNKNOWN KIND";
+    }
+    catch (...) {
+        return "ERROR";
+    }
+}
+
+}
+
+TEST_CASE("UID64, UID256 and IPv4 texts read as Qi read them", "[uid][ipv4][writ]")
+{
+    std::ifstream data(MEMORIA_UNIT_DATA_DIR "/uid_ipv4_qi.tsv");
+    REQUIRE(data.good());
+
+    size_t rows = 0, accepted = 0;
+    std::string line;
+    while (std::getline(data, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        size_t t1 = line.find('\t'), t2 = line.find('\t', t1 + 1), t3 = line.find('\t', t2 + 1);
+        std::string kind = line.substr(0, t1);
+        std::string input = line.substr(t1 + 1, t2 - t1 - 1);
+        std::string expected = line.substr(t2 + 1, t3 == std::string::npos ? std::string::npos : t3 - t2 - 1);
+        INFO(kind << " " << input);
+        CHECK(read(kind, unescape(input)) == expected);
+        rows++;
+        accepted += expected != "ERROR";
+    }
+    // The corpus covers each kind on both sides.
+    CHECK(rows == 4017);
+    CHECK(accepted == 920);
+}

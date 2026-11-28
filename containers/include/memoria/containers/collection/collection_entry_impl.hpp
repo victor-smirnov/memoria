@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,7 +24,6 @@
 
 #include <memoria/core/tools/arena_buffer.hpp>
 
-#include <memoria/core/hermes/hermes.hpp>
 
 namespace memoria {
 
@@ -107,52 +107,6 @@ struct SpanHolder<KeyDT, true> {
         span_ = Span<const StorageT>{};
     }
 };
-
-
-template <>
-struct SpanHolder<Hermes, false> {
-    using StorageT = typename DataTypeTraits<Hermes>::SpanStorageT;
-
-    std::vector<StorageT> arena;
-
-    bool set_up{};
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++) {
-            arena.emplace_back(owner->owner());
-        }
-
-        set_up = true;
-    }
-
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, size_t start, size_t size, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++)
-        {
-            arena.emplace_back(owner->owner());
-        }
-
-        set_up = true;
-    }
-
-    DTSpan<Hermes> span(LWMemHolder* owner) const {
-        return DTSpan<Hermes>(owner, Span<const StorageT>{arena.data(), arena.size()});
-    }
-
-    void reset_state() {
-        set_up = false;
-        arena.erase(arena.begin(), arena.end());
-    }
-};
-
 
 
 }
@@ -256,24 +210,24 @@ public:
     virtual EntryIterSharedPtr next(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, CollectionChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual EntryIterSharedPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual EntryIterSharedPtr prev(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, CollectionChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual EntryIterSharedPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
-    virtual EntryIterSharedPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const {
+    virtual EntryIterSharedPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const {
         return EntryIterSharedPtr{};
     }
 

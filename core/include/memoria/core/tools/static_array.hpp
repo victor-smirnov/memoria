@@ -1,5 +1,6 @@
 
 // Copyright 2012 Victor Smirnov, Ivan Yurchenko
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -231,11 +232,6 @@ public:
 };
 
 
-
-
-
-
-
 template <typename ElementType_, int32_t Indexes_>
 class StaticVector
 {
@@ -267,9 +263,6 @@ public:
             values_[c] = value;
         }
     }
-
-
-
 
 
     ElementType get() const noexcept
@@ -703,8 +696,6 @@ public:
     }
 
 
-
-
     template <typename Value>
     MyType& operator=(const std::initializer_list<Value>& list) noexcept
     {
@@ -725,7 +716,6 @@ public:
 
         return *this;
     }
-
 
 
 //    MyType& operator=(const ElementType* keys)
@@ -951,62 +941,7 @@ std::ostream& operator<<(std::ostream& out, const core::StaticVector<Key, Indexe
 }
 
 
-
-
 }
-
-
-template <typename T> struct FromString;
-
-
-template <typename T, int32_t Size>
-struct FromString<core::StaticVector<T, Size>> {
-
-    static void convert(core::StaticVector<T, Size>& values, U16String str) {
-        convert(values, str.to_u8());
-    }
-
-    static void convert(core::StaticVector<T, Size>& values, U8String str)
-    {
-        int32_t start = 0;
-
-        for (size_t c = 0; c < Size; c++)
-        {
-            values[c] = 0;
-        }
-
-        for (int32_t c = str.size() - 1; c >= 0; c--)
-        {
-            if (str[c] == '[' || str[c] == ']') {
-                str.to_std_string().erase(c, 1);
-            }
-        }
-
-        for (int32_t c = 0; c < Size; c++)
-        {
-            size_t pos = str.to_std_string().find_first_of(",", start);
-
-            U8String value = trimString(str.to_std_string().substr(start, pos != StdString::npos ? pos - start : pos));
-
-            if (!isEmpty(value))
-            {
-                values[c] = FromString<T>::convert(value);
-            }
-            else {
-                values[c] = 0;
-            }
-
-            if (pos != StdString::npos && pos < str.length())
-            {
-                start = pos + 1;
-            }
-            else {
-                break;
-            }
-        }
-    }
-};
-
 
 
 }

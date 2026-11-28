@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,12 +51,12 @@ public:
     };
 
     MEMORIA_V1_DECLARE_NODE_FN(InsertChildFn, insert);
-    InsertBatchResult ctr_insert_subtree(
+    Expected<InsertBatchResult> ctr_insert_subtree(
             TreePathT& path,
             size_t level,
             size_t idx,
             ILeafProvider& provider,
-            std::function<TreeNodePtr ()> child_fn,
+            std::function<Expected<TreeNodePtr> ()> child_fn,
             bool update_hierarchy
     )
     {
@@ -71,9 +72,9 @@ public:
         {
             auto checkpoint = provider.checkpoint();
 
-            auto child = child_fn();
-            if (!child.isSet()) {
-                MEMORIA_MAKE_GENERIC_ERROR("Subtree is null").do_throw();
+            LOGOS_TRY(auto child, child_fn());
+            if (MMA_UNLIKELY(!child.isSet())) {
+                panic("Subtree is null");
             }
 
             auto sums = self.ctr_get_node_max_keys(child.as_immutable());
@@ -83,13 +84,13 @@ public:
                 last_child = child;
 
                 if (child->is_leaf()) {
-                    self.ctr_ref_block(child);
+                    LOGOS_TRY_VOID(self.ctr_ref_block(child));
                 }
             }
             else {
                 provider.rollback(checkpoint);
                 if (!child->is_leaf()) {
-                    self.ctr_remove_branch_nodes(child->id());
+                    LOGOS_TRY_VOID(self.ctr_remove_branch_nodes(child->id()));
                 }
                 idx += c;
                 break;
@@ -97,18 +98,18 @@ public:
         }
 
         if (last_child) {
-            self.complete_tree_path(path, last_child.as_immutable());
+            LOGOS_TRY_VOID(self.complete_tree_path(path, last_child.as_immutable()));
         }
 
         if (update_hierarchy) {
-            self.ctr_update_path(path, level);
+            LOGOS_TRY_VOID(self.ctr_update_path(path, level));
         }
 
         return InsertBatchResult(idx, provider_size0 - provider.size());
     }
 
 
-    TreeNodePtr ctr_build_subtree(ILeafProvider& provider, size_t level)
+    Expected<TreeNodePtr> ctr_build_subtree(ILeafProvider& provider, size_t level)
     {
         auto& self = this->self();
 
@@ -116,16 +117,16 @@ public:
         {
             if (level >= 1)
             {
-                auto node = self.ctr_create_node(level, false, false);
-                self.ctr_ref_block(node);
+                LOGOS_TRY(auto node, self.ctr_create_node(level, false, false));
+                LOGOS_TRY_VOID(self.ctr_ref_block(node));
 
                 size_t height = level + 1;
                 TreePathT path = TreePathT::build(node.as_immutable(), height);
 
-                self.ctr_insert_subtree(path, level, 0, provider, [this, level, &provider]() {
+                LOGOS_TRY_VOID(self.ctr_insert_subtree(path, level, 0, provider, [this, level, &provider]() {
                     auto& self = this->self();
                     return self.ctr_build_subtree(provider, level - 1);
-                }, false);
+                }, false));
 
                 return node;
             }
@@ -139,51 +140,7 @@ public:
     }
 
 
-    class ListLeafProvider: public ILeafProvider {
-        TreeNodePtr   head_;
-        CtrSizeT    size_ = 0;
-        MyType&     ctr_;
-
-    public:
-        ListLeafProvider(MyType& ctr, const TreeNodePtr& head, CtrSizeT size): head_(head),  size_(size), ctr_(ctr) {}
-
-        virtual CtrSizeT size() const
-        {
-            return size_;
-        }
-
-        virtual TreeNodePtr get_leaf()
-        {
-            if (head_.isSet())
-            {
-                auto node = head_;
-
-                auto res = ctr_.store().getBlock(head_->next_leaf_id(), ctr_.master_name());
-
-                head_ = res;
-                size_--;
-                return node;
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Leaf List is empty").do_throw();
-            }
-        }
-
-
-        virtual Checkpoint checkpoint() {
-            return Checkpoint(head_, size_);
-        }
-
-
-        virtual void rollback(const Checkpoint& checkpoint)
-        {
-            size_   = checkpoint.size();
-            head_   = checkpoint.head();
-        }
-    };
-
-
-    InsertBatchResult ctr_insert_batch_to_node(
+    Expected<InsertBatchResult> ctr_insert_batch_to_node(
             TreePathT& path,
             size_t level,
             size_t idx,

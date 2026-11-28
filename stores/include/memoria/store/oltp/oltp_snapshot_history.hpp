@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,8 +32,6 @@
 #include <unordered_map>
 #include <stack>
 
-#include <absl/container/btree_map.h>
-#include <absl/container/btree_set.h>
 
 namespace memoria {
 

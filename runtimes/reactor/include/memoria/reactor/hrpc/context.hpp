@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +18,8 @@
 
 #include <memoria/hrpc/hrpc_impl_context.hpp>
 
-#include <boost/fiber/condition_variable.hpp>
-#include <boost/fiber/fiber.hpp>
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 namespace memoria::reactor::hrpc {
 
@@ -28,8 +29,8 @@ class ReactorHRPCContext final: public st::HRPCContextImpl {
 
     using Base = st::HRPCContextImpl;
 
-    boost::fibers::mutex mutex_;
-    boost::fibers::condition_variable waiter_;
+    fibers::mutex mutex_;
+    fibers::condition_variable waiter_;
 
 public:
     ReactorHRPCContext(

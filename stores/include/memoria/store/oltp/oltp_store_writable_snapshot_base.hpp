@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -90,7 +91,6 @@ protected:
     //using Base::MAX_BLOCK_SIZE;
 
     using CtrID = ProfileCtrID<Profile>;
-    using CtrReferenceableResult = Result<CtrReferenceable<ApiProfile<Profile>>>;
 
     using ParentCommit        = SnpSharedPtr<OLTPStoreReadOnlySnapshotBase<Profile>>;
 
@@ -132,8 +132,10 @@ protected:
     CDescrPtr head_snapshot_descriptor_{};
     CDescrPtr consistency_point_snapshot_descriptor_{};
 
+    // FAILED: a mutating container operation failed and may have left trees
+    // updated halfway. Such a snapshot can only be rolled back.
     enum class State {
-        ACTIVE, PREPARED, COMMITTED, ROLLED_BACK
+        ACTIVE, PREPARED, COMMITTED, ROLLED_BACK, FAILED
     };
 
     State state_{State::ACTIVE};
@@ -356,6 +358,10 @@ public:
 
     virtual void commit(ConsistencyPoint cp)
     {
+        if (MMA_UNLIKELY(state_ == State::FAILED)) {
+            MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has failed and can't be committed, only rolled back", snapshot_id()).do_throw();
+        }
+
         if (is_active()) {
             prepare(cp);
         }
@@ -374,13 +380,13 @@ public:
         return Base::snapshot_id();
     }
 
-    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const hermes::Datatype& decl, const CtrID& ctr_id)
+    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl, const CtrID& ctr_id)
     {
         checkIfConainersCreationAllowed();
         return this->create_ctr_instance(decl, ctr_id);
     }
 
-    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const hermes::Datatype& decl)
+    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl)
     {
         checkIfConainersCreationAllowed();
         auto ctr_id = createCtrName();
@@ -399,7 +405,7 @@ public:
 
     virtual bool drop_ctr(const CtrID& ctr_id)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         auto ctr = this->find(ctr_id);
         if (ctr) {
@@ -417,8 +423,8 @@ public:
 
     CtrID clone_ctr(const CtrID& ctr_name, const CtrID& new_ctr_name)
     {
-        auto root_id = getRootID(ctr_name);
-        auto block = getBlock(root_id);
+        auto root_id = this->get_root_id_legacy(ctr_name);
+        auto block = this->get_block_legacy(root_id);
 
         if (block)
         {
@@ -436,7 +442,7 @@ public:
 
     virtual void set_transient(bool transient)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
         //snapshot_descriptor_->set_transient(transient);
     }
 
@@ -488,14 +494,14 @@ public:
         return Base::walk_containers(walker, allocator_descr);
     }
 
-    virtual void setRoot(const CtrID& ctr_id, const BlockID& root)
+    virtual void set_root_legacy(const CtrID& ctr_id, const BlockID& root)
     {
         auto sb = get_superblock();
         if (MMA_UNLIKELY(ctr_id == DirectoryCtrID))
         {
             if (!root.is_null())
             {
-                ref_block(root);
+                this->ref_block_legacy(root);
 
                 auto prev_id = sb->directory_root_id();
                 sb->directory_root_id() = root;
@@ -512,7 +518,7 @@ public:
         {
             if (!root.is_null())
             {
-                ref_block(root);
+                this->ref_block_legacy(root);
                 allocator_map_cloned_ = true;
 
                 auto prev_id = sb->allocator_root_id();
@@ -531,7 +537,7 @@ public:
         {
             if (!root.is_null())
             {
-                ref_block(root);
+                this->ref_block_legacy(root);
 
                 auto prev_id = sb->evc_queue_root_id();
                 sb->evc_queue_root_id() = root;
@@ -547,7 +553,7 @@ public:
         else {
             if (root.is_set())
             {
-                ref_block(root);
+                this->ref_block_legacy(root);
 
                 auto prev_id = directory_ctr_->replace_and_return(ctr_id, root);         
                 if (prev_id)
@@ -568,7 +574,33 @@ public:
     void checkIfConainersCreationAllowed() {
     }
 
-    void check_updates_allowed() {
+    void check_updates_allowed_legacy() {
+        if (MMA_UNLIKELY(state_ == State::FAILED)) {
+            throw_error(make_error(ErrorCode::CONFLICT, "Snapshot {} has failed, only rollback is allowed", snapshot_id()));
+        }
+    }
+
+    // Space for a mutation (IStoreBase::reserve_blocks()). The OLTP store is
+    // unfinished: its block device grows on demand and nothing bounds it yet,
+    // so there is nothing to reserve. When the device gets a fixed size, this
+    // is where the allocation pool is refilled, as in SWMR.
+    Expected<void> reserve_blocks(const CtrID&, uint64_t, int32_t) override {
+        return this->check_updates_allowed();
+    }
+
+    bool reserves_space() const noexcept override {
+        return false;
+    }
+
+    void mark_failed(const Error&) noexcept override
+    {
+        if (state_ == State::ACTIVE) {
+            state_ = State::FAILED;
+        }
+    }
+
+    bool is_failed() const noexcept override {
+        return state_ == State::FAILED;
     }
 
 
@@ -593,9 +625,9 @@ public:
 
 
 
-    virtual void unref_block(const BlockID& block_id)
+    virtual void unref_block_legacy(const BlockID& block_id)
     {
-        auto block = this->getBlock(block_id);
+        auto block = this->get_block_legacy(block_id);
 
         auto ctr_hash   = block->ctr_type_hash();
         auto block_hash = block->block_type_hash();
@@ -604,7 +636,7 @@ public:
                 ->get_block_operations(ctr_hash, block_hash);
 
         blk_intf->for_each_child(block.block(), [&](const BlockID& child_id){
-            unref_block(child_id);
+            unref_block_legacy(child_id);
         });
 
         remove_block(block_id);
@@ -612,7 +644,7 @@ public:
 
     virtual void unref_ctr_root(const BlockID& root_block_id)
     {
-        return unref_block(root_block_id);
+        return unref_block_legacy(root_block_id);
     }
 
 
@@ -654,9 +686,9 @@ public:
     virtual SharedBlockPtr allocate_block(size_t level) = 0;
 
 
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id)
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID& ctr_id)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         auto new_block = clone_block(block);
 
@@ -675,9 +707,9 @@ public:
 
 
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID& ctr_id)
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID& ctr_id)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         if (initial_size == -1) {
             initial_size = BASIC_BLOCK_SIZE;
@@ -696,7 +728,7 @@ public:
     }
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl, const CtrID& ctr_id
+            const TypeSignature& decl, const CtrID& ctr_id
     )
     {
         auto ptr = this->create_ctr_instance(decl, ctr_id);
@@ -706,18 +738,18 @@ public:
 
     void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         MyType* txn = memoria_dynamic_pointer_cast<MyType>(ptr).get();
 
-        auto root_id = getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
         if (root_id)
         {
-            auto root_id = txn->getRootID(name);
+            auto root_id = txn->get_root_id_legacy(name);
 
             if (root_id)
             {
-                setRoot(name, root_id);
+                set_root_legacy(name, root_id);
             }
             else {
                 MEMORIA_MAKE_GENERIC_ERROR(
@@ -736,17 +768,17 @@ public:
 
     void import_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         MyType* txn = memoria_dynamic_pointer_cast<MyType>(ptr).get();
 
-        auto root_id = getRootID(name);
+        auto root_id = this->get_root_id_legacy(name);
         if (root_id)
         {
-            auto root_id = txn->getRootID(name);
+            auto root_id = txn->get_root_id_legacy(name);
             if (root_id)
             {
-                setRoot(name, root_id);
+                set_root_legacy(name, root_id);
             }
             else {
                 MEMORIA_MAKE_GENERIC_ERROR(

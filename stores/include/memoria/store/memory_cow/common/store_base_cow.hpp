@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,7 @@
 #pragma once
 
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/tools/stream.hpp>
 #include <memoria/core/tools/pair.hpp>
 #include <memoria/core/tools/latch.hpp>
@@ -436,12 +438,10 @@ protected:
     uint64_t id_counter_{1};
 
 public:
-    MemoryStoreBase(MaybeError& maybe_error)
+    MemoryStoreBase()
     {
-        wrap_construction(maybe_error, [&](){
-            master_ = history_tree_ = new HistoryNode(&self(), HistoryNode::Status::ACTIVE);
-            snapshot_map_[history_tree_->snapshot_id()] = history_tree_;
-        });
+        master_ = history_tree_ = new HistoryNode(&self(), HistoryNode::Status::ACTIVE);
+        snapshot_map_[history_tree_->snapshot_id()] = history_tree_;
     }
 
 protected:
@@ -475,15 +475,7 @@ public:
 
     static AllocSharedPtr<IMemoryStore<Profile>> create()
     {
-        MaybeError maybe_error;
-        auto store = alloc_make_shared<MyType>(maybe_error);
-
-        if (!maybe_error) {
-            return std::move(store);
-        }
-        else {
-            std::move(*maybe_error).do_throw();
-        }
+        return alloc_make_shared<MyType>();
     }
 
     auto newBlockId()  {
@@ -518,6 +510,9 @@ public:
     {
         char signature[16] = {};
         input->read(signature, sizeof(signature));
+        if (!input->take_status()) {
+            return false;
+        }
 
         if (!(
                 signature[0] == 'M' &&
@@ -555,6 +550,7 @@ public:
         char signature[16] = {};
 
         input->read(signature, sizeof(signature));
+        value_or_throw(input->take_status());
 
         if (!(
                 signature[0] == 'M' &&
@@ -600,6 +596,7 @@ public:
         {
             uint8_t type;
             *input >> type;
+            value_or_throw(input->take_status());
 
             switch (type)
             {
@@ -615,6 +612,7 @@ public:
                     MEMORIA_MAKE_GENERIC_ERROR("Unknown record type: {}", (int32_t)type).do_throw();
             }
 
+            value_or_throw(input->take_status());
             allocator->records_++;
         }
 
@@ -925,16 +923,37 @@ protected:
         uint64_t block_hash;
         in >> block_hash;
 
+        // The dump is data read from a file: a block that does not
+        // validate is CORRUPT_DATA (docs/error-model.md). TEMPORARY: the load
+        // still throws, as the error of the store API.
+        if (MMA_UNLIKELY(block_data_size <= 0 || block_size < static_cast<int32_t>(sizeof(BlockType)))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store dump: a block of {} bytes with {} bytes of data", block_size, block_data_size
+            ));
+        }
+
+        const auto* block_ops = ProfileMetadata<Profile>::local()->find_block_operations(ctr_hash, block_hash);
+        if (MMA_UNLIKELY(!block_ops)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store dump: unknown block type, container type hash {}, block type hash {}", ctr_hash, block_hash
+            ));
+        }
+
         auto block_data = allocate_system<uint8_t>(block_data_size);
         auto block = allocate_block_of_size<BlockType>(block_size);
 
         in.read(block_data.get(), 0, block_data_size);
 
-        ProfileMetadata<Profile>::local()
-                ->get_block_operations(ctr_hash, block_hash)
-                ->deserialize(block_data.get(), block_data_size, block.get());
+        block_ops->deserialize(block_data.get(), block_data_size, block.get());
 
         block->id() = detail::IDValueHolderH<BlockID>::to_id(block.get());
+
+        // Load-time validation; the child IDs are the dump's and are resolved
+        // to the new blocks later.
+        auto valid = validate_loaded_block<Profile>(block.get(), block_size, block->id());
+        if (MMA_UNLIKELY(!valid)) {
+            throw_error(with_context(std::move(valid.error()), "Memory store dump: block {} is corrupt", block->uid()));
+        }
 
         if (map.find(block->uid()) == map.end()) {
             map[block->uid()] = block.get();

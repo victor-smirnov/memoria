@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/types/typelist.hpp>
@@ -45,13 +47,14 @@
 #include <memoria/core/datatypes/traits.hpp>
 
 #include <memoria/api/common/ctr_api.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/memory/object_pool.hpp>
 
 #include <string>
 #include <memory>
 #include <unordered_set>
+#include <any>
 
 namespace memoria {
 
@@ -190,7 +193,7 @@ public:
     PairPtr& pair() noexcept {return pair_;}
     const PairPtr& pair() const noexcept {return pair_;}
 
-    void set_root(const BlockID &root)
+    Expected<void> set_root(const BlockID &root)
     {
         root_ = root;
         return self().store().setRoot(self().master_name(), root);
@@ -263,14 +266,14 @@ public:
         virtual CtrReferenceableUPtrT create_ctr_instance(
                 const ROAllocatorPtr& allocator,
                 const CtrID& ctr_id,
-                const hermes::Datatype& type_decl,
+                const TypeSignature& type_decl,
                 bool writable
         ) const {
-            boost::any obj = get_cxx_instance(type_decl);
+            std::any obj = value_or_throw(get_type_reflection(type_decl))->create_cxx_instance(type_decl);
 
             if (writable) {
                 return std::make_unique<RWCtrT<ContainerTypeName>>(
-                    allocator, ctr_id, *boost::any_cast<ContainerTypeName>(&obj)
+                    allocator, ctr_id, *std::any_cast<ContainerTypeName>(&obj)
                 );
             }
             else {
@@ -326,7 +329,7 @@ public:
         ) const
         {
             return with_ctr(ctr_id, allocator, [&](MyType& ctr) {
-                return ctr.ctr_walk_tree(walker);
+                value_or_throw(ctr.ctr_walk_tree(walker));
             });
         }
 
@@ -372,7 +375,7 @@ public:
             CtrNodesWalkerAdapter walker(consumer);
 
             return with_ctr(ctr_id, allocator, [&](MyType& ctr) {
-                return ctr.ctr_walk_tree(&walker);
+                value_or_throw(ctr.ctr_walk_tree(&walker));
             });
         }
 

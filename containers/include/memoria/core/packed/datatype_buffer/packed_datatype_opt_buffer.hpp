@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -137,6 +138,31 @@ public:
     size_t size() const
     {
         return bitmap()->size();
+    }
+
+    // Load-time validation, for a buffer with `available` bytes (its slot):
+    // the allocator, the bitmap (a PkdSSRLESeq) and the array (a
+    // PackedDataTypeBuffer) are valid, and the array has a value for each 1
+    // in the bitmap. Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PackedDataTypeOptBuffer";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(STRUCTS_NUM__, NAME));
+        MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<Bitmap>(this, BITMAP, true), "{}: the bitmap", NAME);
+        MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<Array>(this, ARRAY, true), "{}: the array", NAME);
+
+        typename Bitmap::ExtData bitmap_ext{};
+        typename Bitmap::SparseObject bitmap_so(&bitmap_ext, const_cast<Bitmap*>(bitmap()));
+        size_t values = static_cast<size_t>(bitmap_so.rank_eq(1));
+        if (values != array()->size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: the bitmap has {} values, the array has {}", NAME, values, array()->size()
+            );
+        }
+
+        return {};
     }
 
 

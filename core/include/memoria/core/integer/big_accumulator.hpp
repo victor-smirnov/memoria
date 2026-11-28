@@ -1,5 +1,6 @@
 
 // Copyright 2018-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,8 @@
 #pragma once
 
 #include <memoria/core/integer/accumulator_common.hpp>
+
+#include <concepts>
 #include <memoria/core/tools/uuid.hpp>
 
 #include <boost/multiprecision/integer.hpp>
@@ -134,12 +137,18 @@ public:
         value_[0] = v;
     }
 
-    constexpr UnsignedAccumulator(std::initializer_list<ValueT> ilist): value_{} {
-        size_t cnt{};
-        for (ValueT v: ilist) {
-            value_[cnt++] = v;
-        }
-    }
+    /// Initializes the limbs, lowest first; the remaining limbs are zero.
+    ///
+    /// This replaces a std::initializer_list<ValueT> constructor. Since the
+    /// class converts implicitly to ValueT, that constructor won overload
+    /// resolution for `UnsignedAccumulator acc2{acc}`, which then copied only
+    /// the lowest limb of `acc`. Accepting only integers keeps brace
+    /// initialization from another accumulator a copy.
+    template <std::unsigned_integral... Limbs>
+        requires (sizeof...(Limbs) >= 2 && sizeof...(Limbs) <= Size)
+    constexpr UnsignedAccumulator(Limbs... limbs) noexcept:
+        value_{static_cast<ValueT>(limbs)...}
+    {}
 
     UnsignedAccumulator(const std::string& digits):
         UnsignedAccumulator(detail::UAccBmpInt<(unsigned)BitLength>(digits), BmpTag{})

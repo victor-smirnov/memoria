@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -45,7 +46,6 @@ protected:
     using typename Base::Store;
     using typename Base::CDescrPtr;
     using typename Base::CtrID;
-    using typename Base::CtrReferenceableResult;
     using typename Base::StoreT;
     using typename Base::BlockID;
     using typename Base::SharedBlockPtr;
@@ -111,7 +111,6 @@ public:
 
 
     MappedSWMRStoreReadOnlySnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             Span<uint8_t> buffer,
             CDescrPtr& snapshot_descriptor,
@@ -121,6 +120,12 @@ public:
         buffer_(buffer),
         block_cache_(1024*128)
     {}
+
+    void check_profile_ctrs(const CheckResultConsumerFn& consumer) override {
+        if (blockmap_ctr_) {
+            blockmap_ctr_->check(consumer);
+        }
+    }
 
     void post_init() {
         auto sb = get_superblock();
@@ -169,15 +174,18 @@ public:
         }
         else {
             uint64_t at;
+            int64_t level;
 
             if (MMA_UNLIKELY(block_id.value().is_type3()))
             {
                 at = block_id.value().counter();
+                level = block_id.value().metadata();
             }
             else {
                 auto ii = blockmap_ctr_->find(block_id.value());
                 if (ii->is_found(block_id.value())) {
                     at = ii->current_value().value_t().value();
+                    level = ii->current_value().value_t().metadata();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("Can't find block ID {} in the BlockMap", block_id).do_throw();
@@ -185,6 +193,10 @@ public:
             }
 
             BlockType* block = ptr_cast<BlockType>(buffer_.data() + at * BASIC_BLOCK_SIZE);
+
+            // Load-time validation: once per block that enters this snapshot's cache.
+            this->validate_mapped_block(buffer_.size(), block, at, level, block_id);
+
             BlockCacheEntry* shared = cache_entry_pool_.construct(block_id, block, at);
             shared->set_store(this);
 
@@ -230,7 +242,55 @@ public:
         }
     }
 
-    virtual void updateBlock(Shared* block) {
+    // The block map leaf by leaf (ISWMRStoreReadOnlySnapshot::inspect_block_map()).
+    class InspectBlockMapCursor final: public IInspectCursor<SWMRBlockMapEntry> {
+        using ChunkPtr = decltype(std::declval<BlockMapCtr&>().first_entry());
+
+        SnpSharedPtr<StoreT> keep_;
+        CtrSharedPtr<BlockMapCtr> map_;
+        ChunkPtr chunk_;
+        bool started_{false};
+        size_t idx_{};
+
+    public:
+        InspectBlockMapCursor(SnpSharedPtr<StoreT> keep, CtrSharedPtr<BlockMapCtr> map):
+            keep_(std::move(keep)), map_(std::move(map))
+        {}
+
+        bool next(SWMRBlockMapEntry& out) override
+        {
+            if (!started_) {
+                started_ = true;
+                if (map_) {
+                    chunk_ = map_->first_entry();
+                }
+            }
+
+            while (is_valid_chunk(chunk_))
+            {
+                auto keys = chunk_->keys();
+                if (idx_ < keys.size()) {
+                    auto values = chunk_->values();
+                    BlockID id{keys[idx_].value_t()};
+                    auto at = values[idx_].value_t();
+                    out.block_id = id.as_any_id().to_u8();
+                    out.position = at.value();
+                    out.level = at.metadata();
+                    idx_++;
+                    return true;
+                }
+                chunk_ = chunk_->next_chunk();
+                idx_ = 0;
+            }
+            return false;
+        }
+    };
+
+    InspectCursorPtr<SWMRBlockMapEntry> inspect_block_map() override {
+        return std::make_unique<InspectBlockMapCursor>(this->self_ptr(), blockmap_ctr_);
+    }
+
+    virtual void update_block_legacy(Shared* block) {
     }
 
     virtual void releaseBlock(Shared* block) noexcept {
@@ -245,7 +305,8 @@ public:
     }
 
     virtual AllocationMetadataT get_allocation_metadata(const BlockID& block_id) {
-        return AllocationMetadataT::from_ln(block_id.value(), 1, 0);
+        // A Cow block ID is logical; where the block is comes from the block map.
+        return resolve_block_allocation(block_id);
     }
 
     void check_storage_specific(

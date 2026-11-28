@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -126,7 +127,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
 
     ObjectPools& pools() const noexcept {return self().allocator().object_pools();}
 
-    TreeNodePtr createRootLeaf() const {
+    Expected<TreeNodePtr> createRootLeaf() const {
         return self().ctr_create_root_node(0, true, -1);
     }
 
@@ -232,7 +233,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual Optional<U8String> get_ctr_property(U8StringView key) const
     {
         auto& self     = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrPropertiesMap* map = get<const CtrPropertiesMap>(root->allocator(), CTR_PROPERTIES_IDX);
 
@@ -281,7 +282,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual size_t ctr_properties() const
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrPropertiesMap* map = get<const CtrPropertiesMap>(root->allocator(), CTR_PROPERTIES_IDX);
 
@@ -307,7 +308,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual void for_each_ctr_property(std::function<void (U8StringView, U8StringView)> consumer) const
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrPropertiesMap* map = get<CtrPropertiesMap>(root->allocator(), CTR_PROPERTIES_IDX);
 
@@ -327,7 +328,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual Optional<CtrID> get_ctr_reference(U8StringView key) const
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrReferencesMap* map = get<CtrReferencesMap>(root->allocator(), CTR_REFERENCES_IDX);
 
@@ -383,7 +384,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual size_t ctr_references() const
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrReferencesMap* map = get<const CtrReferencesMap>(root->allocator(), CTR_REFERENCES_IDX);
 
@@ -393,7 +394,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     virtual void for_each_ctr_reference(std::function<void (U8StringView, const CtrID&)> consumer) const
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        auto root = value_or_throw(self.ctr_get_root_node());
 
         const CtrReferencesMap* map = get<CtrReferencesMap>(root->allocator(), CTR_REFERENCES_IDX);
 
@@ -467,11 +468,11 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
      * \brief Get model name from the root node
      * \param root_id must be a root node ID
      */
-    CtrID ctr_get_model_name(const BlockID& root_id) const
+    Expected<CtrID> ctr_get_model_name(const BlockID& root_id) const
     {
         auto& self = this->self();
 
-        auto root = self.ctr_get_block(root_id);
+        LOGOS_TRY(auto root, self.ctr_get_block(root_id));
 
         return self.node_dispatcher().dispatch(root.get(), GetModelNameFn(self));
     }
@@ -501,12 +502,12 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
 //        node->setMetadata(metadata);
 //    }
 
-    Metadata ctr_get_root_metadata() const
+    Expected<Metadata> ctr_get_root_metadata() const
     {
         auto& self          = this->self();
         const auto& root_id = self.root();
 
-        auto root = self.ctr_get_block(root_id);
+        LOGOS_TRY(auto root, self.ctr_get_block(root_id));
         return root->root_metadata();
     }
 
@@ -526,9 +527,10 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
 //        return ctr_set_ctr_root_metadata(node, metadata);
 //    }
 
-    CtrID ctr_get_container_name() const
+    Expected<CtrID> ctr_get_container_name() const
     {
-        return ctr_get_root_metadata().model_name();
+        LOGOS_TRY(auto meta, ctr_get_root_metadata());
+        return meta.model_name();
     }
 
 //    Metadata ctr_create_new_root_metadata() const
@@ -547,7 +549,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
     int32_t get_new_block_size() const
     {
         auto& self = this->self();
-        auto root_block = self.ctr_get_root_node();
+        auto root_block = value_or_throw(self.ctr_get_root_node());
         const Metadata* meta = get<const Metadata>(root_block->allocator(), METADATA_IDX);
         return meta->memory_block_size();
     }
@@ -708,7 +710,7 @@ MEMORIA_V1_BT_MODEL_BASE_CLASS_BEGIN(BTreeCtrBase)
 
     static CtrBlockDescription<ApiProfileT> describe_block(const BlockID& node_id, ROAllocator* alloc)
     {
-        auto tmp = alloc->getBlock(node_id);
+        auto tmp = value_or_throw(alloc->getBlock(node_id));
         TreeNodeConstPtr node = tmp;
 
         int32_t size = node->header().memory_block_size();

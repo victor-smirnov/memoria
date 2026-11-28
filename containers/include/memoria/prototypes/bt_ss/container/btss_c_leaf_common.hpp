@@ -1,5 +1,6 @@
 
 // Copyright 2015-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -61,18 +62,18 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::LeafCommonName)
 
 
 
-    SplitResultT split_leaf_in_a_half(TreePathT& path, CtrSizeT target_idx)
+    Expected<SplitResultT> split_leaf_in_a_half(TreePathT& path, CtrSizeT target_idx)
     {
         auto& self = this->self();
 
         auto leaf_sizes = self.ctr_get_leaf_sizes(path.leaf());
         CtrSizeT split_idx = div_2(leaf_sizes[0]);
 
-        self.ctr_split_leaf(path, Position::create(0, split_idx));
+        LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_idx)));
 
         if (target_idx > split_idx)
         {
-            self.ctr_expect_next_node(path, 0);
+            LOGOS_TRY_VOID(self.ctr_expect_next_node(path, 0));
             return SplitResultT(bt::SplitStatus::RIGHT, target_idx - split_idx);
         }
         else {

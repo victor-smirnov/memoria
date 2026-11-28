@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,6 +70,23 @@ public:
 
     virtual uint64_t buffer_size() override {
         return buffer_.size();
+    }
+
+    uint64_t inspect_buffer_size() override {
+        this->check_if_open();
+        return buffer_.size();
+    }
+
+    std::vector<uint8_t> read_bytes(uint64_t file_pos, uint64_t length) override
+    {
+        this->check_if_open();
+        if (file_pos > buffer_.size() || length > buffer_.size() - file_pos) {
+            MEMORIA_MAKE_GENERIC_ERROR(
+                "Byte range [{}, {}) is not inside the store of {} bytes",
+                file_pos, file_pos + length, buffer_.size()
+            ).do_throw();
+        }
+        return std::vector<uint8_t>(buffer_.data() + file_pos, buffer_.data() + file_pos + length);
     }
 };
 

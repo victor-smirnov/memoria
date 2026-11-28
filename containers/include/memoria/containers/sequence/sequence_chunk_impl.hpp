@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -94,12 +95,12 @@ public:
     virtual ChunkPtr select_fw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const
     {
         using ShuttleT = bt::SelectForwardShuttle<ShuttleTypes, LeafPath, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op);
+        return value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op));
     }
 
     virtual ChunkPtr select_bw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const {
         using ShuttleT = bt::SelectBackwardShuttle<ShuttleTypes, LeafPath, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op));
     }
 
     virtual CtrSizeT entry_offset() const {
@@ -137,21 +138,21 @@ public:
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual ChunkPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept

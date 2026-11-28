@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,7 +43,7 @@
 #include <memoria/core/packed/misc/packed_map.hpp>
 
 #include <memoria/core/memory/ptr_cast.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
 #include <memoria/profiles/impl/cow_profile.hpp>
@@ -100,7 +101,7 @@ private:
 
     static_assert(
         std::is_standard_layout_v<PackedAllocator> &&
-        std::is_trivial_v<PackedAllocator>,
+        std::is_trivially_default_constructible_v<PackedAllocator> && std::is_trivially_copyable_v<PackedAllocator>,
         "PackedAllocator must be a POD tpye");
 
 public:
@@ -253,6 +254,72 @@ public:
         return used < (client_area / 2);
     }
 
+    // Load-time validation of the node's packed allocator: a top-level
+    // allocator that fits between its place in the node and the end of the
+    // block (header().memory_block_size()), see PackedAllocator::validate().
+    Expected<void> validate_allocator() const
+    {
+        int64_t block_size = header_.memory_block_size();
+        size_t offset = static_cast<size_t>(ptr_cast<const uint8_t>(&allocator_) - ptr_cast<const uint8_t>(this));
+
+        if (block_size < 0 || static_cast<size_t>(block_size) < offset + PackedAllocator::my_size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: block size {} cannot hold the node header ({} bytes) and the allocator", block_size, offset
+            );
+        }
+
+        if (allocator_.allocatable().allocator_offset() != 0) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: the top-level allocator has a parent {} bytes back", allocator_.allocatable().allocator_offset()
+            );
+        }
+
+        return allocator_.validate(static_cast<size_t>(block_size) - offset);
+    }
+
+    // Load-time validation of the node's header fields that the tree code
+    // relies on: a leaf is at level 0 and a branch above it, and only the root
+    // carries root metadata (the metadata slots of other nodes are empty).
+    Expected<void> validate_header(bool leaf_type) const
+    {
+        if (is_leaf() != leaf_type) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: the header says {}, the block type is a {}", is_leaf() ? "leaf" : "branch", leaf_type ? "leaf" : "branch"
+            );
+        }
+
+        if (is_leaf() != (level() == 0)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: a {} at level {}", is_leaf() ? "leaf" : "branch", level()
+            );
+        }
+
+        if (is_root()) {
+            if (allocator_.element_size(METADATA) == 0) {
+                return make_error(ErrorCode::CORRUPT_DATA, "node: a root node without root metadata");
+            }
+        }
+        else if (has_root_metadata()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: a non-root node with {} bytes of root metadata", root_metadata_size()
+            );
+        }
+
+        return {};
+    }
+
+    // Load-time validation of the root metadata slots (0 to StreamsStart - 1),
+    // after validate_allocator().
+    template <typename MetadataTypesList>
+    Expected<void> validate_metadata_slots() const
+    {
+        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        return ForEach<0, StreamsStart>::process_expected_fn([&](auto idx) {
+            using T = Select<idx, MetadataTypesList>;
+            return validate_packed_slot<T>(&allocator_, idx);
+        });
+    }
+
 public:
 
     void initAllocator(size_t entries)
@@ -270,14 +337,14 @@ public:
         int32_t space_delta = new_size - header_.memory_block_size();
         int32_t free_space  = allocator_.free_space();
 
-        if (space_delta < 0 && free_space < -space_delta)
-        {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Resizing block {} has insufficient space for downsizing: available {}, requied {}",
+        // The caller computes the new size from what the node uses.
+        if (MMA_UNLIKELY(space_delta < 0 && free_space < -space_delta)) {
+            panic(
+                "Resizing block {} has insufficient space for downsizing: available {}, required {}",
                 uid(),
                 free_space,
                 -space_delta
-            ).do_throw();
+            );
         }
 
         header_.set_memory_block_size(new_size);
@@ -300,12 +367,43 @@ public:
 
                 SparseObject so(const_cast<T*>(value));
 
+                handler->startSlot(Idx);
                 so.generateDataEvents(handler);
+                handler->endSlot();
             }
 
             return true;
         }
     };
+
+    template <typename List>
+    struct DescribeMetadataFn {
+        template <size_t Idx>
+        static bool process(const void* block, const PackedAllocator* allocator, std::vector<PackedStructInfo>* out)
+        {
+            using T = Select<Idx, List>;
+            if (!allocator->is_empty(Idx))
+            {
+                const T* value = get<T>(allocator, Idx);
+                using SparseObject = typename T::SparseObject;
+                SparseObject so(const_cast<T*>(value));
+                std::string validation = packed_slot_validation<T>(allocator, Idx);
+                out->push_back(packed_struct_info(block, allocator, Idx, packed_struct_type_name<T>(),
+                                                  validation.empty() ? packed_struct_elements(so) : Optional<size_t>{}));
+                out->back().validation = std::move(validation);
+            }
+
+            return true;
+        }
+    };
+
+    // The root metadata slots (0 to StreamsStart - 1) that are not empty.
+    template <typename MetadataTypesList>
+    void describe_metadata_slots(std::vector<PackedStructInfo>& out) const
+    {
+        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        ForEach<0, StreamsStart>::process(DescribeMetadataFn<MetadataTypesList>(), this, allocator(), &out);
+    }
 
 
     template <typename MetadataTypesList>
@@ -970,6 +1068,16 @@ public:
 
         virtual uint64_t block_type_hash() const {
             return MyType::BLOCK_HASH;
+        }
+
+        virtual Expected<void> validate(const BlockType* block) const
+        {
+            using Probe = SparseObject<bt::DetachedNodeCtrProbe>;
+            using CtrT  = bt::DetachedNodeCtr<typename Probe::BranchExtData, typename Probe::LeafExtData>;
+
+            CtrT ctr;
+            SparseObject<CtrT> so(&ctr, const_cast<MyType*>(ptr_cast<const MyType>(block)));
+            return so.validate();
         }
 
         virtual void for_each_child(

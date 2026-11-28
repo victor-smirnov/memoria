@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -134,10 +135,6 @@ public:
 
     void remove_prev() {
         prev_.reset();
-    }
-
-    SharedPtrT self() {
-        return this->shared_from_this();
     }
 
     uint64_t allocated_basic_blocks() const  {

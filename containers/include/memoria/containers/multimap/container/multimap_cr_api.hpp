@@ -1,5 +1,6 @@
 
 // Copyright 2015-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -89,7 +90,7 @@ public:
     }
 
 
-    IterSharedPtr<KeysChunkImplT> ctr_map_find(const KeyView& k) const
+    Expected<IterSharedPtr<KeysChunkImplT>> ctr_map_find(const KeyView& k) const
     {
         return self().ctr_descend(
             TypeTag<KeysChunkImplT>{},
@@ -98,7 +99,7 @@ public:
         );
     }
 
-    IterSharedPtr<KeysChunkImplT> ctr_seek_key(CtrSizeT num) const
+    Expected<IterSharedPtr<KeysChunkImplT>> ctr_seek_key(CtrSizeT num) const
     {
         auto& self = this->self();
         return self.ctr_descend(
@@ -110,22 +111,22 @@ public:
 
 
     KeysChunkPtrT find_key(KeyView key) const {
-        return ctr_map_find(key);
+        return value_or_throw(ctr_map_find(key));
     }
 
     KeysChunkPtrT seek_key(CtrSizeT pos) const {
-        return ctr_seek_key(pos);
+        return value_or_throw(ctr_seek_key(pos));
     }
 
     CtrSizeT size() const
     {
-        auto res = self().sizes();
+        auto res = value_or_throw(self().ctr_sizes());
         return res[0];
     }
 
     bool contains(const KeyView& key) const
     {
-        auto iter = self().ctr_map_find(key);
+        auto iter = value_or_throw(self().ctr_map_find(key));
         return iter->is_found(key);
     }
 

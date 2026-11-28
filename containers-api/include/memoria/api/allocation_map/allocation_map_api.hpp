@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -99,8 +100,11 @@ public:
     using SizeT = uint64_t; // 64 bits is enough for everyone (not)
     static constexpr SizeT LEVELS_MAX      = 16;
     static constexpr SizeT LEVELS_BITS     = 4;
-    static constexpr SizeT LEVELS_MASK     = LEVELS_BITS - 1;
-    static constexpr SizeT POSITION_OFFSET = 12;
+    static constexpr SizeT LEVELS_MASK     = (1ull << LEVELS_BITS) - 1;
+    // 4 bits of level, 20 of size in the level's units, 40 of position in
+    // level-0 blocks (4 PiB of 4 KiB blocks). The size field was 8 bits: a
+    // store's free space, counters blocks and unallocated runs overflowed it.
+    static constexpr SizeT POSITION_OFFSET = 24;
     static constexpr SizeT POSITION_MAX    = 1ull << (64 - POSITION_OFFSET);
     static constexpr SizeT POSITION_MASK   = ~((1ull << POSITION_OFFSET) - 1);
 
@@ -108,7 +112,9 @@ public:
     static constexpr SizeT ALC_SIZE_OFFSET = LEVELS_BITS;
     static constexpr SizeT ALC_SIZE_BITS   = POSITION_OFFSET - LEVELS_BITS;
     static constexpr SizeT ALC_SIZE_MAX    = 1ull << ALC_SIZE_BITS;
-    static constexpr SizeT ALC_SIZE_MASK   = ALC_SIZE_BITS - 1;
+    static constexpr SizeT ALC_SIZE_MASK   = (1ull << ALC_SIZE_BITS) - 1;
+    static_assert(LEVELS_MAX == LEVELS_MASK + 1, "the level field holds every level");
+    static_assert(ALC_SIZE_MASK == ALC_SIZE_MAX - 1, "the size field holds every size below ALC_SIZE_MAX");
 
 protected:
     SizeT data_;
@@ -271,8 +277,19 @@ public:
         }
     }
 
-    AllocationMetadata as_level(SizeT level) const noexcept {
-        return AllocationMetadata{data_};
+    // The same blocks, counted in units of a level at or below this one's.
+    AllocationMetadata as_level(SizeT level) const
+    {
+        SizeT my_level = this->level();
+        if (MMA_LIKELY(level <= my_level)) {
+            return AllocationMetadata{position(), size_n() << (my_level - level), level};
+        }
+        else {
+            MEMORIA_MAKE_GENERIC_ERROR(
+                        "Invalid allocation level for as_level {}: current level is {}",
+                        level, my_level
+            ).do_throw();
+        }
     }
 
     SizeT size_at_level() const noexcept {
@@ -285,7 +302,7 @@ public:
         SizeT pos = position();
 
         AllocationMetadata meta{pos, amount, lvl};
-        shrink(lvl);
+        shrink(amount);
 
         SizeT blocks_l0 = amount << lvl;
         set_position(pos + blocks_l0);
@@ -299,7 +316,8 @@ public:
 
         if (for_level <= my_level)
         {
-            SizeT blocks_l0 = amount << for_level;
+            // `amount` is in this allocation's units.
+            SizeT blocks_l0 = amount << my_level;
             SizeT pos = position();
 
             SizeT tgt_size = amount << (my_level - for_level);
@@ -313,7 +331,7 @@ public:
         else {
             MEMORIA_MAKE_GENERIC_ERROR(
                         "Invalid allocation level for take_for {}: current level is {}",
-                        my_level, for_level
+                        for_level, my_level
             ).do_throw();
         }
     }
@@ -466,6 +484,10 @@ struct ICtrApi<AllocationMap, Profile>: public CtrReferenceable<Profile> {
 
     virtual CtrSizeT rank(size_t level, CtrSizeT pos) const = 0;
 
+    // Number of leaves the allocations fall into. The allocations must be
+    // sorted by position.
+    virtual CtrSizeT count_leaves(Span<const ALCMeta> allocations) const = 0;
+
     virtual CtrSizeT find_unallocated(
             int32_t level,
             CtrSizeT required,
@@ -500,8 +522,11 @@ struct ICtrApi<AllocationMap, Profile>: public CtrReferenceable<Profile> {
     virtual CtrSizeT unallocated_at(int32_t level) const = 0;
     virtual void unallocated(Span<CtrSizeT> ranks) const = 0;
 
-    virtual bool populate_allocation_pool(AllocationPool<Profile, LEVELS>& pool, int32_t level) MEMORIA_READ_ONLY_API
-    virtual void drain_allocation_pool(AllocationPool<Profile, LEVELS>& pool, size_t level) MEMORIA_READ_ONLY_API
+    virtual bool populate_allocation_pool(
+            AllocationPool<Profile, LEVELS>& pool,
+            int32_t level,
+            CtrSizeT leaf_update_cost
+    ) MEMORIA_READ_ONLY_API
 
     virtual CtrSizeT compare_with(
             CtrSharedPtr<ICtrApi> other,

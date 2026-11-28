@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +21,8 @@
 
 #include <boost/exception/all.hpp>
 #include <boost/throw_exception.hpp>
+
+#include <stacktrace>
 
 namespace memoria {
 
@@ -52,10 +55,10 @@ struct MemoriaThrowable: virtual std::exception, virtual boost::exception {
 };
 
 
-using Traced = boost::error_info<struct tag_stacktrace, boost::stacktrace::stacktrace>;
+using Traced = boost::error_info<struct tag_stacktrace, std::stacktrace>;
 
 
-#define MMA_THROW(Ex) throw Ex << ::memoria::Traced(boost::stacktrace::stacktrace()) \
+#define MMA_THROW(Ex) throw Ex << ::memoria::Traced(std::stacktrace::current()) \
     << ::boost::throw_function(BOOST_CURRENT_FUNCTION) \
     << ::boost::throw_file(__FILE__) \
     << ::boost::throw_line(static_cast<int>(__LINE__))

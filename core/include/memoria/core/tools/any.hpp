@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,8 @@
 
 #pragma once
 
-#include <memoria/core/tools/any.hpp>
-
-#include <boost/any.hpp>
+#include <memoria/core/error.hpp>
+#include <any>
 
 #include <typeinfo>
 
@@ -26,7 +26,7 @@
 
 namespace memoria {
 
-using Any = boost::any;
+using Any = std::any;
 
 const char* ExtractMemoriaPath(const char*);
 
@@ -176,7 +176,7 @@ public:
             return (T)value_;
         }
         else {
-            throw Exception(MMA_SOURCE, SBuf()<<typeid(T).name()<<" type="<<type_);
+            panic("Any holds type {}, not {}", type_, typeid(T).name());
         }
     }
 

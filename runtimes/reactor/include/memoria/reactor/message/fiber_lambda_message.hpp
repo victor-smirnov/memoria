@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +21,7 @@
 #include <memoria/core/tools/optional.hpp>
 
 #include <string>
+#include <tuple>
 
 namespace memoria {
 namespace reactor {
@@ -46,13 +48,10 @@ public:
     
     virtual void process() noexcept
     {
-        try {
-            result_ = boost::context::detail::apply(fn_, args_);
-        }
-        catch(...) {
-            exception_ = std::current_exception();
-        }
-        
+        run_capturing(exception_, [&]{
+            result_ = std::apply(fn_, args_);
+        });
+                
         return_ = true;
     }
     
@@ -88,12 +87,9 @@ public:
     
     virtual void process() noexcept
     {
-        try {
-            boost::context::detail::apply(fn_, args_);
-        }
-        catch(...) {
-            exception_ = std::current_exception();
-        }
+        run_capturing(exception_, [&]{
+            std::apply(fn_, args_);
+        });
         return_ = true;
     }
     

@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -110,7 +111,7 @@ public:
         assert_success(seq.prepare_insert(0, update_state.first, span));
         seq.commit_insert(0, update_state.first, span);
 
-        seq.check();
+        assert_ok(seq.check());
 
         return ptr;
     }
@@ -119,7 +120,7 @@ public:
     void assertIndexCorrect(const char* src, const T& seq)
     {
         try {
-            seq->check();
+            assert_ok(seq->check());
         }
         catch (Exception& e) {
             out()<<"Sequence structure check failed"<<std::endl;

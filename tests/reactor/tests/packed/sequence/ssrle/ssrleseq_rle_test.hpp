@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -54,7 +55,51 @@ public:
     PackedSSRLESearchableSequenceRLETest(){}
 
     static void init_suite(TestSuite& suite) {
-        MMA_CLASS_TESTS(suite, testCreate, testRank, testSelect);
+        MMA_CLASS_TESTS(suite, testCreate, testRank, testSelect, testSplitAtEdges, testCompactify);
+    }
+
+
+    void testSplitAtEdges()
+    {
+        // Splitting at an edge of a run must not produce empty runs.
+        SymbolsRunT run = SymbolsRunT::make_run({1}, 10);
+
+        auto at_start = run.split(0);
+        assert_equals(0, at_start.left.span().size());
+        assert_equals(1, at_start.right.span().size());
+        assert_equals(run, at_start.right.span()[0]);
+
+        auto at_end = run.split(run.full_run_length());
+        assert_equals(1, at_end.left.span().size());
+        assert_equals(0, at_end.right.span().size());
+        assert_equals(run, at_end.left.span()[0]);
+    }
+
+    void testCompactify()
+    {
+        std::initializer_list<size_t> pattern = {1,0,1,1,0};
+
+        // {1,0,1} and {1,0} together complete the pattern of the runs around them.
+        std::vector<SymbolsRunT> runs = {
+            SymbolsRunT::make_run(pattern, 5),
+            SymbolsRunT::make_run({1,0,1}, 1),
+            SymbolsRunT{},
+            SymbolsRunT::make_run({1,0}, 1),
+            SymbolsRunT{},
+            SymbolsRunT::make_run(pattern, 3)
+        };
+
+        RunTraits::compactify_runs(runs);
+
+        std::vector<SymbolsRunT> non_empty;
+        for (const SymbolsRunT& run: runs) {
+            if (run) {
+                non_empty.push_back(run);
+            }
+        }
+
+        assert_equals(1, non_empty.size());
+        assert_equals(SymbolsRunT::make_run(pattern, 9), non_empty[0]);
     }
 
 

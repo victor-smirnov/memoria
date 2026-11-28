@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,15 +70,27 @@ public:
 
     void remove(CtrSizeT from, CtrSizeT to)
     {
-        self().ctr_remove(from, to);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove(from, to));
+
+            return {};
+        }, 2);
     }
 
     void remove_from(CtrSizeT from) {
-        self().ctr_remove_from(from);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove_from(from));
+
+            return {};
+        }, 2);
     }
 
     void remove_up_to(CtrSizeT pos) {
-        self().ctr_remove_up_to(pos);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove_up_to(pos));
+
+            return {};
+        }, 2);
     }
 
 

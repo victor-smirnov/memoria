@@ -1,5 +1,6 @@
 
 // Copyright 2015-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -80,16 +81,24 @@ public:
 
     void append_entries(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_seek_key(self.size());
-        self.ctr_insert_batch(std::move(ii), producer);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_seek_key(self.size()));
+            LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
+
+            return {};
+        });
     }
 
     void prepend_entries(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_seek_key(CtrSizeT{});
-        self.ctr_insert_batch(std::move(ii), producer);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_seek_key(CtrSizeT{}));
+            LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
+
+            return {};
+        });
     }
 
 
@@ -97,27 +106,33 @@ public:
 
     void insert_entries(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_map_find(before);
-        self.ctr_insert_batch(std::move(ii), producer);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_map_find(before));
+            LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
+
+            return {};
+        });
     }
 
     bool upsert(KeyView key, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_map_find(key);
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_map_find(key));
 
-        if (ii->is_found(key))
-        {
-            auto jj = ii->iter_next(1);
-            auto kk = self.ctr_remove_range(std::move(ii), std::move(jj));
+            if (ii->is_found(key))
+            {
+                LOGOS_TRY(auto jj, ii->iter_next(1));
+                LOGOS_TRY(auto kk, self.ctr_remove_range(std::move(ii), std::move(jj)));
 
-            self.ctr_insert_batch(std::move(kk), producer);
-            return true;
-        }
+                LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(kk), producer));
+                return true;
+            }
 
-        self.ctr_insert_batch(std::move(ii), producer);
-        return false;
+            LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
+            return false;
+        }, 2);
     }
 
 
@@ -126,49 +141,57 @@ public:
 
     bool remove(const KeyView& key)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_map_find(key);
-        if (ii->is_found(key))
-        {
-            auto jj = ii->iter_next(1);
-            self.ctr_remove_range(std::move(ii), std::move(jj));
-            return true;
-        }
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_map_find(key));
+            if (ii->is_found(key))
+            {
+                LOGOS_TRY(auto jj, ii->iter_next(1));
+                LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
+                return true;
+            }
 
-        return false;
+            return false;
+        }, 2);
     }
 
 
     bool remove_all(const KeyView& from, const KeyView& to)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_map_find(from);
-        auto jj = self.ctr_map_find(to);
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_map_find(from));
+            LOGOS_TRY(auto jj, self.ctr_map_find(to));
 
-        self.ctr_remove_range(std::move(ii), std::move(jj));
+            LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
 
-        return true;
+            return true;
+        }, 2);
     }
 
     bool remove_from(const KeyView& from)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_map_find(from);
-        auto jj = self.ctr_seek_key(self.size());
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_map_find(from));
+            LOGOS_TRY(auto jj, self.ctr_seek_key(self.size()));
 
-        self.ctr_remove_range(std::move(ii), std::move(jj));
-        return true;
+            LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
+            return true;
+        }, 2);
     }
 
 
     bool remove_before(const KeyView& to)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_seek_key(0);
-        auto jj = self.ctr_map_find(to);
+        return self().ctr_mutate([&]() -> Expected<bool> {
+            auto& self = this->self();
+            LOGOS_TRY(auto ii, self.ctr_seek_key(0));
+            LOGOS_TRY(auto jj, self.ctr_map_find(to));
 
-        self.ctr_remove_range(std::move(ii), std::move(jj));
-        return true;
+            LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
+            return true;
+        }, 2);
     }
 
 

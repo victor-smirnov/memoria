@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -60,10 +61,12 @@ public:
 
 
 
+// A socket's readiness: every fiber waiting on the socket (a reader and a
+// writer may wait at once) is resumed by its next event, and they retry.
 class SocketIOMessage: public EPollIOMessage {
 protected:
-
-    boost::fibers::context* context_{};
+    static constexpr size_t MAX_WAITERS = 4;
+    FiberContext* waiters_[MAX_WAITERS]{};
 
     uint32_t flags_;
 
@@ -85,6 +88,9 @@ public:
     }
 
     virtual void wait_for();
+
+    // Resumes every waiting fiber (on an event, or when the socket closes).
+    void wake_all();
 
     bool connection_closed() const {
         return connection_closed_;
@@ -121,6 +127,8 @@ public:
         fd_(fd),
         timer_(timer)
     {}
+
+    void set_fd(int fd) noexcept {fd_ = fd;}
 
     virtual void process() noexcept {}
 

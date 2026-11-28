@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <boost/utility/string_view.hpp>
+#include <string_view>
 #include <memoria/core/memory/ptr_cast.hpp>
 
 #include <string>
@@ -34,7 +35,7 @@ namespace memoria {
 
 using UnicodeString = MMA_ICU_CXX_NS::UnicodeString;
 
-using U16StringView = boost::u16string_view;
+using U16StringView = std::u16string_view;
 
 class U8String;
 class U32String;
@@ -91,14 +92,14 @@ public:
     {
         UErrorCode error_code{};
         u_strFromUTF8(castChars(&content_[0]), (int32_t)content_.size() + 1, nullptr, data, -1, &error_code);
-        StringException::assertOk(error_code);
+        icu_assert_ok(error_code);
     }
 
     U16String(const char* data, size_t size): content_((size_t)UStrUTF8Length(data, size), (CharT)0)
     {
         UErrorCode error_code{};
         u_strFromUTF8(castChars(&content_[0]), (int32_t)content_.size() + 1, nullptr, data, size, &error_code);
-        StringException::assertOk(error_code);
+        icu_assert_ok(error_code);
     }
 
     U16String(const char16_t* data): content_(data){}

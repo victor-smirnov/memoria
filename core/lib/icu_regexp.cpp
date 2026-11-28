@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -210,12 +211,14 @@ ICURegexMatcher ICURegexPattern::matcher(const char* input, int32_t length) {
 
 
 
-ICURegexPattern ICURegexPattern::compile(U16String pattern, uint32_t flags) {
-    return detail::ICURegexPatternImpl::compile(pattern, flags);
+Expected<ICURegexPattern> ICURegexPattern::compile(U16String pattern, uint32_t flags) {
+    LOGOS_TRY(auto impl, detail::ICURegexPatternImpl::compile(pattern, flags));
+    return ICURegexPattern(std::move(impl));
 }
 
-ICURegexPattern ICURegexPattern::compile(const CU16ProviderPtr& pattern, uint32_t flags, int32_t buffer_size) {
-    return detail::ICURegexPatternImpl::compile(pattern, flags, buffer_size);
+Expected<ICURegexPattern> ICURegexPattern::compile(const CU16ProviderPtr& pattern, uint32_t flags, int32_t buffer_size) {
+    LOGOS_TRY(auto impl, detail::ICURegexPatternImpl::compile(pattern, flags, buffer_size));
+    return ICURegexPattern(std::move(impl));
 }
 
 

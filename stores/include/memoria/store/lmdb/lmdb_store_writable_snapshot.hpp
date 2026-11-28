@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,7 +42,6 @@ class LMDBStoreWritableSnapshot:
 
     using typename Base::Store;
     using typename Base::CtrID;
-    using typename Base::CtrReferenceableResult;
     using typename Base::StoreT;
     using typename Base::SnapshotID;
     using typename Base::BlockID;
@@ -119,6 +119,7 @@ class LMDBStoreWritableSnapshot:
     UpdatedEntriesList updated_entries_;
 
     bool committed_{false};
+    bool failed_{false};
     bool allocator_initialization_mode_{false};
 
     template <typename>
@@ -128,14 +129,13 @@ public:
     using Base::check;
 
     LMDBStoreWritableSnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             MDB_env* mdb_env,
             Superblock* superblock,
             MDB_dbi system_db,
             MDB_dbi data_db
     )  :
-        Base(maybe_error, store, mdb_env),
+        Base(store, mdb_env),
         block_cache_(1024*1024, [this](bool keep_entry, BlockCacheEntry* entry){
             return this->evictionFn(keep_entry, entry);
         })
@@ -146,31 +146,28 @@ public:
         system_db_ = system_db;
         data_db_ = data_db;
 
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction_)) {
-                return make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction_)) {
+            make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            return VoidResult::of();
-        });
     }
 
-    void post_init(MaybeError& maybe_error)
+    void post_init()
     {
-        internal_init_system_ctr<DirectoryCtrType>(
-            maybe_error,
-            directory_ctr_,
-            superblock_->directory_root_id(),
-            DirectoryCtrID
-        );
-
-        if (maybe_error) {
+        try {
+            internal_init_system_ctr<DirectoryCtrType>(
+                directory_ctr_,
+                superblock_->directory_root_id(),
+                DirectoryCtrID
+            );
+        }
+        catch (...) {
             mdb_txn_abort(transaction_);
+            throw;
         }
     }
 
     LMDBStoreWritableSnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             MDB_env* mdb_env,
             Superblock* superblock,
@@ -178,7 +175,7 @@ public:
             MDB_dbi data_db,
             InitLMDBStoreTag
     ) :
-        Base(maybe_error, store, mdb_env),
+        Base(store, mdb_env),
         block_cache_(1024*1024, [this](bool keep_entry, BlockCacheEntry* entry){
             return this->evictionFn(keep_entry, entry);
         })
@@ -187,13 +184,10 @@ public:
         system_db_ = system_db;
         data_db_ = data_db;
 
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction_)) {
-                return make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction_)) {
+            make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            return VoidResult::of();
-        });
     }
 
     virtual ~LMDBStoreWritableSnapshot() noexcept {
@@ -218,13 +212,13 @@ public:
     }
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(
-            const hermes::Datatype& decl, const CtrID& ctr_id)
+            const TypeSignature& decl, const CtrID& ctr_id)
     {
         checkIfConainersCreationAllowed();
         return this->create_ctr_instance(decl, ctr_id);
     }
 
-    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const hermes::Datatype& decl)
+    virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl)
     {
         checkIfConainersCreationAllowed();
         auto ctr_id = createCtrName();
@@ -232,6 +226,10 @@ public:
     }
 
     virtual void commit(ConsistencyPoint) {
+        if (MMA_UNLIKELY(failed_)) {
+            MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has failed and can't be committed, only rolled back", snapshot_id()).do_throw();
+        }
+
         if (!committed_)
         {
             flush_open_containers();
@@ -261,7 +259,7 @@ public:
 
     virtual bool drop_ctr(const CtrID& ctr_id)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
         auto ctr = this->find(ctr_id);
         if (ctr) {
             ctr->drop();
@@ -278,8 +276,8 @@ public:
 
     CtrID clone_ctr(const CtrID& ctr_name, const CtrID& new_ctr_name)
     {
-        auto root_id = getRootID(ctr_name);
-        auto block   = getBlock(root_id);
+        auto root_id = this->get_root_id_legacy(ctr_name);
+        auto block   = get_block_legacy(root_id);
 
         if (block)
         {
@@ -350,7 +348,7 @@ public:
         return Base::walk_containers(walker, allocator_descr);
     }
 
-    virtual void setRoot(const CtrID& ctr_id, const BlockID& root)
+    virtual void set_root_legacy(const CtrID& ctr_id, const BlockID& root)
     {
         if (MMA_UNLIKELY(ctr_id == DirectoryCtrID))
         {
@@ -374,7 +372,7 @@ public:
         }
     }
 
-    virtual void removeBlock(const BlockID& id)
+    virtual void remove_block_legacy(const BlockID& id)
     {
         auto res = block_cache_.has_entry(id);
 
@@ -395,9 +393,9 @@ public:
         }
     }
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID&)
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID&)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         if (initial_size == -1) {
             initial_size = BASIC_BLOCK_SIZE;
@@ -426,9 +424,9 @@ public:
         return entry;
     }
 
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID&)
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID&)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
         size_t block_size = block->memory_block_size();
 
         auto block_addr = allocate_system<uint8_t>(block_size);
@@ -472,28 +470,24 @@ protected:
 private:
     template <typename CtrName, typename CtrInstanceVar>
     void internal_init_system_ctr(
-            MaybeError& maybe_error,
             CtrInstanceVar& assign_to,
             const BlockID& root_block_id,
             const CtrID& ctr_id
     )
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (root_block_id.is_set())
-            {
-                auto ctr_ref = this->template internal_find_by_root_typed<CtrName>(root_block_id);
-                assign_to = ctr_ref;
-            }
-            else {
-                auto ctr_ref = this->template internal_create_by_name_typed<CtrName>(ctr_id);
+        if (root_block_id.is_set())
+        {
+            auto ctr_ref = this->template internal_find_by_root_typed<CtrName>(root_block_id);
+            assign_to = ctr_ref;
+        }
+        else {
+            auto ctr_ref = this->template internal_create_by_name_typed<CtrName>(ctr_id);
 
-                assign_to = ctr_ref;
-            }
+            assign_to = ctr_ref;
+        }
 
-            assign_to->internal_detouch_from_store();
+        assign_to->internal_detouch_from_store();
 
-            return VoidResult::of();
-        });
     }
 
     void checkIfConainersCreationAllowed() {
@@ -502,15 +496,79 @@ private:
         }
     }
 
-    void check_updates_allowed() {
+    void check_updates_allowed_legacy() {
         if (MMA_UNLIKELY(committed_)) {
             make_generic_error("Snapshot has been already committed").do_throw();
         }
+
+        if (MMA_UNLIKELY(failed_)) {
+            throw_error(make_error(ErrorCode::CONFLICT, "Snapshot has failed, only rollback is allowed"));
+        }
+    }
+
+public:
+    // Space for a mutation (IStoreBase::reserve_blocks()).
+    //
+    // New and changed blocks live in memory until they are evicted from the
+    // block cache or the snapshot is committed; then LMDB writes them, and
+    // its B-tree takes pages of the map. So createBlock()/cloneBlock() never
+    // fail for space; MDB_MAP_FULL comes from those writes. The reservation
+    // checks that the map, beyond its last used page, holds the blocks
+    // changed so far and the new ones, counted twice for LMDB's own pages.
+    // It is an estimate: LMDB also reuses the free pages of old transactions,
+    // which this does not count, so it errs toward OUT_OF_SPACE. A write that
+    // still fails at commit is an error of commit(); the LMDB transaction is
+    // then aborted and nothing of the snapshot is stored.
+    Expected<void> reserve_blocks(const CtrID&, uint64_t blocks, int32_t block_size) override
+    {
+        LOGOS_TRY_VOID(catch_as_error([&]{ return this->check_updates_allowed_legacy(); }));
+
+        MDB_envinfo info;
+        if (int rc = mdb_env_info(mdb_env_, &info)) {
+            return make_error(ErrorCode::IO, "LMDB: can't read the environment info: {}", mdb_strerror(rc));
+        }
+
+        MDB_stat stat;
+        if (int rc = mdb_env_stat(mdb_env_, &stat)) {
+            return make_error(ErrorCode::IO, "LMDB: can't read the environment stat: {}", mdb_strerror(rc));
+        }
+
+        uint64_t used = (static_cast<uint64_t>(info.me_last_pgno) + 1) * stat.ms_psize;
+        uint64_t free = info.me_mapsize > used ? info.me_mapsize - used : 0;
+
+        uint64_t size = block_size > 0 ? static_cast<uint64_t>(block_size) : static_cast<uint64_t>(BASIC_BLOCK_SIZE);
+        uint64_t pending = 0;
+        for (const auto& entry: updated_entries_) {
+            pending += ptr_cast<const BlockCacheEntry>(&entry)->get()->memory_block_size();
+        }
+
+        uint64_t required = 2 * (pending + blocks * size);
+        if (required > free) {
+            return make_error(ErrorCode::OUT_OF_SPACE,
+                "LMDB map is full: {} bytes of {} blocks to write, {} bytes free",
+                required, updated_entries_.size() + blocks, free
+            );
+        }
+
+        return {};
+    }
+
+    void mark_failed(const Error&) noexcept override
+    {
+        if (!committed_) {
+            failed_ = true;
+        }
+    }
+
+    bool is_failed() const noexcept override {
+        return failed_;
     }
 
 private:
-    virtual void updateBlock(Shared* block) {
-        check_updates_allowed();
+
+private:
+    virtual void update_block_legacy(Shared* block) {
+        check_updates_allowed_legacy();
 
         BlockCacheEntry* entry = ptr_cast<BlockCacheEntry>(block);
 
@@ -519,9 +577,9 @@ private:
         }
     }
 
-    virtual void resizeBlock(Shared* block, int32_t new_size)
+    virtual void resize_block_legacy(Shared* block, int32_t new_size)
     {
-        check_updates_allowed();
+        check_updates_allowed_legacy();
 
         int32_t block_size = block->get()->memory_block_size();
 
@@ -564,7 +622,7 @@ private:
         }
     }
 
-    virtual SharedBlockConstPtr getBlock(const BlockID& id)
+    virtual SharedBlockConstPtr get_block_legacy(const BlockID& id)
     {
         if (MMA_UNLIKELY(committed_)) {
             make_generic_error("Snapshot has been already committed").do_throw();
@@ -584,6 +642,7 @@ private:
                 auto block_ptr = get_data_addr(id, data_db_);
                 if (block_ptr.mv_data)
                 {
+                    validate_lmdb_block(block_ptr, id);
                     BlockType* block_data = ptr_cast<BlockType>(::malloc(block_ptr.mv_size));
                     std::memcpy(block_data, block_ptr.mv_data, block_ptr.mv_size);
                     entry->set_block(block_data);
@@ -598,6 +657,7 @@ private:
         else {
             auto block_ptr = get_data_addr(id, data_db_);
             if (block_ptr.mv_data) {
+                validate_lmdb_block(block_ptr, id);
                 BlockType* block = ptr_cast<BlockType>(::malloc(block_ptr.mv_size));
                 std::memcpy(block, block_ptr.mv_data, block_ptr.mv_size);
 
@@ -618,6 +678,17 @@ private:
 
     virtual bool isActive() const  {
         return is_active();
+    }
+
+    // Load-time validation of a block read from the database, before it is
+    // copied into the cache. Throws the CORRUPT_DATA error (TEMPORARY: getBlock()
+    // catches it at the store boundary).
+    void validate_lmdb_block(const MDB_val& data, const BlockID& id)
+    {
+        auto valid = validate_loaded_block<Profile>(ptr_cast<const BlockType>(data.mv_data), data.mv_size, id);
+        if (MMA_UNLIKELY(!valid)) {
+            throw_error(std::move(valid.error()));
+        }
     }
 
     virtual BlockID newId()  {
@@ -707,7 +778,7 @@ private:
     }
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl, const CtrID& ctr_id
+            const TypeSignature& decl, const CtrID& ctr_id
     )
     {
       auto ptr = this->create_ctr_instance(decl, ctr_id);

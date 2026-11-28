@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 #include <memoria/core/strings/format.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 
-#include <boost/any.hpp>
+#include <any>
 
 namespace memoria {
 
@@ -47,13 +48,12 @@ struct Date      {};
 struct Time      {};
 struct TimeWithTZ {};
 struct Boolean   {};
-struct Hermes    {};
 
 struct Uid256    {};
 struct Uid128    {};
 struct Uid64     {};
 
-// TODO: May be Hermes Datatypes, but
+// TODO: May be datatypes, but
 // should not have unprefixed aliases
 struct UID64CowBlockID {};
 struct UID256CowBlockID {};
@@ -207,10 +207,6 @@ struct TypeHash<Uid64>: UInt64Value<42> {};
 
 template <>
 struct TypeHash<CoreApiProfileDT>: UInt64Value<75796829474235345ull> {};
-
-using AllHermesDatatypes = TL<
-    Varchar, BigInt, UBigInt, Boolean, Double, Real, TinyInt, UTinyInt, SmallInt, USmallInt, Integer, UInteger, Hermes, Uid256, Uid64
->;
 
 using IntegerNumericDatatypes = TL<
     TinyInt, SmallInt, Integer, BigInt,

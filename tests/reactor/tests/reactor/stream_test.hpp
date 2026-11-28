@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/core/tools/random.hpp>
 #include <memoria/reactor/reactor.hpp>
 
-#include <memoria/fiber/fiber.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 #include <memoria/tests/tests.hpp>
 #include <memoria/tests/assertions.hpp>
@@ -110,9 +111,9 @@ public:
 
     void join()
     {
-        sender_.join();
-        looper_.join();
-        receiver_.join();
+        assert_ok(sender_.join());
+        assert_ok(looper_.join());
+        assert_ok(receiver_.join());
     }
 
     uint64_t total_sent() {return total_sent_;}
@@ -144,13 +145,13 @@ private:
                 buffer_ptr[c] = stream_state_++;
             }
 
-            size_t written = sender_ostream.write(buffer_ptr, block_size);
+            size_t written = assert_ok(sender_ostream.write(buffer_ptr, block_size));
             assert_equals(block_size, written, "Sender stream write size");
             total_sent_ += written;
         }
 
         send_is_done_ = true;
-        sender_ostream.close();
+        assert_ok(sender_ostream.close());
     }
 
     void loop()
@@ -170,7 +171,7 @@ private:
         {
             size_t block_size = getRandomG(block_size_max_ - block_size_min_) + block_size_min_;
 
-            size_t read = looper_istream.read(buffer_ptr, block_size);
+            size_t read = assert_ok(looper_istream.read(buffer_ptr, block_size));
             loop_received += read;
 
             for (size_t c = 0; c < read; c++, stream_state_++)
@@ -178,13 +179,13 @@ private:
                 assert_equals(stream_state_, buffer_ptr[c], "Looper stream state");
             }
 
-            size_t written = looper_ostream.write(buffer_ptr, read);
+            size_t written = assert_ok(looper_ostream.write(buffer_ptr, read));
             assert_equals(read, written, "Looper write size");
             total_transferred_ += written;
         }
 
         resend_is_done_ = true;
-        looper_ostream.close();
+        assert_ok(looper_ostream.close());
     }
 
     void receive()
@@ -201,7 +202,7 @@ private:
         {
             size_t block_size = getRandomG(block_size_max_ - block_size_min_) + block_size_min_;
 
-            size_t read = receiver_istream.read(buffer_ptr, block_size);
+            size_t read = assert_ok(receiver_istream.read(buffer_ptr, block_size));
 
             for (size_t c = 0; c < read; c++, stream_state_++)
             {

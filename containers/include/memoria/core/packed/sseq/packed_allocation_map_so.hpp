@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -71,18 +72,18 @@ public:
     const PkdStruct* data() const noexcept {return data_;}
     PkdStruct* data() noexcept {return data_;}
 
-    void set_bits(size_t level, size_t idx, size_t size) noexcept
+    void set_bits(size_t level, size_t idx, size_t size)
     {
         return data_->set_bits(level, idx, size);
     }
 
-    void clear_bits(size_t level, size_t idx, size_t size) noexcept
+    void clear_bits(size_t level, size_t idx, size_t size)
     {
         return data_->clear_bits(level, idx, size);
     }
 
 
-    void clear_bits_opt(size_t level, size_t idx, size_t size) noexcept {
+    void clear_bits_opt(size_t level, size_t idx, size_t size) {
         return data_->clear_bits_opt(level, idx, size);
     }
 
@@ -118,7 +119,7 @@ public:
         return data_->generateDataEvents(handler);
     }
 
-    void check() const {
+    Expected<void> check() const {
         return data_->check();
     }
 
@@ -127,7 +128,7 @@ public:
     }
 
     template <typename AllocationPool>
-    BoolResult populate_allocation_pool(int64_t base, AllocationPool& pool, size_t level) noexcept
+    bool populate_allocation_pool(int64_t base, AllocationPool& pool, size_t level)
     {
         return data_->populate_allocation_pool(base, pool, level);
     }

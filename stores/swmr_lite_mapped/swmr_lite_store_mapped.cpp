@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,12 +50,7 @@ void InitLiteSWMRStore() {
 
 SharedPtr<ISWMRStore<ApiProfileT>> open_lite_swmr_store(U8StringView path, const SWMRParams& params)
 {
-    MaybeError maybe_error;
-    auto ptr = MakeShared<MappedSWMRStore<Profile>>(maybe_error, path, params);
-
-    if (maybe_error) {
-        std::move(maybe_error.value()).do_throw();
-    }
+    auto ptr = MakeShared<MappedSWMRStore<Profile>>(path, params);
 
     ptr->do_open_store();
 
@@ -63,12 +59,7 @@ SharedPtr<ISWMRStore<ApiProfileT>> open_lite_swmr_store(U8StringView path, const
 
 SharedPtr<ISWMRStore<ApiProfileT>> create_lite_swmr_store(U8StringView path, const SWMRParams& params)
 {
-    MaybeError maybe_error;
-    auto ptr = MakeShared<MappedSWMRStore<Profile>>(maybe_error, path, params, CreateMappedStore{});
-
-    if (maybe_error) {
-        std::move(maybe_error.value()).do_throw();
-    }
+    auto ptr = MakeShared<MappedSWMRStore<Profile>>(path, params, CreateMappedStore{});
 
     ptr->init_store();
 

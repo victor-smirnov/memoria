@@ -1,5 +1,6 @@
 
 # Copyright 2016-2025 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,14 +15,29 @@
 # limitations under the License.
 
 
-set(MEMORIA_SANDBOX_CLASSIC swmr_store simple_set)
+set(MEMORIA_SANDBOX_CLASSIC swmr_store simple_set ingest_map point_ops)
 
 
 FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_CLASSIC})
   add_executable(${MEMORIA_TARGET} ${MEMORIA_TARGET}.cpp)
   set_target_properties(${MEMORIA_TARGET} PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
   set_target_properties(${MEMORIA_TARGET} PROPERTIES LINK_FLAGS "${MEMORIA_LINK_FLAGS}")
-  target_link_libraries(${MEMORIA_TARGET} AppInit ${MEMORIA_LIBS})
+  target_link_libraries(${MEMORIA_TARGET} AppInit Stores Containers)
+
+  if (BUILD_TESTS)
+    # Each example test gets its own working directory. swmr_store and
+    # simple_set write fixed file names (file.mma2, file.mma2-lock,
+    # set-data.mma) into the current directory, so a shared directory makes
+    # parallel ctest runs collide on those files.
+    set(MEMORIA_EXAMPLE_WORKDIR ${CMAKE_CURRENT_BINARY_DIR}/test-run/${MEMORIA_TARGET})
+    file(MAKE_DIRECTORY ${MEMORIA_EXAMPLE_WORKDIR})
+    add_test(
+      NAME example.${MEMORIA_TARGET}
+      COMMAND ${MEMORIA_TARGET}
+      WORKING_DIRECTORY ${MEMORIA_EXAMPLE_WORKDIR}
+    )
+    set_tests_properties(example.${MEMORIA_TARGET} PROPERTIES TIMEOUT 300 LABELS "examples")
+  endif()
 
   install(TARGETS
     ${MEMORIA_TARGET}
@@ -30,19 +46,3 @@ FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_CLASSIC})
   )
 ENDFOREACH(MEMORIA_TARGET)
 
-if (BUILD_SEASTAR)
-  set(MEMORIA_SANDBOX_SEASTAR)
-
-  FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_SEASTAR})
-    add_executable(${MEMORIA_TARGET} ${MEMORIA_TARGET}.cpp)
-    set_target_properties(${MEMORIA_TARGET} PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
-    set_target_properties(${MEMORIA_TARGET} PROPERTIES LINK_FLAGS "${MEMORIA_LINK_FLAGS}")
-    target_link_libraries(${MEMORIA_TARGET} AppInit SeastarLib)
-
-    install(TARGETS
-      ${MEMORIA_TARGET}
-      EXPORT MemoriaTargets
-      RUNTIME DESTINATION ${MEMORIA_TOOLS_INSTALL_DIR}
-    )
-  ENDFOREACH(MEMORIA_TARGET)
-endif()

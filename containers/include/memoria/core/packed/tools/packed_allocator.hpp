@@ -1,5 +1,6 @@
 
 // Copyright 2013-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -274,7 +275,7 @@ public:
         const Allocator* top_level_alloc = this;
         while (top_level_alloc->allocatable_.allocator_offset() > 0)
         {
-            top_level_alloc = allocatable_.allocator();
+            top_level_alloc = top_level_alloc->allocatable_.allocator();
         }
 
         return top_level_alloc;
@@ -285,7 +286,7 @@ public:
         Allocator* top_level_alloc = this;
         while (top_level_alloc->allocatable_.allocator_offset() > 0)
         {
-            top_level_alloc = allocatable_.allocator();
+            top_level_alloc = top_level_alloc->allocatable_.allocator();
         }
 
         return top_level_alloc;
@@ -336,7 +337,7 @@ public:
             }
         }
 
-        MEMORIA_MAKE_GENERIC_ERROR("Requested element is not found in this allocator").do_throw();
+        panic("packed allocator: the element at offset {} is not in this allocator", offset);
     }
 
 
@@ -513,9 +514,7 @@ public:
             alc->set_allocator_offset(this);
         }
 
-        auto offs = base() + offset;
-
-        MEMORIA_V1_ASSERT_ALIGN(offs, 8);
+        MEMORIA_ASSERT(reinterpret_cast<uintptr_t>(base() + offset) % 8, ==, 0);
 
         return AllocationBlock(allocation_size, offset, base() + offset);
     }
@@ -632,8 +631,10 @@ public:
         }
         else if (new_size > block_size_)
         {
-            std::cout << "OOM Error: " << new_size << " :: " << block_size_ << std::endl;
-            MEMORIA_MAKE_PACKED_OOM_ERROR().do_throw();
+            // The top-level allocator is the block: it does not grow. A
+            // mutation that needs more space than the block has must have been
+            // refused by its prepare_*() step (PkdUpdateStatus::FAILURE).
+            panic("packed allocator is out of space: requested {} bytes, the block has {}", new_size, block_size_);
         }
 
         return block_size_;
@@ -749,28 +750,135 @@ public:
         return PackedAllocatorUpdateState(alloc->free_space());
     }
 
-    void check_blocks() const
+    Expected<void> check_blocks() const
     {
         size_t total = allocated();
         if (total > block_size_) {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Total allocated data for PackedAllocator exceeds its block_size: {} {}",
-                        total,
-                        block_size_
-            ).do_throw();
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: allocated data {} exceeds the block size {}", total, block_size_
+            );
         }
 
         const PackedAllocator* parent = this->parent();
         if (parent) {
             size_t my_size = parent->element_size_by_ptr(this);
             if (my_size < block_size_) {
-                MEMORIA_MAKE_GENERIC_ERROR(
-                            "PackedAllocator's block_size_ > its parent's allocator element size: {} {}",
-                            block_size_,
-                            my_size
-                ).do_throw();
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "PackedAllocator: block size {} exceeds the parent allocator's element size {}", block_size_, my_size
+                );
             }
         }
+
+        return {};
+    }
+
+    // Load-time validation (docs/error-model.md): checks, without asserting,
+    // everything a reader of this allocator relies on, for an allocator that
+    // has `available` bytes from its start (the block, or the slot its parent
+    // gives it):
+    //
+    // - the header, the layout and the bitmap fit into the block, and the
+    //   block into `available`;
+    // - the layout has an even number of entries, at least two, and the
+    //   bitmap has a bit for each;
+    // - the slot offsets start at 0, do not decrease, are 8-byte aligned and
+    //   end inside the client area.
+    //
+    // The structures in the slots are validated by their own validate(), see
+    // validate_packed_slot(), which also checks that a nested allocator
+    // points back at this one. Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        if (available < my_size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: {} bytes cannot hold the header of {} bytes", available, my_size()
+            );
+        }
+
+        if (block_size_ > available) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: block size {} exceeds the {} bytes available", block_size_, available
+            );
+        }
+
+        if (layout_size_ < 2 * sizeof(psize_t) || layout_size_ % (2 * sizeof(psize_t)) != 0) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: layout size {} is not a positive multiple of {}", layout_size_, 2 * sizeof(psize_t)
+            );
+        }
+
+        size_t entries = layout_size_ / sizeof(psize_t);
+        if (bitmap_size_ != PackedAllocatable::round_up_bits(entries)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: bitmap size {} does not match the {} layout entries (expected {})",
+                bitmap_size_, entries, PackedAllocatable::round_up_bits(entries)
+            );
+        }
+
+        size_t meta_size = size_t{my_size()} + layout_size_ + bitmap_size_;
+        if (meta_size > block_size_) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: header, layout ({}) and bitmap ({}) take {} bytes, more than the block size {}",
+                layout_size_, bitmap_size_, meta_size, block_size_
+            );
+        }
+
+        size_t client_area = this->client_area();
+        const psize_t* offsets = layout();
+
+        if (offsets[0] != 0) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: slot 0 starts at {}, not at 0", offsets[0]
+            );
+        }
+
+        for (size_t c = 1; c < entries; c++)
+        {
+            if (offsets[c] < offsets[c - 1]) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "PackedAllocator: slot {} starts at {}, before the end of slot {} at {}", c - 1, offsets[c - 1], c, offsets[c]
+                );
+            }
+            if (offsets[c] % PackedAllocationAlignment != 0) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "PackedAllocator: slot offset {} of entry {} is not {}-byte aligned", offsets[c], c, PackedAllocationAlignment
+                );
+            }
+        }
+
+        if (offsets[entries - 1] > client_area) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedAllocator: slots end at {}, past the client area of {} bytes", offsets[entries - 1], client_area
+            );
+        }
+
+        return {};
+    }
+
+    // The layout that init(block_size, blocks) makes for a structure of
+    // `blocks` slots (an even number of entries, see init()).
+    Expected<void> validate_elements(size_t blocks, const char* struct_name) const
+    {
+        size_t entries = blocks + (blocks % 2 ? 1 : 2);
+        if (layout_size_ / sizeof(psize_t) != entries) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: the allocator has {} layout entries, a structure of {} slots has {}",
+                struct_name, layout_size_ / sizeof(psize_t), blocks, entries
+            );
+        }
+        return {};
+    }
+
+    // At least `bytes` in slot `idx`.
+    Expected<void> validate_slot_size(size_t idx, size_t bytes, const char* struct_name, const char* slot_name) const
+    {
+        size_t size = element_size(idx);
+        if (size < bytes) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: {} (slot {}) has {} bytes, it needs {}", struct_name, slot_name, idx, size, bytes
+            );
+        }
+        return {};
     }
 
     void for_each_block(std::function<void (size_t, AllocationBlockConst)> fn) const {
@@ -837,6 +945,59 @@ private:
         }
     }
 };
+
+// Load-time validation of the structure of type T in slot `idx` of `alloc`,
+// an allocator whose own layout has been validated (PackedAllocator::validate).
+// An empty slot is valid unless `required`. A structure with validate(size_t)
+// is validated with the slot's size; for any other type the slot must hold
+// sizeof(T) bytes. Errors are ErrorCode::CORRUPT_DATA.
+template <typename T>
+Expected<void> validate_packed_slot(const PackedAllocator* alloc, size_t idx, bool required = false)
+{
+    size_t size = alloc->element_size(idx);
+    if (size == 0) {
+        if (required) {
+            return make_error(ErrorCode::CORRUPT_DATA, "slot {}: the structure is missing", idx);
+        }
+        return {};
+    }
+
+    if constexpr (requires (const T& t) { { t.validate(size) } -> std::same_as<Expected<void>>; }) {
+        // A nested allocator grows and shrinks through its parent, which it
+        // finds by its back-offset.
+        if constexpr (std::is_base_of_v<PackedAllocator, T>) {
+            if (!alloc->is_allocatable(idx)) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "slot {}: a packed allocator in a slot that is not marked allocatable", idx
+                );
+            }
+            if (size < PackedAllocator::my_size()) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "slot {}: {} bytes, too few for a packed allocator", idx, size
+                );
+            }
+
+            const T* element = alloc->template get<T>(idx);
+            size_t expected = static_cast<size_t>(ptr_cast<const uint8_t>(element) - ptr_cast<const uint8_t>(alloc));
+            if (element->allocatable().allocator_offset() != expected) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "slot {}: the structure points to its allocator {} bytes back, the allocator is {} bytes back",
+                    idx, element->allocatable().allocator_offset(), expected
+                );
+            }
+        }
+        MEMORIA_TRY_VOID_CONTEXT(alloc->template get<T>(idx)->validate(size), "slot {}", idx);
+    }
+    else {
+        if (size < sizeof(T)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "slot {}: {} bytes, the structure needs {}", idx, size, sizeof(T)
+            );
+        }
+    }
+
+    return {};
+}
 
 template <typename T>
 T* get(PackedAllocator* alloc, size_t idx)  {

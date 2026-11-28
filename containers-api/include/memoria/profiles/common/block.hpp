@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +23,7 @@
 #include <memoria/core/tools/stream.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/tools/assert.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 

@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,33 +14,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//#define BOOST_SPIRIT_QI_DEBUG
-
+#include <memoria/core/error.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/tools/uid_256.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
 #include <boost/uuid/uuid.hpp>
 
-#include <boost/spirit/include/qi.hpp>
-#include <boost/spirit/include/qi_int.hpp>
-#include <boost/phoenix/core.hpp>
-#include <boost/phoenix/operator.hpp>
-#include <boost/phoenix/fusion.hpp>
-#include <boost/phoenix/stl.hpp>
-#include <boost/phoenix/object.hpp>
-
-#include <boost/spirit/include/qi_operator.hpp>
-#include <boost/spirit/include/qi_char.hpp>
-#include <boost/spirit/include/qi_string.hpp>
-#include <boost/spirit/include/qi_numeric.hpp>
-#include <boost/spirit/include/qi_auxiliary.hpp>
-#include <boost/spirit/include/qi_nonterminal.hpp>
-#include <boost/spirit/include/qi_action.hpp>
-
-#include <boost/fusion/include/adapt_struct.hpp>
-#include <boost/fusion/include/io.hpp>
+#include "uid_parse.hpp"
 
 #include <string.h>
 #include <chrono>
@@ -49,11 +32,6 @@
 #include <random>
 
 namespace memoria {
-
-namespace qi = boost::spirit::qi;
-namespace enc = qi::standard;
-namespace bf = boost::fusion;
-namespace bp = boost::phoenix;
 
 using AtomT = UID256::AtomT;
 using Type  = UID256::Type;
@@ -141,84 +119,11 @@ AnyID UID256::as_any_id() const {
     return AnyID{std::make_unique<DefaultAnyIDImpl<UID256>>(*this)};
 }
 
-namespace {
-
-struct UID256Content {
-    uint32_t type{0};
-    Optional<std::string> payload;
-    Optional<AtomT> metadata;
-    Optional<AtomT> counter;
-};
-
-
-thread_local UID256Content* parser_data{};
-
-template <typename Iterator>
-struct UID256Parser : qi::grammar<Iterator, qi::space_type>
+static Expected<UID256> UID256_parse(std::string_view text)
 {
-    UID256Parser() : UID256Parser::base_type(uuid)
-    {
-        using qi::long_;
-        using qi::lit;
-        using qi::standard::char_;
-        using qi::_1;
-        using qi::_val;
-
-        auto set_type = [](const auto& tt){
-            parser_data->type = tt;
-        };
-
-        auto set_payload = [](const auto& tt){
-            parser_data->payload = tt;
-        };
-
-        auto set_metadata = [](const auto& tt){
-            parser_data->metadata = tt;
-        };
-
-        auto set_counter = [](const auto& tt){
-            parser_data->counter = tt;
-        };
-
-        uuid %= lit("{") >> -content >> lit("}");
-        content %= type [set_type] >> -('|' >> random_payload[set_payload] >> -('|' >> metadata[set_metadata] >> '|' >> counter[set_counter]));
-        random_payload %= +char_("0-9a-fA-F");
-        metadata %= qi::ulong_long;
-        counter %= qi::ulong_long;
-        type %= qi::uint_;
-
-        BOOST_SPIRIT_DEBUG_NODE(uuid);
-        BOOST_SPIRIT_DEBUG_NODE(content);
-        BOOST_SPIRIT_DEBUG_NODE(random_payload);
-        BOOST_SPIRIT_DEBUG_NODE(metadata);
-        BOOST_SPIRIT_DEBUG_NODE(counter);
-        BOOST_SPIRIT_DEBUG_NODE(type);
-    }
-
-    qi::rule<Iterator, qi::space_type> uuid;
-    qi::rule<Iterator, qi::space_type> content;
-    qi::rule<Iterator, uint32_t(), qi::space_type> type;
-    qi::rule<Iterator, std::string(), qi::space_type> random_payload;
-    qi::rule<Iterator, AtomT(), qi::space_type> metadata;
-    qi::rule<Iterator, AtomT(), qi::space_type> counter;
-};
-
-
-
-}
-
-template <typename Iterator>
-UID256 UID256_parse(Iterator first, Iterator last)
-{
-    static thread_local UID256Parser<Iterator> const grammar;
-
     UID256Content content;
-    parser_data = &content;
-
-    bool r = qi::phrase_parse(first, last, grammar, qi::standard::space_type());
-
-    if (!r || first != last) {
-        MEMORIA_MAKE_GENERIC_ERROR("Invalid UID256 string format: {}", std::string(first, last)).do_throw();
+    if (!parse_uid256_text(text, content)) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid UID256 text: {}", text);
     }
 
     UID256 uuid;
@@ -241,15 +146,21 @@ UID256 UID256_parse(Iterator first, Iterator last)
             if (payload) {
                 if (type_val > 0)
                 {
+                    if (payload->length() > uuid.payload_length()) {
+                        return make_error(ErrorCode::PARSE_ERROR,
+                            "UID256 TYPE{} payload has {} digits, at most {} fit: {}",
+                            type_val, payload->length(), uuid.payload_length(), text);
+                    }
+
+                    // The parser admits only hex digits into the payload.
                     for (size_t c = 0; c < payload->length(); c++) {
-                        char buf[2] = {0, 0};
-                        buf[0] = *(payload->data() + c);
-                        UID256::AtomT digit = std::strtoul(buf, nullptr, 16);
+                        char ch = (*payload)[c];
+                        UID256::AtomT digit = ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10;
                         uuid.set_payload_4bit(c, digit);
                     }
                 }
                 else {
-                    MEMORIA_MAKE_GENERIC_ERROR("Payload is not allowed for UID256 TYPE0").do_throw();
+                    return make_error(ErrorCode::PARSE_ERROR, "UID256 TYPE0 has no payload: {}", text);
                 }
             }
 
@@ -264,7 +175,7 @@ UID256 UID256_parse(Iterator first, Iterator last)
                     uuid.set_metadata3(metadata.value());
                 }
                 else {
-                    MEMORIA_MAKE_GENERIC_ERROR("Metadata is not allowed for UID256 TYPE{}", type_val).do_throw();
+                    return make_error(ErrorCode::PARSE_ERROR, "UID256 TYPE{} has no metadata: {}", type_val, text);
                 }
             }
 
@@ -275,12 +186,12 @@ UID256 UID256_parse(Iterator first, Iterator last)
                     uuid.set_atom(0, counter.value());
                 }
                 else {
-                    MEMORIA_MAKE_GENERIC_ERROR("Counter is not allowed for UID256 TYPE{}", type_val).do_throw();
+                    return make_error(ErrorCode::PARSE_ERROR, "UID256 TYPE{} has no counter: {}", type_val, text);
                 }
             }
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Unknown UID256 type: {}", type_val).do_throw();
+            return make_error(ErrorCode::PARSE_ERROR, "unknown UID256 type {}: {}", type_val, text);
         }
     }
 
@@ -288,9 +199,9 @@ UID256 UID256_parse(Iterator first, Iterator last)
 }
 
 
-UID256 UID256::parse(U8StringView in)
+Expected<UID256> UID256::parse(U8StringView in)
 {
-    return UID256_parse(in.begin(), in.end());
+    return UID256_parse(std::string_view(in.data(), in.size()));
 }
 
 std::ostream& operator<<(std::ostream& out, const UID256& uuid)
@@ -325,7 +236,7 @@ std::ostream& operator<<(std::ostream& out, const UID256& uuid)
         }
         else if (uuid.type() == Type::TYPE1) {}
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Unknown UID256 type: {}", static_cast<UID256::AtomT>(uuid.type())).do_throw();
+            panic("unknown UID256 type {}", static_cast<UID256::AtomT>(uuid.type()));
         }
     }
 
@@ -338,10 +249,18 @@ std::ostream& operator<<(std::ostream& out, const UID256& uuid)
 
 std::istream& operator>>(std::istream& in, UID256& uuid)
 {
-    using Iter = boost::spirit::istream_iterator;
-
-    Iter begin(in), end;
-    uuid = UID256_parse(begin, end);
+    // The rest of the stream, read as Qi read it: by `>>`, so skipws applies.
+    std::string text;
+    char ch;
+    while (in >> ch) text += ch;
+    // The loop ends on a failed read; the stream fails only if the text does.
+    in.clear(in.rdstate() & ~std::ios_base::failbit);
+    if (auto r = UID256_parse(text)) {
+        uuid = *r;
+    }
+    else {
+        in.setstate(std::ios_base::failbit);
+    }
 
     return in;
 }

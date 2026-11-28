@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +22,6 @@
 
 #if BOOST_CLANG
 #   include <memoria/core/integer/clang/integer_primitives.hpp>
-#elif BOOST_MSVC
-#   include <memoria/core/integer/msvc/integer_primitives.hpp>
 #else
 #   include <memoria/core/integer/gcc/integer_primitives.hpp>
 #endif

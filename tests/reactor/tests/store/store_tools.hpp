@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -122,8 +123,8 @@ public:
     {
         StoreT store = store_ops_->create_store();
 
-        CheckResultConsumerFn callback = [](CheckSeverity svr, const hermes::HermesCtr& doc){
-            std::cout << doc.to_string() << std::endl;
+        CheckResultConsumerFn callback = [](CheckSeverity svr, const U8String& msg){
+            std::cout << msg << std::endl;
             if (svr == CheckSeverity::ERROR) {
                 MEMORIA_MAKE_GENERIC_ERROR("Container check error").do_throw();
             }
@@ -247,7 +248,7 @@ public:
     {}
 
     void remove_if_exists() {
-        boost::filesystem::remove(file_name_.data());
+        std::filesystem::remove(file_name_.data());
     }
 
     virtual CtrID ctr_id() {
@@ -294,7 +295,7 @@ public:
 
     virtual StoreT create_store()
     {
-        if (boost::filesystem::exists(file_name_.data())) {
+        if (std::filesystem::exists(file_name_.data())) {
             return open_store();
         }
 
@@ -325,7 +326,7 @@ public:
 
     virtual StoreT create_store()
     {
-        if (boost::filesystem::exists(file_name_.data())) {
+        if (std::filesystem::exists(file_name_.data())) {
             return open_store();
         }
 
@@ -356,7 +357,7 @@ public:
 
     virtual StoreT create_store()
     {
-        if (boost::filesystem::exists(file_name_.data())) {
+        if (std::filesystem::exists(file_name_.data())) {
             return open_store();
         }
 
@@ -387,7 +388,7 @@ public:
     }
 
     void remove_if_exists() {
-        boost::filesystem::remove(file_name_.data());
+        std::filesystem::remove(file_name_.data());
     }
 
 
@@ -401,7 +402,7 @@ public:
 
     virtual StoreT create_store() {
 
-        if (boost::filesystem::exists(file_name_.data())) {
+        if (std::filesystem::exists(file_name_.data())) {
             return open_store();
         }
 

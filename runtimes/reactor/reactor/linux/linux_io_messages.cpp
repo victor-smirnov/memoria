@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,17 +23,27 @@
 
 #include <boost/assert.hpp>
 
+#include <algorithm>
+#include <iostream>
+
 namespace memoria {
 namespace reactor {
 
 
 void SocketIOMessage::finish()
 {
-    if (context_)
-    {
-        auto* fiber_context = context_;
-        context_ = nullptr;
-        engine().scheduler()->resume(fiber_context);
+    wake_all();
+}
+
+void SocketIOMessage::wake_all()
+{
+    FiberContext* waiters[MAX_WAITERS];
+    std::copy(std::begin(waiters_), std::end(waiters_), std::begin(waiters));
+    std::fill(std::begin(waiters_), std::end(waiters_), nullptr);
+    for (auto* ctx: waiters) {
+        if (ctx) {
+            engine().resume_fiber(ctx);
+        }
     }
 }    
 
@@ -43,10 +54,14 @@ void SocketIOMessage::wait_for()
 {
     reset();
 
-    BOOST_ASSERT(context_ == nullptr);
-
-    context_ = boost::fibers::context::active();
-    engine().scheduler()->suspend(context_);
+    auto* ctx = engine().running_fiber();
+    auto slot = std::find(std::begin(waiters_), std::end(waiters_), nullptr);
+    if (slot == std::end(waiters_)) {
+        std::cout << "More than " << MAX_WAITERS << " fibers wait on " << describe() << ". Aborting." << std::endl;
+        std::terminate();
+    }
+    *slot = ctx;
+    engine().suspend_fiber(id_);
 
     // FIXME: Currently we use only read() == 0 for closed connection indication
     //connection_closed_ = connection_closed_ || (flags_ & ~(EPOLLRDHUP | EPOLLHUP | EPOLLERR));

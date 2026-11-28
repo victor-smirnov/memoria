@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,9 +22,6 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#ifdef MMA_MACOSX
-extern char **environ;
-#endif
 
 namespace memoria {
 namespace reactor {
@@ -46,12 +44,17 @@ public:
 	}
 
 
-	void set(const U8String& name, const U8String& value) 
+	Expected<void> set(const U8String& name, const U8String& value)
 	{
         if (::setenv(name.to_u8().data(), value.to_u8().data(), 1) < 0)
         {
-            MMA_THROW(SystemException()) << format_ex("Can't set environment variable: {}={}", name, value);
+            int err = errno;
+            if (err == EINVAL) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "invalid environment variable name '{}'", name);
+            }
+            return make_io_error(err, "can't set environment variable {}={}", name, value);
         }
+        return {};
 	}
 
 	EnvironmentMap entries() 

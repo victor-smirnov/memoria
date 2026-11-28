@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/containers/map/map_factory.hpp>
 
 #include <memoria/core/tools/stream.hpp>
@@ -26,7 +28,7 @@
 #include <memoria/store/memory_cow/common/store_base_cow.hpp>
 #include <memoria/store/memory_cow/threads/threads_snapshot_cow_impl.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <cstdlib>
 #include <memory>
@@ -109,14 +111,10 @@ private:
     CountDownLatch<int64_t> active_snapshots_;
  
 public:
-    ThreadsMemoryStoreImpl(MaybeError& maybe_error) :
-        Base(maybe_error)
+    ThreadsMemoryStoreImpl()
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            auto snapshot = snp_make_shared_init<SnapshotT>(history_tree_, this, false);
-            snapshot->commit(ConsistencyPoint::AUTO);
-            return VoidResult::of();
-        });
+        auto snapshot = make_snapshot<SnapshotT>(history_tree_, this, false);
+        snapshot->commit(ConsistencyPoint::AUTO);
     }
     
     
@@ -158,10 +156,6 @@ protected:
 
     SnapshotApiPtr upcast(SnapshotPtr&& ptr) {
         return memoria_static_pointer_cast<IMemorySnapshot<ApiProfileT>>(ptr);
-    }
-
-    Result<SnapshotApiPtr> upcast(Result<SnapshotPtr>&& ptr) {
-        return memoria_static_pointer_cast<IMemorySnapshot<ApiProfileT>>(std::move(ptr));
     }
 
 public:
@@ -338,7 +332,6 @@ public:
 
         walk_linear_history(start_id, stop_id, [&](const auto* history_node) {
             snps.emplace_back(history_node->snapshot_id());
-            return VoidResult::of();
         });
 
         std::reverse(snps.begin(), snps.end());
@@ -444,7 +437,7 @@ public:
 
             if (history_node->is_committed())
             {
-                return upcast(snp_make_shared_init<SnapshotT>(history_node, this->shared_from_this()));
+                return upcast(make_snapshot<SnapshotT>(history_node, this->shared_from_this()));
             }
             else {
                 MEMORIA_MAKE_GENERIC_ERROR(
@@ -475,7 +468,7 @@ public:
 
             if (history_node->is_committed())
             {
-                return upcast(snp_make_shared_init<SnapshotT>(history_node, this->shared_from_this()));
+                return upcast(make_snapshot<SnapshotT>(history_node, this->shared_from_this()));
             }
             else {                
                 MEMORIA_MAKE_GENERIC_ERROR(
@@ -492,13 +485,12 @@ public:
 
     SnapshotApiPtr master()
     {
-        //using ResultT = Result<SnapshotApiPtr>;
         std::lock(mutex_, master_->snapshot_mutex());
 
     	LockGuardT lock_guard(mutex_, std::adopt_lock);
     	SnapshotLockGuardT snapshot_lock_guard(master_->snapshot_mutex(), std::adopt_lock);
 
-        return upcast(snp_make_shared_init<SnapshotT>(master_, this->shared_from_this()));
+        return upcast(make_snapshot<SnapshotT>(master_, this->shared_from_this()));
     }
 
     SnapshotMetadata<ApiProfileT> describe_master() const
@@ -617,6 +609,7 @@ private:
         write(*output, checksum);
 
         output->close();
+        value_or_throw(output->take_status());
     }
 public:
 
@@ -638,7 +631,7 @@ public:
     }
 
 
-    void store(boost::filesystem::path file_name, int64_t wait_duration)
+    void store(std::filesystem::path file_name, int64_t wait_duration)
     {
         return this->store(file_name.string().c_str(), wait_duration);
     }
@@ -662,20 +655,20 @@ public:
             MEMORIA_MAKE_GENERIC_ERROR("Active snapshots commit/drop waiting timeout: {} ms", wait_duration).do_throw();
         }
 
-    	auto fileh = FileOutputStreamHandler::create(file);
+    	auto fileh = value_or_throw(FileOutputStreamHandler::create(file));
         return do_store(fileh.get());
     }
 
 
     static AllocSharedPtr<IMemoryStore<ApiProfileT>> load(const char* file)
     {
-        auto fileh = FileInputStreamHandler::create(U8String(file).data());
+        auto fileh = value_or_throw(FileInputStreamHandler::create(U8String(file).data()));
         return Base::load(fileh.get());
     }
 
     static AllocSharedPtr<IMemoryStore<ApiProfileT>> load(const U8String& file)
     {
-        auto fileh = FileInputStreamHandler::create(file.data());
+        auto fileh = value_or_throw(FileInputStreamHandler::create(file.data()));
         return Base::load(fileh.get());
     }
 
@@ -688,16 +681,14 @@ public:
         SharedPtr<StoreMemoryStat<ApiProfileT>> alloc_stat = MakeShared<StoreMemoryStat<ApiProfileT>>(0);
 
         auto history_visitor = [&](HistoryNode* node) {
-            return wrap_throwing([&]() {
-                SnapshotLockGuardT snapshot_lock_guard(node->snapshot_mutex());
+            SnapshotLockGuardT snapshot_lock_guard(node->snapshot_mutex());
 
-                if (node->is_committed() || node->is_dropped())
-                {
-                    auto snp = snp_make_shared_init<SnapshotT>(node, this->shared_from_this());
-                    auto snp_stat = snp->do_compute_memory_stat(visited_blocks);
-                    alloc_stat->add_snapshot_stat(snp_stat);
-                }
-            });
+            if (node->is_committed() || node->is_dropped())
+            {
+                auto snp = make_snapshot<SnapshotT>(node, this->shared_from_this());
+                auto snp_stat = snp->do_compute_memory_stat(visited_blocks);
+                alloc_stat->add_snapshot_stat(snp_stat);
+            }
         };
 
         this->walk_version_tree(history_tree_, history_visitor);
@@ -712,7 +703,7 @@ protected:
     {
         if (node->is_committed())
         {
-            auto txn = snp_make_shared_init<SnapshotT>(node, this, false);
+            auto txn = make_snapshot<SnapshotT>(node, this, false);
             fn(node, txn.get());
         }
 
@@ -738,7 +729,7 @@ protected:
 
         if (node->is_committed())
         {
-            auto txn = snp_make_shared_init<SnapshotT>(node, this, false);
+            auto txn = make_snapshot<SnapshotT>(node, this, false);
             txn->walkContainers(walker, get_labels_for(node));
         }
 
@@ -765,7 +756,7 @@ protected:
 
             if (node->root_id().isSet())
             {
-                auto txn = snp_make_shared_init<SnapshotT>(node, this, true);
+                auto txn = make_snapshot<SnapshotT>(node, this, true);
                 txn->do_drop();
             }
 
@@ -868,7 +859,7 @@ protected:
             RCBlockSet& stored_blocks
     )
     {
-        auto txn = snp_make_shared_init<SnapshotT>(const_cast<HistoryNode*>(history_node), this, false);
+        auto txn = make_snapshot<SnapshotT>(const_cast<HistoryNode*>(history_node), this, false);
         BTreeNodeSerializationHandler handler(*this, out, stored_blocks);
         return txn->traverse_ctr(history_node->root_id(), handler);
     }

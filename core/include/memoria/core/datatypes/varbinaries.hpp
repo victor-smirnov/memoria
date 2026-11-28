@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,13 +19,13 @@
 #include <memoria/core/types.hpp>
 #include <memoria/core/datatypes/core.hpp>
 #include <memoria/core/datatypes/traits.hpp>
-#include <absl/types/span.h>
+#include <span>
 
 namespace memoria {
 
 
 template <typename T>
-using VarbinaryView = absl::Span<T>;
+using VarbinaryView = std::span<T>;
 
 template <>
 struct DataTypeTraits<Varbinary>: DataTypeTraitsBase<Varbinary>

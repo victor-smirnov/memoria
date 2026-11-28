@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,7 +24,7 @@
 #include <memoria/profiles/common/block_operations.hpp>
 
 #include <memoria/core/tools/static_array.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 
 namespace memoria {
@@ -122,7 +123,9 @@ public:
         return data_->generateDataEvents(handler);
     }
 
-    void check() const {}
+    Expected<void> check() const {
+        return {};
+    }
 
     size_t size() const {
         return data_->size();

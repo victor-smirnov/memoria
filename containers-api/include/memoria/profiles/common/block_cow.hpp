@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,7 @@
 #pragma once
 
 #include <memoria/profiles/common/block.hpp>
+#include <memoria/core/error.hpp>
 
 #include <type_traits>
 
@@ -224,13 +226,14 @@ public:
         return ptr_;
     }
 
-    void update() const
+    Expected<void> update() const
     {
         if (shared_)
         {
-            shared_->store()->updateBlock(shared_);
+            LOGOS_TRY_VOID(shared_->store()->updateBlock(shared_));
             ptr_ = ptr_cast<PageT>(shared_->get());
         }
+        return {};
     }
 
 //    VoidResult resize(int32_t new_size) noexcept
@@ -494,13 +497,14 @@ public:
         return ptr_;
     }
 
-    void update() const
+    Expected<void> update() const
     {
         if (shared_)
         {
-            shared_->store()->updateBlock(shared_);
+            LOGOS_TRY_VOID(shared_->store()->updateBlock(shared_));
             ptr_ = ptr_cast<PageT>(shared_->get());
         }
+        return {};
     }
 
     void clear() noexcept {
@@ -552,49 +556,9 @@ template <
         typename StoreT,
         typename Shared
 >
-Result<T> static_cast_block(Result<CowSharedBlockPtr<U, StoreT, Shared>>&& src) noexcept {
-    using BlkPtrT = T;
-    using ResultT = Result<BlkPtrT>;
-
-    if (MMA_LIKELY(src.is_ok()))
-    {
-        BlkPtrT tgt(std::move(src).get());
-        return ResultT::of(std::move(tgt));
-    }
-    return std::move(src).transfer_error();
-}
-
-template <
-        typename T,
-        typename U,
-        typename StoreT,
-        typename Shared
->
 T static_cast_block(CowSharedBlockPtr<U, StoreT, Shared>&& src) noexcept {
     T tgt(std::move(src));
     return std::move(tgt);
-}
-
-
-template <
-        typename T,
-        typename U,
-        typename StoreT,
-        typename Shared,
-        typename = std::enable_if_t<
-            std::is_const<typename T::BlockType>::value
-        >
->
-Result<T> static_cast_block(Result<CowSharedBlockPtr<const U, StoreT, Shared>>&& src) noexcept {
-    using BlkPtrT = T;
-    using ResultT = Result<BlkPtrT>;
-
-    if (MMA_LIKELY(src.is_ok()))
-    {
-        BlkPtrT tgt(std::move(src).get());
-        return ResultT::of(std::move(tgt));
-    }
-    return std::move(src).transfer_error();
 }
 
 

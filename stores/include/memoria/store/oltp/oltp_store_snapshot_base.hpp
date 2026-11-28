@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +20,7 @@
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/core/container/ctr_impl.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/container/ctr_instance_pool.hpp>
 
 
@@ -79,7 +81,6 @@ protected:
     using SnapshotDescriptorT       = OLTPSnapshotDescriptor<Profile>;
     using CDescrPtr                 = typename SnapshotDescriptorT::SharedPtrT;
 
-    using CtrReferenceableResult    = Result<CtrSharedPtr<CtrReferenceable<ApiProfileT>>>;
     using StoreT                    = Base;
     using Superblock                = OLTPSuperblock<Profile>;
     using CtrSizeT                  = ProfileCtrSizeT<Profile>;
@@ -107,7 +108,6 @@ protected:
     CtrSharedPtr<DirectoryCtr>      directory_ctr_;    
     CtrSharedPtr<EvcQueueCtr>       evc_queue_ctr_;
 
-    hermes::HermesCtr metadata_;
 
     bool writable_{false};
 
@@ -140,12 +140,12 @@ public:
 
 
     CtrSharedPtr<CtrReferenceable<ApiProfileT>> create_ctr_instance(
-        const hermes::Datatype& decl, const CtrID& ctr_id
+        const TypeSignature& decl, const CtrID& ctr_id
     )
     {
         auto& instance_pool = this->instance_pool();
 
-        auto factory = ProfileMetadata<Profile>::local()->get_container_factories(decl.to_cxx_string());
+        auto factory = ProfileMetadata<Profile>::local()->get_container_factories(decl.name());
 
         if (!instance_pool.contains(ctr_id))
         {
@@ -201,16 +201,13 @@ public:
         instance_pool_->remove(ctr_id);
     }
 
-    virtual hermes::HermesCtr metadata() {
-        return metadata_;
-    }
 
 
 
     virtual io::BlockPtr<Superblock> get_superblock(uint64_t pos) = 0;
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl, const CtrID& ctr_id
+            const TypeSignature& decl, const CtrID& ctr_id
     ) = 0;
 
     virtual AllocationMetadataT get_allocation_metadata(const BlockID& block_id) = 0;
@@ -246,7 +243,7 @@ public:
         return object_pools_;
     }
 
-    virtual BlockID getRootID(const CtrID& ctr_id)
+    virtual BlockID get_root_id_legacy(const CtrID& ctr_id)
     {
         auto sb = get_superblock();
 
@@ -277,12 +274,12 @@ public:
 
 
 
-    virtual void setRoot(const CtrID& ctr_id, const BlockID& root)
+    virtual void set_root_legacy(const CtrID& ctr_id, const BlockID& root)
     {
-        MEMORIA_MAKE_GENERIC_ERROR("setRoot() is not implemented for ReadOnly commits").do_throw();
+        MEMORIA_MAKE_GENERIC_ERROR("set_root_legacy() is not implemented for ReadOnly commits").do_throw();
     }
 
-    virtual bool hasRoot(const CtrID& ctr_id)
+    virtual bool has_root_legacy(const CtrID& ctr_id)
     {
         auto sb = get_superblock();
 
@@ -315,12 +312,12 @@ public:
         return ProfileTraits<Profile>::make_random_ctr_id();
     }
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID&) {
-        MEMORIA_MAKE_GENERIC_ERROR("createBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID&) {
+        MEMORIA_MAKE_GENERIC_ERROR("create_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID&) {
-        MEMORIA_MAKE_GENERIC_ERROR("cloneBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID&) {
+        MEMORIA_MAKE_GENERIC_ERROR("clone_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
     virtual BlockID newId() {
@@ -364,12 +361,12 @@ public:
             root_id = sb->allocator_root_id();
         }
         else {
-            root_id = getRootID(ctr_id);
+            root_id = get_root_id_legacy(ctr_id);
         }
 
         if (root_id.is_set())
         {
-            auto block = this->getBlock(root_id);
+            auto block = this->get_block_legacy(root_id);
             return this->find_ctr_instance(ctr_id, block);
         }
 
@@ -382,7 +379,7 @@ public:
     {
         if (root_block_id.is_set())
         {
-            auto block = this->getBlock(root_block_id);
+            auto block = this->get_block_legacy(root_block_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -396,20 +393,36 @@ public:
 
     virtual void check(const CheckResultConsumerFn& consumer)
     {
+        check_scoped(consumer, SnapshotCheckScopeFn<ApiProfileT>{});
+    }
+
+    // As in SWMR: each finding is attributed to the container being checked.
+    // The allocation pool's findings go to the allocation map, which checks it.
+    virtual void check_scoped(const CheckResultConsumerFn& consumer, const SnapshotCheckScopeFn<ApiProfileT>& scope)
+    {
+        auto enter = [&](const Optional<CtrID>& ctr_id) {
+            if (scope) {
+                scope(ctr_id);
+            }
+        };
+
+        enter(DirectoryCtrID);
         directory_ctr_->check(consumer);
 
+        enter(EvcQueueCtrID);
         init_evc_queue_ctr();
         evc_queue_ctr_->check(consumer);
 
+        enter(AllocationMapCtrID);
         check_allocation_map(consumer);
 
-
         directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-          auto block = this->getBlock(block_id);
+          auto block = this->get_block_legacy(block_id);
 
           auto ctr_intf = ProfileMetadata<Profile>::local()
                   ->get_container_operations(block->ctr_type_hash());
 
+          enter(CtrID(ctr_name.value_t()));
           ctr_intf->check(ctr_name, this->self_ptr(), consumer);
         });
     }
@@ -446,7 +459,7 @@ public:
         }
 
         directory_ctr_->for_each([&](auto ctr_name, auto root_id){
-          auto block = getBlock(root_id);
+          auto block = get_block_legacy(root_id);
 
           auto ctr_hash   = block->ctr_type_hash();
           auto ctr_intf   = ProfileMetadata<Profile>::local()
@@ -464,10 +477,10 @@ public:
 
     virtual U8String ctr_type_name(const CtrID& ctr_id)
     {
-        auto root_id = this->getRootID(ctr_id);
+        auto root_id = this->get_root_id_legacy(ctr_id);
         if (root_id.is_set())
         {
-            auto block = getBlock(root_id);
+            auto block = get_block_legacy(root_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -527,8 +540,8 @@ public:
 
     virtual Optional<U8String> ctr_type_name_for(const CtrID& name)
     {
-        auto root_id = getRootID(name);
-        auto block = getBlock(root_id);
+        auto root_id = get_root_id_legacy(name);
+        auto block = get_block_legacy(root_id);
 
         if (block)
         {
@@ -547,14 +560,14 @@ public:
         return SnpSharedPtr<IStoreApiBase<ApiProfileT>>{};
     }
 
-    virtual void ref_block(const BlockID& block_id)
+    virtual void ref_block_legacy(const BlockID& block_id)
     {
         MEMORIA_MAKE_GENERIC_ERROR("uref_block() is not implemented for ReadOnly commits").do_throw();
     }
 
-    virtual void unref_block(const BlockID& block_id)
+    virtual void unref_block_legacy(const BlockID& block_id)
     {
-        MEMORIA_MAKE_GENERIC_ERROR("unref_block() is not implemented for ReadOnly commits").do_throw();
+        MEMORIA_MAKE_GENERIC_ERROR("unref_block_legacy() is not implemented for ReadOnly commits").do_throw();
     }
 
     virtual void unref_ctr_root(const BlockID& root_block_id)
@@ -571,7 +584,7 @@ public:
         {
             if (node_handler.proceed_with(block_id))
             {
-                auto block = getBlock(block_id);
+                auto block = get_block_legacy(block_id);
 
                 node_handler.process_node(block.block());
 
@@ -585,7 +598,7 @@ public:
         }
     }
 
-    virtual void check_updates_allowed() {
+    virtual void check_updates_allowed_legacy() {
         MEMORIA_MAKE_GENERIC_ERROR("updated are not allowed for ReadOnly commits").do_throw();
     }
 
@@ -668,10 +681,7 @@ public:
     template<typename CtrName>
     CtrSharedPtr<ICtrApi<CtrName, ApiProfileT>> internal_create_by_name_typed(const CtrID& ctr_id)
     {
-        U8String signature = make_datatype_signature(CtrName{}).name();
-
-        auto doc = TypeSignature::parse(signature.to_std_string());
-        auto decl = doc.root().value().as_datatype();
+        auto decl = make_datatype_signature(CtrName{});
 
         auto ctr_ref = internal_create_by_name(decl, ctr_id);
 
@@ -716,9 +726,90 @@ public:
     };
 
     virtual ResolvedBlock resolve_block(const BlockID& block_id) = 0;
+
+    // Positions of the blocks validated in this snapshot (load-time validation).
+    ska::flat_hash_set<uint64_t> validated_;
+
+    // Load-time validation of a block of the device (docs/error-model.md), once
+    // per block and snapshot: its allocation of `level` holds BASIC_BLOCK_SIZE
+    // << level bytes, and the block, validated by validate_loaded_block(),
+    // must say the same. Throws the CORRUPT_DATA error (TEMPORARY: getBlock()
+    // catches it at the store boundary).
+    void validate_device_block(const BlockType* block, int64_t level, const BlockID& block_id)
+    {
+        if (!validated_.insert(block_id.value().value()).second) {
+            return;
+        }
+
+        constexpr int64_t levels = ICtrApi<AllocationMap, ApiProfileT>::LEVELS;
+        if (MMA_UNLIKELY(level < 0 || level >= levels)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "block {}: allocation level {} is out of range", block_id, level
+            ));
+        }
+
+        auto res = validate_loaded_block<Profile>(block, static_cast<size_t>(BASIC_BLOCK_SIZE) << level, block_id);
+        if (MMA_UNLIKELY(!res)) {
+            throw_error(std::move(res.error()));
+        }
+    }
     virtual AllocationMetadataT resolve_block_allocation(const BlockID& block_id) = 0;
 
-    SharedBlockConstPtr getBlock(const BlockID& block_id) {
+    // The block interface of IStoreBase/ICowStore (docs/error-model.md).
+    // TEMPORARY: the snapshot's internals still throw; the *_legacy methods
+    // are caught here, at the boundary, until the store layer is converted.
+
+    Expected<SharedBlockConstPtr> getBlock(const BlockID& id) override {
+        return catch_as_error([&]{ return this->get_block_legacy(id); });
+    }
+
+    Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->create_block_legacy(initial_size, ctr_id); });
+    }
+
+    Expected<SharedBlockPtr> cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->clone_block_legacy(block, ctr_id); });
+    }
+
+    Expected<BlockID> getRootID(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->get_root_id_legacy(ctr_id); });
+    }
+
+    Expected<void> setRoot(const CtrID& ctr_id, const BlockID& root) override {
+        return catch_as_error([&]{ return this->set_root_legacy(ctr_id, root); });
+    }
+
+    Expected<bool> hasRoot(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->has_root_legacy(ctr_id); });
+    }
+
+    Expected<void> ref_block(const BlockID& block_id) override {
+        return catch_as_error([&]{ return this->ref_block_legacy(block_id); });
+    }
+
+    Expected<void> unref_block(const BlockID& block_id) override {
+        return catch_as_error([&]{ return this->unref_block_legacy(block_id); });
+    }
+
+    Expected<void> updateBlock(Shared* block) override {
+        return catch_as_error([&]{ return this->update_block_legacy(block); });
+    }
+
+    Expected<void> check_updates_allowed() override {
+        return catch_as_error([&]{ return this->check_updates_allowed_legacy(); });
+    }
+
+    // A read-only snapshot has no space to reserve; the writable snapshot
+    // overrides both.
+    Expected<void> reserve_blocks(const CtrID&, uint64_t, int32_t) override {
+        return make_error(ErrorCode::UNSUPPORTED, "OLTP snapshot {} is read-only", snaphsot_Id());
+    }
+
+    void mark_failed(const Error&) noexcept override {}
+
+    virtual void update_block_legacy(Shared* block) = 0;
+
+    SharedBlockConstPtr get_block_legacy(const BlockID& block_id) {
         return resolve_block(block_id).block;
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 
 #include <memoria/core/tools/span.hpp>
 
-#include <boost/variant2/variant.hpp>
+#include <variant>
 
 #include <type_traits>
 #include <iostream>
@@ -35,26 +36,12 @@ template <typename> class WeakPtr;
 template <typename> class enable_shared_from_this;
 }
 
-namespace hermes {
-class HermesCtrView;
-}
 
 namespace arena {
 class ArenaAllocator;
 }
 
-// FIXME: Probable not needed. This interface was designed
-// for old Reactor.
-class MemoryObject {
-public:
-    virtual ~MemoryObject() noexcept = default;
-    virtual void finalize_memory_object() {};
-    constexpr bool is_put_to_list() const { return false;}
-    void put_to_list() {}
-};
-
-
-class SharedPtrHolder: public MemoryObject {
+class SharedPtrHolder {
     long use_count_{1};
     long weak_count_{1};
 
@@ -127,7 +114,7 @@ class LWMemHolder {
     using HolderT = SharedPtrHolder;
 
 public:
-    using MemData = boost::variant2::variant<
+    using MemData = std::variant<
         arena::ArenaAllocator*,
         Span<uint8_t>,
         EmptyType

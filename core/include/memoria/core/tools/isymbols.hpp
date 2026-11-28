@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -318,7 +319,7 @@ public:
 
     virtual SizeT put(const T* buffer, SizeT start, SizeT length)
     {
-        MEMORIA_V1_ASSERT_TRUE(this->start_ + length <= this->length_);
+        MEMORIA_ASSERT(this->start_ + length, <=, this->length_);
 
         MoveBits(buffer, data_, start * BitsPerSymbol, this->start_ * BitsPerSymbol, length * BitsPerSymbol);
 
@@ -327,7 +328,7 @@ public:
 
     virtual SizeT putc(const T* buffer, SizeT buf_start, SizeT start, SizeT length)
     {
-        MEMORIA_V1_ASSERT_TRUE(this->start_ + buf_start + length <= this->length_);
+        MEMORIA_ASSERT(this->start_ + buf_start + length, <=, this->length_);
 
         MoveBits(buffer, data_, start * BitsPerSymbol, (this->start_ + buf_start) * BitsPerSymbol, length * BitsPerSymbol);
 
@@ -337,7 +338,7 @@ public:
 
     virtual SizeT get(T* buffer, SizeT start, SizeT length)
     {
-        MEMORIA_V1_ASSERT_TRUE(this->start_ + length <= this->length_);
+        MEMORIA_ASSERT(this->start_ + length, <=, this->length_);
 
         MoveBits(data_, buffer, this->start_ * BitsPerSymbol, start * BitsPerSymbol, length * BitsPerSymbol);
 
@@ -346,7 +347,7 @@ public:
 
     virtual SizeT getc(T* buffer, SizeT buf_start, SizeT start, SizeT length) const
     {
-        MEMORIA_V1_ASSERT_TRUE(this->start_ + buf_start + length <= this->length_);
+        MEMORIA_ASSERT(this->start_ + buf_start + length, <=, this->length_);
 
         MoveBits(data_, buffer, (this->start_ + buf_start) * BitsPerSymbol, start * BitsPerSymbol, length * BitsPerSymbol);
 

@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +48,9 @@ namespace detail {
 
     template <typename BufferSO>
     struct PkdDTBufOrderingDispatcher<BufferSO, DTOrdering::UNORDERED> {
-        static void check(const BufferSO& buffer) {}
+        static Expected<void> check(const BufferSO& buffer) {
+            return {};
+        }
         static void reindex(BufferSO& buffer) {
         }
 
@@ -82,8 +85,8 @@ namespace detail {
         };
 
 
-        static void check(const BufferSO& buffer){
-            buffer.check_max();
+        static Expected<void> check(const BufferSO& buffer){
+            return buffer.check_max();
         }
 
         static void reindex(BufferSO& buffer) {}
@@ -148,8 +151,8 @@ namespace detail {
 
 
 
-        static void check(const BufferSO& buffer) {
-            buffer.check_sum();
+        static Expected<void> check(const BufferSO& buffer) {
+            return buffer.check_sum();
         }
 
         static auto reindex(BufferSO& buffer) {
@@ -459,8 +462,8 @@ public:
         handler->endStruct();
     }
 
-    void check() const {
-        data_->check_blocks();
+    Expected<void> check() const {
+        LOGOS_TRY_VOID(data_->check_blocks());
         return detail::PkdDTBufOrderingDispatcher<MyType>::check(*this);
     }
 
@@ -683,7 +686,7 @@ public:
     }
 
     template <typename DT>
-    PkdUpdateStatus prepare_insert_io_substream(size_t at, const HermesDTBuffer<DT>& buffer, size_t start, size_t size, UpdateState& update_state)
+    PkdUpdateStatus prepare_insert_io_substream(size_t at, const BatchDTBuffer<DT>& buffer, size_t start, size_t size, UpdateState& update_state)
     {
         static_assert(Columns == 1, "");
         MEMORIA_ASSERT(at, <=, this->size());
@@ -709,7 +712,7 @@ public:
     }
 
     template <typename DT>
-    size_t commit_insert_io_substream(size_t at, const HermesDTBuffer<DT>& buffer, size_t start, size_t size, UpdateState&)
+    size_t commit_insert_io_substream(size_t at, const BatchDTBuffer<DT>& buffer, size_t start, size_t size, UpdateState&)
     {
         static_assert(Columns == 1, "");
         MEMORIA_ASSERT(at, <=, this->size());
@@ -1151,7 +1154,7 @@ public:
             case SeqOpType::GT : return sum_for_rank_gt(start, end, symbol);
             case SeqOpType::GE : return sum_for_rank_ge(start, end, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)seq_op).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)seq_op);
         }
     }
 
@@ -1173,7 +1176,7 @@ public:
             case SeqOpType::GE : return find_for_select_fw_fn(start, rank, symbol, FindFwGEFn());
             case SeqOpType::EQ_NLT : return find_for_select_fw_nlt(start, rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)seq_op).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)seq_op);
         }
     }
 
@@ -1187,7 +1190,7 @@ public:
             case SeqOpType::GE : return find_for_select_bw_fn(start, rank, symbol, FindFwGEFn());
             case SeqOpType::EQ_NLT : return find_for_select_bw_nlt(start, rank, symbol);
 
-            default: MEMORIA_MAKE_GENERIC_ERROR("Unsupported SeqOpType: {}", (size_t)seq_op).do_throw();
+            default: panic("unsupported SeqOpType: {}", (size_t)seq_op);
         }
     }
 
@@ -1626,33 +1629,32 @@ private:
     }
 
 
-    void check_max() const
+    Expected<void> check_max() const
     {
         for (size_t c = 0; c < Columns; c++) {
             for (size_t idx = 1; idx < size(); idx++)
             {
                 if (access(c, idx - 1) > access(c, idx)) {
-                    return MEMORIA_MAKE_GENERIC_ERROR(
-                        "Buffer's content is not in the proper order at position {}, column {}: '{}' > '{}' ",
-                                idx,
-                                c,
-                                access(c, idx - 1),
-                                access(c, idx)
-                    ).do_throw();
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "PackedDataTypeBuffer: values out of order at position {}, column {}: '{}' > '{}'",
+                        idx, c, access(c, idx - 1), access(c, idx)
+                    );
                 }
             }
         }
+
+        return {};
     }
 
-    void check_sum() const
+    Expected<void> check_sum() const
     {
         if (data_->has_index())
         {
             auto index = this->index();
-            index.check();
+            LOGOS_TRY_VOID(index.check());
 
             if (index.size() == 0) {
-                return;
+                return {};
             }
 
             size_t index_span   = this->index_span();
@@ -1676,17 +1678,16 @@ private:
                     ViewType iv = index.access(c, span);
 
                     if (iv != sum) {
-                        MEMORIA_MAKE_GENERIC_ERROR(
-                                    "Buffer's content mismatch with the index, column {}, idc_c {}: '{}' != '{}' ",
-                                    c,
-                                    span,
-                                    sum,
-                                    iv
-                        ).do_throw();
+                        return make_error(ErrorCode::CORRUPT_DATA,
+                            "PackedDataTypeBuffer: the index of column {}, span {} is '{}', the values sum to '{}'",
+                            c, span, iv, sum
+                        );
                     }
                 }
             }
         }
+
+        return {};
     }
 
     void reindex_sum()
@@ -1738,7 +1739,7 @@ private:
 
     template <typename T>
     static size_t data_length(const Span<const T>& span)  {
-        return span.length();
+        return span.size();
     }
 
     template <typename T>
@@ -1803,8 +1804,8 @@ private:
     }
 
     template <typename Fn>
-    static VoidResult for_each_dimension_res(Fn&& fn) {
-        return ForEach<0, Dimensions>::process_res_fn(fn);
+    static Expected<void> for_each_dimension_expected(Fn&& fn) {
+        return ForEach<0, Dimensions>::process_expected_fn(fn);
     }
 
     static size_t compute_index_block_size(size_t capacity) {

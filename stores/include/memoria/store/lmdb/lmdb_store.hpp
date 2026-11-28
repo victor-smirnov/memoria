@@ -1,5 +1,6 @@
 ﻿
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,9 +24,13 @@
 #include <memoria/core/memory/ptr_cast.hpp>
 #include <memoria/core/strings/string_buffer.hpp>
 
+#include <filesystem>
 #include <mutex>
 #include <unordered_set>
 #include <functional>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <lmdb.h>
 
@@ -67,11 +72,13 @@ class LMDBStore:
 
     friend SharedPtr<ILMDBStore<ApiProfileT>> open_lmdb_store(U8StringView);
     friend SharedPtr<ILMDBStore<ApiProfileT>> open_lmdb_store_readonly(U8StringView);
+    friend SharedPtr<ILMDBStore<ApiProfileT>> inspect_lmdb_store(U8StringView);
     friend SharedPtr<ILMDBStore<ApiProfileT>> create_lmdb_store(U8StringView, uint64_t);
 
     Superblock* superblock_{};
 
     U8String file_name_;
+    bool inspection_{false};
     MDB_env* mdb_env_{};
     MDB_dbi system_db_{};
     MDB_dbi data_db_{};
@@ -79,146 +86,161 @@ class LMDBStore:
     mutable std::recursive_mutex store_mutex_;
 public:
     // create store
-    LMDBStore(MaybeError& maybe_error, U8String file_name, uint64_t file_size_mb):
+    LMDBStore(U8String file_name, uint64_t file_size_mb):
         file_name_(file_name)
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (int rc = mdb_env_create(&mdb_env_)) {
-                return make_generic_error("Can't create LMDB environment, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_create(&mdb_env_)) {
+            make_generic_error("Can't create LMDB environment, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (int rc = mdb_env_set_maxdbs(mdb_env_, 50)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't set LMDB number of databases in the environment, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_set_maxdbs(mdb_env_, 50)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't set LMDB number of databases in the environment, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (int rc = mdb_env_set_maxreaders(mdb_env_, 1024)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't set LMDB maximum number of readers in the environment to 1024, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_set_maxreaders(mdb_env_, 1024)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't set LMDB maximum number of readers in the environment to 1024, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (int rc = mdb_env_set_mapsize(mdb_env_, MB * file_size_mb)) { // 1MB * 100000
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't set LMDB's maximal file size in the environment, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_set_mapsize(mdb_env_, MB * file_size_mb)) { // 1MB * 100000
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't set LMDB's maximal file size in the environment, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_CREATE | MDB_NOTLS, 0664)) { //MDB_NOSYNC
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't create LMDB database {}, error = {}", file_name_, mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_CREATE | MDB_NOTLS, 0664)) { //MDB_NOSYNC
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't create LMDB database {}, error = {}", file_name_, mdb_strerror(rc)).do_throw();
+        }
 
-            MDB_txn* transaction{};
+        MDB_txn* transaction{};
 
-            if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_begin(mdb_env_, nullptr, 0, &transaction)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't start read-write transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (const int rc = mdb_dbi_open(transaction, "memoria_system", MDB_CREATE, &system_db_)) {
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't create memoria_system database, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_dbi_open(transaction, "memoria_system", MDB_CREATE, &system_db_)) {
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't create memoria_system database, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (const int rc = mdb_dbi_open(transaction, "memoria_data", MDB_CREATE, &data_db_)) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't create memoria_data database, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_dbi_open(transaction, "memoria_data", MDB_CREATE, &data_db_)) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't create memoria_data database, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            superblock_ = ptr_cast<Superblock>(::malloc(BASIC_BLOCK_SIZE));
-            superblock_->init(BASIC_BLOCK_SIZE);
+        superblock_ = ptr_cast<Superblock>(::malloc(BASIC_BLOCK_SIZE));
+        superblock_->init(BASIC_BLOCK_SIZE);
 
-            if (const int rc = mdb_txn_commit(transaction)) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_dbi_close(mdb_env_, data_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't commit transaction, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_commit(transaction)) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_dbi_close(mdb_env_, data_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't commit transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            return VoidResult::of();
-        });
     }
 
+    // An inspection open reads blocks unvalidated (see validate_lmdb_block()).
+    bool is_inspection() const noexcept {
+        return inspection_;
+    }
+
+    enum class OpenMode {
+        READ_WRITE,
+        // MDB_RDONLY: readers still register in the lock file.
+        READ_ONLY,
+        // MDB_RDONLY | MDB_NOLOCK: the lock file is not opened at all.
+        INSPECT
+    };
+
     // open store
-    LMDBStore(MaybeError& maybe_error, U8String file_name, bool read_only):
+    LMDBStore(U8String file_name, OpenMode mode):
         file_name_(file_name)
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (int rc = mdb_env_create(&mdb_env_)) {
-                return make_generic_error("Can't create LMDB environment");
-            }
+        if (int rc = mdb_env_create(&mdb_env_)) {
+            make_generic_error("Can't create LMDB environment").do_throw();
+        }
 
-            if (int rc = mdb_env_set_maxdbs(mdb_env_, 50)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't set LMDB number of databases in the environment, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_set_maxdbs(mdb_env_, 50)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't set LMDB number of databases in the environment, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (int rc = mdb_env_set_maxreaders(mdb_env_, 1024)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't set LMDB maximum number of readers in the environment to 1024, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_set_maxreaders(mdb_env_, 1024)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't set LMDB maximum number of readers in the environment to 1024, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            int32_t is_readonly = read_only ? MDB_RDONLY : 0;
-            if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_NOTLS | is_readonly, 0664)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't open LMDB database {}, error = {}", file_name_, mdb_strerror(rc));
-            }
+        inspection_ = mode == OpenMode::INSPECT;
 
-            MDB_txn* transaction{};
+        unsigned int mode_flags = 0;
+        switch (mode) {
+            case OpenMode::READ_WRITE: break;
+            case OpenMode::READ_ONLY:  mode_flags = MDB_RDONLY; break;
+            case OpenMode::INSPECT:    mode_flags = MDB_RDONLY | MDB_NOLOCK; break;
+        }
 
-            if (const int rc = mdb_txn_begin(mdb_env_, nullptr, MDB_RDONLY, &transaction)) {
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't start read-only transaction, error = {}", mdb_strerror(rc));
-            }
+        if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_NOTLS | mode_flags, 0664)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't open LMDB database {}, error = {}", file_name_, mdb_strerror(rc)).do_throw();
+        }
 
-            if (const int rc = mdb_dbi_open(transaction, "memoria_system", 0, &system_db_)) {
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't open memoria_system database, error = {}", mdb_strerror(rc));
-            }
+        MDB_txn* transaction{};
 
-            if (const int rc = mdb_dbi_open(transaction, "memoria_data", 0, &data_db_)) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't open memoria_data database, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_begin(mdb_env_, nullptr, MDB_RDONLY, &transaction)) {
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't start read-only transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            MDB_val key = {sizeof(DirectoryCtrID), (void*)&DirectoryCtrID};
-            MDB_val val{};
+        if (const int rc = mdb_dbi_open(transaction, "memoria_system", 0, &system_db_)) {
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't open memoria_system database, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (const int rc = mdb_get(transaction, system_db_, &key, &val)) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_dbi_close(mdb_env_, data_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't read superblock from the memoria_system database, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_dbi_open(transaction, "memoria_data", 0, &data_db_)) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't open memoria_data database, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (val.mv_size != BASIC_BLOCK_SIZE) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_dbi_close(mdb_env_, data_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Superblock size doesn't match, expected = {}, actual = {}", BASIC_BLOCK_SIZE, val.mv_size);
-            }
+        MDB_val key = {sizeof(DirectoryCtrID), (void*)&DirectoryCtrID};
+        MDB_val val{};
 
-            superblock_ = ptr_cast<Superblock>(::malloc(BASIC_BLOCK_SIZE));
-            std::memcpy(superblock_, val.mv_data, BASIC_BLOCK_SIZE);
+        if (const int rc = mdb_get(transaction, system_db_, &key, &val)) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_dbi_close(mdb_env_, data_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't read superblock from the memoria_system database, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            if (const int rc = mdb_txn_commit(transaction)) {
-                mdb_dbi_close(mdb_env_, system_db_);
-                mdb_dbi_close(mdb_env_, data_db_);
-                mdb_txn_abort(transaction);
-                mdb_env_close(mdb_env_);
-                return make_generic_error("Can't commit reead-only transaction, error = {}", mdb_strerror(rc));
-            }
+        if (val.mv_size != BASIC_BLOCK_SIZE) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_dbi_close(mdb_env_, data_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Superblock size doesn't match, expected = {}, actual = {}", BASIC_BLOCK_SIZE, val.mv_size).do_throw();
+        }
 
-            return VoidResult::of();
-        });
+        superblock_ = ptr_cast<Superblock>(::malloc(BASIC_BLOCK_SIZE));
+        std::memcpy(superblock_, val.mv_data, BASIC_BLOCK_SIZE);
+
+        if (const int rc = mdb_txn_commit(transaction)) {
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_dbi_close(mdb_env_, data_db_);
+            mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            make_generic_error("Can't commit reead-only transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
+
     }
 
     virtual ~LMDBStore() noexcept {
@@ -249,20 +271,12 @@ public:
 
     virtual ReadOnlySnapshotPtr open()
     {
-
-        MaybeError maybe_error{};
         auto ptr = snp_make_shared<LMDBStoreReadOnlySnapshot<Profile>>(
-                maybe_error, this->shared_from_this(), mdb_env_, system_db_, data_db_
+                this->shared_from_this(), mdb_env_, system_db_, data_db_
         );
 
-
-        if (!maybe_error) {
-            ptr->post_init().throw_if_error();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->post_init();
+        return std::move(ptr);
     }
 
     virtual ReadOnlySnapshotPtr flush() {
@@ -271,21 +285,13 @@ public:
 
     virtual WritableSnapshotPtr begin()
     {
-        MaybeError maybe_error{};
         auto ptr = snp_make_shared<LMDBStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), mdb_env_, superblock_, system_db_, data_db_
+            this->shared_from_this(), mdb_env_, superblock_, system_db_, data_db_
         );
 
-        if (!maybe_error) {
-            ptr->post_init(maybe_error);
-            if (!maybe_error)
-            {
-                ptr->finish_snapshot_opening();
-                return std::move(ptr);
-            }
-        }
-
-        maybe_error.value().do_throw();
+        ptr->post_init();
+        ptr->finish_snapshot_opening();
+        return std::move(ptr);
     }
 
     virtual void close() {
@@ -300,10 +306,10 @@ public:
     {
         auto name = file_name.to_std_string();
 
-        if (boost::filesystem::exists(name)){
+        if (std::filesystem::exists(name)){
             uint64_t mdb_block_size = 4096;
 
-            if (boost::filesystem::file_size(name) >= mdb_block_size * 2)
+            if (std::filesystem::file_size(name) >= mdb_block_size * 2)
             {
                 auto memblock = allocate_system<uint8_t>(mdb_block_size);
 
@@ -335,19 +341,11 @@ public:
 private:
     void init_store()
     {
-        MaybeError maybe_error;
-
         auto ptr = snp_make_shared<LMDBStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), mdb_env_, superblock_, system_db_, data_db_, InitLMDBStoreTag{}
+            this->shared_from_this(), mdb_env_, superblock_, system_db_, data_db_, InitLMDBStoreTag{}
         );
 
-        if (!maybe_error)
-        {
-            return ptr->finish_store_initialization();
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        return ptr->finish_store_initialization();
     }
 
     virtual Optional<SequenceID> check(const CheckResultConsumerFn& consumer)

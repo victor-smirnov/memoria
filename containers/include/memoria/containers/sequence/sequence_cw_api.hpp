@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -77,30 +78,36 @@ public:
 
     ChunkPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(self.size());
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+        });
     }
 
     ChunkPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
-        auto iter = self.ctr_seek_entry(0);
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+        return self().ctr_mutate([&]() -> Expected<ChunkPtr> {
+            auto& self = this->self();
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+        });
     }
 
     ChunkPtr insert(CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<ChunkPtr> {
+            auto& self = this->self();
 
-        auto iter = self.ctr_seek_entry(at);
+            LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
 
-        auto jj = self.ctr_insert_batch(std::move(iter), producer);
-        return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<SequenceChunkImplT>(jj);
+        });
     }
 
 
@@ -108,15 +115,27 @@ public:
 
     void remove(CtrSizeT from, CtrSizeT to)
     {
-        self().ctr_remove(from, to);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove(from, to));
+
+            return {};
+        }, 2);
     }
 
     void remove_from(CtrSizeT from) {
-        self().ctr_remove_from(from);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove_from(from));
+
+            return {};
+        }, 2);
     }
 
     void remove_up_to(CtrSizeT pos) {
-        self().ctr_remove_up_to(pos);
+        return self().ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self().ctr_remove_up_to(pos));
+
+            return {};
+        }, 2);
     }
 
 MEMORIA_V1_CONTAINER_PART_END

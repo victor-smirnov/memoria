@@ -1,5 +1,6 @@
 
 // Copyright 2015-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,7 +51,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
     static constexpr size_t Stream = 0;
 
     template <typename Entry>
-    BlockIteratorStatePtr ctr_insert_entry(
+    Expected<BlockIteratorStatePtr> ctr_insert_entry(
         BlockIteratorStatePtr&& iter,
         const Entry& entry
     )
@@ -60,36 +61,37 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
 
         CtrSizeT idx = iter->iter_leaf_position();
 
-        auto status0 = self.template ctr_try_insert_stream_entry<Stream>(path, idx, entry);
+        LOGOS_TRY(auto status0, self.template ctr_try_insert_stream_entry<Stream>(path, idx, entry));
 
         if (!status0)
         {
             CtrSizeT split_pos = div_2(self.ctr_leaf_sizes(path.leaf())[0]);
-            self.ctr_split_leaf(path, Position::create(0, split_pos));
+            LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_pos)));
 
             if (split_pos <= idx) {
-                assert_success(self.ctr_get_next_node(path, 0));
+                LOGOS_TRY(auto status_71, self.ctr_get_next_node(path, 0));
+                assert_success(status_71);
                 idx -= split_pos;
             }
 
             iter->iter_set_leaf_position(split_pos);
 
-            auto status1 = self.template ctr_try_insert_stream_entry<Stream>(path, idx, entry);
+            LOGOS_TRY(auto status1, self.template ctr_try_insert_stream_entry<Stream>(path, idx, entry));
             if (!status1){
-                MEMORIA_MAKE_GENERIC_ERROR("Second insertion attempt failed").do_throw();
+                return make_error(ErrorCode::INVALID_ARGUMENT, "The entry does not fit into a leaf of container {}", self.name());
             }
         }
 
         iter->iter_reset_caches();
 
-        self.ctr_update_path(path, 0);
+        LOGOS_TRY_VOID(self.ctr_update_path(path, 0));
 
         return std::move(iter);
     }
 
 
     template <typename SubstreamPath, typename Entry>
-    BlockIteratorStatePtr ctr_update_entry2(
+    Expected<BlockIteratorStatePtr> ctr_update_entry2(
         BlockIteratorStatePtr&& iter,
         const Entry& entry
     )
@@ -98,29 +100,30 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
         auto& path = iter->path();
 
         CtrSizeT idx = iter->iter_leaf_position();
-        auto status0 = self.template ctr_try_update_stream_entry<SubstreamPath>(path, idx, entry);
+        LOGOS_TRY(auto status0, self.template ctr_try_update_stream_entry<SubstreamPath>(path, idx, entry));
 
         if (!status0)
         {
             CtrSizeT split_pos = div_2(self.ctr_leaf_sizes(path.leaf())[0]);
-            self.ctr_split_leaf(path, Position::create(0, split_pos));
+            LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_pos)));
 
             if (split_pos <= idx) {
-                assert_success(self.ctr_get_next_node(path, 0));
+                LOGOS_TRY(auto status_109, self.ctr_get_next_node(path, 0));
+                assert_success(status_109);
                 idx -= split_pos;
             }
 
             iter->iter_set_leaf_position(split_pos);
 
-            auto status1 = self.template ctr_try_update_stream_entry<SubstreamPath>(path, idx, entry);
+            LOGOS_TRY(auto status1, self.template ctr_try_update_stream_entry<SubstreamPath>(path, idx, entry));
             if (!status1){
-                MEMORIA_MAKE_GENERIC_ERROR("Second insertion attempt failed").do_throw();
+                return make_error(ErrorCode::INVALID_ARGUMENT, "The entry does not fit into a leaf of container {}", self.name());
             }
         }
 
         iter->iter_reset_caches();
 
-        self.ctr_update_path(path, 0);
+        LOGOS_TRY_VOID(self.ctr_update_path(path, 0));
 
         return std::move(iter);
     }
@@ -130,7 +133,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
 
 
 
-    BlockIteratorStatePtr ctr_insert_batch(
+    Expected<BlockIteratorStatePtr> ctr_insert_batch(
             BlockIteratorStatePtr&& iter,
             CtrBatchInputFn<CtrInputBuffer> producer)
     {
@@ -142,7 +145,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
 
         auto pos = Position::create(0, iter->iter_leaf_position());
 
-        self.ctr_insert_provided_data(iter->path(), pos, streaming);
+        LOGOS_TRY_VOID(self.ctr_insert_provided_data(iter->path(), pos, streaming));
 
         iter->iter_set_leaf_position(pos[0]);
         iter->iter_reset_caches();
@@ -150,7 +153,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
         return std::move(iter);
     }
 
-    BlockIteratorStatePtr ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrInputBuffer& input_buffer)
+    Expected<BlockIteratorStatePtr> ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrInputBuffer& input_buffer)
     {
         auto& self = this->self();
 
@@ -162,7 +165,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btss::InsertName)
 
         auto pos = Position::create(0, iter->iter_leaf_position());
 
-        self.ctr_insert_provided_data(iter->path(), pos, streaming);
+        LOGOS_TRY_VOID(self.ctr_insert_provided_data(iter->path(), pos, streaming));
 
         iter->iter_set_leaf_position(pos[0]);
         iter->iter_reset_caches();

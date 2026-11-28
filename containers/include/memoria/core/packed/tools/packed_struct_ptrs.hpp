@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,12 +70,10 @@ namespace {
       {
           Tp* mem = allocate_system<Tp>((sizeof(Tp) - struct_size_) + block_size_).release();
 
-          if (mem) {
-              return mem;
+          if (!mem) {
+              panic("out of memory: a packed struct of {} bytes", block_size_);
           }
-          else {
-              MMA_THROW(OOMException());
-          }
+          return mem;
       }
 
       void deallocate(Tp* p, std::size_t n) {
@@ -140,7 +139,7 @@ MakeSharedPackedStructByBlock(size_t block_size, Args&&... args)
         return PkdStructSPtr<T>(ptr, free_packed_allocatable);
     }
     else {
-        MMA_THROW(OOMException());
+        panic("out of memory: a packed allocator of {} bytes", allocator_block_size);
     }
 }
 
@@ -164,15 +163,14 @@ public:
     {
         size_t allocator_block_size = PackedAllocator::block_size(block_size, 1);
         PackedAllocator* alloc = allocate_system_zeroed<PackedAllocator>(allocator_block_size).release();
-        if (alloc) {
-            allocator_ = PkdStructUPtr<PackedAllocator>(alloc, memoria::free_system);
+        if (!alloc) {
+            panic("out of memory: a packed struct holder of {} bytes", allocator_block_size);
+        }
 
-            alloc->init(allocator_block_size, 1);
-            alloc->allocate_empty<PkdStruct>(STRUCT_IDX);
-        }
-        else {
-            MEMORIA_MAKE_PACKED_OOM_ERROR().do_throw();
-        }
+        allocator_ = PkdStructUPtr<PackedAllocator>(alloc, memoria::free_system);
+
+        alloc->init(allocator_block_size, 1);
+        alloc->allocate_empty<PkdStruct>(STRUCT_IDX);
     }
 
     virtual ~PkdStructHolder() noexcept = default;

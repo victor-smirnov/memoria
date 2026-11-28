@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,8 +50,10 @@ private:
         SnapshotMetadataT metadata;
     };
 
+    // snapshots_ owns every node. root_, branches_ and the parent/children
+    // links inside HNode are non-owning views into the same nodes.
     HNode* root_{};
-    std::unordered_map<SnapshotID, HNode*> snapshots_;
+    std::unordered_map<SnapshotID, std::unique_ptr<HNode>> snapshots_;
     std::unordered_map<U8String, HNode*> branches_;
 
 public:
@@ -123,7 +126,7 @@ public:
         {
             std::vector<SnapshotID> data;
 
-            for (HNode* chl: ii->second->children) {
+            for (const HNode* chl: ii->second->children) {
                 data.push_back(chl->snapshot_id);
             }
 
@@ -176,8 +179,9 @@ public:
     {
         for (size_t c = 0; c < snapshots.size(); c++)
         {
-            HNode* node = new HNode{snapshots[c], nullptr, {}, metas[c]};
-            snapshots_[snapshots[c]] = node;
+            snapshots_[snapshots[c]] = std::make_unique<HNode>(
+                HNode{snapshots[c], nullptr, {}, metas[c]}
+            );
         }
     }
 
@@ -186,7 +190,7 @@ public:
     {
         auto ii = snapshots_.find(head);
         if (ii != snapshots_.end()) {
-            branches_[name] = ii->second;
+            branches_[name] = ii->second.get();
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("SWMRStoreHistoryView: Can't find snapshot id {} for branch '{}'", head, name).do_throw();
@@ -203,8 +207,8 @@ public:
             {
                 auto pp = snapshots_.find(parent_id);
                 if (pp != snapshots_.end()) {
-                    pair.second->parent = pp->second;
-                    pp->second->children.push_back(pair.second);
+                    pair.second->parent = pp->second.get();
+                    pp->second->children.push_back(pair.second.get());
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("SWMRStoreHistoryView: Can't find parent for snapshot id {}", parent_id).do_throw();
@@ -212,7 +216,7 @@ public:
             }
             else {
                 if (!root_) {
-                    root_ = pair.second;
+                    root_ = pair.second.get();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR(

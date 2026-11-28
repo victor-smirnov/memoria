@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@ namespace memoria {
 
 using namespace hrpc;
 
-Response cancel_rq_handler(ContextPtr context)
+Expected<Response> cancel_rq_handler(ContextPtr context)
 {
     bool cancelled = false;
     context->set_cancel_listener([&]{
@@ -29,12 +30,17 @@ Response cancel_rq_handler(ContextPtr context)
 
     auto ch = context->input_channel(0);
     Message msg;
-    while (ch->pop(msg)) {}
+    while (true) {
+        LOGOS_TRY(bool got, ch->pop(msg));
+        if (!got) {
+            break;
+        }
+    }
 
     println("Input Stream closed");
 
     if (!context->is_cancelled()) {
-        MEMORIA_MAKE_GENERIC_ERROR("'cancelled' flag must be set here").do_throw();
+        return make_error(ErrorCode::INTERNAL, "'cancelled' flag must be set here");
     }
     else {
         return Response::ok(cancelled);
@@ -51,17 +57,15 @@ TEST_CASE( "Cancel request" ) {
 
     rq.set_output_channels(1);
 
-    auto call = session()->call(CANCEL_RQ_TEST, rq);
+    auto call = require_value(session()->call(CANCEL_RQ_TEST, rq));
 
-    call->cancel();
-    call->output_channel(0)->close();
+    require_value(call->cancel());
+    require_value(call->output_channel(0)->close());
 
-    call->wait();
-
-    hrpc::Response rs = call->response();
+    hrpc::Response rs = require_value(call->wait());
     REQUIRE(rs.status_code() == hrpc::StatusCode::OK);
 
-    bool result = rs.result().to_bool();
+    bool result = rs.result().value().as_bool().value();
     CHECK(result == true);
 }
 

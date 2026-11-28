@@ -1,5 +1,6 @@
 
 // Copyright 2021-2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -119,8 +120,8 @@ public:
     {
         StoreT store = store_ops_->create_store();
 
-        CheckResultConsumerFn callback = [](CheckSeverity svr, const hermes::HermesCtr& doc){
-            std::cout << doc.to_pretty_string() << std::endl;
+        CheckResultConsumerFn callback = [](CheckSeverity svr, const U8String& msg){
+            std::cout << msg << std::endl;
             if (svr == CheckSeverity::ERROR) {
                 MEMORIA_MAKE_GENERIC_ERROR("Container check error").do_throw();
             }
@@ -303,10 +304,10 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
-        if (!boost::filesystem::exists(file_name_.data())) {
+        if (!std::filesystem::exists(file_name_.data())) {
             return create_lite_swmr_store(file_name_, store_size_);
         }
         else {
@@ -339,7 +340,7 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
         return create_swmr_store(file_name_, store_size_);
@@ -370,7 +371,7 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
         return create_lmdb_store(file_name_, store_size_);

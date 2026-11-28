@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,7 @@
 #include <memoria/core/strings/format.hpp>
 
 #include <memoria/core/tools/time.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <codegen.hpp>
 #include <codegen_ast_tools.hpp>
@@ -38,7 +39,7 @@ class FileGeneratorImpl: public FileGenerator, public std::enable_shared_from_th
   Project* project_;
 
   U8String sdn_path_;
-  HermesCtr config_;
+  SdnObject config_;   // a view into the Project's config (the Project outlives this)
 
   std::unordered_map<U8String, std::vector<U8String>> snippets_;
 
@@ -53,9 +54,9 @@ public:
   FileGeneratorImpl(
           ShPtr<Project> project,
           U8String sdn_path,
-          hermes::HermesCtr&& config
+          SdnObject config
   ):
-    project_ptr_(project), project_(project.get()), sdn_path_(sdn_path), config_(std::move(config))
+    project_ptr_(project), project_(project.get()), sdn_path_(sdn_path), config_(config)
   {
 
   }
@@ -96,12 +97,12 @@ public:
     gen->generate_files();
   }
 
-  void dry_run(hermes::ObjectMap map) override
+  void dry_run(SdnMap map) override
   {
     auto sources = get_or_add_array(map, "sources");
 
     U8String file_path = target_file_;
-    sources.push_back_t<Varchar>(file_path);
+    sdn_push(sources, file_path);
   }
 
   virtual std::vector<U8String> includes() const override {
@@ -112,17 +113,17 @@ public:
   {
     auto ii = ld_config().get("includes");
     if (ii) {
-      auto arr = ii->as_object_array();
-      for (size_t c = 0; c < arr.size(); c++)
+      for (uint64_t c = 0; c < ii->size(); c++)
       {
-        includes_.push_back(arr.get(c).value().as_varchar());
+        includes_.push_back(sdn_string(*ii->at(c), "includes"));
       }
     }
 
-    U8String path = get_or_fail(
-          ld_config().get("filename"),
-          "filename property is not specified for file generator"
-    ).as_varchar();
+    auto filename = ld_config().get("filename");
+    if (!filename) {
+      MEMORIA_MAKE_GENERIC_ERROR("filename property is not specified for file generator").do_throw();
+    }
+    U8String path = sdn_string(*filename, "filename");
     target_file_ = project_->components_output_folder() + "/" + path;
 
     std::filesystem::path pp0(target_file_.to_std_string());
@@ -134,14 +135,15 @@ public:
       MEMORIA_MAKE_GENERIC_ERROR("Can't create folder '{}'", target_folder_).do_throw();
     }
 
-    handler_ = get_or_fail(
-          ld_config().get("handler"),
-          "handler property is not specified for file generator"
-    ).as_varchar();
+    auto handler = ld_config().get("handler");
+    if (!handler) {
+      MEMORIA_MAKE_GENERIC_ERROR("handler property is not specified for file generator").do_throw();
+    }
+    handler_ = sdn_string(*handler, "handler");
   }
 
-  hermes::ObjectMap ld_config() const {
-    return config_.root().value().cast_to<hermes::TypedValue>().constructor().as_object_map();
+  SdnObject ld_config() const {
+    return sdn_constructor(config_, sdn_path_);
   }
 
   std::vector<U8String> snippets(const U8String& collection) const override
@@ -156,7 +158,7 @@ public:
   }
 
   U8String config_string(const U8String& sdn_path) const override {
-    return get_value(config_.root(), sdn_path).as_varchar();
+    return sdn_string(get_value(config_, sdn_path), sdn_path);
   }
 
   ShPtr<FileGenerator> self() {
@@ -167,9 +169,9 @@ public:
 ShPtr<FileGenerator> FileGenerator::create(
         ShPtr<Project> project,
         const U8String& sdn_path,
-        HermesCtr config
+        SdnObject config
 ){
-  return std::make_shared<FileGeneratorImpl>(project, sdn_path, std::move(config));
+  return std::make_shared<FileGeneratorImpl>(project, sdn_path, config);
 }
 
 }

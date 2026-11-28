@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,8 +41,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NodeCommonName)
         Position original_left_sizes;
     };
 
-    LeftMergeResult ctr_merge_leaf_with_left_sibling(TreePathT& path);
-    bool ctr_merge_leaf_with_right_sibling(TreePathT& path);
+    Expected<LeftMergeResult> ctr_merge_leaf_with_left_sibling(TreePathT& path);
+    Expected<bool> ctr_merge_leaf_with_right_sibling(TreePathT& path);
 
 
     MEMORIA_V1_DECLARE_NODE_FN(ShouldBeMergedNodeFn, shouldBeMergedWithSiblings);
@@ -53,13 +54,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NodeCommonName)
     ////  ------------------------ CONTAINER PART PRIVATE API ------------------------
     bool ctr_is_the_same_parent(const TreePathT& left, const TreePathT& right, size_t level)
     {
-        if (level + 1 < left.size())
-        {
-            return left[level + 1]->id() == right[level + 1]->id();
+        if (MMA_UNLIKELY(level + 1 >= left.size())) {
+            panic("Invalid tree path. Level = {}, height = {}", level, left.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid tree path. Level = {}, height = {}", level, left.size()).do_throw();
-        }
+        return left[level + 1]->id() == right[level + 1]->id();
     }
 
 MEMORIA_V1_CONTAINER_PART_END
@@ -70,7 +68,7 @@ MEMORIA_V1_CONTAINER_PART_END
 
 
 M_PARAMS
-typename M_TYPE::LeftMergeResult M_TYPE::ctr_merge_leaf_with_left_sibling(TreePathT& path)
+Expected<typename M_TYPE::LeftMergeResult> M_TYPE::ctr_merge_leaf_with_left_sibling(TreePathT& path)
 {
     auto& self = this->self();
 
@@ -81,12 +79,12 @@ typename M_TYPE::LeftMergeResult M_TYPE::ctr_merge_leaf_with_left_sibling(TreePa
     if (should_merge)
     {
         TreePathT prev = path;
-        auto has_prev = self.ctr_get_prev_node(prev, 0);
+        LOGOS_TRY(auto has_prev, self.ctr_get_prev_node(prev, 0));
 
         if (has_prev)
         {
             auto left_sizes = self.ctr_get_leaf_sizes(prev.leaf());
-            auto merged = self.ctr_merge_leaf_nodes(prev, path, false);
+            LOGOS_TRY(auto merged, self.ctr_merge_leaf_nodes(prev, path, false));
             status.merged = merged;
 
             if (merged)
@@ -103,7 +101,7 @@ typename M_TYPE::LeftMergeResult M_TYPE::ctr_merge_leaf_with_left_sibling(TreePa
 
 
 M_PARAMS
-bool M_TYPE::ctr_merge_leaf_with_right_sibling(TreePathT& path)
+Expected<bool> M_TYPE::ctr_merge_leaf_with_right_sibling(TreePathT& path)
 {
     bool merged = false;
 
@@ -113,11 +111,11 @@ bool M_TYPE::ctr_merge_leaf_with_right_sibling(TreePathT& path)
     if (should_merge)
     {
         TreePathT next_path = path;
-        auto has_next = self.ctr_get_next_node(next_path, 0);
+        LOGOS_TRY(auto has_next, self.ctr_get_next_node(next_path, 0));
 
         if (has_next)
         {
-            auto has_merge = self.ctr_merge_leaf_nodes(path, next_path);
+            LOGOS_TRY(auto has_merge, self.ctr_merge_leaf_nodes(path, next_path));
             merged = has_merge;
         }
     }

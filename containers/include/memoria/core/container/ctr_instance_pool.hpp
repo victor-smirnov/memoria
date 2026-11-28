@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/core/container/ctr_referenceable.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <unordered_map>
 
@@ -88,8 +89,6 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
         virtual void destroy() noexcept {
             pool_->release_ctr_instance(this);
         }
-
-        virtual void finalize_memory_object() {}
     };
 
     std::unordered_map<CtrID, CtrRefHolder*> instances_;

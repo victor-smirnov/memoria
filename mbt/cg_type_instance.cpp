@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,7 @@
 #include <memoria/core/strings/format.hpp>
 
 #include <memoria/core/tools/time.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/memory/memory.hpp>
 
 #include <codegen.hpp>
@@ -50,8 +51,8 @@ class TypeInstanceImpl: public TypeInstance, public std::enable_shared_from_this
 
   const clang::ClassTemplateSpecializationDecl* ctr_descr_;
 
-  hermes::HermesCtr config_;
-  hermes::HermesCtr project_config_;
+  SdnDoc config_;
+  SdnObject project_config_;   // a view into the Project's config (the Project outlives this)
 
   ShPtr<PreCompiledHeader> precompiled_header_;
   std::vector<U8String> includes_;
@@ -69,12 +70,10 @@ public:
   TypeInstanceImpl(ShPtr<Project> project, const clang::ClassTemplateSpecializationDecl* descr) noexcept:
     project_ptr_(project), project_(project.get()), ctr_descr_(descr)
   {
-    config_ = hermes::HermesCtrView::make_new();
-    project_config_ = hermes::HermesCtrView::make_new();
   }
 
   U8String config_string(const U8String& sdn_path) const override {
-    return get_value(config_.root(), sdn_path).as_varchar();
+    return sdn_string(get_value(config_.root_object(), sdn_path), sdn_path);
   }
 
   ShPtr<FileGenerator> initializer() override
@@ -105,8 +104,8 @@ public:
     }
   }
 
-  hermes::HermesCtr config() const override {
-    return config_;
+  SdnObject config() const override {
+    return config_.root_object();
   }
 
   ShPtr<Project> project() const noexcept override {
@@ -228,7 +227,7 @@ public:
     }
   }
 
-  void dry_run(ObjectMap map) override
+  void dry_run(SdnMap map) override
   {
     auto sources = get_or_add_array(map, "sources");
     auto byproducts = get_or_add_array(map, "byproducts");
@@ -283,8 +282,8 @@ public:
     return shared_from_this();
   }
 
-  ObjectMap ld_config() const {
-    return config_.root().value().as_typed_value().constructor().as_object_map();
+  SdnObject ld_config() const {
+    return sdn_constructor(config_.root_object(), "TypeInstance");
   }
 
   U8String name() const override {
@@ -295,11 +294,11 @@ public:
   {
     auto anns = get_annotations(ctr_descr_);
     if (anns.size()) {
-      config_ = hermes::HermesCtrView::parse_document(anns[anns.size() - 1]);
+      config_ = parse_sdn(anns[anns.size() - 1]);
 
       auto name = ld_config().get("name");
       if (name) {
-        name_ = name->as_varchar();
+        name_ = sdn_string(*name, "name");
       }
       else {
         U8String type_name = type_().getAsString();
@@ -308,10 +307,9 @@ public:
 
       auto includes = ld_config().get("includes");
       if (includes) {
-        auto arr = includes->as_object_array();
-        for (size_t c = 0; c < arr.size(); c++)
+        for (uint64_t c = 0; c < includes->size(); c++)
         {
-          U8String file_name = arr.get(c).value().as_varchar();
+          U8String file_name = sdn_string(*includes->at(c), "includes");
           includes_.push_back(file_name);
         }
       }
@@ -323,17 +321,17 @@ public:
       MEMORIA_MAKE_GENERIC_ERROR("Configuration must be specified for TypeInstance {}", type_().getAsString()).do_throw();
     }
 
-    auto cfg = config_.root().value();
+    auto cfg = config_.root_object();
     if (find_value(cfg, "$/config")) {
-      config_sdn_path_ = cfg.as_varchar();
+      config_sdn_path_ = sdn_string(cfg, "$/config");
     }
     else {
       config_sdn_path_ = "$/groups/default/containers";
     }
 
-    auto vv = project_->config().root().value();
+    auto vv = project_->config();
     if (find_value(vv, config_sdn_path_)) {
-      project_config_ = vv.clone();
+      project_config_ = vv;
     }
     else {
       MEMORIA_MAKE_GENERIC_ERROR(
@@ -343,20 +341,19 @@ public:
       ).do_throw();
     }
 
-    target_folder_ = project_->components_output_folder() + "/" + get_value(project_config_.root(), "$/path")
-        .as_varchar();
+    target_folder_ = project_->components_output_folder() + "/" + sdn_string(get_value(project_config_, "$/path"), "$/path");
 
     std::error_code ec;
     if ((!std::filesystem::create_directories(target_folder_.to_std_string(), ec)) && ec) {
       MEMORIA_MAKE_GENERIC_ERROR("Can't create directory '{}': {}", target_folder_, ec.message()).do_throw();
     }
 
-    auto pp = config_.root().value();
+    auto pp = config_.root_object();
     if (find_value(pp, "$/profiles"))
     {
-      if (pp.is_varchar())
+      if (pp.is_string())
       {
-        U8String val = pp.as_varchar();
+        U8String val = sdn_string(pp, "$/profiles");
         if (val == "ALL") {
           profiles_ = project_->profiles();
         }
@@ -364,12 +361,11 @@ public:
           MEMORIA_MAKE_GENERIC_ERROR("Invalid profile attribute '{}' value for TypeInstance for {}", type().getAsString()).do_throw();
         }
       }
-      else if (pp.is_object_array())
+      else if (pp.is_array())
       {
-        auto arr = pp.as_object_array();
         profiles_ = std::vector<U8String>();
-        for (size_t c = 0; c < arr.size(); c++) {
-          profiles_.value().push_back(arr.get(c).value().as_varchar());
+        for (uint64_t c = 0; c < pp.size(); c++) {
+          profiles_.value().push_back(sdn_string(*pp.at(c), "$/profiles"));
         }
       }
       else {

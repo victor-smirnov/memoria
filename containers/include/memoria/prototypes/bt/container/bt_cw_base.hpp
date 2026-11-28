@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -109,7 +110,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     using Base::CTR_PROPERTIES_IDX;
     using Base::CTR_REFERENCES_IDX;
 
-    TreeNodePtr createRootLeaf() const {
+    Expected<TreeNodePtr> createRootLeaf() const {
         return self().ctr_create_root_node(0, true, -1);
     }
 
@@ -136,7 +137,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return self().leaf_dispatcher().dispatch(node, MakeLeafUpdateStateFn<LeafPath>());
     }
 
-    void ctr_upsize_node(TreePathT& path, size_t level, size_t upsize)
+    Expected<void> ctr_upsize_node(TreePathT& path, size_t level, size_t upsize)
     {
         size_t free_space = path[level]->allocator()->free_space();
 
@@ -155,20 +156,22 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
                 total_free_space += additional_free_space;
             }
 
-            self().ctr_cow_clone_path(path, level);
+            LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
             return self().ctr_resize_block(path, level, memory_block_size);
         }
+
+        return {};
     }
 
-    void ctr_upsize_node_2x(TreePathT& path, size_t level)
+    Expected<void> ctr_upsize_node_2x(TreePathT& path, size_t level)
     {
         size_t memory_block_size = path[level]->header().memory_block_size();
 
-        self().ctr_cow_clone_path(path, level);
+        LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
         return self().ctr_resize_block(path, level, memory_block_size * 2);
     }
 
-    void ctr_downsize_node(TreePathT& path, size_t level)
+    Expected<void> ctr_downsize_node(TreePathT& path, size_t level)
     {
         size_t memory_block_size = path[level]->header().memory_block_size();
 
@@ -184,17 +187,26 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
                 target_memory_block_size *= 2;
             }
 
-            self().ctr_cow_clone_path(path, level);
+            LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
             return self().ctr_resize_block(path, level, target_memory_block_size);
         }
+
+        return {};
     }
 
 
     virtual void set_ctr_property(U8StringView key, U8StringView value)
     {
+        return self().ctr_mutate([&]{
+            return self().ctr_set_ctr_property(key, value);
+        });
+    }
+
+    Expected<void> ctr_set_ctr_property(U8StringView key, U8StringView value)
+    {
         auto& self = this->self();
 
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
 
         TreePathT path = TreePathT::build(root, 1);
 
@@ -202,7 +214,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
         PackedMapSO<CtrPropertiesMap> map_so(map);
 
-        self.ctr_cow_clone_path(path, 0);
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+        map_so.setup(get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX));
 
         while (true)
         {
@@ -214,26 +227,35 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
                 break;
             }
             else {
-                self.ctr_upsize_node_2x(path, 0);
+                LOGOS_TRY_VOID(self.ctr_upsize_node_2x(path, 0));
                 map_so.setup(get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX));
             }
         }
+
+        return {};
     }
 
     virtual void remove_ctr_property(U8StringView key)
     {
+        return self().ctr_mutate([&]{
+            return self().ctr_remove_ctr_property(key);
+        });
+    }
+
+    Expected<void> ctr_remove_ctr_property(U8StringView key)
+    {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
+
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
         CtrPropertiesMap* map = get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX);
 
         PackedMapSO<CtrPropertiesMap> map_so(map);
-
-        self.ctr_cow_clone_path(path, 0);
         map_so.remove(key);
 
-        self.ctr_downsize_node(path, 0);
+        return self.ctr_downsize_node(path, 0);
     }
 
 
@@ -246,15 +268,23 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
     virtual void set_ctr_reference(U8StringView key, const CtrID& value)
     {
+        return self().ctr_mutate([&]{
+            return self().ctr_set_ctr_reference(key, value);
+        });
+    }
+
+    Expected<void> ctr_set_ctr_reference(U8StringView key, const CtrID& value)
+    {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
 
         CtrReferencesMap* map = get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX);
 
         PackedMapSO<CtrReferencesMap> map_so(map);
 
-        self.ctr_cow_clone_path(path, 0);
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+        map_so.setup(get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX));
 
         while (true)
         {
@@ -266,26 +296,35 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
                 break;
             }
             else {
-                self.ctr_upsize_node_2x(path, 0);
+                LOGOS_TRY_VOID(self.ctr_upsize_node_2x(path, 0));
                 map_so.setup(get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX));
             }
         }
+
+        return {};
     }
 
     virtual void remove_ctr_reference(U8StringView key)
     {
+        return self().ctr_mutate([&]{
+            return self().ctr_remove_ctr_reference(key);
+        });
+    }
+
+    Expected<void> ctr_remove_ctr_reference(U8StringView key)
+    {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
+
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
         CtrReferencesMap* map = get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX);
 
         PackedMapSO<CtrReferencesMap> map_so(map);
-
-        self.ctr_cow_clone_path(path, 0);
         map_so.remove(key);
 
-        self.ctr_downsize_node(path, 0);
+        return self.ctr_downsize_node(path, 0);
     }
 
 
@@ -303,28 +342,30 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
 
-    void ctr_root_to_node(const TreeNodePtr& node)
+    Expected<void> ctr_root_to_node(const TreeNodePtr& node)
     {
-        self().ctr_update_block_guard(node);
+        LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
         node->set_root(false);
         node->clear_metadata();
+        return {};
     }
 
-    void ctr_node_to_root(const TreeNodePtr& node)
+    Expected<void> ctr_node_to_root(const TreeNodePtr& node)
     {
         auto& self = this->self();
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
 
-        self.ctr_update_block_guard(node);
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
         node->set_root(true);
         return self.ctr_copy_root_metadata(root, node);
     }
 
-    void ctr_copy_root_metadata(const TreeNodeConstPtr& src, const TreeNodePtr& tgt)
+    Expected<void> ctr_copy_root_metadata(const TreeNodeConstPtr& src, const TreeNodePtr& tgt)
     {
-        self().ctr_update_block_guard(tgt);
-        return tgt->copy_metadata_from(src.block());
+        LOGOS_TRY_VOID(self().ctr_update_block_guard(tgt));
+        tgt->copy_metadata_from(src.block());
+        return {};
     }
 
     bool ctr_can_convert_to_root(const TreeNodeConstPtr& node, psize_t metadata_size) const {
@@ -356,12 +397,13 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 //    }
 
 
-    void ctr_set_ctr_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
+    Expected<void> ctr_set_ctr_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
     {
         MEMORIA_V1_ASSERT_TRUE(node.isSet());
 
-        self().ctr_update_block_guard(node);
+        LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
         node->setMetadata(metadata);
+        return {};
     }
 
 //    Metadata ctr_get_root_metadata() const
@@ -384,7 +426,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
      * \param node Must be a root node
      * \param metadata to set
      */
-    void ctr_set_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
+    Expected<void> ctr_set_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
     {
         return ctr_set_ctr_root_metadata(node, metadata);
     }
@@ -417,46 +459,50 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
     void set_new_block_size(int32_t block_size)
     {
-        auto& self = this->self();
+        return self().ctr_mutate([&]() -> Expected<void> {
+            auto& self = this->self();
 
-        auto root_block = self.ctr_get_root_node();
+            LOGOS_TRY(auto root_block, self.ctr_get_root_node());
 
-        TreePathT path = TreePathT::build(root_block, 1);
-        self.ctr_cow_clone_path(path, 0);
+            TreePathT path = TreePathT::build(root_block, 1);
+            LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
-        Metadata* meta = get<Metadata>(path.root().as_mutable()->allocator(), METADATA_IDX);
-        meta->memory_block_size() = block_size;
+            Metadata* meta = get<Metadata>(path.root().as_mutable()->allocator(), METADATA_IDX);
+            meta->memory_block_size() = block_size;
+            return {};
+        });
     }
 
 
 
     template <typename Node>
-    TreeNodePtr ctr_create_node_fn(int32_t size) const
+    Expected<TreeNodePtr> ctr_create_node_fn(int32_t size) const
     {
         auto& self = this->self();
-        auto node = static_cast_block<TreeNodePtr>(self.store().createBlock(size, self.name()));
+        LOGOS_TRY(auto block, self.store().createBlock(size, self.name()));
+        auto node = static_cast_block<TreeNodePtr>(std::move(block));
         node->header().block_type_hash() = Node::NodeType::hash();
         return node;
     }
 
 
-    MEMORIA_V1_CONST_STATIC_FN_WRAPPER_RTN(CreateNodeFn, ctr_create_node_fn, TreeNodePtr);
-    TreeNodePtr createNonRootNode(int16_t level, bool leaf, int32_t size = -1) const
+    MEMORIA_V1_CONST_STATIC_FN_WRAPPER_RTN(CreateNodeFn, ctr_create_node_fn, Expected<TreeNodePtr>);
+    Expected<TreeNodePtr> createNonRootNode(int16_t level, bool leaf, int32_t size = -1) const
     {
         auto& self = this->self();
 
         if (size == -1)
         {
-            auto root_block = self.ctr_get_block(self.root());
+            LOGOS_TRY(auto root_block, self.ctr_get_block(self.root()));
             const Metadata* meta = get<const Metadata>(root_block->allocator(), METADATA_IDX);
             size = meta->memory_block_size();
         }
 
-        auto node = self.default_dispatcher().dispatch2(
+        LOGOS_TRY(auto node, self.default_dispatcher().dispatch2(
             leaf,
             CreateNodeFn(self),
             size
-        );
+        ));
 
         node->header().ctr_type_hash() = self.hash();
         
@@ -478,23 +524,21 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
     MEMORIA_V1_DECLARE_NODE_FN(InitRootMetadataFn, init_root_metadata);
-    TreeNodePtr ctr_create_root_node(int16_t level, bool leaf, int32_t size = -1) const
+    Expected<TreeNodePtr> ctr_create_root_node(int16_t level, bool leaf, int32_t size = -1) const
     {
         auto& self = this->self();
 
         if (size == -1 && self.root().is_set())
         {
-            self.root().is_set();
-
-            auto root_block = self.ctr_get_block(self.root());
+            LOGOS_TRY(auto root_block, self.ctr_get_block(self.root()));
             const Metadata* meta = get<const Metadata>(root_block->allocator(), METADATA_IDX);
             size = meta->memory_block_size();
         }
 
-        auto node = self.node_dispatcher().dispatch2(
+        LOGOS_TRY(auto node, self.node_dispatcher().dispatch2(
             leaf,
             CreateNodeFn(self), size
-        );
+        ));
 
         node->header().ctr_type_hash() = self.hash();
         
@@ -507,7 +551,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
         if (self.root().is_set())
         {
-            auto root_block = self.ctr_get_block(self.root());
+            LOGOS_TRY(auto root_block, self.ctr_get_block(self.root()));
             node->copy_metadata_from(root_block.block());
         }
         else {
@@ -539,7 +583,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return node;
     }
 
-    TreeNodePtr ctr_create_node(int16_t level, bool root, bool leaf, int32_t size = -1) const
+    Expected<TreeNodePtr> ctr_create_node(int16_t level, bool root, bool leaf, int32_t size = -1) const
     {
         auto& self = this->self();
         if (root) {
@@ -621,22 +665,30 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 //        }
 //    }
 
+    // Called from the container's constructor, which still throws
+    // (TEMPORARY, the container types are the next step).
     void do_create_ctr(const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
+    {
+        value_or_throw(ctr_create_ctr(ctr_id, ctr_type_name));
+    }
+
+    Expected<void> ctr_create_ctr(const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
     {
         auto& self = this->self();
 
         self.init_dispatchers();
 
-        auto has_root = self.store().hasRoot(ctr_id);
+        LOGOS_TRY(auto has_root, self.store().hasRoot(ctr_id));
 
         if (has_root)
         {
-            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} already exists", ctr_id).do_throw();
+            return make_error(ErrorCode::CONFLICT, "Container with name {} already exists", ctr_id);
         }
 
         self.configure_types(ctr_type_name, self.branch_node_ext_data(), self.leaf_node_ext_data());
 
-        auto node = self.createRootLeaf();
+        LOGOS_TRY_VOID(self.store().reserve_blocks(ctr_id, 1, -1));
+        LOGOS_TRY(auto node, self.createRootLeaf());
 
         return self.set_root(node->id());
     }

@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,9 +35,9 @@ namespace reactor {
 class BufferedFileOutputStreamHandlerImpl: public FileOutputStreamHandler {
     File file_;
     uint64_t position_{};
-    
+
 public:
-    BufferedFileOutputStreamHandlerImpl(const boost::filesystem::path& file_name);
+    explicit BufferedFileOutputStreamHandlerImpl(File file);
 	virtual ~BufferedFileOutputStreamHandlerImpl() noexcept;
 
 
@@ -105,10 +106,9 @@ private:
 class BufferedFileInputStreamHandlerImpl: public FileInputStreamHandler {
     File file_;
     uint64_t position_{};
-    int64_t size_;
 
 public:
-    BufferedFileInputStreamHandlerImpl(const boost::filesystem::path& file_name);
+    explicit BufferedFileInputStreamHandlerImpl(File file);
 
 	virtual ~BufferedFileInputStreamHandlerImpl() noexcept;
 
@@ -167,22 +167,28 @@ private:
     template <typename T>
     T readT()
     {
-        T value;
+        T value{};
+
+        if (failed()) {
+            return value;
+        }
 
         auto len = read(&value, 0, sizeof(T));
 
         if (len == sizeof(T)) {
             return value;
         }
-        else {
-            MMA_THROW(Exception()) << WhatCInfo("Can't read value from InputStreamHandler");
+
+        if (!failed()) {
+            fail(make_error(ErrorCode::END_OF_FILE, "can't read {} bytes from {}: end of file", sizeof(T), file_.path().string()));
         }
+        return T{};
     }
 };
     
 
-BufferedFileOutputStreamHandlerImpl::BufferedFileOutputStreamHandlerImpl(const boost::filesystem::path& file_name):
-    file_(open_buffered_file(file_name, FileFlags::WRONLY | FileFlags::CREATE)) //
+BufferedFileOutputStreamHandlerImpl::BufferedFileOutputStreamHandlerImpl(File file):
+    file_(std::move(file))
 {
 }
 
@@ -192,25 +198,37 @@ BufferedFileOutputStreamHandlerImpl::~BufferedFileOutputStreamHandlerImpl() noex
 
 
 
-void BufferedFileOutputStreamHandlerImpl::flush() {
-    file_.fsync();
+void BufferedFileOutputStreamHandlerImpl::flush()
+{
+    if (auto res = file_.fsync(); !res) {
+        fail(std::move(res.error()));
+    }
 }
 
 void BufferedFileOutputStreamHandlerImpl::close()
 {
-    file_.close();
+    if (auto res = file_.close(); !res) {
+        fail(std::move(res.error()));
+    }
 }
 
 void BufferedFileOutputStreamHandlerImpl::write(const void* mem, size_t offset, size_t length)
 {
+    if (failed()) {
+        return;
+    }
+
     const uint8_t* data = static_cast<const uint8_t*>(mem) + offset;
-    size_t total_size = file_.write(data, position_, length);
+    auto written = file_.write(data, position_, length);
+    if (!written) {
+        fail(std::move(written.error()));
+        return;
+    }
 
-    position_ += total_size;
+    position_ += *written;
 
-    if (total_size != length)
-    {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Can't write {} bytes to file", length));
+    if (*written != length) {
+        fail(make_error(ErrorCode::IO, "can't write {} bytes to file {}: {} written", length, file_.path().string(), *written));
     }
 }
 
@@ -218,10 +236,9 @@ void BufferedFileOutputStreamHandlerImpl::write(const void* mem, size_t offset, 
 
 
 
-BufferedFileInputStreamHandlerImpl::BufferedFileInputStreamHandlerImpl(const boost::filesystem::path& file_name):
-    file_(open_buffered_file(file_name, FileFlags::RDONLY))
+BufferedFileInputStreamHandlerImpl::BufferedFileInputStreamHandlerImpl(File file):
+    file_(std::move(file))
 {
-    size_ = boost::filesystem::file_size(file_name);
 }
 
 BufferedFileInputStreamHandlerImpl::~BufferedFileInputStreamHandlerImpl() noexcept
@@ -231,29 +248,43 @@ BufferedFileInputStreamHandlerImpl::~BufferedFileInputStreamHandlerImpl() noexce
 
 void BufferedFileInputStreamHandlerImpl::close()
 {
-    file_.close();
+    if (auto res = file_.close(); !res) {
+        fail(std::move(res.error()));
+    }
 }
 
 
 size_t BufferedFileInputStreamHandlerImpl::read(void* mem, size_t offset, size_t length)
 {
+    if (failed()) {
+        return 0;
+    }
+
     uint8_t* data = static_cast<uint8_t*>(mem) + offset;
-    size_t size = file_.read(data, position_, length);
-    
-    position_ += size;
-    
-    return size;
+    auto size = file_.read(data, position_, length);
+    if (!size) {
+        fail(std::move(size.error()));
+        return 0;
+    }
+
+    position_ += *size;
+
+    return *size;
 }
 
 
 }
 
-std::unique_ptr<FileOutputStreamHandler> FileOutputStreamHandler::create_buffered(const boost::filesystem::path& file) {
-    return std::make_unique<reactor::BufferedFileOutputStreamHandlerImpl>(file);
+Expected<std::unique_ptr<FileOutputStreamHandler>> FileOutputStreamHandler::create_buffered(const std::filesystem::path& file)
+{
+    LOGOS_TRY(auto ff, reactor::open_buffered_file(file, reactor::FileFlags::WRONLY | reactor::FileFlags::CREATE));
+    return std::unique_ptr<FileOutputStreamHandler>(std::make_unique<reactor::BufferedFileOutputStreamHandlerImpl>(std::move(ff)));
 }
 
-std::unique_ptr<FileInputStreamHandler> FileInputStreamHandler::create_buffered(const boost::filesystem::path& file) {
-    return std::make_unique<reactor::BufferedFileInputStreamHandlerImpl>(file);
+Expected<std::unique_ptr<FileInputStreamHandler>> FileInputStreamHandler::create_buffered(const std::filesystem::path& file)
+{
+    LOGOS_TRY(auto ff, reactor::open_buffered_file(file, reactor::FileFlags::RDONLY));
+    return std::unique_ptr<FileInputStreamHandler>(std::make_unique<reactor::BufferedFileInputStreamHandlerImpl>(std::move(ff)));
 }
     
     

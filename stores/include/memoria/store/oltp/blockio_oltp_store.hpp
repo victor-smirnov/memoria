@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,8 +26,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
-#include <boost/filesystem/path.hpp>
-#include <boost/filesystem/operations.hpp>
+#include <filesystem>
 
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
@@ -40,6 +40,8 @@ namespace memoria {
 
 template <typename Profile>
 class BlockIOOLTPStore: public BlockIOOLTPStoreBase<Profile>, public EnableSharedFromThis<BlockIOOLTPStore<Profile>> {
+    bool destructing_{false};
+
 
     using Base = BlockIOOLTPStoreBase<Profile>;
 
@@ -85,8 +87,21 @@ public:
 
     }
 
+    // close() may commit a system snapshot (prepare_to_close -> flush), and a
+    // snapshot holds its store; once destruction has begun shared_from_this()
+    // throws bad_weak_ptr, so that snapshot gets a non-owning pointer. It
+    // lives only inside close().
     ~BlockIOOLTPStore() noexcept {
-       close();
+        destructing_ = true;
+        close();
+    }
+
+    SharedPtr<BlockIOOLTPStore> owner_ptr()
+    {
+        if (MMA_UNLIKELY(destructing_)) {
+            return SharedPtr<BlockIOOLTPStore>(SharedPtr<BlockIOOLTPStore>(), this);
+        }
+        return this->shared_from_this();
     }
 
     U8String describe() const override {
@@ -174,7 +189,7 @@ private:
 
         auto ptr = snp_make_shared<BlockIOOLTPStoreReadOnlySnapshot<Profile>>
         (
-            this->shared_from_this(), block_io_, snapshot_descr
+            this->owner_ptr(), block_io_, snapshot_descr
         );
 
         ptr->post_init();
@@ -190,7 +205,7 @@ private:
 //        }
 
         BasicWritableSnapshotPtr ptr = snp_make_shared<BlockIOOLTPStoreWritableSnapshot<Profile>>(
-            this->shared_from_this(), block_io_, snapshot_descr
+            this->owner_ptr(), block_io_, snapshot_descr
         );
 
         ptr->open_snapshot();
@@ -205,7 +220,7 @@ private:
     ) //override
     {
         BasicWritableSnapshotPtr ptr = snp_make_shared<BlockIOOLTPStoreWritableSnapshot<Profile>>(
-            this->shared_from_this(), block_io_, snapshot_descr
+            this->owner_ptr(), block_io_, snapshot_descr
         );
 
         ptr->init_snapshot(consistency_point, head);
@@ -215,7 +230,7 @@ private:
     virtual OLTPWritableSnapshotPtr do_create_writable_for_init(CDescrPtr snapshot_descr) override
     {
         BasicWritableSnapshotPtr ptr = snp_make_shared<BlockIOOLTPStoreWritableSnapshot<Profile>>(
-            this->shared_from_this(), block_io_, snapshot_descr
+            this->owner_ptr(), block_io_, snapshot_descr
         );
 
         ptr->init_store_snapshot();
@@ -223,7 +238,7 @@ private:
     }
 
     virtual SharedPtr<OLTPStoreBase<Profile>> self_ptr() override {
-        return this->shared_from_this();
+        return this->owner_ptr();
     }
 };
 

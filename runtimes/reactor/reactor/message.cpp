@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,11 +25,11 @@ namespace reactor {
 
 void FiberIOMessage::finish()
 {
-    if (!context_)
+    if (context_)
     {
         auto fiber_context_tmp = context_;
         context_ = nullptr;
-        engine().scheduler()->resume(fiber_context_tmp);
+        engine().resume_fiber(fiber_context_tmp);
     }
     else {
         std::cout << "Empty iowait_queue for " << describe() << ". Aborting." << std::endl;
@@ -45,27 +46,15 @@ std::string FiberIOMessage::describe()
 
 void FiberIOMessage::wait_for()
 {    
-    FiberContext* fiber_context = boost::fibers::context::active();
-    
     BOOST_ASSERT(context_ == nullptr);
 
-    context_ = fiber_context;
-    engine().scheduler()->suspend(fiber_context);
+    context_ = engine().running_fiber();
+    engine().suspend_fiber("fiber io");
 }
-
-MemoryMessage* MemoryMessage::make_instance(MemoryObject* obj)
-{
-    using PoolT = MessagePool<MemoryMessage>;
-    static thread_local boost::local_shared_ptr<PoolT> pool = boost::make_local_shared<PoolT>();
-    return pool->allocate(engine().cpu(), obj);
-}
-
 
 DummyMessage* DummyMessage::make_instance(int cpu)
 {
-    using PoolT = MessagePool<DummyMessage>;
-    static thread_local boost::local_shared_ptr<PoolT> pool = boost::make_local_shared<PoolT>();
-    return pool->allocate(cpu, true);
+    return new DummyMessage(cpu, true);
 }
 
 }}

@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +15,7 @@
 // limitations under the License.
 
 #include <memoria/core/strings/format.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 
 #include <code_module.hpp>
@@ -62,9 +63,14 @@ public:
   {
     Invocation->getFrontendOpts().SkipFunctionBodies = true;
 
+    // The DiagnosticsEngine refers to the invocation's DiagnosticOptions,
+    // and the ASTUnit keeps the invocation alive, so no separate copy
+    // of the options is needed (same as clang's own ASTBuilderAction).
     std::unique_ptr<ASTUnit> AST = ASTUnit::LoadFromCompilerInvocation(
         Invocation, std::move(PCHContainerOps),
-        CompilerInstance::createDiagnostics(&Invocation->getDiagnosticOpts(),
+        /*DiagOpts=*/nullptr,
+        CompilerInstance::createDiagnostics(Files->getVirtualFileSystem(),
+                                            Invocation->getDiagnosticOpts(),
                                             DiagConsumer,
                                             /*ShouldOwnClient=*/false),
         Files);

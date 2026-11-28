@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,8 +20,4 @@
 #include <memoria/core/exceptions/base.hpp>
 #include <memoria/core/exceptions/core.hpp>
 
-#ifdef _WIN32
-#include <memoria/core/exceptions/win32_system.hpp>
-#else
 #include <memoria/core/exceptions/linux_system.hpp>
-#endif

@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +20,10 @@
 #include <memoria/hrpc/hrpc.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <cstring>
+#include <new>
+#include <vector>
 
 namespace memoria {
 
@@ -45,11 +50,61 @@ constexpr NamedCode STREAM3 = NamedCode(3, "stream3");
 SessionPtr session();
 void set_session(SessionPtr session);
 
-hrpc::Response normal_rq_handler(ContextPtr context);
-hrpc::Response errors_handler(ContextPtr context);
-hrpc::Response input_stream_handler(ContextPtr context);
-hrpc::Response output_stream_handler(ContextPtr context);
-hrpc::Response cancel_rq_handler(ContextPtr context);
+Expected<hrpc::Response> normal_rq_handler(ContextPtr context);
+Expected<hrpc::Response> errors_handler(ContextPtr context);
+Expected<hrpc::Response> input_stream_handler(ContextPtr context);
+Expected<hrpc::Response> output_stream_handler(ContextPtr context);
+Expected<hrpc::Response> cancel_rq_handler(ContextPtr context);
+
+// The value, or fail the test with the error's chain.
+template <typename T>
+T require_value(Expected<T>&& result)
+{
+    if (!result) {
+        FAIL(describe(result.error()));
+    }
+    if constexpr (!std::is_void_v<T>) {
+        return std::move(*result);
+    }
+}
+
+// Calls the endpoint over the test session and waits for the response.
+inline hrpc::Response call_and_wait(const UID256& endpoint, hrpc::Request rq)
+{
+    auto call = require_value(session()->call(endpoint, rq));
+    return require_value(call->wait());
+}
+
+
+// Raw frames, for the tests that play a broken peer.
+using Bytes = std::vector<uint8_t>;
+
+inline hrpc::CallID call_id_of(const Bytes& frame)
+{
+    hrpc::MessageHeader header;
+    std::memcpy(&header, frame.data(), sizeof(header));
+    return header.call_id();
+}
+
+inline hrpc::MessageType message_type_of(const Bytes& frame)
+{
+    hrpc::MessageHeader header;
+    std::memcpy(&header, frame.data(), sizeof(header));
+    return header.message_type();
+}
+
+// A header-only message in an 8-aligned buffer.
+inline Bytes header_message(uint32_t optionals, hrpc::MessageType type, hrpc::CallID call_id)
+{
+    Bytes bytes(hrpc::MessageHeader::header_size_for(optionals));
+    alignas(hrpc::MessageHeader) uint8_t buf[128]{};
+    hrpc::MessageHeader* header = new (buf) hrpc::MessageHeader(optionals);
+    header->set_message_type(type);
+    header->set_call_id(call_id);
+    header->set_message_size(static_cast<uint32_t>(bytes.size()));
+    std::memcpy(bytes.data(), buf, bytes.size());
+    return bytes;
+}
 
 
 }

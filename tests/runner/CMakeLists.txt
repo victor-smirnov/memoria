@@ -1,4 +1,5 @@
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,21 +15,18 @@
 
 file(GLOB RUNNER_SOURCES *.cpp *.hpp)
 
-if (UNIX)
-  file(GLOB POSIX_RUNNER_SOURCES posix/*.cpp)
-endif()
-
 file(GLOB_RECURSE RUNNER_HEADERS include/*.hpp)
 
+find_package(ftxui CONFIG REQUIRED)
+
 add_library(TestsRunnerLib STATIC)
-set_target_properties(TestsRunnerLib PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(TestsRunnerLib PROPERTIES OUTPUT_NAME memoria_tests_runner_lib)
 
-target_link_libraries(TestsRunnerLib PUBLIC Core AsioLib Boost::program_options ftxui::dom ftxui::screen ftxui::component)
+target_link_libraries(TestsRunnerLib PUBLIC Core ReactorLib Boost::program_options ftxui::dom ftxui::screen ftxui::component)
 target_include_directories(TestsRunnerLib PUBLIC include)
 
 target_sources(
   TestsRunnerLib
-  PRIVATE ${RUNNER_SOURCES} ${POSIX_RUNNER_SOURCES}
+  PRIVATE ${RUNNER_SOURCES}
   PRIVATE ${RUNNER_HEADERS}
 )

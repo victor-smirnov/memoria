@@ -1,4 +1,5 @@
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,7 @@
 #include <memoria/core/strings/strings.hpp>
 #include <memoria/core/tools/terminal.hpp>
 
-#ifndef _MSC_VER
 #include <unistd.h>
-#endif
 
 #include <string>
 #include <iostream>

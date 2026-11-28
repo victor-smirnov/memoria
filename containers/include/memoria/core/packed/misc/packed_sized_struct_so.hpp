@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/core/types.hpp>
 
 #include <memoria/profiles/common/block_operations.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 #include <memoria/api/common/ctr_batch_input.hpp>
@@ -99,7 +100,7 @@ public:
         return data_->size();
     }
 
-    void check() const {
+    Expected<void> check() const {
         return data_->check();
     }
 
@@ -108,14 +109,14 @@ public:
     }
 
     template <typename DT>
-    PkdUpdateStatus prepare_insert_io_substream(size_t at, const HermesDTBuffer<DT>& substream, size_t start, size_t size, UpdateState&) {
+    PkdUpdateStatus prepare_insert_io_substream(size_t at, const BatchDTBuffer<DT>& substream, size_t start, size_t size, UpdateState&) {
         return PkdUpdateStatus::SUCCESS;
     }
 
 
     // FIXME: Adapt to multicolumn!
     template <typename DT>
-    size_t commit_insert_io_substream(size_t at, const HermesDTBuffer<DT>& substream, size_t start, size_t size, UpdateState&)
+    size_t commit_insert_io_substream(size_t at, const BatchDTBuffer<DT>& substream, size_t start, size_t size, UpdateState&)
     {
         insert_space(0, size);
         return size;

@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +23,7 @@
 
 #include <memoria/core/types/fn_traits.hpp>
 #include <memoria/core/types/list/tuple.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher_detail.hpp>
@@ -66,11 +67,6 @@ struct IsVoid {
 
 template <>
 struct IsVoid<void> {
-    static const bool Value = true;
-};
-
-template <>
-struct IsVoid<Result<void>> {
     static const bool Value = true;
 };
 

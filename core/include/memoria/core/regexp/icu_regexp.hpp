@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/memory/smart_ptrs.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
@@ -33,33 +35,6 @@ class ICURegexMatcherImpl;
 class ICURegexPatternImpl;
 }
 
-class ICUParseException: public std::exception {
-    U16String pattern_;
-    UParseError error_;
-    U8String detail_;
-public:
-    ICUParseException(U16String pattern, const UErrorCode& code, const UParseError& error):
-        pattern_(std::move(pattern)),
-        error_(error),
-        detail_(
-            U16String(u"ParseError: ")
-            + U16String(U8String(u_errorName(code)))
-            + U16String(" : ")
-            + U16String(ptr_cast<const char16_t>(error_.preContext))
-            + U16String(ptr_cast<const char16_t>(error_.postContext))
-        )
-    {}
-
-    virtual const char* what() const noexcept {
-        return detail_.data();
-    }
-
-    static void assertOk(const U16String& pattern, const UErrorCode& code, const UParseError& parse_error) {
-        if (U_FAILURE(code)) {
-            throw ICUParseException(pattern, code, parse_error);
-        }
-    }
-};
 
 
 
@@ -176,8 +151,9 @@ public:
     void split(const U16String& text, const ICURangeConsumerFn& consumer);
 
 
-    static ICURegexPattern compile(U16String pattern, uint32_t flags = 0);
-    static ICURegexPattern compile(const CU16ProviderPtr& pattern, uint32_t flags = 0, int32_t buffer_size = 512);
+    // ErrorCode::PARSE_ERROR when the pattern does not compile.
+    static Expected<ICURegexPattern> compile(U16String pattern, uint32_t flags = 0);
+    static Expected<ICURegexPattern> compile(const CU16ProviderPtr& pattern, uint32_t flags = 0, int32_t buffer_size = 512);
 };
 
 }

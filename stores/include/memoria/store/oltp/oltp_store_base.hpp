@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -83,7 +84,6 @@ protected:
     uint64_t cp_snapshots_threshold_{10000};
     uint64_t cp_timeout_{1000}; // 1 second
 
-    //hermes::HermesCtr store_params_;
 
     bool active_writer_{false};
 
@@ -179,7 +179,7 @@ public:
 //            return open_readonly(snapshot.get());
 //        }
 //        else {
-//            make_generic_error_with_source(MA_SRC, "Can't find snapshot {}", snapshot_id).do_throw();
+//            MEMORIA_MAKE_GENERIC_ERROR("Can't find snapshot {}", snapshot_id).do_throw();
 //        }
 
 

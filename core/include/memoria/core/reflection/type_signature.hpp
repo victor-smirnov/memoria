@@ -1,4 +1,5 @@
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,29 +29,21 @@
 
 #include <memoria/core/reflection/reflection.hpp>
 
-#include <boost/variant.hpp>
-#include <boost/optional.hpp>
-#include <boost/fusion/include/adapt_struct.hpp>
 
 
 #include <unordered_map>
 
 namespace memoria {
 
-namespace hermes {
-class HermesCtrView;
-}
-
+// A container's type declaration in its canonical text: the declaration's
+// to_cxx_string (ADR 0062 R11g). A container factory is found by this text and
+// its instance by the text's hash, so make_normalized is the only way to make one.
 class TypeSignature {
     U8String name_;
 
-    TypeSignature(U8StringView name, int):
-        name_(name)
-    {}
+    explicit TypeSignature(U8String name): name_(std::move(name)) {}
 
 public:
-    TypeSignature(U8StringView name);
-
     const U8String& name() const {
         return name_;
     }
@@ -63,32 +56,35 @@ public:
         return name_ == other.name_;
     }
 
-    static TypeSignature make_normalized(U8StringView str);
-
-    hermes::HermesCtr parse() const;
-    static hermes::HermesCtr parse(U8StringView str);
+    // ErrorCode::PARSE_ERROR when `str` is not a datatype declaration.
+    static Expected<TypeSignature> make_normalized(U8StringView str) {
+        LOGOS_TRY(U8String name, normalize_type_declaration(str));
+        return TypeSignature(std::move(name));
+    }
 };
 
 
+// The signature of a C++ type. The name comes from the compiler, so a name
+// that Writ can't parse is a programming error and terminates.
 template<typename T>
 TypeSignature make_datatype_signature(T obj)
 {
     auto name = TypeNameFactory<T>::name();
-    return TypeSignature::make_normalized(name);
+    return value_or_terminate(TypeSignature::make_normalized(name));
 }
 
 template<typename T>
 TypeSignature make_datatype_signature()
 {
     auto name = TypeNameFactory<T>::name();
-    return TypeSignature::make_normalized(name);
+    return value_or_terminate(TypeSignature::make_normalized(name));
 }
 
 template<typename T>
 U8String make_datatype_signature_string()
 {
     auto name = TypeNameFactory<T>::name();
-    return normalize_type_declaration(name);
+    return value_or_terminate(normalize_type_declaration(name));
 }
 
 }

@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/flat_map/flat_hash_map.hpp>
 #include <memoria/store/swmr/mapped/swmr_mapped_store_common.hpp>
 #include <memoria/store/swmr/common/swmr_store_writable_snapshot_base.hpp>
 #include <memoria/store/swmr/common/allocation_pool.hpp>
@@ -71,7 +73,6 @@ class MappedSWMRStoreWritableSnapshot<CowLiteProfileT<ChildProfile>>:
     using typename Base::AllocationMetadataT;
 
     using CtrID = ProfileCtrID<Profile>;
-    using CtrReferenceableResult = Result<CtrReferenceable<ApiProfile<Profile>>>;
 
     using typename Base::State;
     using Base::BASIC_BLOCK_SIZE;
@@ -82,6 +83,9 @@ class MappedSWMRStoreWritableSnapshot<CowLiteProfileT<ChildProfile>>:
     Span<uint8_t> buffer_;
 
     mutable boost::object_pool<Shared> shared_pool_;
+
+    // Positions of the blocks validated in this snapshot (load-time validation).
+    ska::flat_hash_set<uint64_t> validated_;
     mutable boost::object_pool<detail::MMapSBPtrPooledSharedImpl> sb_shared_pool_;
 
 public:
@@ -90,7 +94,6 @@ public:
     using Base::CustomLog2;
 
     MappedSWMRStoreWritableSnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             Span<uint8_t> buffer,
             CDescrPtr& snapshot_descriptor,
@@ -124,6 +127,13 @@ public:
             auto vv = block_id.value().value() * BASIC_BLOCK_SIZE;
 
             BlockType* block = ptr_cast<BlockType>(buffer_.data() + vv );
+
+            // Load-time validation of blocks of older snapshots, once per
+            // block and snapshot.
+            if (block->snapshot_id() != snapshot_id() && validated_.insert(block_id.value().value()).second) {
+                this->validate_mapped_block(buffer_.size(), block, block_id.value().value(), block_id.value().metadata(), block_id);
+            }
+
             Shared* shared = shared_pool_.construct(block_id, block);
             shared->set_store(this);
             shared->set_mutable(block->snapshot_id() == snapshot_id());
@@ -192,7 +202,7 @@ public:
     }
 
 
-    virtual void updateBlock(Shared* block) override {
+    virtual void update_block_legacy(Shared* block) override {
     }
 
     virtual void releaseBlock(Shared* block) noexcept override {
@@ -222,7 +232,7 @@ public:
         int32_t expected_block_size = (1 << block->id().value().metadata()) * BASIC_BLOCK_SIZE;
 
         if (block_size != expected_block_size) {
-            consumer(CheckSeverity::ERROR, make_string_document("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
+            consumer(CheckSeverity::ERROR, format_u8("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
         }
     }
 

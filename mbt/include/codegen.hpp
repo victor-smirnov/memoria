@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,15 +16,15 @@
 
 #pragma once
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/memory/memory.hpp>
-#include <memoria/core/hermes/hermes.hpp>
+#include <logos/writ/document.hpp>
+#include <logos/writ/view.hpp>
 
 #include <code_module.hpp>
 
-#include <boost/variant2/variant.hpp>
 
 #include <clang/AST/Type.h>
 #include <clang/AST/DeclCXX.h>
@@ -40,7 +41,22 @@ class APSInt;
 namespace memoria {
 namespace codegen {
 
-using namespace hermes;
+// SDN documents are Writ/C++ (Logos ADR 0062 R11a): a parsed config is a WritCtr
+// owned by its entity; what the entities hand around are views into it, valid
+// while the owner lives (the Project outlives every entity it created).
+using SdnDoc    = logos::writ::WritCtr;
+using SdnObject = logos::writ::Object;
+using SdnMap    = logos::writ::MapView;
+using SdnArray  = logos::writ::ArrayView;
+
+// Parses SDN text (a `@Type = {...}` annotation, a state file); throws on a parse
+// error, naming the byte offset.
+SdnDoc parse_sdn(U8StringView text);
+// The string at `obj`; throws naming `what` when it is not a string.
+U8String sdn_string(const SdnObject& obj, U8StringView what);
+// The init of a typed value (`@T = init`, Hermes TypedValue::constructor()); throws
+// when `obj` is not one.
+SdnObject sdn_constructor(const SdnObject& obj, U8StringView what);
 
 struct CodegenEntity;
 struct Project;
@@ -57,7 +73,7 @@ struct CodegenEntity {
 
     virtual std::vector<U8String> includes() const = 0;
 
-    virtual void dry_run(ObjectMap consumer) = 0;
+    virtual void dry_run(SdnMap consumer) = 0;
 
     virtual void generate_artifacts() = 0;
     virtual void configure() = 0;
@@ -72,8 +88,8 @@ struct Project {
     virtual void parse_configuration() = 0;
 
     virtual ShPtr<CodeModule> config_unit() const noexcept = 0;
-    virtual HermesCtr config() const noexcept = 0;
-    virtual ObjectMap config_map() const = 0;
+    virtual SdnObject config() const noexcept = 0;
+    virtual SdnObject config_map() const = 0;
     virtual U8String project_output_folder() const = 0;
     virtual U8String components_output_folder() const = 0;
     virtual U8String config_string(const U8String& sdn_path) const = 0;
@@ -84,7 +100,7 @@ struct Project {
 
     virtual std::vector<U8String> profiles() const = 0;
 
-    virtual HermesCtr dry_run() = 0;
+    virtual SdnDoc dry_run() = 0;
 
     virtual void generate_artifacts() = 0;
 
@@ -106,7 +122,7 @@ struct TypeInstance: CodegenEntity {
 
     virtual const clang::ClassTemplateSpecializationDecl* ctr_descr() const = 0;
     virtual clang::QualType type() const = 0;
-    virtual HermesCtr config() const = 0;
+    virtual SdnObject config() const = 0;
     virtual U8String name() const = 0;
     virtual U8String target_folder() const = 0;
     virtual U8String target_file(const U8String& profile) const = 0;
@@ -132,7 +148,7 @@ struct TypeFactory: CodegenEntity {
     virtual U8String name() const = 0;
 
     virtual U8String factory_id() const = 0;
-    virtual HermesCtr config() const = 0;
+    virtual SdnObject config() const = 0;
     virtual U8String type_pattern() const = 0;
 
     virtual void precompile_headers() = 0;
@@ -158,7 +174,7 @@ struct FileGenerator: CodegenEntity {
     virtual U8String target_file() const = 0;
     virtual U8String target_folder() const = 0;
 
-    static ShPtr<FileGenerator> create(ShPtr<Project> project, const U8String& sdn_path, HermesCtr config);
+    static ShPtr<FileGenerator> create(ShPtr<Project> project, const U8String& sdn_path, SdnObject config);
 };
 
 std::pair<U8String, U8String> split_path(U8String class_path);
@@ -168,7 +184,7 @@ U8String get_profile_id(U8String profile_name);
 U8String get_same_level_path(U8String path, U8String step);
 U8String join_sdn_path(Span<const U8String> path);
 
-void for_each_value(const Object& elem, const std::function<bool (const std::vector<U8String>&, const Object&)>& consumer);
+void for_each_value(const SdnObject& elem, const std::function<bool (const std::vector<U8String>&, const SdnObject&)>& consumer);
 
 template <typename T>
 T&& get_or_fail(Optional<T>&& opt, U8StringView msg)
@@ -192,7 +208,9 @@ Own<T, OK> get_or_fail(Optional<Own<T, OK>>&& opt, U8StringView msg)
     }
 }
 
-ObjectArray get_or_add_array(ObjectMap map, const U8String& name);
+SdnArray get_or_add_array(SdnMap map, const U8String& name);
+// Appends a string to an SDN array; throws when the document is out of memory.
+void sdn_push(SdnArray& arr, U8StringView value);
 
 struct ResourceNameConsumer {
     virtual ~ResourceNameConsumer() noexcept = default;
@@ -202,28 +220,28 @@ struct ResourceNameConsumer {
 };
 
 class DefaultResourceNameConsumerImpl: public ResourceNameConsumer {
-    ObjectArray sources_;
-    ObjectArray byproducts_;
+    SdnArray sources_;
+    SdnArray byproducts_;
 
 public:
-    DefaultResourceNameConsumerImpl(const ObjectArray& sources, const ObjectArray& byproducts):
+    DefaultResourceNameConsumerImpl(const SdnArray& sources, const SdnArray& byproducts):
         sources_(sources), byproducts_(byproducts)
     {}
 
     void add_source_file(std::string name) {
-        sources_.push_back_t<Varchar>(name);
+        sdn_push(sources_, name);
     }
 
     void add_byproduct_file(std::string name) {
-        byproducts_.push_back_t<Varchar>(name);
+        sdn_push(byproducts_, name);
     }
 };
 
-std::string build_output_list(const HermesCtr& doc);
+std::string build_output_list(const SdnObject& root);
 
 
 std::vector<U8String> parse_path_expression1(U8StringView path);
-bool find_value(Object& view, U8StringView path_str);
-Object get_value(Object src, U8StringView path);
+bool find_value(SdnObject& view, U8StringView path_str);
+SdnObject get_value(SdnObject src, U8StringView path);
 
 }}

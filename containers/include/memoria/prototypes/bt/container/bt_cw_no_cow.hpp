@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,33 +38,36 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
     using typename Base::Profile;
     using typename Base::ApiProfileT;
 
-    void ctr_cow_clone_path(TreePathT& path, size_t level) const {
+    Expected<void> ctr_cow_clone_path(TreePathT& path, size_t level) {
+        return {};
     }
 
-    void ctr_ref_block(const TreeNodeConstPtr& block_id) {
+    Expected<void> ctr_ref_block(const TreeNodeConstPtr& block_id) {
+        return {};
     }
 
-    void ctr_ref_block(const TreeNodePtr& block_id) {
+    Expected<void> ctr_ref_block(const TreeNodePtr& block_id) {
+        return {};
     }
 
 
-    void ctr_unref_block(const BlockID& block_id)
+    Expected<void> ctr_unref_block(const BlockID& block_id)
     {
         auto& self = this->self();
-        auto block = self.ctr_get_block(block_id);
+        LOGOS_TRY(auto block, self.ctr_get_block(block_id));
         return self.ctr_remove_node_recursively(block);
     }
 
-    void ctr_resize_block(TreePathT& path, size_t level, int32_t new_size) {
+    Expected<void> ctr_resize_block(TreePathT& path, size_t level, int32_t new_size) {
         return path[level].resize(new_size);
     }
 
-    void ctr_update_block_guard(const TreeNodePtr& node)
+    Expected<void> ctr_update_block_guard(const TreeNodePtr& node)
     {
         return node.update();
     }
 
-    void ctr_update_block_guard(const TreeNodeConstPtr& node)
+    Expected<void> ctr_update_block_guard(const TreeNodeConstPtr& node)
     {
         return node.update();
     }
@@ -73,7 +77,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
     }
 
 
-    void ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
+    Expected<void> ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
     {
         auto& self = this->self();
 
@@ -81,11 +85,11 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         start_path.clear();
         stop_path.clear();
 
-        auto new_root = self.ctr_create_root_node(0, true, -1);
+        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, -1));
 
-        self.ctr_unref_block(root->id());
+        LOGOS_TRY_VOID(self.ctr_unref_block(root->id()));
 
-        self.set_root(new_root->id());
+        LOGOS_TRY_VOID(self.set_root(new_root->id()));
 
         start_path.add_root(new_root.as_immutable());
 
@@ -93,20 +97,22 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         {
             stop_path.add_root(new_root.as_immutable());
         }
+
+        return {};
     }
 
 
-    void ctr_remove_node_recursively(const TreeNodeConstPtr& node)
+    Expected<void> ctr_remove_node_recursively(const TreeNodeConstPtr& node)
     {
         auto& self = this->self();
 
         if (!node->is_leaf())
         {
-            self.ctr_for_all_ids(node, [&](const BlockID& id)
+            for (const BlockID& id: self.ctr_get_child_ids(node))
             {
-                auto child = self.ctr_get_block(id);
-                return self.ctr_remove_node_recursively(child);
-            });
+                LOGOS_TRY(auto child, self.ctr_get_block(id));
+                LOGOS_TRY_VOID(self.ctr_remove_node_recursively(child));
+            }
         }
 
         return self.store().removeBlock(node->id());
@@ -122,10 +128,11 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
                 self.store().drop_ctr(ctr_id);
             });
 
-            auto root = self.ctr_get_root_node();
-            self.ctr_remove_node_recursively(root);
-
-            self.set_root(BlockID{});
+            self.mutation_value_or_throw([&]() -> Expected<void> {
+                LOGOS_TRY(auto root, self.ctr_get_root_node());
+                LOGOS_TRY_VOID(self.ctr_remove_node_recursively(root));
+                return self.set_root(BlockID{});
+            }());
 
             self.store().on_ctr_drop(self.name());
         }
@@ -137,9 +144,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
     void cleanup()
     {
         auto& self = this->self();
-        auto metadata = self.ctr_get_root_metadata();
+        auto metadata = self.mutation_value_or_throw(self.ctr_get_root_metadata());
 
-        TreeNodePtr new_root = self.ctr_create_node(0, true, true, metadata.memory_block_size());
+        TreeNodePtr new_root = self.mutation_value_or_throw(self.ctr_create_node(0, true, true, metadata.memory_block_size()));
 
         // FIXME: This method must preserve root metadata and
         // delegate metadata cleanup to actual containers.
@@ -147,12 +154,12 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         // FIXME: in case of container refcounting this trick
         // can drop container entirely.
         self.drop();
-        return self.set_root(new_root->id());
+        return self.mutation_value_or_throw(self.set_root(new_root->id()));
     }
 
 
 
-    void ctr_remove_redundant_root(TreePathT& path, size_t level)
+    Expected<void> ctr_remove_redundant_root(TreePathT& path, size_t level)
     {
         auto& self = this->self();
 
@@ -162,7 +169,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
 
             if (!parent->is_root())
             {
-                ctr_remove_redundant_root(path, level + 1);
+                LOGOS_TRY_VOID(ctr_remove_redundant_root(path, level + 1));
             }
 
             if (parent->is_root())
@@ -175,21 +182,24 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
                     // FIXME redesign it to use tryConvertToRoot(node) instead
                     if (self.ctr_can_convert_to_root(node, parent->root_metadata_size()))
                     {
-                        self.ctr_update_block_guard(node);
+                        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
-                        self.ctr_node_to_root(node);
-                        self.store().removeBlock(parent->id());
-                        self.set_root(node->id());
+                        LOGOS_TRY_VOID(self.ctr_node_to_root(node.as_mutable()));
+                        LOGOS_TRY_VOID(self.store().removeBlock(parent->id()));
+                        LOGOS_TRY_VOID(self.set_root(node->id()));
 
                         path.remove_root();
                     }
                 }
             }
         }
+
+        return {};
     }
 
-    void ctr_cow_ref_children_after_merge(TreeNodePtr block)
+    Expected<void> ctr_cow_ref_children_after_merge(TreeNodePtr block)
     {
+        return {};
     }
 
 //    virtual void traverse_ctr(void* node_handler) const {

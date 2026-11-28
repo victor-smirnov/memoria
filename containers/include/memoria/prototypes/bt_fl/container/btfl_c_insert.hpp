@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,7 +44,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btfl::InsertName)
     using CtrInputBuffer = typename TypesType::CtrInputBuffer;
 
 
-    BlockIteratorStatePtr ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrBatchInputFn<CtrInputBuffer> provider)
+    Expected<BlockIteratorStatePtr> ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrBatchInputFn<CtrInputBuffer> provider)
     {
         auto& self = this->self();
 
@@ -53,7 +54,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btfl::InsertName)
 
         auto pos = iter->iter_leafrank();
 
-        self.ctr_insert_provided_data(iter->path(), pos, streaming);
+        LOGOS_TRY_VOID(self.ctr_insert_provided_data(iter->path(), pos, streaming));
 
         iter->iter_finish_update(pos);
 
@@ -61,7 +62,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btfl::InsertName)
     }
 
 
-    BlockIteratorStatePtr ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrInputBuffer& input_buffer)
+    Expected<BlockIteratorStatePtr> ctr_insert_batch(BlockIteratorStatePtr&& iter, CtrInputBuffer& input_buffer)
     {
         auto& self = this->self();
 
@@ -73,7 +74,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btfl::InsertName)
 
         auto pos = iter->iter_leafrank();
 
-        self.ctr_insert_provided_data(iter->path(), pos, streaming);
+        LOGOS_TRY_VOID(self.ctr_insert_provided_data(iter->path(), pos, streaming));
 
         iter->iter_finish_update(pos);
 

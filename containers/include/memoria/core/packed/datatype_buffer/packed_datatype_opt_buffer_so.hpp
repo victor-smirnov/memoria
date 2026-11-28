@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -147,22 +148,22 @@ public:
         handler->endStruct();
     }
 
-    void check() const
+    Expected<void> check() const
     {
-        bitmap().check();
-        array().check();
+        LOGOS_TRY_VOID(bitmap().check());
+        LOGOS_TRY_VOID(array().check());
 
         auto rnk1 = bitmap().rank_eq(1);
         auto array_size = array().size();
 
         if (rnk1 != array_size)
         {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "PackedDataTypeOptBufferSO: Bitmap.rank(1) != array.size(): {} {}",
-                rnk1,
-                array_size
-            ).do_throw();
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeOptBuffer: bitmap rank(1) {} != array size {}", rnk1, array_size
+            );
         }
+
+        return {};
     }
 
     size_t size() const  {
@@ -172,11 +173,23 @@ public:
 
     /*********************** API *********************/
 
+    /// The row of the largest value: the last non-null row. If every row is
+    /// null (the array is empty), the last row, so that access() at it
+    /// gives an empty Optional. Callers check size() > 0 first.
+    ///
+    /// The all-null case is real: in a BTFL container (Multimap) a leaf that
+    /// holds only values of one entry has no keys, its branch entry key is
+    /// null, and a branch node whose children are all such leaves has only
+    /// null keys. Taking array().size() - 1 there wrapped around, and the
+    /// bitmap access at the returned row failed `pos < size`.
     size_t max_element_idx() const
     {
-        size_t array_idx = array().size() - 1;
-        size_t bm_idx = bitmap_idx(array_idx);
-        return bm_idx;
+        size_t array_size = array().size();
+        if (array_size == 0) {
+            return size() - 1;
+        }
+
+        return bitmap_idx(array_size - 1);
     }
 
     const Value value(size_t block, size_t idx) const

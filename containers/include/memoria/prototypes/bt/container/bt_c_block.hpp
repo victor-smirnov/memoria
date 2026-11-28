@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +23,8 @@
 #include <memoria/core/container/macros.hpp>
 
 #include <limits>
+#include <optional>
+#include <vector>
 
 namespace memoria {
 
@@ -39,91 +42,198 @@ public:
     using typename Base::CtrID;
     using typename Base::ROAllocatorPtr;
 
+    MEMORIA_V1_DECLARE_NODE_FN(PackedStructsFn, packed_structs);
+
+    // A node of this container's tree. It holds the container and the block, so
+    // reading the node and walking to its children looks nothing up again.
     class CtrBlockImpl: public CtrBlock<ApiProfile<ProfileT>> {
-        ROAllocatorPtr store_;
-        CtrID ctr_id_;
-        BlockID block_id_;
+        using CtrBlockPtrT = CtrBlockPtr<ApiProfile<ProfileT>>;
+
+        CtrSharedPtr<MyType> ctr_;
+        TreeNodeConstPtr block_;
+        mutable std::optional<std::vector<BlockID>> child_ids_;
+
     public:
-        CtrBlockImpl(
-                const ROAllocatorPtr& store,
-                CtrID ctr_id,
-                BlockID block_id
-        ):
-            store_(store),
-            ctr_id_(ctr_id),
-            block_id_(block_id)
+        CtrBlockImpl(CtrSharedPtr<MyType> ctr, TreeNodeConstPtr block):
+            ctr_(std::move(ctr)),
+            block_(std::move(block))
         {}
 
-        virtual bool is_leaf() const
-        {
-            auto block = static_cast_block<TreeNodeConstPtr>(store_->getBlock(block_id_));
-            return block->is_leaf();
+        virtual bool is_leaf() const {
+            return block_->is_leaf();
         }
 
-        virtual AnyID block_id() const
-        {
-            return block_id_.as_any_id();
+        virtual AnyID block_id() const {
+            return block_->id().as_any_id();
         }
 
-        virtual std::vector<CtrBlockPtr<ApiProfile<ProfileT>>> children() const
+        virtual AnyID block_uid() const {
+            return block_->uid().as_any_id();
+        }
+
+        virtual bool is_root() const {
+            return block_->is_root();
+        }
+
+        virtual size_t level() const {
+            return static_cast<size_t>(block_->level());
+        }
+
+        virtual size_t size_bytes() const {
+            return static_cast<size_t>(block_->header().memory_block_size());
+        }
+
+        virtual AnyID next_leaf_id() const
         {
-            std::vector<CtrBlockPtr<ApiProfile<ProfileT>>> children;
-
-            auto block = static_cast_block<TreeNodeConstPtr>(store_->getBlock(block_id_));
-
-            if (!block->is_leaf())
-            {
-                with_ctr([&](auto& ctr) {
-                    return ctr.ctr_for_all_ids(block, [&](const BlockID& child_id) {
-
-                        children.emplace_back(
-                            std::make_shared<CtrBlockImpl>(
-                                store_,
-                                ctr_id_,
-                                child_id
-                            )
-                        );
-                    });
-                });
+            const auto& id = block_->next_leaf_id();
+            if (id.is_set()) {
+                return id.as_any_id();
             }
+            return AnyID{};
+        }
 
+        virtual const void* data() const {
+            return &block_->header();
+        }
+
+        virtual std::vector<CtrBlockPtrT> children() const
+        {
+            std::vector<CtrBlockPtrT> children;
+            auto& ids = this->ids();
+            children.reserve(ids.size());
+            for (const auto& id: ids) {
+                children.push_back(std::make_shared<CtrBlockImpl>(ctr_, value_or_throw(ctr_->ctr_get_block(id))));
+            }
             return children;
         }
 
-        virtual void describe(std::ostream& out)  const
-        {
-            auto block = store_->getBlock(block_id_);
+        virtual size_t children_count() const {
+            return ids().size();
+        }
 
-            return with_ctr([&](auto& ctr) {
-                return ctr.ctr_dump_node(std::move(block), out);
-            });
+        virtual void for_each_child_id(const std::function<void (size_t, AnyID)>& fn) const
+        {
+            auto& ids = this->ids();
+            for (size_t c = 0; c < ids.size(); c++) {
+                fn(c, ids[c].as_any_id());
+            }
+        }
+
+        virtual CtrBlockPtrT child(size_t idx) const
+        {
+            auto& ids = this->ids();
+            if (idx >= ids.size()) {
+                MEMORIA_MAKE_GENERIC_ERROR("Node {} has no child {}: {} children", block_->id(), idx, ids.size()).do_throw();
+            }
+            return std::make_shared<CtrBlockImpl>(ctr_, value_or_throw(ctr_->ctr_get_block(ids[idx])));
+        }
+
+        virtual Optional<size_t> child_index(const AnyID& child_id) const
+        {
+            if (!is_a<BlockID>(child_id)) {
+                return Optional<size_t>{};
+            }
+            auto id = cast_to<BlockID>(child_id);
+            auto& ids = this->ids();
+            for (size_t c = 0; c < ids.size(); c++) {
+                if (ids[c] == id) {
+                    return c;
+                }
+            }
+            return Optional<size_t>{};
+        }
+
+        virtual void generate_data_events(IBlockDataEventHandler& handler) const {
+            ctr_->ctr_generate_data_events(block_, handler);
+        }
+
+        virtual std::vector<PackedStructInfo> packed_structs() const {
+            return ctr_->node_dispatcher().dispatch(block_, PackedStructsFn());
+        }
+
+        virtual Expected<void> validate() const {
+            return ctr_->ctr_validate_node(block_);
+        }
+
+        virtual void describe(std::ostream& out) const {
+            ctr_->ctr_dump_node(block_, out);
         }
 
     private:
-        void with_ctr(
-                std::function<void (MyType&)> fn
-        ) const
+        const std::vector<BlockID>& ids() const
         {
-            auto ctr_ref = store_->find(ctr_id_);
-            if (ctr_ref)
-            {
-                auto ctr_ptr = memoria_static_pointer_cast<MyType>(ctr_ref);
-                return fn(*ctr_ptr);
+            if (!child_ids_) {
+                std::vector<BlockID> ids;
+                if (!block_->is_leaf()) {
+                    ids = ctr_->ctr_get_child_ids(block_);
+                }
+                child_ids_ = std::move(ids);
             }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("No container is found for id {}", ctr_id_).do_throw();
-            }
+            return *child_ids_;
         }
     };
+
+    // The container API (CtrReferenceable) still throws: these are the
+    // boundary (TEMPORARY, value_or_throw()).
+    virtual size_t tree_height() const {
+        return value_or_throw(this->self().ctr_get_root_node())->level() + 1;
+    }
+
+    virtual CtrStats stats(bool count_nodes) const {
+        return value_or_throw(ctr_stats(count_nodes));
+    }
+
+    Expected<CtrStats> ctr_stats(bool count_nodes) const
+    {
+        auto& self = this->self();
+
+        CtrStats stats;
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
+        stats.height = root->level() + 1;
+        LOGOS_TRY(auto sizes, self.ctr_sizes());
+        stats.size = sizes[0];
+        stats.root_id = self.root().as_any_id();
+
+        if (count_nodes)
+        {
+            stats.has_node_counts = true;
+            std::vector<TreeNodeConstPtr> stack{root};
+            while (!stack.empty())
+            {
+                TreeNodeConstPtr node = std::move(stack.back());
+                stack.pop_back();
+
+                stats.bytes += node->header().memory_block_size();
+                if (node->is_leaf()) {
+                    stats.leaf_nodes++;
+                }
+                else {
+                    stats.branch_nodes++;
+                    for (const BlockID& child_id: self.ctr_get_child_ids(node)) {
+                        LOGOS_TRY(auto child, self.ctr_get_block(child_id));
+                        stack.push_back(std::move(child));
+                    }
+                }
+            }
+        }
+
+        return stats;
+    }
 
     virtual CtrBlockPtr<ApiProfile<ProfileT>> root_block()
     {
         auto& self = this->self();
-        return std::make_shared<CtrBlockImpl>(
-            self.store().self_ptr(),
-            self.name(),
-            self.root()
-        );
+        return std::make_shared<CtrBlockImpl>(self.shared_self_typed(), value_or_throw(self.ctr_get_root_node()));
+    }
+
+    virtual CtrBlockPtr<ApiProfile<ProfileT>> find_block(const AnyID& block_id)
+    {
+        auto& self = this->self();
+        return std::make_shared<CtrBlockImpl>(self.shared_self_typed(), value_or_throw(self.ctr_get_block(cast_to<BlockID>(block_id))));
+    }
+
+    CtrSharedPtr<MyType> shared_self_typed() {
+        return memoria_static_pointer_cast<MyType>(this->shared_self());
     }
 
 MEMORIA_V1_CONTAINER_PART_END

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "datascope": {
+      "type": "stdio",
+      "command": "build/dev/tools/datascope/datascope",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}

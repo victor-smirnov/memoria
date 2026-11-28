@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +23,6 @@
 #include <memoria/core/memory/malloc.hpp>
 #include <memoria/core/packed/tools/packed_struct_ptrs.hpp>
 
-#include <memoria/core/hermes/traits.hpp>
 
 #include <functional>
 
@@ -101,10 +101,10 @@ public:
         sequence_so_.ranks(idx, values);
     }
 
-    virtual void check()
+    virtual Expected<void> check()
     {
         assert_indexed();
-        sequence_so_.check();
+        return sequence_so_.check();
     }
 
     virtual void reindex()
@@ -132,14 +132,6 @@ public:
     }
 
     virtual void clear() {
-        reset();
-    }
-
-    virtual void reset(hermes::HermesCtr&) {
-        reset();
-    }
-
-    virtual void clear(hermes::HermesCtr&) {
         reset();
     }
 
@@ -189,8 +181,6 @@ public:
         return sequence_so_.symbol_runs(start, size);
     }
 
-
-    void configure(const hermes::HermesCtr& ctr, size_t stream, size_t substream) {}
 
     void reset_state() {
         reset();

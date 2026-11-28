@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,8 +30,7 @@
 
 #include <memoria/profiles/common/common.hpp>
 
-#include <boost/filesystem/operations.hpp>
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <memoria/core/reflection/type_signature.hpp>
 
@@ -274,7 +274,7 @@ struct CtrInstanceFactory {
     virtual CtrReferenceablePtr create_ctr_instance(
             const ROAllocatorPtr& allocator,
             const CtrID& ctr_id,
-            const hermes::Datatype& type_decl,
+            const TypeSignature& type_decl,
             bool writable
     ) const = 0;
 };

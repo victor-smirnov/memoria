@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,9 +16,10 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 namespace memoria {
 
@@ -77,10 +79,10 @@ static inline size_t encode_u64_56_vlen(uint8_t* array, uint64_t value)
 {
   size_t size = encode_u64_56_vlen_noex(array, value);
   if (MMA_LIKELY(size > 0)) {
-    return value;
+    return size;
   }
   else {
-    MEMORIA_MAKE_GENERIC_ERROR("Provided ui64_56 value of {} is out of range", value).do_throw();
+    panic("ui64_56 value {} is out of range", value);
   }
 }
 

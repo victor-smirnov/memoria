@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,9 +19,7 @@
 
 #include <memoria/core/config.hpp>
 
-#include <boost/exception/all.hpp>
-#include <boost/stacktrace.hpp>
-#include <boost/utility/string_view.hpp>
+
 
 #include <string>
 #include <sstream>
@@ -273,7 +272,10 @@ template <typename T>
 constexpr bool IsPackedAlignedV = alignof (T) <= 8;
 
 
-[[noreturn]] void terminate(const char* msg) noexcept;
+// Prints `msg` and calls std::terminate(); inside an AssertionScope
+// (core/tools/assert.hpp) throws AssertionFailure instead, so it is not noexcept.
+// Called from a noexcept function, it terminates in both modes.
+[[noreturn]] void terminate(const char* msg);
 
 
 template <typename Profile>
@@ -317,7 +319,7 @@ constexpr size_t SizeTMax = std::numeric_limits<size_t>::max();
 
 template <typename CodeT>
 class NamedTypedCode {
-    using StringViewT = boost::string_view;
+    using StringViewT = std::string_view;
 
     CodeT code_;
     StringViewT name_;

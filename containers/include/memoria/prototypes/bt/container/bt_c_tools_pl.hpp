@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,62 +48,52 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsPLName)
 
 
 public:
+    // The parent of a node of the path. Asking for the parent of the root is
+    // a caller bug.
     TreeNodeConstPtr ctr_get_node_parent(const TreePathT& path, size_t level) const
     {
-        if (MMA_LIKELY(level + 1 < path.size()))
-        {
-            return path[level + 1];
+        if (MMA_UNLIKELY(level + 1 >= path.size())) {
+            panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Invalid tree path parent access. Requesting level = {}, path size = {}",
-                        level,
-                        path.size()
-            ).do_throw();
-        }
+        return path[level + 1];
     }
 
 
-
-
-
-    TreeNodePtr ctr_get_node_parent_for_update(TreePathT& path, size_t level) const
+    Expected<TreeNodePtr> ctr_get_node_parent_for_update(TreePathT& path, size_t level) const
     {
-        if (MMA_LIKELY(level + 1 < path.size()))
-        {
-            path[level + 1].update();
-            return path[level + 1].as_mutable();
+        if (MMA_UNLIKELY(level + 1 >= path.size())) {
+            panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Invalid tree path parent access. Requesting level = {}, path size = {}",
-                        level,
-                        path.size()
-            ).do_throw();
-        }
+
+        LOGOS_TRY_VOID(path[level + 1].update());
+        return path[level + 1].as_mutable();
     }
 
 
 
 public:
 
-    bool ctr_get_next_node(TreePathT& path, size_t level) const;
-    bool ctr_get_prev_node(TreePathT& path, size_t level) const;
+    Expected<bool> ctr_get_next_node(TreePathT& path, size_t level) const;
+    Expected<bool> ctr_get_prev_node(TreePathT& path, size_t level) const;
 
-    void ctr_expect_next_node(TreePathT& path, size_t level) const
+    // The tree has a next (previous) node at the level: the caller knows it
+    // from the sizes it has just read, so its absence is a broken invariant.
+    Expected<void> ctr_expect_next_node(TreePathT& path, size_t level) const
     {
-        auto has_next = self().ctr_get_next_node(path, level);
-        if (!has_next) {
-            MEMORIA_MAKE_GENERIC_ERROR("Next node not found").do_throw();
+        LOGOS_TRY(auto has_next, self().ctr_get_next_node(path, level));
+        if (MMA_UNLIKELY(!has_next)) {
+            panic("Next node not found at level {} of container {}", level, self().name());
         }
+        return {};
     }
 
-    void ctr_expect_prev_node(TreePathT& path, size_t level) const
+    Expected<void> ctr_expect_prev_node(TreePathT& path, size_t level) const
     {
-        auto has_prev = self().ctr_get_prev_node(path, level);
-        if (!has_prev) {
-            MEMORIA_MAKE_GENERIC_ERROR("Previous node not found").do_throw();
+        LOGOS_TRY(auto has_prev, self().ctr_get_prev_node(path, level));
+        if (MMA_UNLIKELY(!has_prev)) {
+            panic("Previous node not found at level {} of container {}", level, self().name());
         }
+        return {};
     }
 
 protected:
@@ -115,7 +106,7 @@ MEMORIA_V1_CONTAINER_PART_END
 
 
 M_PARAMS
-bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
+Expected<bool> M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
 {
     auto& self = this->self();
 
@@ -130,17 +121,15 @@ bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
         size_t parent_idx = self.ctr_get_child_idx(parent, node->id());
         if (parent_idx < size - 1)
         {
-            auto child = self.ctr_get_node_child(parent, parent_idx + 1);
-            path[level] = child;
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx + 1, path[level]));
             return true;
         }
         else {
-            auto has_next_parent = ctr_get_next_node(path, level + 1);
+            LOGOS_TRY(auto has_next_parent, ctr_get_next_node(path, level + 1));
 
             if (has_next_parent)
             {
-                auto child = self.ctr_get_node_child(path[level + 1], 0);
-                path[level] = child;
+                LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], 0, path[level]));
                 return true;
             }
         }
@@ -151,7 +140,7 @@ bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
 
 
 M_PARAMS
-bool M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
+Expected<bool> M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
 {
     auto& self = this->self();
 
@@ -164,18 +153,16 @@ bool M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
 
         if (parent_idx > 0)
         {
-            auto child = self.ctr_get_node_child(parent, parent_idx - 1);
-            path[level] = child;
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx - 1, path[level]));
             return true;
         }
         else {
-            auto has_prev_parent = ctr_get_prev_node(path, level + 1);
+            LOGOS_TRY(auto has_prev_parent, ctr_get_prev_node(path, level + 1));
 
             if (has_prev_parent)
             {
                 auto node_size = self.ctr_get_node_size(path[level + 1], 0);
-                auto child = self.ctr_get_node_child(path[level + 1], node_size - 1);
-                path[level] = child;
+                LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], node_size - 1, path[level]));
                 return true;
             }
         }

@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -88,22 +89,20 @@ public:
     
     
     ThreadsSnapshot(
-            MaybeError& maybe_error,
             HistoryNode* history_node,
             const PersistentAllocatorPtr& history_tree,
             bool remove_cascade = false
     ):
-        Base(maybe_error, history_node, history_tree, remove_cascade)
+        Base(history_node, history_tree, remove_cascade)
     {
     }
 
     ThreadsSnapshot(
-            MaybeError& maybe_error,
             HistoryNode* history_node,
             PersistentAllocator* history_tree,
             bool remove_cascade
     ):
-        Base(maybe_error, history_node, history_tree, remove_cascade)
+        Base(history_node, history_tree, remove_cascade)
     {
     }
  
@@ -165,6 +164,10 @@ public:
     void commit(ConsistencyPoint)
     {
     	LockGuardT lock_guard(history_node_->snapshot_mutex());
+
+        if (MMA_UNLIKELY(this->failed_)) {
+            MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has failed and can't be committed, only dropped: {}", uuid(), this->failure_).do_throw();
+        }
 
         if (history_node_->is_active())
         {
@@ -276,7 +279,7 @@ public:
 
             history_tree_raw_->snapshot_map_[history_node->snapshot_id()] = history_node;
 
-            return upcast(snp_make_shared_init<MyType>(history_node, history_tree_->shared_from_this()));
+            return upcast(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
         }
         else
         {
@@ -292,7 +295,6 @@ public:
 
     SnapshotApiPtr parent()
     {
-        //using ResultT = Result<SnapshotApiPtr>;
         std::lock(history_node_->snapshot_mutex(), history_node_->allocator_mutex());
 
     	AllocatorLockGuardT lock_guard2(history_node_->allocator_mutex(), std::adopt_lock);
@@ -301,7 +303,7 @@ public:
         if (history_node_->parent())
         {
             HistoryNode* history_node = history_node_->parent();
-            return upcast(snp_make_shared_init<MyType>(history_node, history_tree_->shared_from_this()));
+            return upcast(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
         }
         else
         {

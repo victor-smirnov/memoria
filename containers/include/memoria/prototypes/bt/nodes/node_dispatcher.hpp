@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,8 @@
 
 #pragma once
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/assert.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/common/block.hpp>
 #include <memoria/prototypes/bt/nodes/node_dispatcher_tree.hpp>
@@ -293,7 +295,7 @@ public:
             return functor.treeNode(node_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", node->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", node->block_type_hash()));
         }
     }
 
@@ -308,7 +310,7 @@ public:
             return functor.treeNode(node1_so, node2_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", node1->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", node1->block_type_hash()));
         }
     }
 
@@ -323,7 +325,7 @@ public:
             return functor.treeNode(node1_so, node2_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", node1->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", node1->block_type_hash()));
         }
     }
 
@@ -338,7 +340,7 @@ public:
             return functor.treeNode(node_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", node->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", node->block_type_hash()));
         }
     }
 
@@ -359,7 +361,7 @@ public:
             return functor.treeNode(node1_so, node2_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", node1->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", node1->block_type_hash()));
         }
     }
 
@@ -379,7 +381,7 @@ public:
             return fn.treeNode(node_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type").do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", U8String("Can't dispatch btree node type"));
         }
     }
 
@@ -396,7 +398,7 @@ public:
             return fn.treeNode(node_so, std::forward<Args>(args)...);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type").do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", U8String("Can't dispatch btree node type"));
         }
     }
 

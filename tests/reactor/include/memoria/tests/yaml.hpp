@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,8 @@
 #include <memoria/core/tools/uid_256.hpp>
 #include <memoria/core/tools/uid_64.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
+#include <iostream>
 
 #include <memoria/api/store/memory_store_api.hpp>
 
@@ -37,15 +39,27 @@ template <typename T> struct IndirectStateFiledSerializer;
 
 template <typename T>
 struct IndirectStateFiledSerializer<AllocSharedPtr<IMemoryStore<T>>> {
-    static void externalize(IMemoryStorePtr<T>& alloc, boost::filesystem::path path, ConfigurationContext* context)
+    static void externalize(IMemoryStorePtr<T>& alloc, std::filesystem::path path, ConfigurationContext* context)
     {
         auto path_str = path.string();
         path_str += ".mma1";
 
-        //alloc->store(path_str);
+        // The dump is the store the failed test was working on, in the
+        // load_memory_store() format that replay and datascope open. A store
+        // left broken by the failure may not dump completely; the rest of the
+        // state is still worth saving, so the error is reported, not thrown.
+        try {
+            alloc->store(path_str);
+        }
+        catch (const std::exception& ex) {
+            std::cerr << "Can't dump the memory store to " << path_str << ": " << ex.what() << std::endl;
+        }
+        catch (...) {
+            std::cerr << "Can't dump the memory store to " << path_str << std::endl;
+        }
     }
 
-    static void internalize(IMemoryStorePtr<T>& alloc, boost::filesystem::path path, ConfigurationContext* context)
+    static void internalize(IMemoryStorePtr<T>& alloc, std::filesystem::path path, ConfigurationContext* context)
     {
         auto path_str = path.string();
         path_str += ".mma1";
@@ -88,8 +102,11 @@ struct convert<memoria::UID256> {
         if (!node.IsScalar())
             return false;
 
-        rhs = memoria::UID256::parse(node.Scalar().c_str());
-
+        auto uid = memoria::UID256::parse(node.Scalar().c_str());
+        if (!uid) {
+            return false;
+        }
+        rhs = *uid;
         return true;
     }
 };

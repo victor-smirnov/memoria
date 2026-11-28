@@ -1,5 +1,5 @@
-
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,24 +14,28 @@
 // limitations under the License.
 
 
-
-
 #include "linux_socket.hpp"
 
 namespace memoria {
 namespace reactor {
 
 
-ServerSocket::ServerSocket(const IPAddress& ip_address, uint16_t ip_port):
-    Base(MakeLocalShared<ServerSocketImpl>(ip_address, ip_port))
-{}
-
-
-void ServerSocket::listen() {
-    this->ptr_->listen();
+Expected<ServerSocket> ServerSocket::create(const IPAddress& ip_address, uint16_t ip_port)
+{
+    return create(ip_address, ip_port, ServerSocketOptions{});
 }
 
-SocketConnectionData ServerSocket::accept() {
+Expected<ServerSocket> ServerSocket::create(const IPAddress& ip_address, uint16_t ip_port, const ServerSocketOptions& options)
+{
+    LOGOS_TRY(auto impl, make_local_shared_init<ServerSocketImpl>(ip_address, ip_port, options));
+    return ServerSocket(std::move(impl));
+}
+
+Expected<void> ServerSocket::listen() {
+    return this->ptr_->listen();
+}
+
+Expected<SocketConnectionData> ServerSocket::accept() {
     return this->ptr_->accept();
 }
 
@@ -39,7 +43,7 @@ int ServerSocket::fd() const {
     return ptr_->fd();
 }
 
-void ServerSocket::close() {
+Expected<void> ServerSocket::close() {
     return ptr_->close();
 }
 
@@ -55,16 +59,18 @@ const IPAddress& ServerSocket::address() const {
     return ptr_->address();
 }
 
-ServerSocketConnection::ServerSocketConnection(SocketConnectionData&& data):
-    Base(MakeLocalShared<ServerSocketConnectionImpl>(std::move(data)))
-{}
+Expected<ServerSocketConnection> ServerSocketConnection::create(SocketConnectionData&& data)
+{
+    LOGOS_TRY(auto impl, make_local_shared_init<ServerSocketConnectionImpl>(std::move(data)));
+    return ServerSocketConnection(std::move(impl));
+}
 
 
 int ServerSocketConnection::fd() const {
     return ptr_->fd();
 }
 
-void ServerSocketConnection::close() {
+Expected<void> ServerSocketConnection::close() {
     return ptr_->close();
 }
 
@@ -89,12 +95,11 @@ ServerSocketConnection::operator SocketConnection() const {
 
 
 
-
-ClientSocket::ClientSocket(const IPAddress& ip_address, uint16_t ip_port):
-    Base(MakeLocalShared<ClientSocketImpl>(ip_address, ip_port))
-{}
-
-
+Expected<ClientSocket> ClientSocket::create(const IPAddress& ip_address, uint16_t ip_port)
+{
+    LOGOS_TRY(auto impl, make_local_shared_init<ClientSocketImpl>(ip_address, ip_port));
+    return ClientSocket(std::move(impl));
+}
 
 BinaryInputStream ClientSocket::input() {
     return this->ptr_->input();
@@ -104,8 +109,8 @@ BinaryOutputStream ClientSocket::output() {
     return this->ptr_->output();
 }
 
-void ClientSocket::close() {
-    this->ptr_->close();
+Expected<void> ClientSocket::close() {
+    return this->ptr_->close();
 }
 
 bool ClientSocket::is_closed() {

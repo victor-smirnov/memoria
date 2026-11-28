@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,53 +16,25 @@
 
 #pragma once
 
-#if __cplusplus < 201402L
-#error "C++14 is required for Memoria"
+#if __cplusplus < 202302L
+#error "C++23 is required for Memoria"
 #endif
 
-#ifdef _WIN32
-#define MMA_WINDOWS
-#elif __linux__
+#ifndef __linux__
+#error "Memoria supports only Linux"
+#endif
+
 #define MMA_LINUX
 #define MMA_POSIX
-#elif __APPLE__
-#define MMA_MACOSX
-#define MMA_POSIX
-#else
-#error "This platform is not explicitly supported"
-#endif
 
 #ifdef __clang__
 #define MMA_CLANG
 #endif
 
 
-#if defined(MMA_WINDOWS)
-#   pragma warning (disable : 4503)
-#   pragma warning (disable : 4355)
-#   pragma warning (disable : 4244)
-#   pragma warning (disable : 4231)
-#   pragma warning (disable : 4800)
-
-#   pragma warning( disable : 4267)
-#   pragma warning( disable : 4146)
-#   pragma warning( disable : 4307)
-#   pragma warning( disable : 4200)
-#   pragma warning( disable : 4291)
-#   pragma warning( disable : 4101)
-#   pragma warning( disable : 4305)
-#   pragma warning( disable : 4018)
-#   pragma warning( disable : 4805)
-
-#   define MMA_V1_ALWAYS_INLINE
-
-#   define MMA_LIKELY(expr) (expr)
-#   define MMA_UNLIKELY(expr) (expr)
-#else
 #   define MMA_V1_ALWAYS_INLINE __attribute__((always_inline))
 #   define MMA_LIKELY(expr) __builtin_expect((expr),1)
 #   define MMA_UNLIKELY(expr) __builtin_expect((expr),0)
-#endif
 
 #if defined(MMA_CLANG)
 #   pragma clang diagnostic ignored "-Woverloaded-virtual"
@@ -70,12 +43,8 @@
 #endif
 
 
-#if defined(MMA_POSIX) || defined(MMA_CLANG)
 #   define MMA_NODISCARD [[nodiscard]]
 #   define MMA_HAS_INT128 1
-#else
-#   define MMA_NODISCARD
-#endif
 
 #ifndef MMA_SOURCE
 #   define MMA_JOIN( X, Y ) MMA_INT0_JOIN( X, Y )

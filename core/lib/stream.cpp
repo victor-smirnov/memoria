@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,13 +16,17 @@
 
 
 #include <memoria/core/tools/stream.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/format.hpp>
 
-#include <boost/filesystem/operations.hpp>
+#include <filesystem>
 
 #include <fstream>
 
+#include <cerrno>
+#include <cstring>
+#include <limits>
 #include <stdlib.h>
 #include <stdint.h>
 
@@ -33,8 +38,10 @@ class FileOutputStreamHandlerImpl: public FileOutputStreamHandler {
 
 
 public:
-	FileOutputStreamHandlerImpl(const char* file_name);
+	FileOutputStreamHandlerImpl();
 	virtual ~FileOutputStreamHandlerImpl() noexcept;
+
+    Expected<void> open(const char* file_name);
 
 
     virtual int32_t bufferSize() {return 0;}
@@ -106,9 +113,11 @@ class FileInputStreamHandlerImpl: public FileInputStreamHandler {
     int64_t size_;
 
 public:
-	FileInputStreamHandlerImpl(const char* file_name);
+	FileInputStreamHandlerImpl();
 
 	virtual ~FileInputStreamHandlerImpl() noexcept;
+
+    Expected<void> open(const char* file_name);
 
     virtual int32_t available() {return 0;}
     virtual int32_t bufferSize() {return 0;}
@@ -165,29 +174,39 @@ private:
     template <typename T>
     T readT()
     {
-        T value;
+        T value{};
+
+        if (failed()) {
+            return value;
+        }
 
         auto len = read(&value, 0, sizeof(T));
 
         if (len == sizeof(T)) {
             return value;
         }
-        else {
-            MMA_THROW(Exception()) << WhatCInfo("Can't read value from InputStreamHandler");
-        }
+
+        fail(make_error(ErrorCode::END_OF_FILE, "can't read {} bytes: end of file", sizeof(T)));
+        return T{};
     }
 };
-    
 
-FileOutputStreamHandlerImpl::FileOutputStreamHandlerImpl(const char* file_name)
+
+FileOutputStreamHandlerImpl::FileOutputStreamHandlerImpl():
+    closed_(true)
+{}
+
+Expected<void> FileOutputStreamHandlerImpl::open(const char* file_name)
 {
+    errno = 0;
     file_.open(file_name, std::ios_base::binary | std::ios_base::out | std::ios_base::trunc);
-    
+
     if (!file_.is_open()) {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Can't open file {}", file_name));
+        return make_error(ErrorCode::IO, "can't open file {} for writing: {}", file_name, std::strerror(errno));
     }
-    
+
     closed_ = false;
+    return {};
 }
 
 FileOutputStreamHandlerImpl::~FileOutputStreamHandlerImpl() noexcept
@@ -215,12 +234,16 @@ void FileOutputStreamHandlerImpl::close()
 
 void FileOutputStreamHandlerImpl::write(const void* mem, size_t offset, size_t length)
 {
+    if (failed()) {
+        return;
+    }
+
     const char* data = static_cast<const char*>(mem) + offset;
     size_t total_size = file_.sputn(data, length);
 
     if (total_size != length)
     {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Can't write {} bytes to file", length));
+        fail(make_error(ErrorCode::IO, "can't write {} bytes to file: {} written", length, total_size));
     }
 }
 
@@ -228,17 +251,28 @@ void FileOutputStreamHandlerImpl::write(const void* mem, size_t offset, size_t l
 
 
 
-FileInputStreamHandlerImpl::FileInputStreamHandlerImpl(const char* file_name)
+FileInputStreamHandlerImpl::FileInputStreamHandlerImpl():
+    closed_(true), size_(0)
+{}
+
+Expected<void> FileInputStreamHandlerImpl::open(const char* file_name)
 {
+    errno = 0;
     file_.open(file_name, std::ios_base::binary | std::ios_base::in);
-    
+
     if (!file_.is_open()) {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Can't open file {}", file_name));
+        return make_error(ErrorCode::IO, "can't open file {} for reading: {}", file_name, std::strerror(errno));
     }
-    
-    size_ = boost::filesystem::file_size(file_name);
-    
+
+    std::error_code ec;
+    auto size = std::filesystem::file_size(file_name, ec);
+    if (ec) {
+        return make_error(ErrorCode::IO, "can't get the size of file {}: {}", file_name, ec.message());
+    }
+    size_ = static_cast<int64_t>(size);
+
     closed_ = false;
+    return {};
 }
 
 FileInputStreamHandlerImpl::~FileInputStreamHandlerImpl() noexcept
@@ -262,20 +296,30 @@ void FileInputStreamHandlerImpl::close()
 
 size_t FileInputStreamHandlerImpl::read(void* mem, size_t offset, size_t length)
 {
+    if (failed()) {
+        return std::numeric_limits<size_t>::max();
+    }
+
     char* data = static_cast<char*>(mem) + offset;
     size_t size = file_.sgetn (data, length);
-    
+
     return size == length ? size : std::numeric_limits<size_t>::max();
 }
 
 
 
-std::unique_ptr<FileOutputStreamHandler> FileOutputStreamHandler::create(const char* file) {
-    return std::make_unique<FileOutputStreamHandlerImpl>(file);
+Expected<std::unique_ptr<FileOutputStreamHandler>> FileOutputStreamHandler::create(const char* file)
+{
+    auto handler = std::make_unique<FileOutputStreamHandlerImpl>();
+    LOGOS_TRY_VOID(handler->open(file));
+    return std::unique_ptr<FileOutputStreamHandler>(std::move(handler));
 }
 
-std::unique_ptr<FileInputStreamHandler> FileInputStreamHandler::create(const char* file) {
-    return std::make_unique<FileInputStreamHandlerImpl>(file);
+Expected<std::unique_ptr<FileInputStreamHandler>> FileInputStreamHandler::create(const char* file)
+{
+    auto handler = std::make_unique<FileInputStreamHandlerImpl>();
+    LOGOS_TRY_VOID(handler->open(file));
+    return std::unique_ptr<FileInputStreamHandler>(std::move(handler));
 }
 
 }

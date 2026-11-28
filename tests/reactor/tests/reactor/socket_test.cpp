@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -64,29 +65,29 @@ auto sokcet_test = register_test_in_suite<FnTest<SocketTestState>>("ReactorSuite
 
     int32_t port_base = 11000;
 
-    ServerSocket sender_server_socket(IPAddress(127,0,0,1), port_base + outbound_port);
-    sender_server_socket.listen();
+    ServerSocket sender_server_socket = assert_ok(ServerSocket::create(IPAddress(127,0,0,1), port_base + outbound_port));
+    assert_ok(sender_server_socket.listen());
 
-    ServerSocket looper_server_socket(IPAddress(127,0,0,1), port_base + inbound_port);
-    looper_server_socket.listen();
+    ServerSocket looper_server_socket = assert_ok(ServerSocket::create(IPAddress(127,0,0,1), port_base + inbound_port));
+    assert_ok(looper_server_socket.listen());
 
     TestRunner runner(
             [&]{
-                ServerSocketConnection conn = sender_server_socket.accept();
+                ServerSocketConnection conn = assert_ok(ServerSocketConnection::create(assert_ok(sender_server_socket.accept())));
                 return conn.output();
             },
 
             [&]{
-                return reactor::ClientSocket(IPAddress(127,0,0,1), port_base + outbound_port).input();
+                return assert_ok(reactor::ClientSocket::create(IPAddress(127,0,0,1), port_base + outbound_port)).input();
             },
 
             [&]{
-                ServerSocketConnection conn = looper_server_socket.accept();
+                ServerSocketConnection conn = assert_ok(ServerSocketConnection::create(assert_ok(looper_server_socket.accept())));
                 return conn.output();
             },
 
             [&]{
-                return reactor::ClientSocket(IPAddress(127,0,0,1), port_base + inbound_port).input();
+                return assert_ok(reactor::ClientSocket::create(IPAddress(127,0,0,1), port_base + inbound_port)).input();
             },
 
             state.duration,

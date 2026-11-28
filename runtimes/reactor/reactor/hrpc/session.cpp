@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +19,31 @@
 #include <memoria/reactor/hrpc/call.hpp>
 
 namespace memoria::reactor::hrpc {
+
+void drain_sessions(const std::vector<PoolSharedPtr<st::Session>>& sessions, std::chrono::milliseconds drain)
+{
+    for (auto& session: sessions) {
+        // A session whose drain can't be sent is closed below.
+        (void)session->drain();
+    }
+    auto open = [&] {
+        for (auto& session: sessions) {
+            if (!session->is_closed()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto until = std::chrono::steady_clock::now() + drain;
+    while (open() && std::chrono::steady_clock::now() < until) {
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(5));
+    }
+    for (auto& session: sessions) {
+        if (!session->is_closed()) {
+            (void)session->close();
+        }
+    }
+}
 
 st::ContextImplPtr ReactorHRPCSession::make_context(CallID call_id, const EndpointID& endpoint_id, Request rq)
 {

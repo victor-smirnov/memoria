@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/assert.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/memory/memory.hpp>
 
@@ -172,7 +173,7 @@ public:
         }
     }
 
-    void check(const Seq& seq)
+    Expected<void> check(const Seq& seq)
     {
         auto ii = seq.iterator();
 
@@ -181,10 +182,10 @@ public:
         if (false && symbols_block_size > AtomsPerBlock)
         {
             auto size_index = seq.size_index();
-            size_index.check();
+            LOGOS_TRY_VOID(size_index.check());
 
             auto sum_index  = seq.sum_index();
-            sum_index.check();
+            LOGOS_TRY_VOID(sum_index.check());
 
             SeqSizeT symbols_total_{};
             typename SumIndexSO::Values sums(SeqSizeT{});
@@ -193,21 +194,21 @@ public:
 
             size_t blk_idx{};
             size_t block_cnt{};
-            auto check_indexes = [&]() {
+            auto check_indexes = [&]() -> Expected<void> {
                 if (sum_index.access(blk_idx) != sums) {
-                    MEMORIA_MAKE_GENERIC_ERROR("SSRLESeq SumIndex check error: blk:{}, index:{}, seq:{}",
-                                                      blk_idx,
-                                                      sum_index.access(blk_idx),
-                                                      sums).do_throw();
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "PkdSSRLESeq: the sum index of block {} is {}, the symbols give {}",
+                        blk_idx, sum_index.access(blk_idx), sums
+                    );
                 }
 
                 typename SizeIndexSO::Values sizes(symbols_total_);
 
                 if (size_index.access(blk_idx) != sizes) {
-                    MEMORIA_MAKE_GENERIC_ERROR("SSRLESeq SizeIndex check error: blk:{}, index:{}, seq:{}",
-                                                      blk_idx,
-                                                      size_index.access(blk_idx),
-                                                      sizes).do_throw();
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "PkdSSRLESeq: the size index of block {} is {}, the symbols give {}",
+                        blk_idx, size_index.access(blk_idx), sizes
+                    );
                 }
 
                 symbols_total_ = SeqSizeT{};
@@ -215,6 +216,7 @@ public:
                 next_block_start_idx += AtomsPerBlock;
                 blk_idx++;
                 block_cnt = 0;
+                return Expected<void>{};
             };
 
             while (!ii.is_eos())
@@ -239,19 +241,21 @@ public:
                     ii.next(run.run_length());
                 }
                 else {
-                    check_indexes();
+                    LOGOS_TRY_VOID(check_indexes());
                     break;
                 }
 
                 if (ii.idx() == next_block_start_idx) {
-                    check_indexes();
+                    LOGOS_TRY_VOID(check_indexes());
                 }
             }
 
             if (block_cnt) {
-                check_indexes();
+                LOGOS_TRY_VOID(check_indexes());
             }
         }
+
+        return {};
     }
 };
 

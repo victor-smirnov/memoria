@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,10 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
@@ -143,7 +145,8 @@ public:
         atom_ = 0;
     }
 
-    static UID64 parse(U8StringView view);
+    // A malformed text is ErrorCode::PARSE_ERROR.
+    static Expected<UID64> parse(U8StringView view);
 
     template <typename... T>
     static constexpr UID64 make(AtomT a0, T&&... atoms) noexcept {
@@ -227,19 +230,6 @@ inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const UID64& va
     return out;
 }
 
-template <typename T> struct FromString;
-
-template <>
-struct FromString<UID64> {
-    static UID64 convert(U16StringRef str) {
-        return convert(str.to_u8().to_std_string());
-    }
-
-    static UID64 convert(U8StringRef str)
-    {
-        return UID64::parse(str.data());
-    }
-};
 
 template <>
 struct DataTypeTraits<UID64>: FixedSizeDataTypeTraits<UID64, UID64> {};

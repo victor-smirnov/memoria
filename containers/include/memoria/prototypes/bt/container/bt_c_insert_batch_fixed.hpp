@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -99,7 +100,7 @@ public:
         }
     };
 
-    InsertBatchResult ctr_insert_subtree(TreePathT& path, size_t level, size_t idx, ILeafProvider& provider, std::function<TreeNodePtr ()> child_fn, bool update_hierarchy)
+    Expected<InsertBatchResult> ctr_insert_subtree(TreePathT& path, size_t level, size_t idx, ILeafProvider& provider, std::function<Expected<TreeNodePtr> ()> child_fn, bool update_hierarchy)
     {
         auto& self = this->self();
 
@@ -118,7 +119,7 @@ public:
             size_t i, batch_max = (c + batch_size) < capacity ? batch_size : (capacity - c);
             for (i = 0; i < batch_max && provider.size() > 0; i++)
             {
-                auto child = child_fn();
+                LOGOS_TRY(auto child, child_fn());
 
                 auto max = self.ctr_get_node_max_keys(child.as_immutable());
                 subtrees[i].accum()         = max;
@@ -137,14 +138,14 @@ public:
         }
 
         if (update_hierarchy){
-            self.ctr_update_path(path, level);
+            LOGOS_TRY_VOID(self.ctr_update_path(path, level));
         }
 
         return InsertBatchResult(max, provider_size0 - provider.size());
     }
 
 
-    TreeNodePtr ctr_build_subtree(ILeafProvider& provider, size_t level)
+    Expected<TreeNodePtr> ctr_build_subtree(ILeafProvider& provider, size_t level)
     {
         auto& self = this->self();
 
@@ -152,26 +153,26 @@ public:
         {
             if (level >= 1)
             {
-                auto node = self.ctr_create_node(level, false, false);
-                self.ctr_ref_block(node);
+                LOGOS_TRY(auto node, self.ctr_create_node(level, false, false));
+                LOGOS_TRY_VOID(self.ctr_ref_block(node));
 
                 self.ctr_layout_branch_node(node);
 
                 TreePathT path;
                 path.add_root(node.as_immutable());
 
-                self.ctr_insert_subtree(path, 0, 0, provider, [this, level, &provider]() {
+                LOGOS_TRY_VOID(self.ctr_insert_subtree(path, 0, 0, provider, [this, level, &provider]() {
                     auto& self = this->self();
                     return self.ctr_build_subtree(provider, level - 1);
-                }, false);
+                }, false));
 
 
                 return node;
             }
             else {
-                auto leaf = provider.get_leaf();
+                LOGOS_TRY(auto leaf, provider.get_leaf());
 
-                self.ctr_ref_block(leaf);
+                LOGOS_TRY_VOID(self.ctr_ref_block(leaf));
 
                 return leaf;
             }
@@ -183,57 +184,7 @@ public:
 
 
 
-    class ListLeafProvider: public ILeafProvider {
-        TreeNodePtr   head_;
-        CtrSizeT    size_ = 0;
-
-        MyType&     ctr_;
-
-    public:
-        ListLeafProvider(MyType& ctr, TreeNodePtr head, CtrSizeT size): head_(head),  size_(size), ctr_(ctr) {}
-
-        virtual CtrSizeT size() const
-        {
-            return size_;
-        }
-
-        virtual TreeNodePtr get_leaf()
-        {
-            if (head_.isSet())
-            {
-                auto node = head_;
-
-                auto block = ctr_.store().getBlock(head_->next_leaf_id(), ctr_.master_name());
-
-                head_ = block;
-                size_--;
-                return node;
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Leaf List is empty").do_throw();
-            }
-        }
-
-
-        virtual Checkpoint checkpoint() {
-            return Checkpoint(head_, size_);
-        }
-
-
-        virtual void rollback(const Checkpoint& checkpoint)
-        {
-            size_   = checkpoint.size();
-            head_   = checkpoint.head();
-        }
-    };
-
-
-
-
-
-
-
-    InsertBatchResult ctr_insert_batch_to_node(
+    Expected<InsertBatchResult> ctr_insert_batch_to_node(
             TreePathT& path,
             size_t level,
             size_t idx,

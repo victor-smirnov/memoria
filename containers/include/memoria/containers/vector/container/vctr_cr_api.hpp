@@ -1,5 +1,6 @@
 
 // Copyright 2013-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -96,7 +97,7 @@ public:
 
     ProfileCtrSizeT<Profile> size() const
     {
-        auto sizes = self().sizes();
+        auto sizes = value_or_throw(self().ctr_sizes());
         return sizes[0];
     }
 
@@ -104,7 +105,7 @@ public:
     DTView<Value> get(CtrSizeT pos) const
     {
         auto& self = this->self();
-        auto iter = self.ctr_seek_entry(pos);
+        auto iter = value_or_throw(self.ctr_seek_entry(pos));
         return iter->current_key();
     }
 

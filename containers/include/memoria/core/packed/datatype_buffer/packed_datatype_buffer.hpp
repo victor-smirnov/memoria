@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -131,8 +132,8 @@ public:
     }
 
     template <typename Fn>
-    static VoidResult for_each_dimension_res(Fn&& fn)  {
-        return ForEach<0, Dimensions>::process_res_fn(fn);
+    static Expected<void> for_each_dimension_expected(Fn&& fn) {
+        return ForEach<0, Dimensions>::process_expected_fn(fn);
     }
 
     static constexpr size_t default_size(size_t available_space) {
@@ -280,6 +281,43 @@ public:
 
     size_t size() const {
         return metadata().size();
+    }
+
+    // Load-time validation, for a buffer with `available` bytes (its slot):
+    // the allocator's layout and slot count, the metadata slot, each column's
+    // data (fixed size: `size` values; variable size: size + 1 offsets that do
+    // not decrease and end inside the data); the index, when there is one, is
+    // a valid buffer of the same type with a row per IndexSpan values.
+    // Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PackedDataTypeBuffer";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(DimensionsBlocksTotal * Columns + LAST_HEADER_BLOCK_, NAME));
+        LOGOS_TRY_VOID(Base::validate_slot_size(METADATA, sizeof(Metadata), NAME, "metadata"));
+
+        const Metadata& meta = metadata();
+        for (size_t column = 0; column < Columns; column++) {
+            LOGOS_TRY_VOID(for_each_dimension_expected([&](auto idx) {
+                return this->dimension<idx>(column).validate(meta);
+            }));
+        }
+
+        if (has_index())
+        {
+            size_t size = meta.size();
+            MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<IndexType>(this, INDEX), "{}: the index", NAME);
+
+            size_t rows = ::memoria::div_up(size, IndexSpan);
+            if (size <= IndexSpan || index()->size() != rows) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the index has {} rows, {} values need {}", NAME, index()->size(), size, size > IndexSpan ? rows : 0
+                );
+            }
+        }
+
+        return {};
     }
 
     template <typename SerializationData>

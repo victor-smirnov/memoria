@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -87,6 +88,41 @@ public:
 
     static size_t data_block_size(size_t capacity) {
         return 0;
+    }
+
+    // Load-time validation: the offsets block holds size + 1 offsets, they do
+    // not decrease, and the last one is inside the data block.
+    template <typename Metadata>
+    Expected<void> validate(const Metadata& meta) const
+    {
+        size_t offsets_bytes = pkd_buf_->element_size(offsets_block_num());
+        size_t size = meta.size();
+        if (offsets_bytes / sizeof(DataSizeType) < size + 1) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeBuffer: column {} has room for {} offsets, the size {} needs {}",
+                column_, offsets_bytes / sizeof(DataSizeType), size, size + 1
+            );
+        }
+
+        const DataSizeType* offs = offsets();
+        for (size_t c = 0; c < size; c++) {
+            if (offs[c + 1] < offs[c]) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "PackedDataTypeBuffer: column {}, offset {} of row {} is less than offset {} of row {}",
+                    column_, offs[c + 1], c + 1, offs[c], c
+                );
+            }
+        }
+
+        size_t data_capacity = pkd_buf_->element_size(data_block_num()) / sizeof(T);
+        if (offs[size] > data_capacity) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeBuffer: column {}, the data ends at {}, the data block holds {}",
+                column_, offs[size], data_capacity
+            );
+        }
+
+        return {};
     }
 
     template <typename Metadata>
@@ -321,7 +357,7 @@ public:
     {
         auto* data = this->data();
         size_t offset = this->offsets()[idx];
-        MemCpyBuffer(value.data(), data + offset, value.length());
+        MemCpyBuffer(value.data(), data + offset, value.size());
     }
 
     void copy_to(PkdStruct* other, size_t copy_from, size_t count, size_t copy_to, size_t data_length) const
@@ -368,7 +404,7 @@ public:
     }
 
     template <typename DT>
-    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const HermesDTBuffer<DT>& buffer)
+    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const BatchDTBuffer<DT>& buffer)
     {
         auto* local_offsets = this->offsets();
         size_t local_offset_prefix  = local_offsets[idx];
@@ -377,7 +413,7 @@ public:
             auto val = buffer.get(c + start);
             auto descr = DataTypeTraits<DT>::describe_data(val);
             auto span = std::get<0>(descr);
-            size_t data_length = span.length();
+            size_t data_length = span.size();
 
             MemCpyBuffer(span.data(), this->data() + local_offset_prefix, data_length);
 
@@ -393,9 +429,9 @@ public:
 
         size_t local_offset_prefix = offsets[idx];
 
-        MemCpyBuffer(span.data(), this->data() + local_offset_prefix, span.length());
+        MemCpyBuffer(span.data(), this->data() + local_offset_prefix, span.size());
 
-        offsets[idx + 1] = local_offset_prefix + span.length();
+        offsets[idx + 1] = local_offset_prefix + span.size();
     }
 
     template <typename Metadata>

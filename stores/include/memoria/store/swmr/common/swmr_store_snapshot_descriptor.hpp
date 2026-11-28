@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -177,11 +178,15 @@ public:
         t_start_ = val;
     }
 
+    // A consistency point is made when any of the thresholds is reached.
+    // A negative timeout disables the time threshold.
     bool should_make_consistency_point(const SharedPtrT& head)
     {
+        bool timed_out = head->cp_timeout_ >= 0 && getTimeInMillis() - t_start_ >= head->cp_timeout_;
+
         return allocated_basic_blocks_ >= head->allocated_basic_blocks_threshold_ ||
-                snapshots_since_ >= head->snapshots_threshold_ ||
-                head->cp_timeout_ >= 0 ? getTimeInMillis() - t_start_ >= head->cp_timeout_ : false;
+               snapshots_since_ >= head->snapshots_threshold_ ||
+               timed_out;
     }
 
     const Allocations& postponed_deallocations() const  {

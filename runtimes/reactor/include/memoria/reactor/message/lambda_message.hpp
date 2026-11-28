@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +19,8 @@
 #include <memoria/reactor/message/message.hpp>
 
 #include <boost/smart_ptr/make_local_shared_object.hpp>
+
+#include <tuple>
 
 namespace memoria {
 namespace reactor {
@@ -46,13 +49,10 @@ public:
     
     virtual void process() noexcept
     {
-        try {
-            result_ = boost::context::detail::apply(fn_, args_);
-        }
-        catch(...) {
-            exception_ = std::current_exception();
-        }
-        
+        run_capturing(exception_, [&]{
+            result_ = std::apply(fn_, args_);
+        });
+                
         return_ = true;
     }
     
@@ -95,12 +95,9 @@ public:
     
     virtual void process() noexcept
     {
-        try {
-            boost::context::detail::apply(fn_, args_);
-        }
-        catch(...) {
-            exception_ = std::current_exception();
-        }
+        run_capturing(exception_, [&]{
+            std::apply(fn_, args_);
+        });
         return_ = true;
     }
     
@@ -140,7 +137,7 @@ public:
     {
     }
 
-    virtual void finalize_memory_object() {
+    virtual void dispose() noexcept {
         delete this;
     }
 };
@@ -163,11 +160,11 @@ auto make_one_way_lambda_message(int cpu, Fn&& fn, Args&&... args)
 {
     using RtnType = std::invoke_result_t<std::decay_t< Fn >, std::decay_t< Args > ...>;    
     using MsgType = OneWayLambdaMessage<RtnType, Fn, Args...>;
-    
-    using PoolT = MessagePool<MsgType>;
-    static thread_local boost::local_shared_ptr<PoolT> pool = boost::make_local_shared<PoolT>();
 
-    return pool->allocate(cpu, std::forward<Fn>(fn), std::forward<Args>(args)...);
+    // A plain allocation on the sending CPU's heap; the receiving CPU
+    // deletes the message after it runs (Message::dispose()), a remote free.
+    // A pool per sending thread can't be given blocks back on another one.
+    return new MsgType(cpu, std::forward<Fn>(fn), std::forward<Args>(args)...);
 }
 
     

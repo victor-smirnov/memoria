@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -71,7 +72,7 @@ public:
         return data_->generateDataEvents(handler);
     }
 
-    void check() const {
+    Expected<void> check() const {
         return data_->check();
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,13 +34,15 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ChecksName)
     using typename Base::TreeNodeConstPtr;
     using typename Base::BranchNodeEntry;
 
+    // The container API (TEMPORARY boundary): I/O errors end the check with
+    // an exception, corrupt nodes are findings.
     void check(const CheckResultConsumerFn& fn) {
-        self().ctr_check_tree(fn);
+        value_or_throw(self().ctr_check_tree(fn));
     }
 
     void ctr_check_it(const CheckResultConsumerFn& fn)
     {
-        self().ctr_check_tree(fn);
+        value_or_throw(self().ctr_check_tree(fn));
     }
 
     void ctr_check_path(const TreePathT& path, size_t level = 0) const
@@ -69,51 +72,75 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ChecksName)
 //        }
     }
 
+    // Two paths the update code expects to share their upper part. They are
+    // built by the code itself, so a difference is a bug.
     void ctr_check_same_paths(
             const TreePathT& left_path,
             const TreePathT& right_path,
             size_t level = 0
     ) const
     {
-        if (left_path.size() == right_path.size())
-        {
-            for (size_t ll = level; ll < left_path.size(); ll++)
-            {
-                if (left_path[ll] != right_path[ll]) {
-                    MEMORIA_MAKE_GENERIC_ERROR(
-                                "Path nodes are not equal at the level {} :: {} {}",
-                                ll,
-                                left_path[ll]->id(),
-                                right_path[ll]->id()
-                    ).do_throw();
-                }
-            }
+        if (MMA_UNLIKELY(left_path.size() != right_path.size())) {
+            panic("Path sizes are different: {} {}", left_path.size(), right_path.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Path sizes are different: {} {}",
-                        left_path.size(),
-                        right_path.size()
-            ).do_throw();
+
+        for (size_t ll = level; ll < left_path.size(); ll++)
+        {
+            if (MMA_UNLIKELY(left_path[ll] != right_path[ll])) {
+                panic(
+                    "Path nodes are not equal at the level {} :: {} {}",
+                    ll,
+                    left_path[ll]->id(),
+                    right_path[ll]->id()
+                );
+            }
         }
     }
 
 public:
-    void ctr_check_tree(const CheckResultConsumerFn& fn) const ;
+    Expected<void> ctr_check_tree(const CheckResultConsumerFn& fn) const ;
 
     MEMORIA_V1_DECLARE_NODE_FN(CheckContentFn, check);
+    MEMORIA_V1_DECLARE_NODE_FN(ValidateNodeFn, validate);
+
+    // Load-time validation of a node (LeafNodeSO/BranchNodeSO::validate()).
+    Expected<void> ctr_validate_node(const TreeNodeConstPtr& node) const
+    {
+        return self().node_dispatcher().dispatch(node, ValidateNodeFn());
+    }
     void ctr_check_content(const TreeNodeConstPtr& node, const CheckResultConsumerFn& fn) const
     {
         self().node_dispatcher().dispatch(node, CheckContentFn(), fn);
     }
 
 private:
-    void ctr_check_tree_structure(
+    // A node the store can't load because it fails load-time validation is a
+    // finding; the walk skips its subtree. Other errors (I/O) end the check.
+    Expected<bool> ctr_check_loaded(
+            Expected<TreeNodeConstPtr>& node,
+            const BlockID& node_id,
+            const CheckResultConsumerFn& fn
+    ) const
+    {
+        if (node) {
+            return true;
+        }
+
+        if (has_error_code(node.error(), ErrorCode::CORRUPT_DATA)) {
+            fn(CheckSeverity::ERROR, format_u8("Node {} of container {} is corrupt: {}", node_id, self().name(), to_string(node.error())));
+            return false;
+        }
+
+        return std::unexpected(std::move(node.error()));
+    }
+
+    Expected<void> ctr_check_tree_structure(
             const TreeNodeConstPtr& parent,
             size_t parent_idx,
             size_t level,
             const TreeNodeConstPtr& node,
-            const CheckResultConsumerFn& fn
+            const CheckResultConsumerFn& fn,
+            bool parent_valid = true
     ) const ;
 
 
@@ -134,18 +161,26 @@ MEMORIA_V1_CONTAINER_PART_END
 #define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
 
 M_PARAMS
-void M_TYPE::ctr_check_tree(const CheckResultConsumerFn& fn) const
+Expected<void> M_TYPE::ctr_check_tree(const CheckResultConsumerFn& fn) const
 {
     auto& self = this->self();
 
-    auto root = self.ctr_get_root_node();
+    auto root_res = self.ctr_get_root_node();
+    LOGOS_TRY(auto loaded, self.ctr_check_loaded(root_res, self.root(), fn));
+    if (!loaded) {
+        return {};
+    }
+
+    auto root = std::move(*root_res);
     if (root)
     {
-        self.ctr_check_tree_structure(TreeNodeConstPtr(), 0, root->level(), root, fn);
+        return self.ctr_check_tree_structure(TreeNodeConstPtr(), 0, root->level(), root, fn);
     }
     else {
-        fn(CheckSeverity::ERROR, make_string_document("No root node is specified for container {}", self.name()));
+        fn(CheckSeverity::ERROR, format_u8("No root node is specified for container {}", self.name()));
     }
+
+    return {};
 }
 
 
@@ -157,29 +192,43 @@ void M_TYPE::ctr_check_tree(const CheckResultConsumerFn& fn) const
 
 
 M_PARAMS
-void M_TYPE::ctr_check_tree_structure(
+Expected<void> M_TYPE::ctr_check_tree_structure(
         const TreeNodeConstPtr& parent,
         size_t parent_idx,
         size_t level,
         const TreeNodeConstPtr& node,
-        const CheckResultConsumerFn& fn
+        const CheckResultConsumerFn& fn,
+        bool parent_valid
 ) const
 {
     auto& self = the_self();
 
     bool allocated = self.store().is_allocated(node->id());
     if (!allocated) {
-        fn(CheckSeverity::ERROR, make_string_document("Node {} is not marked as allocated in the store", node->id()));
+        fn(CheckSeverity::ERROR, format_u8("Node {} is not marked as allocated in the store", node->id()));
     }
 
     if (node->level() != level) {
-        fn(CheckSeverity::ERROR, make_string_document("Invalid tree node level for node {}. Expected: {}, actual: {}", node->id(), level, node->level()));
+        fn(CheckSeverity::ERROR, format_u8("Invalid tree node level for node {}. Expected: {}, actual: {}", node->id(), level, node->level()));
     }
 
     self.store().check_storage(node, fn);
-    self.ctr_check_content(node, fn);
 
-    if (!node->is_root())
+    // A node that fails validation is reported, and its content and keys
+    // are not checked: they are not safe to read. The walk goes on to its
+    // children, so their blocks are still accounted for; reading the child
+    // ids of a corrupt node can still fail, which inside introspection's
+    // AssertionScope is an error value.
+    auto validation = self.ctr_validate_node(node);
+    bool valid = validation.has_value();
+    if (!valid) {
+        fn(CheckSeverity::ERROR, format_u8("Node {} of container {} is corrupt: {}", node->id(), self.name(), to_string(validation.error())));
+    }
+    else {
+        self.ctr_check_content(node, fn);
+    }
+
+    if (!node->is_root() && valid && parent_valid)
     {
         self.tree_dispatcher().dispatchTree(parent, node, CheckTypedNodeContentFn(self), parent_idx, fn);
 
@@ -188,7 +237,7 @@ void M_TYPE::ctr_check_tree_structure(
             auto children = self.ctr_get_node_size(node, 0);
             if (children == 0 && !node->is_root())
             {
-                fn(CheckSeverity::ERROR, make_string_document("children == 0 for non-root node, node = {}", self.ctr_describe_node(node)));
+                fn(CheckSeverity::ERROR, format_u8("children == 0 for non-root node, node = {}", self.ctr_describe_node(node)));
             }
         }
     }
@@ -200,29 +249,36 @@ void M_TYPE::ctr_check_tree_structure(
         for (size_t c = 0; c < children; c++)
         {
             auto child_id = self.ctr_get_child_id(node, c);
-            auto child = self.ctr_get_node_child(node, c);
+            auto child_res = self.ctr_get_node_child(node, c);
+            LOGOS_TRY(auto loaded, self.ctr_check_loaded(child_res, child_id, fn));
+            if (!loaded) {
+                continue;
+            }
+            auto child = std::move(*child_res);
 
             int child_idx = self.ctr_get_child_idx(node, child_id);
 
             if (child_idx != c)
             {
-                fn(CheckSeverity::ERROR, make_string_document("child.idx != child_idx :: {} {} {} {}", node->id(), child->id(), c, child_idx));
+                fn(CheckSeverity::ERROR, format_u8("child.idx != child_idx :: {} {} {} {}", node->id(), child->id(), c, child_idx));
             }
 
             if (child->id() != child_id)
             {
-                fn(CheckSeverity::ERROR, make_string_document("child.id != child_id :: {} {} {}", child->id(), child->id(), child_id));
+                fn(CheckSeverity::ERROR, format_u8("child.id != child_id :: {} {} {}", child->id(), child->id(), child_id));
             }
 
-            self.ctr_check_tree_structure(node, c, level - 1, child, fn);
+            LOGOS_TRY_VOID(self.ctr_check_tree_structure(node, c, level - 1, child, fn, valid));
         }
     }
     else {
         if (node->level() != 0)
         {
-            fn(CheckSeverity::ERROR, make_string_document("Node {} marked as leaf, but it's level is not zero: ", node->id(), node->level()));
+            fn(CheckSeverity::ERROR, format_u8("Node {} marked as leaf, but it's level is not zero: ", node->id(), node->level()));
         }
     }
+
+    return {};
 }
 
 M_PARAMS
@@ -240,7 +296,7 @@ void M_TYPE::ctr_check_typed_node_content(
     auto keys = parent.keysAt(parent_idx);
     if (sums != keys) {
         fn(CheckSeverity::ERROR,
-                    make_string_document(
+                    format_u8(
                         "Invalid child->parent nodes chain :: {} {} for node.id={} parent.id={}, parent_idx={}",
                         (SBuf() << sums).str(),
                         (SBuf() << keys).str(),

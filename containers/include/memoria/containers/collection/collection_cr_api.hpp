@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -77,10 +78,10 @@ public:
     virtual ChunkSharedPtr seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
-        return self.ctr_seek_entry(num);
+        return value_or_throw(self.ctr_seek_entry(num));
     }
 
-    IterSharedPtr<CollectionChunkImplT> ctr_seek_entry(CtrSizeT num) const
+    Expected<IterSharedPtr<CollectionChunkImplT>> ctr_seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
         return self.ctr_descend(

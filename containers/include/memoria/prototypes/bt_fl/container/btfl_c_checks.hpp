@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -57,7 +58,7 @@ public:
 
             if (data_streams_size != sizes[Streams - 1])
             {
-                fn(CheckSeverity::ERROR, make_string_document("Leaf streams sizes check failed: {} {}", data_streams_size, sizes[Streams - 1]));
+                fn(CheckSeverity::ERROR, format_u8("Leaf streams sizes check failed: {} {}", data_streams_size, sizes[Streams - 1]));
             }
         }
     }

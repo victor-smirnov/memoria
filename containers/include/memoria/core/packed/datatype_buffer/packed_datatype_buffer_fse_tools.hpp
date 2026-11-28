@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,6 +53,20 @@ public:
     }
 
     static void allocate_empty(PkdStruct* alloc, size_t column)  {}
+
+    // Load-time validation: the data block holds `size` values.
+    template <typename Metadata>
+    Expected<void> validate(const Metadata& meta) const
+    {
+        size_t bytes = pkd_buf_->element_size(data_block_num());
+        if (bytes / sizeof(T) < meta.size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeBuffer: column {} holds {} values in {} bytes, the size is {}",
+                column_, bytes / sizeof(T), bytes, meta.size()
+            );
+        }
+        return {};
+    }
 
     static constexpr size_t empty_size_aligned() {
         return 0;
@@ -156,14 +171,13 @@ public:
 
 
     template <typename DT>
-    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const HermesDTBuffer<DT>& buffer)
+    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const BatchDTBuffer<DT>& buffer)
     {
         // data_src = buffer.template data<Dimension>(start);
         //MemCpyBuffer(data_src, this->data() + idx, size);
 
         for (size_t c = 0; c < size; c++) {
-            auto vv = buffer.get(c + start);
-            *(this->data() + idx + c) = vv.value_t();
+            *(this->data() + idx + c) = buffer.get(c + start);
         }
     }
 

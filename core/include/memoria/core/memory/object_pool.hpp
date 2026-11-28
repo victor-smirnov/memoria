@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,7 @@
 #pragma once
 
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/reflection/typehash.hpp>
@@ -29,7 +31,7 @@
 #include <boost/smart_ptr/make_local_shared.hpp>
 #include <boost/smart_ptr/make_shared.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/memory/shared_ptr.hpp>
 
@@ -614,7 +616,7 @@ public:
             return detail::make_shared_ptr_from(ptr_, holder_);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("enable_shared_from_this is not initialized").do_throw();
+            panic("enable_shared_from_this is not initialized");
         }
     }
 
@@ -773,20 +775,11 @@ public:
 
     protected:
         virtual void dispose() noexcept {
-            if (MMA_UNLIKELY(is_put_to_list())) {
-                put_to_list();
-            }
-            else {
-                finalize_memory_object();
-            }
+            pool_->release(this);
         }
 
         virtual void destroy() noexcept {
             ptr()->~T();
-        }
-
-        void finalize_memory_object() {
-            pool_->release(this);
         }
     };
 
@@ -851,21 +844,12 @@ class HeavyObjectPool: public PoolBase, public boost::enable_shared_from_this<He
     protected:
         virtual void dispose() noexcept
         {
-            if (MMA_UNLIKELY(is_put_to_list())) {
-                put_to_list();
-            }
-            else {
-                finalize_memory_object();
-            }
+            pool_->release(this);
+            pool_.reset();
         }
 
         virtual void destroy() noexcept {
             detail::HeavyObjectResetHelper<T>::process(this->ptr());
-        }
-
-        void finalize_memory_object() {
-            pool_->release(this);
-            pool_.reset();
         }
     };
 

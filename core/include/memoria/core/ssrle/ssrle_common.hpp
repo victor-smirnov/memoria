@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,13 +16,14 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/strings/format.hpp>
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/bitmap.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/tools/arena_buffer.hpp>
 
@@ -166,7 +168,7 @@ public:
             }
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid start/size in extract_to: {} :: {} :: {}", start, size, full_len).do_throw();
+            panic("Invalid start/size in extract_to: {} :: {} :: {}", start, size, full_len);
         }
     }
 
@@ -179,17 +181,17 @@ public:
     static SplitResult split(const RunT& run, size_t at)
     {
         if (at > run.full_run_length()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Split position {} is outside of length {} for SSRLE run {}",
+            panic("Split position {} is outside of length {} for SSRLE run {}",
                 at,
                 run.full_run_length(),
                 run
-            ).do_throw();
+            );
         }
 
         SplitResult split;
 
         if (run.pattern_length() == 0) {
-            MEMORIA_MAKE_GENERIC_ERROR("SSLRERun is empty").do_throw();
+            panic("SSLRERun is empty");
         }
         else if (run.run_length() == 1)
         {
@@ -230,8 +232,8 @@ public:
                 left.run_length_ = at;
                 right.run_length_ = run.run_length() - at;
 
-                split.left.append(left);
-                split.right.append(right);
+                if (left) split.left.append(left);
+                if (right) split.right.append(right);
 
                 return split;
             }
@@ -295,17 +297,17 @@ public:
             }
         }
 
-        MEMORIA_MAKE_GENERIC_ERROR("Can't split run {} at {}", run.to_string(), at).do_throw();
+        panic("Can't split run {} at {}", run.to_string(), at);
     }
 
     static SSRLERunArray<Bps> insert(const RunT& self, const RunT& run, RunSizeT at)
     {
         if (at > self.full_run_length()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Insert position {} is outside of length {} for SSRLE run {}",
+            panic("Insert position {} is outside of length {} for SSRLE run {}",
                 at,
                 self.full_run_length(),
                 run
-            ).do_throw();
+            );
         }
 
         SSRLERunArray<Bps> result;
@@ -721,22 +723,32 @@ public:
         compactify_runs(Span<RunT>(runs.data(), runs.size()));
     }
 
+    // Merges adjacent runs in place. The merged runs are moved to the front
+    // of the span and the rest of it is filled with empty runs. Empty runs in
+    // the input are skipped, so they do not prevent their neighbours from
+    // merging.
+    //
+    // A merge can complete the pattern of the preceding run: P^n, {abc}, {de}
+    // with P = abcde becomes P^n, P^1 after the second merge. So after every
+    // step the last run is merged backwards for as long as possible.
     static void compactify_runs(Span<RunT> runs) noexcept
     {
-        if (runs.size() > 1) {
-            for (size_t c = 0; c < runs.size() - 1;)
-            {
-                size_t d;
-                for (d = c + 1; d < runs.size(); d++)
-                {
-                    if (runs[c].merge(runs[d])) {
-                        runs[d] = RunT{};
-                    }
-                    else {
-                        break;
-                    }
-                }
-                c = d;
+        size_t size = 0;
+        for (RunT& slot: runs)
+        {
+            RunT run = slot;
+            slot = RunT{};
+
+            if (!run) {
+                continue;
+            }
+
+            if (size == 0 || !runs[size - 1].merge(run)) {
+                runs[size++] = run;
+            }
+
+            while (size > 1 && runs[size - 2].merge(runs[size - 1])) {
+                runs[--size] = RunT{};
             }
         }
     }

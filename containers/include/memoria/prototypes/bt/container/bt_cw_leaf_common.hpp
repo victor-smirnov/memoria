@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -38,16 +39,18 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::LeafWCommonName)
 
 public:
 
-    void ctr_split_leaf(
+    Expected<void> ctr_split_leaf(
             TreePathT& path,
             const Position& split_at
     )
     {
         auto& self = this->self();
 
-        self.ctr_split_node(path, 0, [&self, &split_at](const TreeNodePtr& left, const TreeNodePtr& right) {
+        LOGOS_TRY_VOID(self.ctr_split_node(path, 0, [&self, &split_at](const TreeNodePtr& left, const TreeNodePtr& right) {
             return self.ctr_split_leaf_node(left, right, split_at);
-        });
+        }));
+
+        return {};
     }
 
     MEMORIA_V1_DECLARE_NODE_FN(SplitNodeFn, split_to);
@@ -59,7 +62,7 @@ public:
 public:
 
 
-    void complete_tree_path(TreePathT& path, const TreeNodeConstPtr& node) const
+    Expected<void> complete_tree_path(TreePathT& path, const TreeNodeConstPtr& node) const
     {
         auto& self = this->self();
 
@@ -68,9 +71,11 @@ public:
 
         if (!node->is_leaf())
         {
-            auto last_child = self.ctr_get_node_last_child(node);
+            LOGOS_TRY(auto last_child, self.ctr_get_node_last_child(node));
             return complete_tree_path(path, last_child);
         }
+
+        return {};
     }
 
 
@@ -142,7 +147,7 @@ public:
 
 
     template <size_t Stream, typename Entry>
-    bool ctr_try_insert_stream_entry(
+    Expected<bool> ctr_try_insert_stream_entry(
             TreePathT& path,
             CtrSizeT idx,
             const Entry& entry
@@ -150,8 +155,8 @@ public:
     {
         auto& self = this->self();
 
-        self.ctr_cow_clone_path(path, 0);
-        self.ctr_update_block_guard(path.leaf());
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(path.leaf()));
 
         return self.template ctr_try_insert_stream_entry_no_mgr<Stream>(path.leaf().as_mutable(), idx, entry);
     }
@@ -161,12 +166,12 @@ public:
 
     MEMORIA_V1_DECLARE_NODE_FN(TryRemoveFn, remove);
     template <size_t Stream>
-    PkdUpdateStatus ctr_try_remove_stream_entry(TreePathT& path, CtrSizeT idx)
+    Expected<PkdUpdateStatus> ctr_try_remove_stream_entry(TreePathT& path, CtrSizeT idx)
     {
         auto& self = this->self();
 
-        self.ctr_cow_clone_path(path, 0);
-        self.ctr_update_block_guard(path.leaf());
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(path.leaf()));
 
         TryRemoveFn fn;
         return self.leaf_dispatcher().dispatch(
@@ -246,12 +251,12 @@ public:
     };
 
     template <typename SubstreamsList, typename Entry>
-    bool ctr_try_update_stream_entry(TreePathT& path, CtrSizeT idx, const Entry& entry)
+    Expected<bool> ctr_try_update_stream_entry(TreePathT& path, CtrSizeT idx, const Entry& entry)
     {
         auto& self = this->self();
 
-        self.ctr_cow_clone_path(path, 0);
-        self.ctr_update_block_guard(path.leaf().as_mutable());
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(path.leaf().as_mutable()));
 
         auto update_state = self.template ctr_make_leaf_update_state<SubstreamsList>(path.leaf());
         PrepareUpdateStreamFn<SubstreamsList> fn1;
@@ -285,14 +290,14 @@ public:
 
 
     MEMORIA_V1_DECLARE_NODE_FN(TryMergeNodesFn, merge_with);
-    bool ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path);
+    Expected<bool> ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path);
 
-    bool ctr_merge_leaf_nodes(TreePathT& tgt, TreePathT& src, bool only_if_same_parent = false);
+    Expected<bool> ctr_merge_leaf_nodes(TreePathT& tgt, TreePathT& src, bool only_if_same_parent = false);
 
-    bool ctr_merge_current_leaf_nodes(TreePathT& tgt, TreePathT& src);
+    Expected<bool> ctr_merge_current_leaf_nodes(TreePathT& tgt, TreePathT& src);
 
     MEMORIA_V1_DECLARE_NODE_FN(RemoveSpaceFn, remove);
-    PkdUpdateStatus ctr_remove_leaf_content(TreePathT& path, const Position& start, const Position& end);
+    Expected<PkdUpdateStatus> ctr_remove_leaf_content(TreePathT& path, const Position& start, const Position& end);
 
 MEMORIA_V1_CONTAINER_PART_END
 
@@ -301,7 +306,7 @@ MEMORIA_V1_CONTAINER_PART_END
 #define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
 
 M_PARAMS
-bool M_TYPE::ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path)
+Expected<bool> M_TYPE::ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path)
 {
     auto& self = this->self();
 
@@ -310,24 +315,24 @@ bool M_TYPE::ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path)
     auto src_parent = self.ctr_get_node_parent(src_path, 0);
     auto parent_idx = self.ctr_get_child_idx(src_parent, src_path.leaf()->id());
 
-    self.ctr_cow_clone_path(tgt_path, 0);
+    LOGOS_TRY_VOID(self.ctr_cow_clone_path(tgt_path, 0));
 
     TreeNodeConstPtr tgt = tgt_path.leaf();
     TreeNodeConstPtr src = src_path.leaf();
 
-    self.ctr_update_block_guard(tgt);
+    LOGOS_TRY_VOID(self.ctr_update_block_guard(tgt));
 
     PkdUpdateStatus res = self.leaf_dispatcher().dispatch_1st_const(src, tgt.as_mutable(), TryMergeNodesFn());
 
     if (is_success(res))
     {
-        self.ctr_remove_branch_node_entry(tgt_path, 1, parent_idx);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_node_entry(tgt_path, 1, parent_idx));
 
-        self.ctr_update_path(tgt_path, 0);
+        LOGOS_TRY_VOID(self.ctr_update_path(tgt_path, 0));
 
-        self.ctr_cow_ref_children_after_merge(src.as_mutable());
+        LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src.as_mutable()));
 
-        self.ctr_unref_block(src->id());
+        LOGOS_TRY_VOID(self.ctr_unref_block(src->id()));
 
         self.ctr_check_path(tgt_path, 0);
 
@@ -340,7 +345,7 @@ bool M_TYPE::ctr_try_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path)
 
 
 M_PARAMS
-bool M_TYPE::ctr_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path, bool only_if_same_parent)
+Expected<bool> M_TYPE::ctr_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path, bool only_if_same_parent)
 {
     auto& self = this->self();
 
@@ -348,21 +353,21 @@ bool M_TYPE::ctr_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path, bool
 
     if (same_parent)
     {
-        auto merged = self.ctr_merge_current_leaf_nodes(tgt_path, src_path);
+        LOGOS_TRY(auto merged, self.ctr_merge_current_leaf_nodes(tgt_path, src_path));
         if (!merged)
         {
             self.ctr_assign_path_nodes(tgt_path, src_path);
-            self.ctr_expect_next_node(src_path, 0);
+            LOGOS_TRY_VOID(self.ctr_expect_next_node(src_path, 0));
         }
 
         return merged;
     }
     else if (!only_if_same_parent)
     {
-        auto merged = self.ctr_merge_branch_nodes(tgt_path, src_path, 1, only_if_same_parent);
+        LOGOS_TRY(auto merged, self.ctr_merge_branch_nodes(tgt_path, src_path, 1, only_if_same_parent));
 
         self.ctr_assign_path_nodes(tgt_path, src_path, 0);
-        self.ctr_expect_next_node(src_path, 0);
+        LOGOS_TRY_VOID(self.ctr_expect_next_node(src_path, 0));
 
         if (merged)
         {
@@ -375,14 +380,14 @@ bool M_TYPE::ctr_merge_leaf_nodes(TreePathT& tgt_path, TreePathT& src_path, bool
 
 
 M_PARAMS
-bool M_TYPE::ctr_merge_current_leaf_nodes(TreePathT& tgt, TreePathT& src)
+Expected<bool> M_TYPE::ctr_merge_current_leaf_nodes(TreePathT& tgt, TreePathT& src)
 {
     auto& self = this->self();
 
-    auto merged = self.ctr_try_merge_leaf_nodes(tgt, src);
+    LOGOS_TRY(auto merged, self.ctr_try_merge_leaf_nodes(tgt, src));
     if (merged)
     {
-        self.ctr_remove_redundant_root(tgt, 0);
+        LOGOS_TRY_VOID(self.ctr_remove_redundant_root(tgt, 0));
         return true;
     }
     else {
@@ -392,16 +397,16 @@ bool M_TYPE::ctr_merge_current_leaf_nodes(TreePathT& tgt, TreePathT& src)
 
 
 M_PARAMS
-PkdUpdateStatus M_TYPE::ctr_remove_leaf_content(TreePathT& path, const Position& start, const Position& end)
+Expected<PkdUpdateStatus> M_TYPE::ctr_remove_leaf_content(TreePathT& path, const Position& start, const Position& end)
 {
     auto& self = this->self();
 
     TreeNodeConstPtr node = path.leaf();
-    self.ctr_update_block_guard(node);
+    LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
     PkdUpdateStatus status = self.leaf_dispatcher().dispatch(node.as_mutable(), RemoveSpaceFn(), start, end);
     if (is_success(status)) {
-        self.ctr_update_path(path, 0);
+        LOGOS_TRY_VOID(self.ctr_update_path(path, 0));
     }
 
     return status;

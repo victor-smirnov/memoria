@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,8 +28,7 @@ HRPCContextImpl::HRPCContextImpl(
     session_(session),
     call_id_(call_id),
     endpoint_id_(endpoint_id),
-    request_(request),
-    batch_size_limit_(session_->channel_buffer_size())
+    request_(request)
 {
 
 }
@@ -50,18 +50,21 @@ PoolSharedPtr<Session> HRPCContextImpl::session() {
     return session_;
 }
 
-void HRPCContextImpl::close_channel(bool input, ChannelCode code)
+bool HRPCContextImpl::close_channel(bool input, ChannelCode code)
 {
     if (input) {
-        if (code < input_channels_.size() && !input_channels_[code].is_null()) {
+        if (code < input_channels_.size()) {
             input_channels_[code]->do_close_channel();
+            return true;
         }
     }
     else {
-        if (code < output_channels_.size() && !output_channels_[code].is_null()) {
+        if (code < output_channels_.size()) {
             output_channels_[code]->do_close_channel();
+            return true;
         }
     }
+    return false;
 }
 
 void HRPCContextImpl::cancel_call()
@@ -71,7 +74,7 @@ void HRPCContextImpl::cancel_call()
     }
 
     for (auto o_s: output_channels_) {
-        o_s->do_close_channel();
+        o_s->stop_channel();
     }
 
     cancelled_ = true;
@@ -80,18 +83,41 @@ void HRPCContextImpl::cancel_call()
     }
 }
 
-void HRPCContextImpl::new_message(Message&& msg, ChannelCode code)
+void HRPCContextImpl::end_call()
 {
-    if (code < input_channels_.size() && !input_channels_[code].is_null()) {
-        input_channels_[code]->new_message(std::move(msg));
+    for (auto i_s: input_channels_) {
+        i_s->do_fail_channel();
+    }
+
+    cancel_call();
+
+    // The peer is gone: nothing to tell it.
+    for (auto o_s: output_channels_) {
+        o_s->do_close_channel();
     }
 }
 
-void HRPCContextImpl::reset_output_channel_buffer(ChannelCode code)
+void HRPCContextImpl::finish_output_channels()
 {
-    if (code < output_channels_.size() && !output_channels_[code].is_null()) {
-        output_channels_[code]->reset_buffer_size();
+    for (auto o_s: output_channels_) {
+        (void)o_s->close();
     }
+}
+
+InputChannelImplPtr HRPCContextImpl::input_channel_impl(ChannelCode code)
+{
+    if (code < input_channels_.size()) {
+        return input_channels_[code];
+    }
+    return {};
+}
+
+OutputChannelImplPtr HRPCContextImpl::output_channel_impl(ChannelCode code)
+{
+    if (code < output_channels_.size()) {
+        return output_channels_[code];
+    }
+    return {};
 }
 
 }

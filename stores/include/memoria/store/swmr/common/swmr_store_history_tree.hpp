@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,8 +32,6 @@
 #include <unordered_map>
 #include <stack>
 
-#include <absl/container/btree_map.h>
-#include <absl/container/btree_set.h>
 
 namespace memoria {
 
@@ -357,16 +356,17 @@ public:
 
             auto superblock = superblock_fn_(meta.superblock_file_pos());
 
+            // A metadata document without the branch-name entry names no branch.
             auto doc = superblock->metadata_doc();
-            auto map = doc.root().value().as_object_map();
+            auto root = doc.root_object();
 
             U8String branch_name;
-            auto bname_opt = map.get("branch_name");
-            if (bname_opt) {
-                branch_name = bname_opt->as_varchar();
-            }
-            else {
-                branch_name = "";
+            if (root.is_tiny_map()) {
+                if (auto bname = root.get(SWMR_METADATA_BRANCH_NAME)) {
+                    if (auto str = bname->as_str()) {
+                        branch_name = U8String(std::string(*str));
+                    }
+                }
             }
 
             CDescrPtr descr = new_snapshot_descriptor(branch_name);

@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +16,7 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/memory/malloc.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/reflection/typehash.hpp>
@@ -193,7 +195,7 @@ private:
         T* data = allocate_system<T>(size).release();
         if (!data)
         {
-            MMA_THROW(Exception()) << WhatCInfo("Can't allocate raw data buffer");
+            panic("can't allocate a raw data buffer of {} elements", size);   // out of memory
         }
         return data;
     }

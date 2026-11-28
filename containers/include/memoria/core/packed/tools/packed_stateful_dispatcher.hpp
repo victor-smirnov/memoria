@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,7 +32,7 @@
 
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <utility>
 #include <type_traits>
@@ -142,7 +143,7 @@ public:
             head = head_res;
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Substream {} is not empty", SubstreamIdx).do_throw();
+            panic("packed dispatcher: substream {} is not empty", SubstreamIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
@@ -827,11 +828,11 @@ public:
             head = alloc->template allocate_default<StreamType>(AllocatorIdx);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Substream {} is not empty", SubstreamIdx).do_throw();
+            panic("packed dispatcher: substream {} is not empty", SubstreamIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
-        return Result<SubstreamSO>::of(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
+        return SubstreamSO(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
     }
 
 
@@ -898,7 +899,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch packed allocator structure: {}", idx).do_throw();
+            panic("packed dispatcher: no structure at stream index {}", idx);
         }
     }
 
@@ -927,7 +928,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch packed allocator structure: {}", idx).do_throw();
+            panic("packed dispatcher: no structure at stream index {}", idx);
         }
     }
 
@@ -1101,7 +1102,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch packed allocator structure: {}", idx).do_throw();
+            panic("packed dispatcher: no structure at stream index {}", idx);
         }
     }
 

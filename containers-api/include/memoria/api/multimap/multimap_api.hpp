@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,7 +42,7 @@ struct MultimapKeysChunk: ChunkIteratorBase<MultimapKeysChunk<Key, Value, Profil
     virtual DTView<Key> current_key() const = 0;
     virtual DTSpan<Key> keys() const = 0;
 
-    //virtual ChunkPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const = 0;
+    //virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const = 0;
 
     virtual bool is_found(const KeyView& key) const = 0;
 
@@ -67,7 +68,7 @@ struct MultimapValuesChunk: ChunkIteratorBase<MultimapValuesChunk<Key, Value, Pr
 
     virtual DTSpan<Value> values() const = 0;
 
-    //virtual ChunkPtr read_to(HermesDTBuffer<Value>& buffer, CtrSizeT num) const = 0;
+    //virtual ChunkPtr read_to(BatchDTBuffer<Value>& buffer, CtrSizeT num) const = 0;
 
     virtual bool is_found(const ValueView& key) const = 0;
 

@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +22,9 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/optional.hpp>
 
-#include <boost/variant2/variant.hpp>
+#include <variant>
 
+#include <concepts>
 #include <type_traits>
 #include <iostream>
 
@@ -36,93 +38,14 @@ template <typename> class WeakPtr;
 template <typename> class enable_shared_from_this;
 }
 
-namespace hermes {
-class HermesCtrView;
-}
 
 namespace arena {
 class ArenaAllocator;
 }
 
-class MemoryObject;
-class MemoryObjectList;
-
-
-
-class MemoryObjectList {
-    MemoryObject* head_;
-    size_t size_;
-public:
-    MemoryObjectList():
-        head_(), size_()
-    {}
-
-    MemoryObject* head() const {return head_;}
-    size_t size() const {return size_;}
-
-    // FIXME: needs reworking in new Reactor build
-    void link(MemoryObject* msg) {}
-
-    MemoryObject* detach_all() {
-        MemoryObject* tmp = head_;
-        head_ = nullptr;
-        size_ = 0;
-        return tmp;
-    }
-
-    static MemoryObjectList& list(int cpu) {
-        return object_lists()[cpu];
-    }
-
-private:
-    static std::vector<MemoryObjectList>& object_lists();
-};
-
-class MemoryObject {
-    MemoryObjectList* list_;
-    MemoryObject* next_;
-
-protected:
-    int owner_cpu_;
-
-    friend class MemoryObjectList;
-public:
-    MemoryObject():
-        list_(), next_(), owner_cpu_()
-    {}
-
-    ~MemoryObject() noexcept = default;
-
-    virtual void finalize_memory_object() {}
-
-    bool is_put_to_list() const {
-        return list_ != nullptr;
-    }
-
-    void put_to_list() {
-        list_->link(this);
-    }
-
-    int owner_cpu() const {
-        return owner_cpu_;
-    }
-
-    void set_list(MemoryObjectList* list) {
-        list_ = list;
-    }
-
-    void run_finalizers()
-    {
-        MemoryObject* obj = this;
-        while (obj) {
-            MemoryObject* next = obj->next_;
-            obj->finalize_memory_object();
-            obj = next;
-        }
-    }
-};
-
-class SharedPtrHolder: public MemoryObject {
+// An object released on another CPU than its owner's is sent back with
+// memory::CpuOwnedPtr (core/memory/cpu_owned_ptr.hpp, docs/memory-design.md).
+class SharedPtrHolder {
     long use_count_{1};
     long weak_count_{1};
 
@@ -195,7 +118,7 @@ class LWMemHolder {
     using HolderT = SharedPtrHolder;
 
 public:
-    using MemData = boost::variant2::variant<
+    using MemData = std::variant<
         arena::ArenaAllocator*,
         Span<uint8_t>,
         EmptyType
@@ -623,7 +546,13 @@ public:
     {}
 
 
-    Own(const Optional<Own>& other):
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {}
 
@@ -739,7 +668,13 @@ public:
         }
     }
 
-    Own(const Optional<Own>& other) noexcept:
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {
         MemHolder* holder = this->get_mem_holder();
@@ -906,7 +841,13 @@ public:
         }
     }
 
-    Own(const Optional<Own>& other) noexcept:
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {
         MemHolder* holder = this->get_mem_holder();

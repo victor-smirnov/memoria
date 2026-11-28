@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,8 +34,11 @@ struct BuiltinAddCH<unsigned long> {
         unsigned long res1{};
         unsigned long res2{};
 
-        __builtin_uaddl_overflow(x, carry_in, &res1);
-        carry_out = __builtin_uaddl_overflow(res1, y, &res2);
+        // Both additions can overflow (x + carry_in when x is all ones).
+        auto carry_out1 = __builtin_uaddl_overflow(x, carry_in, &res1);
+        auto carry_out2 = __builtin_uaddl_overflow(res1, y, &res2);
+
+        carry_out = carry_out1 || carry_out2;
 
         return res2;
     }
@@ -47,8 +51,11 @@ struct BuiltinAddCH<unsigned long long> {
         unsigned long long res1{};
         unsigned long long res2{};
 
-        __builtin_uaddll_overflow(x, carry_in, &res1);
-        carry_out = __builtin_uaddll_overflow(res1, y, &res2);
+        // Both additions can overflow (x + carry_in when x is all ones).
+        auto carry_out1 = __builtin_uaddll_overflow(x, carry_in, &res1);
+        auto carry_out2 = __builtin_uaddll_overflow(res1, y, &res2);
+
+        carry_out = carry_out1 || carry_out2;
 
         return res2;
     }

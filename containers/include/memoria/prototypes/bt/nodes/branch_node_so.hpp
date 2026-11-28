@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,12 +22,10 @@
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
 
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
-#include <memoria/core/packed/tools/packed_dispatcher_res.hpp>
 
 #include <memoria/core/packed/tools/packed_stateful_dispatcher.hpp>
-#include <memoria/core/packed/tools/packed_stateful_dispatcher_res.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/checks.hpp>
 
 namespace memoria {
@@ -74,13 +73,10 @@ public:
     >::Type;
 
     using Dispatcher = PackedStatefulDispatcher<BranchExtData, StreamDispatcherStructList, NodeType_::StreamsStart>;
-    using DispatcherWithResult = PackedStatefulDispatcherWithResult<BranchExtData, StreamDispatcherStructList, NodeType_::StreamsStart>;
 
     template <size_t StartIdx, size_t EndIdx>
     using SubrangeDispatcher = typename Dispatcher::template SubrangeDispatcher<StartIdx, EndIdx>;
 
-    template <size_t StartIdx, size_t EndIdx>
-    using SubrangeDispatcherWithResult = typename DispatcherWithResult::template SubrangeDispatcher<StartIdx, EndIdx>;
 
 
     template <size_t StreamIdx>
@@ -102,11 +98,6 @@ public:
             list_tree::LeafCountSup<BranchSubstreamsStructList, SubstreamsPath>
     >;
 
-    template <typename SubstreamsPath>
-    using SubstreamsDispatcherWithResult = SubrangeDispatcherWithResult<
-            list_tree::LeafCountInf<BranchSubstreamsStructList, SubstreamsPath>,
-            list_tree::LeafCountSup<BranchSubstreamsStructList, SubstreamsPath>
-    >;
 
     template <size_t SubstreamIdx>
     using LeafPathT = typename list_tree::BuildTreePath<LeafSubstreamsStructList, SubstreamIdx>::Type;
@@ -331,15 +322,61 @@ public:
 
     struct CheckFn {
         template <typename Tree>
-        void stream(Tree&& tree)
+        void stream(Tree&& tree, const CheckResultConsumerFn& consumer)
         {
-            return tree.check();
+            auto status = tree.check();
+            if (!status) {
+                consumer(CheckSeverity::ERROR, U8String(to_string(status.error())));
+            }
         }
     };
 
+
+    // Load-time validation of the node (docs/error-model.md): the packed
+    // allocator, the root metadata slots, the stream structures and the child
+    // id array. The B-tree layer is to call it on every node it reads from a
+    // store; until then the checks and introspection call it. CORRUPT_DATA
+    // with the first problem.
+    Expected<void> validate() const
+    {
+        LOGOS_TRY_VOID(node_->validate_allocator());
+        LOGOS_TRY_VOID(node_->template validate_metadata_slots<RootMetadataList>());
+        LOGOS_TRY_VOID(node_->validate_header(false));
+
+        Expected<void> result;
+        Dispatcher(state()).dispatchNotEmpty(allocator(), bt::ValidatePackedStreamsFn(), allocator(), &result);
+        LOGOS_TRY_VOID(std::move(result));
+
+        size_t children = size();
+
+        // Every stream of a branch holds an entry per child.
+        Dispatcher(state()).dispatchNotEmpty(allocator(), bt::ValidateBranchStreamSizesFn(), children, &result);
+        LOGOS_TRY_VOID(std::move(result));
+        size_t capacity = allocator()->element_size(ValuesBlockIdx) / sizeof(Value);
+        if (capacity < children) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "branch node: {} children, the child id array holds {}", children, capacity
+            );
+        }
+
+        if (children == 0) {
+            return make_error(ErrorCode::CORRUPT_DATA, "branch node: no children");
+        }
+
+        // The tree reads children by these IDs; a null one is not a block.
+        const Value* ids = node_->values();
+        for (size_t c = 0; c < children; c++) {
+            if (!ids[c].is_set()) {
+                return make_error(ErrorCode::CORRUPT_DATA, "branch node: child {} of {} has a null ID", c, children);
+            }
+        }
+
+        return {};
+    }
+
     void check(const CheckResultConsumerFn& consumer) const
     {
-        Dispatcher(state()).dispatchNotEmpty(allocator(), CheckFn());
+        Dispatcher(state()).dispatchNotEmpty(allocator(), CheckFn(), consumer);
 
         std::unordered_map<Value, size_t> map;
 
@@ -351,7 +388,9 @@ public:
                 map[vv] = c;
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Duplicate child id found: {} :: {} :: {}", vv, ii->second, c).do_throw();
+                consumer(CheckSeverity::ERROR, format_u8(
+                    "Branch node {}: duplicate child id {} at {} and {}", node_->id(), vv, ii->second, c
+                ));
             }
         }
     }
@@ -780,7 +819,7 @@ public:
         processSubstreamGroups(SumsFn(), start, end, sums);
     }
 
-    VoidResult sums(BranchNodeEntry& sums) const
+    void sums(BranchNodeEntry& sums) const
     {
         return Dispatcher(state()).dispatchNotEmpty(allocator(), SumsFn(), sums);
     }
@@ -875,12 +914,27 @@ public:
 
 
     struct GenerateDataEventsFn {
-        template <size_t Idx, typename Tree>
-        auto stream(Tree&& tree, IBlockDataEventHandler* handler)
+        template <size_t AllocIdx, size_t Idx, typename Tree>
+        void stream(Tree&& tree, IBlockDataEventHandler* handler)
         {
-            return tree.generateDataEvents(handler);
+            handler->startSlot(AllocIdx);
+            tree.generateDataEvents(handler);
+            handler->endSlot();
         }
     };
+
+    // The non-empty slots of the node's allocator: the root metadata, then the
+    // streams, by slot.
+    std::vector<PackedStructInfo> packed_structs() const
+    {
+        std::vector<PackedStructInfo> out;
+        if (!node_->validate_allocator()) {
+            return out;
+        }
+        node_->template describe_metadata_slots<RootMetadataList>(out);
+        Dispatcher(state()).dispatchNotEmpty(allocator(), bt::DescribePackedStreamsFn(), static_cast<const void*>(node_), allocator(), &out);
+        return out;
+    }
 
     void generateDataEvents(IBlockDataEventHandler* handler) const
     {
@@ -992,11 +1046,6 @@ public:
         return Dispatcher(state()).dispatchAll(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 
-    template <typename Fn, typename... Args>
-    auto processAllVoidRes(Fn&& fn, Args&&... args)
-    {
-        return DispatcherWithResult(state()).dispatchAll(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
 
     template <typename SubstreamsPath, typename Fn, typename... Args>
     auto processSubstreams(Fn&& fn, Args&&... args) const
@@ -1005,12 +1054,6 @@ public:
                 .dispatchAll(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 
-    template <typename SubstreamsPath, typename Fn, typename... Args>
-    VoidResult processSubstreamsVoidRes(Fn&& fn, Args&&... args) const
-    {
-        return SubstreamsDispatcher<SubstreamsPath>(state())
-                .dispatchAllVoidRes(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
 
 
     template <typename SubstreamsPath, typename Fn, typename... Args>
@@ -1020,12 +1063,6 @@ public:
                 .dispatchAll(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 
-    template <typename SubstreamsPath, typename Fn, typename... Args>
-    VoidResult processSubstreamsVoidRes(Fn&& fn, Args&&... args)
-    {
-        return SubstreamsDispatcher<SubstreamsPath>(state())
-                .dispatchAllVoidRes(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
 
 
 

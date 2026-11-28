@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,19 +18,17 @@
 #pragma once
 
 #include <memoria/profiles/common/common.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/optional.hpp>
 
 #include <functional>
-#include <absl/container/btree_map.h>
-#include <absl/container/btree_set.h>
 
 #include <memoria/core/flat_map/flat_hash_map.hpp>
 
 namespace memoria {
 
 template <typename Profile>
-using BlockRefCounterFn = std::function<BoolResult(const ProfileBlockID<Profile>&)>;
+using BlockRefCounterFn = std::function<bool(const ProfileBlockID<Profile>&)>;
 
 
 template <typename Profile>
@@ -58,7 +57,6 @@ struct SWMRBlockCounters {
     };
 
 private:
-//    absl::btree_map<BlockID, Counter> map_;
 //    ska::flat_hash_set<BlockID> ctr_roots_;
     ska::flat_hash_map<BlockID, Counter> map_;
 
@@ -137,7 +135,7 @@ public:
             return res;
         }
         else {
-            make_generic_error_with_source(MA_SRC, "SWMRStore block counter is not found for block {}", block_id).do_throw();
+            MEMORIA_MAKE_GENERIC_ERROR("SWMRStore block counter is not found for block {}", block_id).do_throw();
         }
     }
 

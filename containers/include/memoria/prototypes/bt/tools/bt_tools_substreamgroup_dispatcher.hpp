@@ -1,5 +1,6 @@
 
 // Copyright 2014-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,7 @@
 #include <memoria/core/types/algo/select.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools_size_list_builder.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <tuple>
 
@@ -173,120 +174,6 @@ struct GroupDispatcher<Dispatcher, TypeList<>, GroupIdx>
     static void dispatchGroupsStatic(Fn&& fn, Args&&... args)  {
     }
 };
-
-
-
-
-template <typename Dispatcher, typename GroupList, int32_t GroupIdx = 0> struct GroupDispatcherWithResult;
-
-template <
-    typename Dispatcher,
-    typename Group,
-    typename... Tail,
-    int32_t GroupIdx
->
-struct GroupDispatcherWithResult<Dispatcher, TypeList<Group, Tail...>, GroupIdx>
-{
-    template <typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroups(Allocator* allocator, Fn&& fn, Args&&... args)
-    {
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<Group, GroupIdx>;
-
-        MEMORIA_TRY_VOID(SubgroupDispatcher::dispatchAll(allocator, std::forward<Fn>(fn), std::forward<Args>(args)...));
-
-        return GroupDispatcherWithResult<Dispatcher, TypeList<Tail...>, GroupIdx + 1>::dispatchGroups(
-                allocator,
-                std::forward<Fn>(fn),
-                std::forward<Args>(args)...
-        );
-    }
-
-
-    template <typename State, typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroups(State&& state, Allocator* allocator, Fn&& fn, Args&&... args)
-    {
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<Group, GroupIdx>;
-
-        MEMORIA_TRY_VOID(SubgroupDispatcher(state).dispatchAll(allocator, std::forward<Fn>(fn), std::forward<Args>(args)...));
-
-        return GroupDispatcherWithResult<Dispatcher, TypeList<Tail...>, GroupIdx + 1>::dispatchGroups(
-                std::forward<State>(state),
-                allocator,
-                std::forward<Fn>(fn),
-                std::forward<Args>(args)...
-        );
-    }
-
-
-    template <typename Fn, typename... Args>
-    static VoidResult dispatchGroupsStatic(Fn&& fn, Args&&... args)
-    {
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<Group, GroupIdx>;
-
-        MEMORIA_TRY_VOID(SubgroupDispatcher::dispatchAllStatic(std::forward<Fn>(fn), std::forward<Args>(args)...));
-
-        return GroupDispatcherWithResult<Dispatcher, TypeList<Tail...>, GroupIdx + 1>::dispatchGroupsStatic(
-                std::forward<Fn>(fn),
-                std::forward<Args>(args)...
-        );
-    }
-
-
-    template <int32_t GroupIdx_, typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroup(Allocator* allocator, Fn&& fn, Args&&... args)
-    {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
-
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
-
-        return SubgroupDispatcher::dispatchAll(allocator, std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
-
-    template <typename State, int32_t GroupIdx_, typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroup(State&& state, Allocator* allocator, Fn&& fn, Args&&... args)
-    {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
-
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
-
-        return SubgroupDispatcher(state).dispatchAll(allocator, std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
-
-    template <int32_t GroupIdx_, typename Fn, typename... Args>
-    static VoidResult dispatchGroupStatic(Fn&& fn, Args&&... args)
-    {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
-
-        using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
-
-        return SubgroupDispatcher::dispatchAllStatic(std::forward<Fn>(fn), std::forward<Args>(args)...);
-    }
-};
-
-
-template <
-    typename Dispatcher,
-    int32_t GroupIdx
->
-struct GroupDispatcherWithResult<Dispatcher, TypeList<>, GroupIdx>
-{
-    template <typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroups(Allocator* allocator, Fn&& fn, Args&&... args)  {
-        return VoidResult::of();
-    }
-
-    template <typename State, typename Allocator, typename Fn, typename... Args>
-    static VoidResult dispatchGroups(State&&, Allocator* allocator, Fn&& fn, Args&&... args)  {
-        return VoidResult::of();
-    }
-
-
-    template <typename Fn, typename... Args>
-    static VoidResult dispatchGroupsStatic(Fn&& fn, Args&&... args)  {
-        return VoidResult::of();
-    }
-};
-
 
 
 

@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -96,7 +97,7 @@ public:
 
     }
 
-    IterSharedPtr<CollectionChunkImplT> ctr_set_find(const KeyView& k) const
+    Expected<IterSharedPtr<CollectionChunkImplT>> ctr_set_find(const KeyView& k) const
     {
         return self().ctr_descend(
             TypeTag<CollectionChunkImplT>{},
@@ -108,7 +109,7 @@ public:
 
     ChunkSharedPtr find(const KeyView& key) const
     {
-        return self().ctr_set_find(key);
+        return value_or_throw(self().ctr_set_find(key));
     }
 
 
@@ -118,7 +119,7 @@ public:
      */
     bool contains(const KeyView& k)
     {
-        auto iter = self().ctr_set_find(k);
+        auto iter = value_or_throw(self().ctr_set_find(k));
         return iter->is_found(k);
     }
 

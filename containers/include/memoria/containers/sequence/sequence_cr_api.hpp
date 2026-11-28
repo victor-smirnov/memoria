@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -94,10 +95,10 @@ public:
     ChunkPtr seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
-        return self.ctr_seek_entry(num);
+        return value_or_throw(self.ctr_seek_entry(num));
     }
 
-    ChunkImplPtr ctr_seek_entry(CtrSizeT num) const
+    Expected<ChunkImplPtr> ctr_seek_entry(CtrSizeT num) const
     {
         auto& self = this->self();
         return self.ctr_descend(
@@ -110,17 +111,17 @@ public:
 
     ChunkPtr select(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const {
         auto& self = this->self();
-        return self.ctr_descend(
+        return value_or_throw(self.ctr_descend(
                     TypeTag<SequenceChunkImplT>{},
                     TypeTag<bt::SelectForwardShuttle<ShuttleTypes, SeqPath, SequenceChunkImplT>>{},
                     rank, symbol, seq_op
-        );
+        ));
     }
 
     CtrSizeT rank(CtrSizeT pos, SymbolT symbol, SeqOpType seq_op) const
     {
         auto& self = this->self();
-        ChunkImplPtr chunk = self.ctr_seek_entry(pos);
+        ChunkImplPtr chunk = value_or_throw(self.ctr_seek_entry(pos));
         return chunk->rank(symbol, seq_op);
     }
 

@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,10 +21,11 @@
 
 #include <memoria/core/types/algo/for_each.hpp>
 
-#include <memoria/core/hermes/hermes.hpp>
+#include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/datatypes/dt_span.hpp>
 
 #include <tuple>
+#include <vector>
 
 namespace memoria {
 
@@ -104,22 +106,10 @@ public:
 
     void clear()
     {
-        auto ctr = hermes::HermesCtr::make_pooled();
-
         for_each_stream([&](auto stream_idx){
             for_each_substream<stream_idx>([&](auto substream_idx){
                 auto& substream = std::get<substream_idx>(std::get<stream_idx>(streams_));
-                substream.clear(ctr);
-            });
-        });
-    }
-
-    void configure(const hermes::HermesCtr& ctr)
-    {
-        for_each_stream([&](auto stream_idx){
-            for_each_substream<stream_idx>([&](auto substream_idx){
-                auto& substream = std::get<substream_idx>(std::get<stream_idx>(streams_));
-                substream.configure(ctr, stream_idx, substream_idx);
+                substream.clear();
             });
         });
     }
@@ -217,39 +207,33 @@ decltype(auto) get_ctr_batch_input_substream(const CtrBatchInputBase<Streams>& i
 template <typename BufferT>
 using CtrBatchInputFn = std::function<bool (BufferT&)>;
 
+// A container's batch-input column: a native scratch buffer the producer
+// appends values to and the packed structures copy from. It is never
+// serialized, so it holds plain C++ storage, not a document.
 template <typename DT, typename Category = typename DataTypeTraits<DT>::DatumSelector>
-class HermesDTBuffer;
+class BatchDTBuffer;
 
+// Fixed-size datatypes: the values themselves, contiguous.
 template <typename DT>
-class HermesDTBuffer<DT, FixedSizeDataTypeTag> {    
-    hermes::Array<DT> array_;
+class BatchDTBuffer<DT, FixedSizeDataTypeTag> {
+    using ViewT = DTTViewType<DT>;
+    std::vector<ViewT> values_;
 
     using DataLengths = std::tuple<size_t>;
 
 public:
-    HermesDTBuffer() {}
+    BatchDTBuffer() {}
 
-    auto get(size_t c) const {
-        return array_.get(c);
+    const ViewT& get(size_t c) const {
+        return values_[c];
     }
 
     uint64_t size() const {
-        return array_.size();
-    }
-
-    void clear(hermes::HermesCtr ctr) {
-        array_ = ctr.make_array<DT>();
+        return values_.size();
     }
 
     void clear() {
-        clear(hermes::HermesCtr::make_pooled());
-    }
-
-    void configure(const hermes::HermesCtr& ctr, size_t stream, size_t substream)
-    {
-        auto arr = ctr.root().value().as_object_array();
-        auto ss = arr.get(stream).value().as_object_array();
-        array_ = ss.get(substream).value().cast_to<hermes::Array<DT>>();
+        values_.clear();
     }
 
     void reindex() {}
@@ -258,123 +242,124 @@ public:
         return size * sizeof(DTSpanStorage<DT>);
     }
 
-    void append(const DTTViewType<DT>& value) {
-        array_.push_back(value);
+    void append(const ViewT& value) {
+        values_.push_back(value);
     }
 
     template <typename T>
     void append(Span<const T> value) {
         for (auto& vv: value) {
-            array_.push_back(vv);
+            values_.push_back(vv);
         }
     }
 
     template <typename T>
     void append(const std::vector<T>& value) {
         for (auto& vv: value) {
-            array_.push_back(vv);
+            values_.push_back(vv);
         }
     }
 
     template <typename T, typename S>
     void append(OSpan<T, S> value) {
         for (auto& vv: value) {
-            array_.push_back(vv.value_t());
+            values_.push_back(vv.value_t());
         }
     }
 
     void reset_state() {
-        array_.reset();
+        values_.clear();
     }
 };
 
 
+// Variable-size datatypes with one data dimension (Varchar, Varbinary): the
+// values' bytes back to back, and each value's start offset; get() rebuilds the
+// view with DataTypeTraits<DT>::make_view.
 template <typename DT>
-class HermesDTBuffer<DT, EmptyType> {
-    hermes::ObjectArray array_;
+class BatchDTBuffer<DT, EmptyType> {
+    using Traits   = DataTypeTraits<DT>;
+    using ViewT    = DTTViewType<DT>;
+    using DataSpan = std::tuple_element_t<0, typename Traits::DataDimensionsTuple>;
+    using AtomT    = std::remove_const_t<typename DataSpan::value_type>;
+    static_assert(std::tuple_size_v<typename Traits::DataDimensionsTuple> == 1,
+                  "BatchDTBuffer: a variable-size datatype with one data dimension");
+
+    std::vector<AtomT> data_;
+    std::vector<size_t> offsets_{0};
 
     using DataLengths = std::tuple<size_t>;
 public:
-    HermesDTBuffer()
-    {}
+    BatchDTBuffer() {}
 
-    auto get(size_t c) const {
-        return array_.get(c).value().convert_to<DT>().template cast_to<DT>();
+    ViewT get(size_t c) const {
+        return Traits::make_view(std::make_tuple(
+            DataSpan(data_.data() + offsets_[c], offsets_[c + 1] - offsets_[c])
+        ));
     }
 
     uint64_t size() const {
-        return array_.size();
+        return offsets_.size() - 1;
     }
-
-    void clear(hermes::HermesCtr ctr) {
-        array_ = ctr.make_object_array();
-    }
-
 
     void clear() {
-        clear(hermes::HermesCtr::make_pooled());
-    }
-
-    void configure(const hermes::HermesCtr& ctr, size_t stream, size_t substream)
-    {
-        auto arr = ctr.root().value().as_object_array();
-        auto ss = arr.get(stream).value().as_object_array();
-        array_ = ss.get(substream).value().as_object_array();
+        data_.clear();
+        offsets_.resize(1);
     }
 
     void reindex() {}
 
-    DataLengths data_lengths(size_t start, size_t size) const
-    {
-        size_t total{};
-        for (size_t c = start; c < start + size; c++) {
-            auto obj = array_.get(c).value();
-            auto view = obj.convert_to<DT>().template cast_to<DT>();
-            auto descr = DataTypeTraits<DT>::describe_data(view);
-            total += std::get<0>(descr).size();
-        }
-
-        return total;
+    DataLengths data_lengths(size_t start, size_t size) const {
+        return offsets_[start + size] - offsets_[start];
     }
 
-    void append(const DTTViewType<DT>& value) {
-        array_.push_back(value);
+    void append(const ViewT& value) {
+        auto span = std::get<0>(Traits::describe_data(value));
+        data_.insert(data_.end(), span.data(), span.data() + span.size());
+        offsets_.push_back(data_.size());
     }
 
     template <typename T>
     void append(Span<const T> value) {
         for (auto& vv: value) {
-            array_.push_back(vv);
+            append(ViewT(vv));
         }
     }
 
     template <typename T>
     void append(const std::vector<T>& value) {
         for (auto& vv: value) {
-            array_.push_back(vv);
+            append(ViewT(vv));
         }
     }
 
     template <typename T, typename S>
     void append(OSpan<T, S> value) {
         for (auto& vv: value) {
-            array_.push_back(vv);
+            if constexpr (std::is_base_of_v<ViewT, std::remove_cvref_t<decltype(vv)>>) {
+                // GCC finds ViewT(vv) ambiguous when ViewT has a constructor
+                // from one of its own bases (U8StringView(std::string_view)).
+                append(static_cast<const ViewT&>(vv));
+            }
+            else {
+                append(ViewT(vv));
+            }
         }
     }
 
     void reset_state() {
-        array_.reset();
+        clear();
     }
 };
 
 template <typename DT>
-void clear_ctr_batch_input(HermesDTBuffer<DT>& input) {
+void clear_ctr_batch_input(BatchDTBuffer<DT>& input) {
     input.clear();
 }
 
 
 template <typename DT>
-void reindex_ctr_batch_input(HermesDTBuffer<DT>& input) {
+void reindex_ctr_batch_input(BatchDTBuffer<DT>& input) {
     input.reindex();
 }
 

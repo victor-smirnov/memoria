@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,24 +22,14 @@
 
 #include <memoria/reactor/message/thread_pool_message.hpp>
 
-#include <memoria/reactor/scheduler.hpp>
+#include <memoria/fibers/fibers.hpp>
+
 #include <memoria/reactor/file.hpp>
 #include <memoria/reactor/timer.hpp>
-#include <memoria/reactor/message_queue.hpp>
+#include <memoria/reactor/shared_queue.hpp>
 
-#include <memoria/reactor/protected_stack_pool.hpp>
-#include <boost/fiber/pooled_fixedsize_stack.hpp>
-
-#ifdef MMA_WINDOWS
-#include <memoria/reactor/msvc/msvc_io_poller.hpp>
-#include <memoria/reactor/msvc/msvc_smp.hpp>
-#elif defined(MMA_MACOSX)
-#include <memoria/reactor/macosx/macosx_smp.hpp>
-#include <memoria/reactor/macosx/macosx_io_poller.hpp>
-#elif defined(MMA_LINUX)
 #include <memoria/reactor/linux/linux_smp.hpp>
 #include <memoria/reactor/linux/linux_io_poller.hpp>
-#endif
 
 #include <memoria/reactor/thread_pool.hpp>
 #include <memoria/reactor/ring_buffer.hpp>
@@ -51,6 +42,8 @@
 #include <atomic>
 #include <chrono>
 #include <list>
+#include <type_traits>
+#include <vector>
 
 namespace memoria {
 namespace reactor {
@@ -59,27 +52,53 @@ class Reactor;
 
 Reactor& engine();
 
-class Reactor: public std::enable_shared_from_this<Reactor> {
+namespace detail {
 
-    using TaskQueueT = MessageQueue;
+template <typename T> struct IsExpected: std::false_type {};
+template <typename T> struct IsExpected<Expected<T>>: std::true_type {};
+
+// What Reactor::call() returns for a task that returns R: R if it is an
+// Expected already, else Expected<R>.
+template <typename R>
+using CallResult = std::conditional_t<IsExpected<R>::value, R, Expected<R>>;
+
+}
+
+class Reactor: public std::enable_shared_from_this<Reactor> {
 
     std::shared_ptr<Smp> smp_ {};
     int cpu_;
+
+    // This reactor's side of the SPSC matrix (inbox.hpp): its rings to all
+    // CPUs with their overflow lists, and its rings from all CPUs with its
+    // queue from threads that are not reactors.
+    Outgoing outgoing_;
+    Incoming incoming_;
+
+    // Kind 3: this reactor's lists of tasks for shared queues, and the
+    // queues it takes tasks from (shared_queue.hpp).
+    SharedOutgoing shared_out_;
+    std::vector<SharedQueuePtr> subscriptions_;
+    // Unsubscribed while the event loop walked subscriptions_; removed
+    // after the walk.
+    std::vector<const SharedQueue*> unsubscribed_;
+    bool taking_shared_{false};
+    // True while a shared queue's task runs (builds without NDEBUG).
+    bool in_shared_task_{false};
     bool own_thread_;
     
     std::thread worker_;
     
     bool running_{false};
     
-    boost::intrusive_ptr<Scheduler<Reactor>> scheduler_{};
+    // Created on the reactor's thread when its event loop starts.
+    std::unique_ptr<fibers::Scheduler> scheduler_{};
     
     ThreadPool thread_pool_;
     
     RingBuffer<Message*> ring_buffer_{1024};
     
     IOPoller io_poller_;
-    memoria::fibers::protected_stack_pool fiber_stack_pool_{8, 16 * 1024 * 1024};
-    //fibers::protected_fixedsize_stack fiber_stack_pool_{};
 
     uint64_t io_poll_cnt_{};
     uint64_t yield_cnt_{};
@@ -100,8 +119,6 @@ class Reactor: public std::enable_shared_from_this<Reactor> {
 
     uint64_t service_fibers_{2};
 
-    std::list<TaskQueueT> tasks_queues_;
-
 public:
     using Clock = std::chrono::system_clock;
     using TimePoint = std::chrono::time_point<Clock>;
@@ -117,7 +134,11 @@ private:
 
 public:
     Reactor(std::shared_ptr<Smp> smp, int cpu, bool own_thread):
-        smp_(smp), cpu_(cpu), own_thread_(own_thread), thread_pool_(1, 1000, smp_),
+        smp_(smp), cpu_(cpu),
+        outgoing_(cpu, smp->cpu_num(), smp->rings(), smp->wake_words()),
+        incoming_(cpu, smp->cpu_num(), smp->rings(), smp->inbox(cpu)),
+        shared_out_(cpu),
+        own_thread_(own_thread), thread_pool_(1, 1000, smp_),
         io_poller_(cpu, ring_buffer_)
     {
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -166,13 +187,46 @@ public:
     
     int cpu() const {return cpu_;}
     int cpu_num() const {return smp_->cpu_num();}
+
+    // The counters of this reactor's sends; read on its thread.
+    OutgoingStats outgoing_stats() const {return outgoing_.stats();}
+
+    // The counters of `cpu`'s queue from threads that are not reactors, and
+    // of its wake-ups; read on any thread.
+    InboxStats inbox_stats(int cpu) const {return smp_->inbox_stats(cpu);}
+
+    // Idle sleep (inbox.hpp, WakeWord). The event loop does not sleep yet:
+    // this is the receiver's half of the contract, for the loop to call when
+    // it does, and for tests. On this reactor's thread: announces the sleep,
+    // looks at the queues once more, and if nothing was published to this
+    // CPU, blocks the thread until a sender wakes it. Returns false if it
+    // found work and did not sleep. Nothing else runs on the CPU meanwhile.
+    bool sleep_until_woken()
+    {
+        WakeWord& wake = smp_->wake_word(cpu_);
+        wake.prepare_sleep();
+        if (!incoming_.empty()) {
+            wake.cancel_sleep();
+            return false;
+        }
+        wake.wait();
+        return true;
+    }
+
+    // True while `cpu` has announced an idle sleep that no sender ended yet.
+    bool cpu_sleeping(int cpu) const {return smp_->wake_word(cpu).sleeping();}
     bool own_thread() const {return own_thread_;}
     
     IOPoller& io_poller() {return io_poller_;}
     const IOPoller& io_poller() const {return io_poller_;}
 
+    // Blocks the calling fiber for `time`. The scheduler's timer wakes it:
+    // the event loop runs the scheduler on every iteration, and nothing here
+    // can fail. (A timerfd per sleep did this before, with three system
+    // calls that could fail.)
     void sleep_for(const std::chrono::milliseconds& time) {
-        io_poller_.sleep_for(time);
+        assert_may_block();
+        fibers::this_fiber::sleep_for(time);
     }
     
     void join() 
@@ -183,14 +237,24 @@ public:
         }
     }
 
-    void suspend_fiber(boost::fibers::context* ctx)
+    // Stack size of the reactor's fibers. Stacks are reserved, not committed,
+    // so the size costs address space only.
+    static constexpr std::size_t FIBER_STACK_SIZE = 16 * 1024 * 1024;
+
+    // Blocks the running fiber until resume_fiber() is called on it.
+    void suspend_fiber(const char* reason)
     {
-        scheduler_->suspend(ctx);
+        assert_may_block();
+        scheduler_->suspend(reason);
     }
 
-    void resume_fiber(boost::fibers::context* ctx)
+    void resume_fiber(fibers::FiberContext* ctx)
     {
         scheduler_->resume(ctx);
+    }
+
+    fibers::FiberContext* running_fiber() const {
+        return scheduler_->running();
     }
     
     template <typename Fn, typename... Args>
@@ -198,13 +262,13 @@ public:
     {
         if (target_cpu != cpu_) 
         {
-            auto ctx = boost::fibers::context::active();
-            BOOST_ASSERT_MSG(ctx != nullptr, "Fiber context is null");
-        
+            assert_may_block();
+            auto ctx = scheduler_->running();
+
             auto msg = make_fiber_lambda_message(cpu_, this, ctx, std::forward<Fn>(task), std::forward<Args>(args)...);
-            smp_->submit_to(target_cpu, msg.get());
-            scheduler_->suspend(ctx);
-        
+            send_request(target_cpu, msg.get());
+            scheduler_->suspend("run_at");
+
             return std::move(msg->result());
         }
         else {
@@ -213,33 +277,29 @@ public:
     }
 
     template <typename Fn, typename... Args>
-    auto run(MessageQueue& queue, Fn&& task, Args&&... args)
-    {
-        auto ctx = boost::fibers::context::active();
-        BOOST_ASSERT_MSG(ctx != nullptr, "Fiber context is null");
-
-        auto msg = make_fiber_lambda_message(cpu_, this, ctx, std::forward<Fn>(task), std::forward<Args>(args)...);
-
-        queue.get()->send(msg.get());
-        scheduler_->suspend(ctx);
-
-        return std::move(msg->result());
-    }
-
-    template <typename Fn, typename... Args>
     void run_at_v(int target_cpu, Fn&& task, Args&&... args)
     {
         if (target_cpu != cpu_)
         {
-            auto ctx = boost::fibers::context::active();
-            BOOST_ASSERT_MSG(ctx != nullptr, "Fiber context is null");
+            assert_may_block();
+            auto ctx = scheduler_->running();
 
             auto msg = make_fiber_lambda_message(cpu_, this, ctx, std::forward<Fn>(task), std::forward<Args>(args)...);
-            smp_->submit_to(target_cpu, msg.get());
-            scheduler_->suspend(ctx);
+            send_request(target_cpu, msg.get());
+            scheduler_->suspend("run_at");
         }
         else {
             return task(std::forward<Args>(args)...);
+        }
+    }
+
+    // A message whose fiber waits for the answer is published at once:
+    // holding it for the end of the iteration would only add to the wait.
+    void send_request(int target_cpu, Message* msg)
+    {
+        smp_->submit_to(target_cpu, msg);
+        if (Outgoing::current() == &outgoing_) {
+            outgoing_.publish_all();
         }
     }
 
@@ -249,9 +309,6 @@ public:
     {
         if (target_cpu != cpu_) 
         {
-            //auto ctx = boost::fibers::context::active();
-            BOOST_ASSERT_MSG(boost::fibers::context::active() != nullptr, "Fiber context is null");
-        
             auto msg = make_one_way_lambda_message(cpu_, std::forward<Fn>(task), std::forward<Args>(args)...);
             smp_->submit_to(target_cpu, msg);
         }
@@ -260,35 +317,119 @@ public:
         }
     }
 
-    template <typename Fn, typename... Args>
-    void run_async(MessageQueue& queue, Fn&& task, Args&&... args)
-    {
-        //auto ctx = fibers::context::active();
-        BOOST_ASSERT_MSG(boost::fibers::context::active() != nullptr, "Fiber context is null");
 
-        auto msg = make_one_way_lambda_message(cpu_, std::forward<Fn>(task), std::forward<Args>(args)...);
-        if (!queue.get()->try_send(msg)) {
-            boost::this_fiber::yield();
+    
+    // Shared queues (docs/reactor-queues.md, kind 3; shared_queue.hpp).
+
+    // A queue for this application's reactors.
+    Expected<SharedQueuePtr> make_shared_queue(const SharedQueueOptions& options = {}) {
+        return SharedQueue::make(cpu_num(), options);
+    }
+
+    // From a fiber: makes each of `cpus` take tasks from `queue`, and returns
+    // when all of them do. A CPU subscribed already stays so.
+    void subscribe(const SharedQueuePtr& queue, const std::vector<int>& cpus)
+    {
+        for (int cpu : cpus) {
+            run_at_v(cpu, [queue] { engine().subscribe_here(queue); });
         }
     }
 
+    // From a fiber: each of `cpus` stops taking tasks from `queue` (after the
+    // batch it runs, if any), and this returns when all of them did.
+    void unsubscribe(const SharedQueuePtr& queue, const std::vector<int>& cpus)
+    {
+        for (int cpu : cpus) {
+            run_at_v(cpu, [q = queue.get()] { engine().unsubscribe_here(*q); });
+        }
+    }
 
-    
+    // On this reactor's thread. False if it was subscribed already.
+    bool subscribe_here(const SharedQueuePtr& queue);
+    // On this reactor's thread. False if it was not subscribed.
+    bool unsubscribe_here(const SharedQueue& queue);
+
+    bool subscribed(const SharedQueue& queue) const;
+
+    // A fire-and-forget task (submit_task()). Never waits on a reactor
+    // thread in its event loop.
+    template <typename Fn, typename... Args>
+    Expected<void> submit(SharedQueue& queue, Fn&& task, Args&&... args) {
+        return submit_task(queue, std::forward<Fn>(task), std::forward<Args>(args)...);
+    }
+
+    // From a fiber: runs `task(args...)` on a CPU subscribed to `queue` and
+    // returns its result to this fiber, which waits for it. The result comes
+    // back as an addressed message over the matrix. A task that returns an
+    // Expected gives that Expected; any other R comes as Expected<R>. Fails
+    // with CLOSED if the queue is closed. The task is pushed into the ring at
+    // once (behind this reactor's earlier tasks for the queue).
+    template <typename Fn, typename... Args>
+    auto call(SharedQueue& queue, Fn&& task, Args&&... args)
+    {
+        using R = std::invoke_result_t<std::decay_t<Fn>, std::decay_t<Args>...>;
+        using Result = detail::CallResult<R>;
+        assert_may_block();
+
+        SharedQueuePtr keep = queue.shared_from_this();
+        auto ctx = scheduler_->running();
+        auto msg = make_fiber_lambda_message(cpu_, this, ctx, std::forward<Fn>(task), std::forward<Args>(args)...);
+        if (auto submitted = queue.submit(msg.get(), true); MMA_UNLIKELY(!submitted)) {
+            return Result(std::unexpected(std::move(submitted.error())));
+        }
+        scheduler_->suspend("shared queue");
+
+        if constexpr (std::is_void_v<R>) {
+            msg->result();
+            return Result{};
+        }
+        else {
+            return Result(std::move(msg->result()));
+        }
+    }
+
+    // From a fiber: waits until every task `queue` accepted has run. With
+    // close() first, the queue is then empty for good. Fails with CONFLICT
+    // if tasks are left and no CPU is subscribed to run them.
+    Expected<void> drain(SharedQueue& queue)
+    {
+        assert_may_block();
+        while (!queue.idle()) {
+            if (queue.subscribers() == 0) {
+                return make_error(ErrorCode::CONFLICT, "a shared queue with tasks left and no subscribers");
+            }
+            fibers::this_fiber::yield();
+        }
+        return {};
+    }
+
+    // Builds without NDEBUG: stops a shared queue's task that calls a
+    // function that waits (the task runs in the event loop, outside any
+    // fiber). Tasks must not block.
+    void assert_may_block() const noexcept
+    {
+#ifndef NDEBUG
+        if (MMA_UNLIKELY(in_shared_task_)) {
+            panic("a shared queue's task called a function that waits; tasks must not block");
+        }
+#endif
+    }
+
     template <typename Fn, typename... Args>
     auto run_in_thread_pool(Fn&& task, Args&&... args)
     {
-        auto ctx = boost::fibers::context::active();
-        BOOST_ASSERT_MSG(ctx != nullptr, "Fiber context is null");
+        assert_may_block();
+        auto ctx = scheduler_->running();
         BOOST_ASSERT_MSG(thread_pool_.pool_running(), "Thread pool has been alredy stopped");
         
         auto msg = make_fiber_lambda_message(cpu_, this, ctx, std::forward<Fn>(task), std::forward<Args>(args)...);
         
         while(!thread_pool_.try_run(msg.get())) 
         {
-            boost::this_fiber::yield();
+            scheduler_->yield();
         }
         
-        scheduler_->suspend(ctx);
+        scheduler_->suspend("thread pool");
         
         thread_pool_.release(msg.get());
         
@@ -298,8 +439,7 @@ public:
     template <typename Fn, typename RtnFn, typename... Args>
     void run_in_thread_pool_special(Fn&& task, RtnFn&& result_handler, Args&&... args)
     {
-        auto ctx = boost::fibers::context::active();
-        BOOST_ASSERT_MSG(ctx != nullptr, "Fiber context is null");
+        auto ctx = scheduler_->running();
         BOOST_ASSERT_MSG(thread_pool_.pool_running(), "Thread pool has been alredy stopped");
 
         auto msg = make_thread_pool_lambda_message(
@@ -313,7 +453,7 @@ public:
 
         while(!thread_pool_.try_run(msg.get()))
         {
-            boost::this_fiber::yield();
+            scheduler_->yield();
         }
 
         msg.release();
@@ -327,21 +467,11 @@ public:
         smp_->submit_to(cpu, message);
     }
 
-    void send_message(MessageQueue& queue, Message* message) {
-        queue.get()->send(message);
-    }
-
 
     friend class Application;
     friend Reactor& engine();
     friend bool has_engine();
     
-    void add_queue_to(const MessageQueue& queue, int cpu) {
-        run_at_v(cpu, [=]() -> void {
-            engine().register_queue(queue);
-        });
-    }
-
     template <typename> friend class FiberMessage;
     template <typename, typename, typename, typename, typename...> friend class ThreadPoolMessage;
     friend class FiberIOMessage;
@@ -350,8 +480,8 @@ public:
         running_ = false;
     }
     
-    Scheduler<Reactor>* scheduler() {return scheduler_.get();}
-    const Scheduler<Reactor>* scheduler() const {return scheduler_.get();}
+    fibers::Scheduler* scheduler() {return scheduler_.get();}
+    const fibers::Scheduler* scheduler() const {return scheduler_.get();}
     
     void drain_pending_io_events(const Message* message)
     {
@@ -414,42 +544,35 @@ public:
     bool shutdown_requested() const {return !running_;}
 
 
+    // Starts a fiber that runs at once; the caller continues when the
+    // fiber blocks or yields.
     template <typename Fn, typename... Args>
-    boost::fibers::fiber in_fiber(Fn&& fn, Args&&... args)
+    fibers::fiber in_fiber(Fn&& fn, Args&&... args)
     {
-        boost::fibers::fiber ff(
-            boost::fibers::launch::dispatch,
-            std::allocator_arg_t(),
-            this->fiber_stack_pool_,
+        return fibers::fiber(
+            fibers::launch::dispatch,
             std::forward<Fn>(fn),
             std::forward<Args>(args)...
         );
-
-        return ff;
     }
 
 private:
 
-    void register_queue(const MessageQueue& queue) {
-        tasks_queues_.push_back(queue);
-    }
-
-    void unregister_queue(const MessageQueue& queue)
-    {
-        for (auto ii = tasks_queues_.begin(); ii != tasks_queues_.end(); ii++) {
-            if (*ii == queue) {
-                tasks_queues_.erase(ii);
-                break;
-            }
-        }
-    }
+    // Step 5 of the event loop: one batch from each subscribed queue.
+    void take_shared_tasks();
+    void run_shared_task(SharedQueue& queue, Message* msg) noexcept;
 
     static thread_local Reactor* local_engine_;
     
-    void start();    
+    void start();
     void event_loop(uint64_t iopoll_timeout);
 
-    void handle_memory_objects(MemoryObject* obj);
+    // The heaps' sender of remote-free batches (memory::start_remote_batches()).
+    static bool send_free_batch(void* reactor, int owner, void* batch) noexcept;
+
+    // True while the event loop runs: messages sent to this CPU are
+    // processed. Read by other threads (Application's CPU task sender).
+    std::atomic<bool> accepting_{false};
 };
 
 bool has_engine();
@@ -457,7 +580,7 @@ bool has_engine();
 Reactor& engine();
 
 template <typename Fn, typename... Args>
-boost::fibers::fiber in_fiber(Fn&& fn, Args&&... args)
+fibers::fiber in_fiber(Fn&& fn, Args&&... args)
 {
     return engine().in_fiber(
         std::forward<Fn>(fn),

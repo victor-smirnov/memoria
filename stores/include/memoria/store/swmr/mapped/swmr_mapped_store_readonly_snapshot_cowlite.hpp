@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/flat_map/flat_hash_map.hpp>
 #include <memoria/store/swmr/common/swmr_store_readonly_snapshot_base.hpp>
 
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
@@ -43,7 +45,6 @@ protected:
     using typename Base::CDescrPtr;
     using typename Base::Superblock;
     using typename Base::CtrID;
-    using typename Base::CtrReferenceableResult;
     using typename Base::StoreT;
     using typename Base::BlockID;
     using typename Base::SharedBlockPtr;
@@ -75,6 +76,9 @@ protected:
     Span<uint8_t> buffer_;
 
     mutable boost::object_pool<Shared> shared_pool_;
+
+    // Positions of the blocks validated in this snapshot (load-time validation).
+    ska::flat_hash_set<uint64_t> validated_;
     mutable boost::object_pool<detail::MMapSBPtrPooledSharedImpl> sb_shared_pool_;
 
     template <typename>
@@ -85,7 +89,6 @@ public:
     using Base::getBlock;
 
     MappedSWMRStoreReadOnlySnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             Span<uint8_t> buffer,
             CDescrPtr& snapshot_descriptor,
@@ -124,6 +127,12 @@ public:
     {
         BlockType* block = ptr_cast<BlockType>(buffer_.data() + block_id.value().value() * BASIC_BLOCK_SIZE);
 
+        // Load-time validation, once per block and snapshot: the store has
+        // no block cache to validate on a miss of.
+        if (validated_.insert(block_id.value().value()).second) {
+            this->validate_mapped_block(buffer_.size(), block, block_id.value().value(), block_id.value().metadata(), block_id);
+        }
+
         Shared* shared = shared_pool_.construct(block_id, block);
 
         shared->set_store(this);
@@ -140,7 +149,7 @@ public:
     }
 
 
-    virtual void updateBlock(Shared* block) {
+    virtual void update_block_legacy(Shared* block) {
     }
 
     virtual void releaseBlock(Shared* block) noexcept {
@@ -164,7 +173,7 @@ public:
         int32_t expected_block_size = (1 << block->id().value().metadata()) * BASIC_BLOCK_SIZE;
 
         if (block_size != expected_block_size) {
-            consumer(CheckSeverity::ERROR, make_string_document("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
+            consumer(CheckSeverity::ERROR, format_u8("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
         }
     }
 };

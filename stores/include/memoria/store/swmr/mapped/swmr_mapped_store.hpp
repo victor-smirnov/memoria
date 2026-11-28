@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,8 +27,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
-#include <boost/filesystem/path.hpp>
-#include <boost/filesystem/operations.hpp>
+#include <filesystem>
 
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
@@ -43,6 +43,8 @@ struct CreateMappedStore{};
 
 template <typename Profile>
 class MappedSWMRStore: public MappedSWMRStoreBase<Profile>, public EnableSharedFromThis<MappedSWMRStore<Profile>> {
+    bool destructing_{false};
+
 
     using Base = MappedSWMRStoreBase<Profile>;
 
@@ -93,49 +95,80 @@ protected:
 public:
     using Base::init_store;
 
-    MappedSWMRStore(MaybeError& maybe_error, U8String file_name, const SWMRParams& params, CreateMappedStore):
+    MappedSWMRStore(U8String file_name, const SWMRParams& params, CreateMappedStore):
         file_name_(file_name),
         file_size_(compute_file_size(params.file_size().value()))
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (boost::filesystem::exists(file_name.to_std_string())) {
-                return MEMORIA_MAKE_GENERIC_ERROR("Provided file {} already exists", file_name);
-            }
-            acquire_lock(file_name.data(), true);
+        if (std::filesystem::exists(file_name.to_std_string())) {
+            MEMORIA_MAKE_GENERIC_ERROR("Provided file {} already exists", file_name).do_throw();
+        }
+        acquire_lock(file_name.data(), true);
 
-            make_file(file_name, file_size_);
+        make_file(file_name, file_size_);
 
-            file_   = std::make_unique<boost::interprocess::file_mapping>(file_name_.data(), boost::interprocess::read_write);
-            region_ = boost::interprocess::mapped_region(*file_.get(), boost::interprocess::read_write, 0, file_size_);
-            buffer_ = Span<uint8_t>(ptr_cast<uint8_t>(region_.get_address()), file_size_);
+        file_   = std::make_unique<boost::interprocess::file_mapping>(file_name_.data(), boost::interprocess::read_write);
+        region_ = boost::interprocess::mapped_region(*file_.get(), boost::interprocess::read_write, 0, file_size_);
+        buffer_ = Span<uint8_t>(ptr_cast<uint8_t>(region_.get_address()), file_size_);
 
-            return VoidResult::of();
-        });
     }
 
-    MappedSWMRStore(MaybeError& maybe_error, U8String file_name, const SWMRParams& params):
+    MappedSWMRStore(U8String file_name, const SWMRParams& params):
         file_name_(file_name)
     {
-        wrap_construction(maybe_error, [&]() -> VoidResult {
+        read_only_ = params.is_inspection();
+
+        if (!read_only_) {
             acquire_lock(file_name.data(), false);
+        }
+        else if (params.is_shared_lock()) {
+            acquire_shared_lock(file_name.data());
+        }
 
-            auto mapping_params = params.is_read_only() ? boost::interprocess::read_only : boost::interprocess::read_write;
+        // An inspection maps the file O_RDONLY, PROT_READ and MAP_SHARED:
+        // any write into the mapping faults instead of reaching the file,
+        // and pages a live writer has written are visible.
+        auto mode = read_only_ ? boost::interprocess::read_only : boost::interprocess::read_write;
 
-            read_only_ = params.is_read_only();
+        file_       = std::make_unique<boost::interprocess::file_mapping>(file_name_.data(), mode);
+        file_size_  = std::filesystem::file_size(file_name_.to_std_string());
+        check_file_size();
 
-            file_       = std::make_unique<boost::interprocess::file_mapping>(file_name_.data(), mapping_params);
-            file_size_  = boost::filesystem::file_size(file_name_.to_std_string());
-            check_file_size();
+        region_ = boost::interprocess::mapped_region(*file_.get(), mode);
+        buffer_ = Span<uint8_t>(ptr_cast<uint8_t>(region_.get_address()), file_size_);
 
-            region_ = boost::interprocess::mapped_region(*file_.get(), boost::interprocess::read_write);
-            buffer_ = Span<uint8_t>(ptr_cast<uint8_t>(region_.get_address()), file_size_);
-
-            return VoidResult::of();
-        });
     }
 
-    ~MappedSWMRStore() noexcept {
-       close();
+    // close() may commit a system snapshot (prepare_to_close -> flush), and a
+    // snapshot holds its store; once destruction has begun shared_from_this()
+    // throws bad_weak_ptr, so that snapshot gets a non-owning pointer. It
+    // lives only inside close().
+    //
+    // The final consistency point can fail, for example when the store is
+    // out of space. The destructor can't report that, so it then releases
+    // the file without it, and the store reopens at its last consistency
+    // point, as after a crash.
+    ~MappedSWMRStore() noexcept
+    {
+        destructing_ = true;
+        try {
+            close();
+        }
+        catch (...) {
+            try {
+                release_file();
+            }
+            catch (...) {
+                // Nothing can be reported from a destructor.
+            }
+        }
+    }
+
+    SharedPtr<MappedSWMRStore> owner_ptr()
+    {
+        if (MMA_UNLIKELY(destructing_)) {
+            return SharedPtr<MappedSWMRStore>(SharedPtr<MappedSWMRStore>(), this);
+        }
+        return this->shared_from_this();
     }
 
     virtual void do_flush() override
@@ -151,9 +184,22 @@ public:
 
         if (file_) {
             prepare_to_close();
+            release_file();
+        }
+    }
 
-            lock_->unlock();
-            region_.flush();
+    void release_file()
+    {
+        if (file_) {
+            if (lock_) {
+                lock_->unlock();
+                lock_.reset();
+            }
+
+            if (!read_only_) {
+                region_.flush();
+            }
+
             file_.reset();
         }
     }
@@ -184,8 +230,8 @@ public:
     {
         auto name = file_name.to_std_string();
 
-        if (boost::filesystem::exists(name)){
-            if (boost::filesystem::file_size(name) > BASIC_BLOCK_SIZE * 2)
+        if (std::filesystem::exists(name)){
+            if (std::filesystem::file_size(name) > BASIC_BLOCK_SIZE * 2)
             {
                 auto memblock = allocate_system<uint8_t>(BASIC_BLOCK_SIZE);
 
@@ -255,23 +301,22 @@ private:
 
     void acquire_lock(const char* file_name, bool create_file) {
         auto lock = detail::FileLockHandler::lock_file(file_name, create_file);
+        if (!lock) {
+            MEMORIA_MAKE_GENERIC_ERROR("Provided file {} has been already locked", file_name).do_throw();
+        }
+        lock_ = std::move(lock);
+    }
 
-        if (!lock.is_error()) {
-            if (!lock.get()) {
-                MEMORIA_MAKE_GENERIC_ERROR("Provided file {} has been already locked", file_name).do_throw();
-            }
-            else {
-                lock_ = std::move(lock.get());
-            }
+    void acquire_shared_lock(const char* file_name) {
+        auto lock = detail::FileLockHandler::lock_file_shared(file_name);
+        if (!lock) {
+            MEMORIA_MAKE_GENERIC_ERROR("Provided file {} is locked by a writer", file_name).do_throw();
         }
-        else {
-            return std::move(lock).transfer_error().do_throw();
-        }
+        lock_ = std::move(lock);
     }
 
     virtual SWMRReadOnlySnapshotPtr do_open_readonly(CDescrPtr snapshot_descr) override
     {
-        MaybeError maybe_error{};
         MappedReadOnlySnapshotPtr ptr{};
 
 //        if (!snapshot_descr->is_read_only_openable()) {
@@ -280,21 +325,15 @@ private:
 
         {
             ptr = snp_make_shared<MappedSWMRStoreReadOnlySnapshot<Profile>>(
-                maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+                this->owner_ptr(), buffer_, snapshot_descr
             );
         }
 
-        if (!maybe_error) {
-            ptr->post_init();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->post_init();
+        return std::move(ptr);
     }
 
     virtual SWMRWritableSnapshotPtr do_open_writable(CDescrPtr snapshot_descr, RemovingBlockConsumerFn fn, bool force) override {
-        MaybeError maybe_error{};
         MappedWritableSnapshotPtr ptr{};
 
         if ((!force) && snapshot_descr->is_linked()) {
@@ -302,16 +341,11 @@ private:
         }
 
         ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr, fn
+            this->owner_ptr(), buffer_, snapshot_descr, fn
         );
 
-        if (!maybe_error) {
-            ptr->open_snapshot();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->open_snapshot();
+        return std::move(ptr);
     }
 
 
@@ -322,40 +356,26 @@ private:
             CDescrPtr snapshot_descr
     ) override
     {
-        MaybeError maybe_error{};
         auto ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+            this->owner_ptr(), buffer_, snapshot_descr
         );
 
-        if (!maybe_error) {
-            ptr->init_snapshot(consistency_point, head, parent);
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->init_snapshot(consistency_point, head, parent);
+        return std::move(ptr);
     }
 
     virtual SWMRWritableSnapshotPtr do_create_writable_for_init(CDescrPtr snapshot_descr) override
     {
-        MaybeError maybe_error{};
-
         auto ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+            this->owner_ptr(), buffer_, snapshot_descr
         );
 
-        if (!maybe_error)
-        {
-            ptr->init_store_snapshot();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->init_store_snapshot();
+        return std::move(ptr);
     }
 
     virtual SharedPtr<SWMRStoreBase<Profile>> self_ptr()  override {
-        return this->shared_from_this();
+        return this->owner_ptr();
     }
 };
 

@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +18,7 @@
 #pragma once
 
 #include <memoria/profiles/common/common.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/reflection/typehash.hpp>
@@ -25,12 +26,19 @@
 #include <memoria/core/packed/tools/packed_allocator.hpp>
 
 #include <memoria/core/tools/span.hpp>
+#include <memoria/core/tools/writ_bridge.hpp>
+
+#include <logos/writ/document.hpp>
+#include <logos/writ/clone.hpp>
 
 #include <memoria/api/allocation_map/allocation_map_api.hpp>
 #include <memoria/store/swmr/common/allocation_pool.hpp>
 
 
 namespace memoria {
+
+// Key of the branch name in a snapshot superblock's metadata tiny map.
+constexpr uint8_t SWMR_METADATA_BRANCH_NAME = 1;
 
 template <typename BlockID> class CounterCodec;
 
@@ -201,16 +209,20 @@ public:
     }
 
 
-    void init_metadata(const hermes::HermesCtr& doc)
-    {        
-        auto new_doc = doc.compactify(true);
-        auto span = new_doc.span();
+    // The metadata area holds a Writ document image, its byte length first
+    // (ADR 0062 R11e; it was a Hermes image).
+    void init_metadata(const logos::writ::WritCtr& doc)
+    {
+        auto image = writ_ok(logos::writ::compactify(doc), "superblock metadata");
+        uint64_t length = image.blob_size();
 
-        if (span.length() <= METADATA_SIZE) {
-            std::memcpy(metadata_, span.data(), span.length());
+        if (sizeof(length) + length <= METADATA_SIZE) {
+            std::memset(metadata_, 0, METADATA_SIZE);
+            std::memcpy(metadata_, &length, sizeof(length));
+            std::memcpy(metadata_ + sizeof(length), image.blob_data(), length);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Initial superblock metadata size is too big: {}", span.length()).do_throw();
+            MEMORIA_MAKE_GENERIC_ERROR("Superblock metadata size is too big: {}", length).do_throw();
         }
     }
 
@@ -221,7 +233,7 @@ public:
             size_t superblock_size,
             SequenceID sequence_id,
             SequenceID cp_sequence_id,
-            const hermes::HermesCtr& meta
+            const logos::writ::WritCtr& meta
     )
     {
         magick1_ = MAGICK1;
@@ -255,11 +267,25 @@ public:
         init_metadata(meta);
     }
 
+    // A new snapshot's superblock. `other` is the store's head, the last
+    // committed snapshot on any branch; `parent` is the snapshot the new one
+    // starts from, which is the head only when it continues the branch that
+    // was committed last.
+    //
+    // The containers directory is the data the snapshot sees, so it comes
+    // from the parent. Everything else is store-wide and comes from the
+    // head: the history (every snapshot of every branch), the allocation map
+    // and the allocation pool (which blocks of the file are in use), the
+    // BlockMap (Cow: block ID to file position for every live block; it is
+    // only ever added to, so the head's map resolves the parent's blocks
+    // too), the sequence and consistency point counters, the file size and
+    // the block counters area.
     void init_from(
             const SWMRSuperblock& other,
+            const SWMRSuperblock& parent,
             uint64_t superblock_file_pos,
             const SnapshotID& commit_id,
-            const hermes::HermesCtr& meta)
+            const logos::writ::WritCtr& meta)
     {
         magick1_ = other.magick1_;
         magick2_ = other.magick2_;
@@ -267,7 +293,7 @@ public:
         version_ = other.version_;
 
         history_root_id_   = other.history_root_id_;
-        directory_root_id_ = other.directory_root_id_;
+        directory_root_id_ = parent.directory_root_id_;
         allocator_root_id_ = other.allocator_root_id_;
         blockmap_root_id_  = other.blockmap_root_id_;
 
@@ -282,23 +308,30 @@ public:
         global_block_counters_size_ = other.global_block_counters_size_;
         global_block_counters_blocks_ = other.global_block_counters_blocks_;
 
-        store_status_        = other.store_status_;
+        // A new snapshot changes block counters, so the ones a FULL
+        // consistency point stored for the parent are stale for it. It is
+        // clean only once its own FULL consistency point or close() stores
+        // them again.
+        store_status_        = SWMRStoreStatus::UNCLEAN;
 
         allocation_pool_data_ = other.allocation_pool_data_;
 
         init_metadata(meta);
     }
 
-    hermes::HermesCtr cmetadata_doc() const  {
-        return hermes::HermesCtrView::from_span(metadata());
+    // A copy of the metadata document.
+    logos::writ::WritCtr metadata_doc() const
+    {
+        uint64_t length;
+        std::memcpy(&length, metadata_, sizeof(length));
+        if (MMA_UNLIKELY(length == 0 || sizeof(length) + length > METADATA_SIZE)) {
+            MEMORIA_MAKE_GENERIC_ERROR("Invalid superblock metadata length: {}", length).do_throw();
+        }
+        return writ_ok(logos::writ::WritCtr::from_bytes(metadata_ + sizeof(length), length), "superblock metadata");
     }
 
-    hermes::HermesCtr metadata_doc() {
-        return hermes::HermesCtrView::from_span(metadata());
-    }
-
-    void set_metadata_doc(const hermes::HermesCtr& view) {
-        init_metadata(view);
+    void set_metadata_doc(const logos::writ::WritCtr& doc) {
+        init_metadata(doc);
     }
 
     void build_superblock_description()

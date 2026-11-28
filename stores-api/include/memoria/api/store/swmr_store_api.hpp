@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,14 +18,35 @@
 #pragma once
 
 #include <memoria/api/store/store_api_common.hpp>
+#include <memoria/api/store/store_inspect_api.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/checks.hpp>
 #include <memoria/core/tools/any_id.hpp>
+#include <memoria/core/tools/uid_256.hpp>
 
 
 #include <functional>
 
 namespace memoria {
+
+// The system containers of an SWMR snapshot, by their ids. Their roots are in
+// the snapshot's superblock, not in the directory. A namespace of their own:
+// the LMDB store has a DirectoryCtrID of its own in namespace memoria.
+namespace swmr {
+
+// {1|942dcb76868c1d3cada1947784ca9146995aa486d7965fddc153a57846a6cf}
+constexpr UID256 DirectoryCtrID = UID256(14110279458271056457ull, 7212985705449462490ull, 15993805639017735577ull, 143106268169123100ull);
+
+// {1|4b9352517f5be15025dcd68b7d490ed14a55d1675218d872b489a6c5a4c82f}
+constexpr UID256 AllocationMapCtrID = UID256(368932292307270068ull, 2152884276116180306ull, 2850076137090799012ull, 140328789407864907ull);
+
+// {1|cd18ea71da4c4ff035824a9fabcf3cd9f028eeacb6226b765411158ad17f55}
+constexpr UID256 HistoryCtrID = UID256(1149760052592017884ull, 11368207764395665491ull, 7473198478029390351ull, 96254673808331077ull);
+
+// {1|30e0ee4a7012fde4fc983c6d4d8aeb95bf63183fa51816298b582da10c0803}
+constexpr UID256 BlockMapCtrID = UID256(5683297571480407555ull, 6466791747040283087ull, 10547854029910783739ull, 85709955492119992ull);
+
+}
 
 template <typename Profile>
 struct ISWMRStoreSnapshotBase: virtual IROStoreSnapshotCtrOps<Profile> {
@@ -36,7 +58,6 @@ struct ISWMRStoreSnapshotBase: virtual IROStoreSnapshotCtrOps<Profile> {
     virtual bool is_transient() = 0;
     virtual bool is_system_snapshot() = 0;
 
-    virtual hermes::HermesCtr metadata() = 0;
 };
 
 template <typename Profile>
@@ -52,9 +73,54 @@ struct ISWMRStoreWritableSnapshot: virtual ISWMRStoreSnapshotBase<Profile>, virt
     virtual bool remove_branch(U8StringView branch_name)  = 0;
 };
 
+// Called by a scoped check before the checks of each part of what is checked:
+// the container's id, or no id before checks of the snapshot as a whole. Every
+// finding the consumer gets belongs to the last scope announced.
+template <typename Profile>
+using SnapshotCheckScopeFn = std::function<void (const Optional<ApiProfileCtrID<Profile>>&)>;
+
 template <typename Profile>
 struct ISWMRStoreReadOnlySnapshot: virtual ISWMRStoreSnapshotBase<Profile> {
+    using CtrID = ApiProfileCtrID<Profile>;
+
     virtual void drop() = 0;
+
+    // check() with every finding attributed (SnapshotCheckScopeFn): the system
+    // containers (directory, history, allocation map, block map) and the data
+    // containers by id, the allocation pool as the snapshot itself.
+    virtual void check_scoped(const CheckResultConsumerFn& consumer, const SnapshotCheckScopeFn<Profile>& scope) = 0;
+
+    // Inspection, SWMR stores only; LMDB throws.
+    //
+    // Every block reachable in the snapshot, each once, in preorder per
+    // container: the directory, the allocation map, the history and the block
+    // map (Cow), then the data containers in directory order. With ctr_id, the
+    // blocks of that container only (none when the snapshot has no such
+    // container). A block that can't be read is a record with the error, and
+    // its children are not walked.
+    virtual InspectCursorPtr<InspectBlockInfo<Profile>> inspect_blocks(const Optional<CtrID>& ctr_id) {
+        MEMORIA_MAKE_GENERIC_ERROR("Block inspection is not supported by this store").do_throw();
+    }
+
+    // The block map's entries in key order; none when the snapshot has no block
+    // map (CowLite: a block id is its position).
+    virtual InspectCursorPtr<SWMRBlockMapEntry> inspect_block_map() {
+        MEMORIA_MAKE_GENERIC_ERROR("Block map inspection is not supported by this store").do_throw();
+    }
+
+    // The allocation map as maximal runs of one status, level by level from
+    // `level` to `level_end` - 1, each level in position order and covering the
+    // whole map.
+    virtual InspectCursorPtr<SWMRAllocationRun> inspect_allocation_map(uint64_t level, uint64_t level_end) {
+        MEMORIA_MAKE_GENERIC_ERROR("Allocation map inspection is not supported by this store").do_throw();
+    }
+
+    // The allocation pool stored in the snapshot's superblock: space the writer
+    // took from the allocation map (marked allocated there) and has not used
+    // yet. allocated is true in every record.
+    virtual std::vector<SWMRAllocationRun> inspect_allocation_pool() {
+        MEMORIA_MAKE_GENERIC_ERROR("Allocation pool inspection is not supported by this store").do_throw();
+    }
 };
 
 template <typename Profile>
@@ -129,6 +195,67 @@ enum class FlushType {
     DEFAULT, FULL = DEFAULT
 };
 
+
+// Inspection of an SWMR store's own structures (docs/datascope-design.md,
+// "Store inspector"). Plain values; block ids are in their canonical text form,
+// empty when the id is not set.
+template <typename Profile>
+struct SWMRSuperblockInfo {
+    using SnapshotID = ApiProfileSnapshotID<Profile>;
+
+    uint64_t file_pos{};
+    bool magic_ok{};          // both magic numbers match
+    bool profile_ok{};        // the profile hash is this store's
+    SnapshotID snapshot_id{};
+    uint64_t sequence_id{};
+    uint64_t cp_sequence_id{};
+    bool clean{};
+    uint64_t version{};
+    uint64_t profile_hash{};
+    uint64_t file_size{};
+    uint64_t superblock_size{};
+    U8String history_root;
+    U8String directory_root;
+    U8String allocator_root;
+    U8String blockmap_root;
+    uint64_t counters_pos{};
+    uint64_t counters_size{};   // number of counters
+    uint64_t counters_blocks{};
+    Optional<U8String> metadata;  // the metadata document as SDN text
+    U8String metadata_error;      // why it could not be read, when metadata is empty
+    U8String description;         // the text the store writes at the start of the block
+};
+
+// One snapshot of the history as the store loaded it on open.
+template <typename Profile>
+struct SWMRSnapshotInfo {
+    using SnapshotID = ApiProfileSnapshotID<Profile>;
+
+    SnapshotID snapshot_id{};
+    Optional<SnapshotID> parent_id;
+    U8String branch;              // the branch it was committed to
+    uint64_t sequence_id{};
+    uint64_t cp_sequence_id{};
+    uint64_t superblock_pos{};    // file position of its superblock
+    bool transient{};
+    bool system{};
+    // From the history container's entry; the head consistency point may not
+    // have one yet.
+    bool has_metadata{};
+    uint64_t flags{};
+    uint64_t timestamp{};
+    Optional<uint64_t> ttl;
+};
+
+// A store-wide scoped check announces each snapshot's containers as in
+// SnapshotCheckScopeFn, with the snapshot id, and no ids at all before the
+// checks of the store as a whole (block counters, allocation map).
+template <typename Profile>
+using StoreCheckScopeFn = std::function<void (
+    const Optional<ApiProfileSnapshotID<Profile>>&,
+    const Optional<ApiProfileCtrID<Profile>>&
+)>;
+
 template <typename Profile>
 struct ISWMRStore: IBasicSWMRStore<Profile> {
     using Base = IBasicSWMRStore<Profile>;
@@ -181,14 +308,52 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
 
     virtual void close() = 0;
 
+    // Throws when block counters are unavailable, see has_block_counters().
     virtual uint64_t count_refs(const AnyID& block_id) = 0;
     virtual void traverse(SWMRStoreGraphVisitor<Profile>& visitor) = 0;
+
+    // True when the store file was not closed cleanly before this open: the
+    // block counters stored on disk are stale. A writable open rebuilds them
+    // in memory and writes them out on close; an inspection open leaves the
+    // file as it is.
+    virtual bool needs_recovery() const = 0;
+
+    // False only for an inspection open of a store that needs recovery.
+    virtual bool has_block_counters() const = 0;
+
+    // Inspection. The block size superblocks and allocations are counted in,
+    // and the profile's type name.
+    virtual uint64_t basic_block_size() const = 0;
+    virtual U8String profile_name() const = 0;
+
+    // The superblock at a file position: the header slots are at 0 and at
+    // basic_block_size(), each snapshot has its own (SWMRSnapshotInfo). Empty
+    // when the position is not block-aligned or not inside the file. Reads the
+    // block as it is; a block that is no superblock gives magic_ok == false.
+    virtual Optional<SWMRSuperblockInfo<Profile>> superblock_info(uint64_t file_pos) = 0;
+
+    // The snapshot history in preorder, the root first.
+    virtual std::vector<SWMRSnapshotInfo<Profile>> history_info() = 0;
+
+    // check() with every finding attributed, see StoreCheckScopeFn.
+    virtual Optional<SequenceID> check_scoped(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<Profile>& scope) = 0;
+
+    // Inspection: the size of the store's buffer (the file) in bytes, and
+    // `length` bytes of it from `file_pos`. Throws when the range is not
+    // inside the buffer.
+    virtual uint64_t inspect_buffer_size() = 0;
+    virtual std::vector<uint8_t> read_bytes(uint64_t file_pos, uint64_t length) = 0;
+
+    // The block counters the store has (see has_block_counters(); throws
+    // without them), in no particular order.
+    virtual InspectCursorPtr<SWMRBlockCounter> inspect_block_counters() = 0;
 };
 
 
 class SWMRParams {
     Optional<uint64_t> file_size_; // in MB
-    bool read_only_{false};
+    bool inspect_{false};
+    bool shared_lock_{false};
 public:
     SWMRParams(uint64_t file_size) noexcept :
         file_size_(file_size)
@@ -198,8 +363,20 @@ public:
         file_size_()
     {}
 
-    SWMRParams& open_read_only(bool ro_mode = true) noexcept {
-        read_only_ = ro_mode;
+    // Inspection open: reads the store as it is on disk and never writes to
+    // it. The file is opened O_RDONLY and mapped PROT_READ, the store is
+    // never initialized, recovered or flushed, and close() writes nothing.
+    // Writable snapshots can't be started.
+    //
+    // By default no lock is taken, so a live writer is not disturbed; the
+    // inspector then sees the writer's last consistency point at the time of
+    // the open. Blocks of that consistency point may be reused by the writer
+    // later, so a long inspection of a live store can read inconsistent data.
+    // With shared_lock, the open takes flock(LOCK_SH) and fails while a
+    // writer holds the store.
+    SWMRParams& inspect(bool shared_lock = false) noexcept {
+        inspect_ = true;
+        shared_lock_ = shared_lock;
         return *this;
     }
 
@@ -207,8 +384,12 @@ public:
         return file_size_;
     }
 
-    bool is_read_only() const noexcept {
-        return read_only_;
+    bool is_inspection() const noexcept {
+        return inspect_;
+    }
+
+    bool is_shared_lock() const noexcept {
+        return shared_lock_;
     }
 };
 
@@ -225,6 +406,9 @@ SharedPtr<ISWMRStore<CoreApiProfile>> create_lite_swmr_store(U8StringView path, 
 bool is_lite_swmr_store(U8StringView path);
 
 SharedPtr<ISWMRStore<CoreApiProfile>> open_lite_raw_swmr_store(Span<uint8_t> buffer);
+// Inspection open of a raw buffer, see SWMRParams::inspect(). The buffer is
+// not written to.
+SharedPtr<ISWMRStore<CoreApiProfile>> inspect_lite_raw_swmr_store(Span<const uint8_t> buffer);
 SharedPtr<ISWMRStore<CoreApiProfile>> create_lite_raw_swmr_store(Span<uint8_t> buffer);
 bool is_lite_raw_swmr_store(Span<uint8_t> buffer);
 
@@ -245,6 +429,11 @@ struct ILMDBStore: IBasicSWMRStore<Profile> {
 
 SharedPtr<ILMDBStore<CoreApiProfile>> open_lmdb_store(U8StringView path);
 SharedPtr<ILMDBStore<CoreApiProfile>> open_lmdb_store_readonly(U8StringView path);
+// Inspection open: MDB_RDONLY | MDB_NOLOCK. The lock file is neither created
+// nor touched, so a file without write permission and a directory the caller
+// can't write to both work. Without the lock a live writer may reuse pages a
+// long-running reader still reads.
+SharedPtr<ILMDBStore<CoreApiProfile>> inspect_lmdb_store(U8StringView path);
 SharedPtr<ILMDBStore<CoreApiProfile>> create_lmdb_store(U8StringView path, uint64_t store_size_mb);
 
 bool is_lmdb_store(U8StringView path);
@@ -270,8 +459,6 @@ struct IOLTPStore: IBasicSWMRStore<Profile> {
 };
 
 
-SharedPtr<IOLTPStore<CoreApiProfile>> open_oltp_store_seastar(U8StringView path);
-SharedPtr<IOLTPStore<CoreApiProfile>> create_oltp_store_seastar(U8StringView path, uint64_t store_size_mb);
 
 
 template <typename CtrName, typename Profile>

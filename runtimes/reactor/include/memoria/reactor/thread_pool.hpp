@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,15 +16,7 @@
 
 #pragma once
 
-#ifdef _WIN32
-#include "msvc/msvc_smp.hpp"
-#elif __APPLE__
-#include "macosx/macosx_smp.hpp"
-#elif __linux__
 #include "linux/linux_smp.hpp"
-#else
-#error "This platform is not supported"
-#endif
 
 #include "message/message.hpp"
 
@@ -102,7 +95,12 @@ namespace detail {
             });
         }
         
-        ~Worker() {}
+        // The thread waits on cv_; destroying cv_ under it blocks forever in
+        // pthread_cond_destroy (a reactor torn down without stop_workers(),
+        // as after --help). stop() does nothing if the thread is joined.
+        ~Worker() {
+            stop();
+        }
         
         void stop() 
         {

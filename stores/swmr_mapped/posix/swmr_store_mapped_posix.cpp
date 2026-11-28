@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -96,44 +97,56 @@ public:
 
 }
 
-using ResultT = Result<std::unique_ptr<detail::FileLockHandler>>;
+using LockPtr = std::unique_ptr<detail::FileLockHandler>;
 
-ResultT detail::FileLockHandler::lock_file(const char* name, bool create_file) {
+namespace {
+
+FileHandleThreadLocks& thread_locks() {
     static FileHandleThreadLocks locks;
+    return locks;
+}
 
-    return wrap_throwing([&]() -> ResultT {
-        GuardT guard(locks.mtx());
+// Opens the file with open_flags and takes a non-blocking flock of
+// lock_kind. An empty result means the file is locked by someone else.
+LockPtr lock_file_with(const char* name, int open_flags, int lock_kind)
+{
+    FileHandleThreadLocks& locks = thread_locks();
 
-        file_handle_t handle;
-        if (create_file) {
-            handle = open64(name, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
-        }
-        else {
-            handle = open64(name, O_RDWR);
-        }
-        if (handle < 0) {
-            return MEMORIA_MAKE_GENERIC_ERROR("Cant open file {} for locking", name);
-        }
+    GuardT guard(locks.mtx());
 
-        if (locks.try_lock_for(handle)) {
-            int res = flock(handle, LOCK_EX | LOCK_NB);
+    file_handle_t handle = open64(name, open_flags, S_IRUSR | S_IWUSR);
+    if (handle < 0) {
+        MEMORIA_MAKE_GENERIC_ERROR("Cant open file {} for locking: {}", name, strerror(errno)).do_throw();
+    }
 
-            if (res == 0) {
-                return ResultT::of(std::make_unique<PosixFileLockImpl>(name, handle, locks));
-            }
-            else if (errno == EWOULDBLOCK) {
-                close(handle);
-                return ResultT::of();
-            }
-            else {
-                close(handle);
-                return MEMORIA_MAKE_GENERIC_ERROR("Can't LOCK an SWMRStore file: {}, reason: {}", name, strerror(errno));
-            }
+    if (locks.try_lock_for(handle)) {
+        int res = flock(handle, lock_kind | LOCK_NB);
+
+        if (res == 0) {
+            return std::make_unique<PosixFileLockImpl>(name, handle, locks);
         }
-        else {
-            // the file has been already locked in this process
+        else if (errno == EWOULDBLOCK) {
             close(handle);
-            return ResultT::of();
+            return LockPtr{};
         }
-    });
+        else {
+            close(handle);
+            MEMORIA_MAKE_GENERIC_ERROR("Can't LOCK an SWMRStore file: {}, reason: {}", name, strerror(errno)).do_throw();
+        }
+    }
+    else {
+        // the file has been already locked in this process
+        close(handle);
+        return LockPtr{};
+    }
+}
+
+}
+
+LockPtr detail::FileLockHandler::lock_file(const char* name, bool create_file) {
+    return lock_file_with(name, create_file ? (O_CREAT | O_RDWR) : O_RDWR, LOCK_EX);
+}
+
+LockPtr detail::FileLockHandler::lock_file_shared(const char* name) {
+    return lock_file_with(name, O_RDONLY, LOCK_SH);
 }

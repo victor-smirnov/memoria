@@ -1,5 +1,5 @@
-
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,9 +27,10 @@ protected:
     SessionImplPtr session_;
     Request request_;
     Response response_;
+    // Set when the call ended without a response.
+    Error error_;
+    bool completed_{};
     CallID call_id_;
-
-    uint64_t batch_size_limit_;
 
     std::vector<InputChannelImplPtr> input_channels_;
     std::vector<OutputChannelImplPtr> output_channels_;
@@ -46,6 +47,7 @@ public:
 
     void post_create();
 
+    // Returns when the call has completed.
     virtual void wait_for_response()     = 0;
     virtual void notify_response_ready() = 0;
     virtual void run_async(std::function<void()> fn) = 0;
@@ -60,15 +62,30 @@ public:
         return request_;
     }
 
-    Response response() override;
+    Expected<Response> response() override;
 
-    void wait() override;
+    Expected<Response> wait() override;
+
+    bool is_completed() override {
+        return completed_;
+    }
 
     void on_complete(CallCompletionFn fn) override;
 
-    void cancel() override;
+    Expected<void> cancel() override;
 
+    // Completes the call with the peer's response. The output channels close:
+    // the peer's context, which read them, has ended, and no credit comes
+    // for them any more.
     void set_response(Response rs);
+
+    // Completes the call with an error: the session ended, or the response
+    // was malformed. The call's channels fail too. On a call that has
+    // completed, only its input channels that are still open fail.
+    void fail(Error&& error);
+
+    // Every input channel has ended: closed by either side or failed.
+    bool input_channels_ended() const;
 
     size_t input_channels() override {
         return input_channels_.size();
@@ -84,11 +101,7 @@ public:
             return input_channels_[idx];
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Stream code is out of range: {}, max is {}",
-                idx,
-                input_channels_.size()
-            ).do_throw();
+            panic("HRPC: input channel {} is out of range, the call has {}", idx, input_channels_.size());
         }
     }
 
@@ -98,26 +111,23 @@ public:
             return output_channels_[idx];
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Stream code is out of range: {}, max is {}",
-                idx,
-                output_channels_.size()
-            ).do_throw();
+            panic("HRPC: output channel {} is out of range, the call has {}", idx, output_channels_.size());
         }
     }
 
-    void new_message(Message&& msg, ChannelCode code);
-    void close_channel(bool input, ChannelCode code);
+    // The channels of that code, or null: a peer's message for a code the
+    // call does not have is malformed.
+    InputChannelImplPtr input_channel_impl(ChannelCode code);
+    bool close_channel(bool input, ChannelCode code);
 
-    void close_channels() {
-        MEMORIA_MAKE_GENERIC_ERROR("Call::close_channels() is not implemented").do_throw();
-    }
-
-    void reset_output_channel_buffer(ChannelCode code);
+    // The output channel of that code, or null.
+    OutputChannelImplPtr output_channel_impl(ChannelCode code);
 
 protected:
     virtual InputChannelImplPtr make_input_channel(ChannelCode code) = 0;
     virtual OutputChannelImplPtr make_output_channel(ChannelCode code) = 0;
+
+    void complete();
 };
 
 

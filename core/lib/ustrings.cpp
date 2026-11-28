@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -97,7 +98,7 @@ U16String::U16String(const U8String& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 U16String::U16String(const U32String& other):
@@ -111,7 +112,7 @@ U16String::U16String(const U32String& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 
@@ -126,7 +127,7 @@ U16String::U16String(const UWString& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 
@@ -142,7 +143,7 @@ U8String::U8String(const U16String& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 U32String::U32String(const U16String& other):
@@ -156,7 +157,7 @@ U32String::U32String(const U16String& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 
@@ -171,7 +172,7 @@ UWString::UWString(const U16String& other):
             castChars(other.content_.data()),
             -1, &error_code
     );
-    StringException::assertOk(error_code);
+    icu_assert_ok(error_code);
 }
 
 }

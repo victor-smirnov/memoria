@@ -1,5 +1,6 @@
 
 // Copyright 2015-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -496,7 +497,7 @@ namespace detail {
                 return std::get<Idx>(accum)[index - From];
             }
             else {
-                MMA_THROW(BoundsException()) << WhatInfo(format_u8("Invalid index value: {}", index));
+                panic("Invalid index value: {}", index);
             }
         }
 
@@ -508,7 +509,7 @@ namespace detail {
                 return std::get<Idx>(accum)[Index - From];
             }
             else {
-                MMA_THROW(BoundsException()) << WhatInfo(format_u8("Invalid index value: {}", Index));
+                panic("Invalid index value: {}", Index);
             }
         }
     };
@@ -523,13 +524,13 @@ namespace detail {
         template <typename RangeList>
         static RtnType& value(int32_t index, RangeList&& accum)
         {
-            MMA_THROW(BoundsException()) << WhatInfo(format_u8("Invalid index value: {}", index));
+            panic("Invalid index value: {}", index);
         }
 
         template <int32_t Index, typename RangeList>
         static RtnType& value(RangeList&& accum)
         {
-            MMA_THROW(BoundsException()) << WhatInfo(format_u8("Invalid index value: {}", Index));
+            panic("Invalid index value: {}", Index);
         }
     };
 

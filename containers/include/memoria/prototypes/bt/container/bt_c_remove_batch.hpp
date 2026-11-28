@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +30,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::RemoveBatchName)
     using typename Base::CtrSizeT;
 
 
-    void ctr_remove_entries(
+    Expected<void> ctr_remove_entries(
             TreePathT& from_path,
             Position&  from_idx,
             TreePathT& to_path,
@@ -37,30 +38,30 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::RemoveBatchName)
             bool merge = true
     );
 
-    void ctr_remove_nodes_from_start(
+    Expected<void> ctr_remove_nodes_from_start(
             TreePathT& stop,
             const Position& stop_idx
     );
 
-    void ctr_remove_branch_nodes_from_start(
+    Expected<void> ctr_remove_branch_nodes_from_start(
             TreePathT& stop_path,
             size_t level,
             size_t stop_idx
     );
 
 
-    void ctr_remove_nodes_at_end(
+    Expected<void> ctr_remove_nodes_at_end(
             TreePathT& start_path,
             const Position& start_idx
     );
 
-    void ctr_remove_branch_nodes_at_end(
+    Expected<void> ctr_remove_branch_nodes_at_end(
             TreePathT& start_path,
             size_t level,
             size_t start_idx
     );
 
-    void ctr_remove_nodes(
+    Expected<void> ctr_remove_nodes(
             TreePathT& start_path,
             const Position& start_idx,
 
@@ -73,7 +74,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::RemoveBatchName)
 
     using Base::ctr_remove_branch_nodes;
 
-    void ctr_remove_branch_nodes(
+    Expected<void> ctr_remove_branch_nodes(
             TreePathT& start_path,
             size_t start_idx,
             TreePathT& stop_path,
@@ -106,7 +107,7 @@ MEMORIA_V1_CONTAINER_PART_END
  */
 
 M_PARAMS
-void M_TYPE::ctr_remove_entries(
+Expected<void> M_TYPE::ctr_remove_entries(
         TreePathT& start_path,
         Position&  start_idx,
         TreePathT& stop_path,
@@ -126,7 +127,7 @@ void M_TYPE::ctr_remove_entries(
     }
     else
     {
-        auto has_next_node = self.ctr_get_next_node(stop_path, 0);
+        LOGOS_TRY(auto has_next_node, self.ctr_get_next_node(stop_path, 0));
 
         if (has_next_node)
         {
@@ -145,7 +146,7 @@ void M_TYPE::ctr_remove_entries(
 
     if (start_idx.eqAll(0))
     {
-        auto has_prev_node = self.ctr_get_prev_node(start_path, 0);
+        LOGOS_TRY(auto has_prev_node, self.ctr_get_prev_node(start_path, 0));
 
         if (has_prev_node)
         {
@@ -164,16 +165,16 @@ void M_TYPE::ctr_remove_entries(
 
     if (from_start && at_end)
     {
-        self.ctr_remove_all_nodes(start_path, stop_path);
+        LOGOS_TRY_VOID(self.ctr_remove_all_nodes(start_path, stop_path));
         start_idx = stop_idx.setAll(0);
     }
     else if (from_start && !at_end)
     {
-        ctr_remove_nodes_from_start(stop_path, stop_idx);
+        LOGOS_TRY_VOID(ctr_remove_nodes_from_start(stop_path, stop_idx));
 
         if (merge)
         {
-            self.ctr_merge_leaf_with_right_sibling(stop_path);
+            LOGOS_TRY_VOID(self.ctr_merge_leaf_with_right_sibling(stop_path));
         }
 
         start_path  = stop_path;
@@ -181,11 +182,11 @@ void M_TYPE::ctr_remove_entries(
     }
     else if ((!from_start) && at_end)
     {
-        ctr_remove_nodes_at_end(start_path, start_idx);
+        LOGOS_TRY_VOID(ctr_remove_nodes_at_end(start_path, start_idx));
 
         if (merge)
         {
-            auto merge_status = self.ctr_merge_leaf_with_left_sibling(start_path);
+            LOGOS_TRY(auto merge_status, self.ctr_merge_leaf_with_left_sibling(start_path));
             if(merge_status.merged) {
                 start_idx += merge_status.original_left_sizes;
             }
@@ -195,10 +196,12 @@ void M_TYPE::ctr_remove_entries(
         stop_idx    = start_idx;
     }
     else {
-        ctr_remove_nodes(start_path, start_idx, stop_path, stop_idx);
+        LOGOS_TRY_VOID(ctr_remove_nodes(start_path, start_idx, stop_path, stop_idx));
         start_path  = stop_path;
         start_idx   = stop_idx;
     }
+
+    return {};
 }
 
 
@@ -208,42 +211,47 @@ void M_TYPE::ctr_remove_entries(
 
 
 M_PARAMS
-void M_TYPE::ctr_remove_branch_nodes_from_start(TreePathT& stop_path, size_t level, size_t stop_idx)
+Expected<void> M_TYPE::ctr_remove_branch_nodes_from_start(TreePathT& stop_path, size_t level, size_t stop_idx)
 {
     auto& self = this->self();
 
-    self.ctr_remove_branch_content(stop_path, level, 0, stop_idx);
+    LOGOS_TRY_VOID(self.ctr_remove_branch_content(stop_path, level, 0, stop_idx));
 
     while (!stop_path[level]->is_root())
     {
         auto parent_idx = self.ctr_get_parent_idx(stop_path, level);
-        self.ctr_remove_branch_content(stop_path, level + 1, 0, parent_idx);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_content(stop_path, level + 1, 0, parent_idx));
 
         level++;
     }
+
+    return {};
 }
 
 
 M_PARAMS
-void M_TYPE::ctr_remove_nodes_from_start(TreePathT& stop_path, const Position& stop_idx)
+Expected<void> M_TYPE::ctr_remove_nodes_from_start(TreePathT& stop_path, const Position& stop_idx)
 {
     auto& self = this->self();
 
     // FIXME: Must split the node here if remove fails
-    assert_success(self.ctr_remove_leaf_content(stop_path, Position(0), stop_idx));
+    LOGOS_TRY(auto status_233, self.ctr_remove_leaf_content(stop_path, Position(0), stop_idx));
+    assert_success(status_233);
 
     if (!stop_path.leaf()->is_root())
     {
         auto parent_idx = self.ctr_get_parent_idx(stop_path, 0);
 
-        self.ctr_remove_branch_nodes_from_start(stop_path, 1, parent_idx);
-        self.ctr_remove_redundant_root(stop_path, 0);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_nodes_from_start(stop_path, 1, parent_idx));
+        LOGOS_TRY_VOID(self.ctr_remove_redundant_root(stop_path, 0));
     }
+
+    return {};
 }
 
 
 M_PARAMS
-void M_TYPE::ctr_remove_branch_nodes_at_end(
+Expected<void> M_TYPE::ctr_remove_branch_nodes_at_end(
         TreePathT& start_path,
         size_t level,
         size_t start_idx
@@ -252,22 +260,24 @@ void M_TYPE::ctr_remove_branch_nodes_at_end(
     auto& self = this->self();
 
     auto node_size = self.ctr_get_node_size(start_path[level], 0);
-    self.ctr_remove_branch_content(start_path, level, start_idx, node_size);
+    LOGOS_TRY_VOID(self.ctr_remove_branch_content(start_path, level, start_idx, node_size));
 
     while (!start_path[level]->is_root())
     {
         auto parent_idx = self.ctr_get_parent_idx(start_path, level);
 
         auto node_size2 = self.ctr_get_node_size(start_path[level + 1], 0);
-        self.ctr_remove_branch_content(start_path, level + 1, parent_idx + 1, node_size2);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_content(start_path, level + 1, parent_idx + 1, node_size2));
 
         level++;
     }
+
+    return {};
 }
 
 
 M_PARAMS
-void M_TYPE::ctr_remove_nodes_at_end(
+Expected<void> M_TYPE::ctr_remove_nodes_at_end(
         TreePathT& start_path,
         const Position& start_idx
 )
@@ -277,22 +287,25 @@ void M_TYPE::ctr_remove_nodes_at_end(
     auto node_sizes = self.ctr_get_node_sizes(start_path.leaf());
 
     // FIXME: Must split the node here if remove fails
-    assert_success(self.ctr_remove_leaf_content(start_path, start_idx, node_sizes));
+    LOGOS_TRY(auto status_280, self.ctr_remove_leaf_content(start_path, start_idx, node_sizes));
+    assert_success(status_280);
 
     if (start_path.size() > 1)
     {
-        auto parent = self.ctr_get_node_parent_for_update(start_path, 0);
+        LOGOS_TRY(auto parent, self.ctr_get_node_parent_for_update(start_path, 0));
 
         auto parent_idx = self.ctr_get_child_idx(parent.as_immutable(), start_path.leaf()->id());
 
-        self.ctr_remove_branch_nodes_at_end(start_path, 1, parent_idx + 1);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_nodes_at_end(start_path, 1, parent_idx + 1));
 
         return self.ctr_remove_redundant_root(start_path, 0);
     }
+
+    return {};
 }
 
 M_PARAMS
-void M_TYPE::ctr_remove_nodes(
+Expected<void> M_TYPE::ctr_remove_nodes(
         TreePathT& start_path,
         const Position& start_idx,
 
@@ -308,7 +321,8 @@ void M_TYPE::ctr_remove_nodes(
         if ((stop_idx - start_idx).gtAny(0))
         {
             // FIXME: Must split the node here if remove fails
-            assert_success(self.ctr_remove_leaf_content(start_path, start_idx, stop_idx));
+            LOGOS_TRY(auto status_311, self.ctr_remove_leaf_content(start_path, start_idx, stop_idx));
+            assert_success(status_311);
 
             stop_idx = start_idx;
             return self.ctr_remove_redundant_root(start_path, 0);
@@ -323,23 +337,25 @@ void M_TYPE::ctr_remove_nodes(
         auto start_parent_idx = self.ctr_get_parent_idx(start_path, 0);
         auto stop_parent_idx = self.ctr_get_parent_idx(stop_path, 0);
 
-        ctr_remove_branch_nodes(start_path, start_parent_idx + 1, stop_path, stop_parent_idx, 1);
+        LOGOS_TRY_VOID(ctr_remove_branch_nodes(start_path, start_parent_idx + 1, stop_path, stop_parent_idx, 1));
 
         auto start_end = self.ctr_get_node_sizes(start_path.leaf());
 
         // FIXME: Must split the node here if remove fails
-        assert_success(self.ctr_remove_leaf_content(start_path, start_idx, start_end));
+        LOGOS_TRY(auto status_331, self.ctr_remove_leaf_content(start_path, start_idx, start_end));
+        assert_success(status_331);
 
         stop_path = start_path;
-        self.ctr_expect_next_node(stop_path, 0);
+        LOGOS_TRY_VOID(self.ctr_expect_next_node(stop_path, 0));
 
         // FIXME: Must split the node here if remove fails
-        assert_success(self.ctr_remove_leaf_content(stop_path, Position(0), stop_idx));
+        LOGOS_TRY(auto status_337, self.ctr_remove_leaf_content(stop_path, Position(0), stop_idx));
+        assert_success(status_337);
 
         start_path = stop_path;
-        self.ctr_expect_prev_node(start_path, 0);
+        LOGOS_TRY_VOID(self.ctr_expect_prev_node(start_path, 0));
 
-        auto merged = self.ctr_merge_leaf_nodes(start_path, stop_path);
+        LOGOS_TRY(auto merged, self.ctr_merge_leaf_nodes(start_path, stop_path));
         if (merged)
         {
             stop_path = start_path;
@@ -349,6 +365,8 @@ void M_TYPE::ctr_remove_nodes(
             stop_idx = Position{};
         }
     }
+
+    return {};
 }
 
 
@@ -357,7 +375,7 @@ void M_TYPE::ctr_remove_nodes(
 
 
 M_PARAMS
-void M_TYPE::ctr_remove_branch_nodes(
+Expected<void> M_TYPE::ctr_remove_branch_nodes(
             TreePathT& start_path,
             size_t start_idx,
             TreePathT& stop_path,
@@ -374,8 +392,8 @@ void M_TYPE::ctr_remove_branch_nodes(
         if (stop_idx - start_idx > 0)
         {
             //remove some space within the node
-            self.ctr_remove_branch_content(start_path, level, start_idx, stop_idx);
-            self.ctr_remove_redundant_root(start_path, level);
+            LOGOS_TRY_VOID(self.ctr_remove_branch_content(start_path, level, start_idx, stop_idx));
+            LOGOS_TRY_VOID(self.ctr_remove_redundant_root(start_path, level));
 
             self.ctr_assign_path_nodes(start_path, stop_path, level);
         }
@@ -389,24 +407,26 @@ void M_TYPE::ctr_remove_branch_nodes(
         auto start_parent_idx = self.ctr_get_parent_idx(start_path, level);
         auto stop_parent_idx = self.ctr_get_parent_idx(stop_path, level);
 
-        ctr_remove_branch_nodes(start_path, start_parent_idx + 1, stop_path, stop_parent_idx, level + 1);
+        LOGOS_TRY_VOID(ctr_remove_branch_nodes(start_path, start_parent_idx + 1, stop_path, stop_parent_idx, level + 1));
 
         auto start_end = self.ctr_get_node_size(start_path[level], 0);
 
-        self.ctr_remove_branch_content(start_path, level, start_idx, start_end);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_content(start_path, level, start_idx, start_end));
         self.ctr_assign_path_nodes(start_path, stop_path, level);
-        self.ctr_expect_next_node(stop_path, level);
+        LOGOS_TRY_VOID(self.ctr_expect_next_node(stop_path, level));
 
-        self.ctr_remove_branch_content(stop_path, level, 0, stop_idx);
+        LOGOS_TRY_VOID(self.ctr_remove_branch_content(stop_path, level, 0, stop_idx));
         self.ctr_assign_path_nodes(stop_path, start_path, level);
-        self.ctr_expect_prev_node(start_path, level);
+        LOGOS_TRY_VOID(self.ctr_expect_prev_node(start_path, level));
 
-        auto merged = self.ctr_merge_branch_nodes(start_path, stop_path, level);
+        LOGOS_TRY(auto merged, self.ctr_merge_branch_nodes(start_path, stop_path, level));
         if (merged)
         {
             self.ctr_assign_path_nodes(start_path, stop_path, level);
         }
     }
+
+    return {};
 }
 
 

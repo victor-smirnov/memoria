@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +25,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
@@ -38,6 +39,8 @@ namespace memoria {
 
 template <typename Profile>
 class SWMRLiteRawStore: public MappedSWMRStoreBase<Profile>, public EnableSharedFromThis<SWMRLiteRawStore<Profile>> {
+    bool destructing_{false};
+
 
     using Base = MappedSWMRStoreBase<Profile>;
 
@@ -85,8 +88,38 @@ public:
         buffer_ = buffer;
     }
 
-    ~SWMRLiteRawStore() noexcept {
-        close();
+    // Inspection open, see SWMRParams::inspect(). The buffer is only read;
+    // the const is dropped because the store base keeps one mutable span for
+    // both modes, and read_only_ keeps every write path closed.
+    SWMRLiteRawStore(Span<const uint8_t> buffer)  {
+        buffer_ = Span<uint8_t>(const_cast<uint8_t*>(buffer.data()), buffer.size());
+        this->read_only_ = true;
+    }
+
+    // close() may commit a system snapshot (prepare_to_close -> flush), and a
+    // snapshot holds its store; once destruction has begun shared_from_this()
+    // throws bad_weak_ptr, so that snapshot gets a non-owning pointer. It
+    // lives only inside close().
+    // The final consistency point in close() can fail, for example when the
+    // store is out of space. The destructor can't report that, so the data
+    // then stays at its last consistency point, as after a crash.
+    ~SWMRLiteRawStore() noexcept
+    {
+        destructing_ = true;
+        try {
+            close();
+        }
+        catch (...) {
+            closed_ = true;
+        }
+    }
+
+    SharedPtr<SWMRLiteRawStore> owner_ptr()
+    {
+        if (MMA_UNLIKELY(destructing_)) {
+            return SharedPtr<SWMRLiteRawStore>(SharedPtr<SWMRLiteRawStore>(), this);
+        }
+        return this->shared_from_this();
     }
 
     void do_flush() override {
@@ -113,23 +146,20 @@ public:
     }
 
     virtual SWMRReadOnlySnapshotPtr do_open_readonly(CDescrPtr snapshot_descr) override
-    {        
-        if (!snapshot_descr->is_read_only_openable()) {
+    {
+        // A transient snapshot may be evicted by the next commit. Nothing
+        // commits in an inspection, so every snapshot in the history stays
+        // readable.
+        if (!this->read_only_ && !snapshot_descr->is_read_only_openable()) {
             MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} is transient.", snapshot_descr->snapshot_id()).do_throw();
         }
 
-        MaybeError maybe_error{};
         MappedReadOnlySnapshotPtr ptr = snp_make_shared<MappedSWMRStoreReadOnlySnapshot<Profile>>(
-                maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+                this->owner_ptr(), buffer_, snapshot_descr
         );
 
-        if (!maybe_error) {
-            ptr->post_init();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->post_init();
+        return std::move(ptr);
     }
 
     virtual SWMRWritableSnapshotPtr do_create_writable(
@@ -139,22 +169,15 @@ public:
             CDescrPtr snapshot_descr
     ) override
     {
-        MaybeError maybe_error{};
         auto ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+            this->owner_ptr(), buffer_, snapshot_descr
         );
 
-        if (!maybe_error) {
-            ptr->init_snapshot(consistency_point, head, parent);
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->init_snapshot(consistency_point, head, parent);
+        return std::move(ptr);
     }
 
     virtual SWMRWritableSnapshotPtr do_open_writable(CDescrPtr snapshot_descr, RemovingBlockConsumerFn fn, bool force) override {
-        MaybeError maybe_error{};
         MappedWritableSnapshotPtr ptr{};
 
         if ((!force) && snapshot_descr->is_linked()) {
@@ -162,42 +185,28 @@ public:
         }
 
         ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr, fn
+            this->owner_ptr(), buffer_, snapshot_descr, fn
         );
 
-
-        if (!maybe_error) {
-            ptr->open_snapshot();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->open_snapshot();
+        return std::move(ptr);
     }
 
     virtual SWMRWritableSnapshotPtr do_create_writable_for_init(CDescrPtr snapshot_descr) override
     {
-        MaybeError maybe_error{};
-
         auto ptr = snp_make_shared<MappedSWMRStoreWritableSnapshot<Profile>>(
-            maybe_error, this->shared_from_this(), buffer_, snapshot_descr
+            this->owner_ptr(), buffer_, snapshot_descr
         );
 
-        if (!maybe_error)
-        {
-            ptr->init_store_snapshot();
-            return std::move(ptr);
-        }
-        else {
-            std::move(maybe_error.value()).do_throw();
-        }
+        ptr->init_store_snapshot();
+        return std::move(ptr);
     }
 
     virtual void check_if_open() override {
     }
 
     virtual SharedPtr<SWMRStoreBase<Profile>> self_ptr()  override {
-        return this->shared_from_this();
+        return this->owner_ptr();
     }
 
     static bool is_my_block(Span<uint8_t> block)  {

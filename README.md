@@ -18,15 +18,40 @@ Memoria does recognize and welcome generative AI, but without hype and fanaticis
 
 # OS & Platforms
 
-Only modern *Linux* is currently supported. Some modules like Hermes and VM will be fully supported on other platforms, but certain storage options may not be avaialble or have reduced functionality (due to the limited OS support). 
+Memoria supports only *Linux*. The reference environment is the latest Ubuntu LTS (currently 26.04).
 
 # Build and Run
 
-Memoria relies on third-party libraries that either may not be available on supported developenment platfroms or have outdated versions there. Vcpkg package manager is currently being used for dependency management. Memoria itself is avaialble via [custom Vcpkg registry](https://github.com/victor-smirnov/memoria-vcpkg-registry). Conan recipies and source packages for Linux distributions (via CPack) may be provided in the future.
+Memoria is written in C++23 and builds with Clang 21 and libstdc++. All dependencies come from Ubuntu packages; the list is in [docker/ubuntu-packages.txt](docker/ubuntu-packages.txt):
 
-See the [Dockerfile](https://github.com/victor-smirnov/memoria/blob/master/docker/Dockerfile) on how to configure development environment on Ubuntu 22.04. Standard development environment will be the latest Ubuntu LTS. 
+```
+sudo apt install $(cat docker/ubuntu-packages.txt)
+```
 
-Standard compiler is the *latest stable Clang*. Certain versions of GCC may crash while building Memoria or fail in another way (GCC 13.1 is known to work). Standard library is platform-specific: libstdc++ on Linux. 
+Memoria takes Writ/C++ from a Logos build (see [cmake/LogosWrit.cmake](cmake/LogosWrit.cmake)): pass `-DLogosWrit_DIR=<logos-build>`, or put `logosc` on `PATH`.
+
+Configure, build and test with the CMake presets:
+
+```
+cmake --preset dev -DLogosWrit_DIR=<logos-build>
+cmake --build --preset dev
+ctest --preset dev
+```
+
+| Preset | Flags | Use |
+|---|---|---|
+| `dev` | `-O2 -g`, assertions on | everyday work and tests |
+| `release` | `-O3`, `NDEBUG` | benchmarks, packaging |
+| `asan`, `tsan` | `-O2 -g` with sanitizers | memory and thread checks |
+| `debug` | `-O0 -g` | stepping in a debugger only; the tests are too slow at `-O0` |
+
+The build directory is `build/<preset>`. The Memoria Build Tool (MBT), which generates container sources with libclang, is built automatically during configuration.
+
+[docker/](docker/) has a development image with the same packages: `docker/build-image.sh` builds it, and `docker/shell.sh` starts a shell in it with the source tree mounted at `/memoria`.
+
+# Datascope
+
+`datascope` (built at `build/dev/tools/datascope/datascope`) runs SQL over introspection relations and is also an MCP server for AI agents; the repository's `.mcp.json` starts it for Claude Code. Usage is in [tools/datascope/README.md](tools/datascope/README.md), the design in [docs/datascope-design.md](docs/datascope-design.md).
 
 # IDE Instructions
 

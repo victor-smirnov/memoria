@@ -1,5 +1,6 @@
 
 // Copyright 2012 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -89,7 +90,7 @@ struct ForEachStream<Idx, Idx> {
             return fn.template process<Idx>(std::forward<Args>(args)...);
         }
         else {
-            MMA_THROW(Exception()) << WhatInfo(format_u8("Requested stream {} not found", stream));
+            panic("Requested stream {} not found", stream);
         }
     }
 };
@@ -177,7 +178,7 @@ public:
             blocks_.append(TxnRecord(node, backup_buffer, block_size));
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("No space left for new blocks in the BlockUpdateMgr").do_throw();
+            panic("No space left for new blocks in the BlockUpdateMgr");
         }
     }
 

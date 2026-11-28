@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,7 +29,6 @@
 
 #include <memoria/core/exceptions/exceptions.hpp>
 
-#include <memoria/core/tools/msvc_intrinsics.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
 #include <iostream>
@@ -1075,14 +1075,10 @@ MMA_V1_ALWAYS_INLINE inline size_t CountTrailingZeroes(const T* buf, size_t pos,
 
     if (suffix > 0)
     {
+        // Only the bits below `limit` count: a set bit past it ends no run.
         T val = buf[stop_cell] >> prefix;
-        if (val)
-        {
-            length += CountTrailingZeroes(val);
-        }
-        else {
-            length += (suffix - prefix);
-        }
+        size_t zeroes = val ? CountTrailingZeroes(val) : (suffix - prefix);
+        length += zeroes < suffix - prefix ? zeroes : suffix - prefix;
     }
 
     return length;

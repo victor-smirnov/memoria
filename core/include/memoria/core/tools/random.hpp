@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,6 +32,20 @@ namespace memoria {
 
 using RngEngine64 = std::mt19937_64;
 using RngEngine32 = std::mt19937;
+
+/// Seeds the engine from all 64 bits of the value. std::seed_seq keeps only
+/// the low 32 bits of each element, so the value goes in as two halves;
+/// otherwise seeds that differ in the high half give the same sequence.
+template <typename Engine>
+void seed_engine(Engine& engine, int64_t value)
+{
+    uint64_t uvalue = static_cast<uint64_t>(value);
+    std::seed_seq ss{
+        static_cast<uint32_t>(uvalue),
+        static_cast<uint32_t>(uvalue >> 32)
+    };
+    engine.seed(ss);
+}
 
 
 template <typename T, typename Engine>
@@ -66,8 +81,7 @@ public:
 
     void seed(T value)
     {
-        std::seed_seq ss({value});
-        engine_.seed(ss);
+        seed_engine(engine_, static_cast<int64_t>(value));
     }
 
     static constexpr T max() {
@@ -88,13 +102,11 @@ RngInt64& getGlobalInt64Generator();
 
 int32_t getRandomG();
 int32_t getRandomG(int32_t max);
-void    Seed(int32_t value);
-int32_t getSeed();
+void    Seed(int64_t value);
 
 int64_t  getBIRandomG();
 int64_t  getBIRandomG(int64_t max);
 void     SeedBI(int64_t value);
-int64_t  getSeedBI();
 
 
 int32_t getNonZeroRandomG(int32_t size);

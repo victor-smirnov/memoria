@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -75,7 +76,6 @@ class MappedSWMRStoreWritableSnapshot<CowProfileT<ChildProfile>>:
 
 
     using CtrID = ProfileCtrID<Profile>;
-    using CtrReferenceableResult = Result<CtrReferenceable<ApiProfile<Profile>>>;
 
     using BlockIDValueHolder = typename BlockID::ValueHolder;
 
@@ -103,6 +103,7 @@ class MappedSWMRStoreWritableSnapshot<CowProfileT<ChildProfile>>:
     Span<uint8_t> buffer_;
 
     CtrSharedPtr<BlockMapCtr> blockmap_ctr_;
+    bool updating_blockmap_{false};
 
     mutable boost::object_pool<BlockCacheEntry> cache_entry_pool_;
     mutable SharedBlockCache block_cache_;
@@ -120,7 +121,6 @@ public:
     using Base::allocation_level;
 
     MappedSWMRStoreWritableSnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             Span<uint8_t> buffer,
             CDescrPtr& snapshot_descriptor,
@@ -135,17 +135,12 @@ public:
     {
         auto sb = get_superblock();
 
-        MaybeError maybe_error{};
         this->template internal_init_system_ctr<BlockMapCtrType>(
-            maybe_error,
             blockmap_ctr_,
             sb->blockmap_root_id(),
             BlockMapCtrID
         );
 
-        if (maybe_error) {
-            std::move(maybe_error.value()).do_throw();
-        }
     }
 
     void open_idmap() override
@@ -199,15 +194,18 @@ public:
         }
         else {
             uint64_t at;
+            int64_t level;
 
             if (MMA_UNLIKELY(block_id.value().is_type3()))
             {
                 at = block_id.value().counter();
+                level = block_id.value().metadata();
             }
             else {
                 auto ii = blockmap_ctr_->find(block_id.value());
                 if (ii->is_found(block_id.value())) {
                     at = ii->current_value().value_t().value();
+                    level = ii->current_value().value_t().metadata();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("Can't find block ID {} in the BlockMap", block_id).do_throw();
@@ -215,6 +213,14 @@ public:
             }
 
             BlockType* block = ptr_cast<BlockType>(buffer_.data() + at * BASIC_BLOCK_SIZE);
+
+            // Load-time validation of blocks of older snapshots. The blocks
+            // of this snapshot were made in memory by this process (and may be
+            // halfway through an update when they are evicted).
+            if (block->snapshot_id() != snapshot_id()) {
+                this->validate_mapped_block(buffer_.size(), block, at, level, block_id);
+            }
+
             BlockCacheEntry* shared = cache_entry_pool_.construct(block_id, block, at);
             shared->set_store(this);
 
@@ -265,6 +271,34 @@ public:
 
 
 
+    // Maps a new block ID to the block's position. The block map's own
+    // blocks come from the reserve: a refill here would copy allocation map
+    // blocks, whose IDs are upserted into this same map while it is in the
+    // middle of an update. An update of the BlockMap must never start while
+    // another one is in progress: the outer update holds a path into the
+    // tree, and the inner one would invalidate it without any error until
+    // the tree is read again. The allocation policy of
+    // SWMRStoreWritableSnapshotBase rules this out, and this check makes a
+    // violation fail the snapshot instead of corrupting the tree.
+    void register_block_id(const BlockID& id, uint64_t at, int32_t level)
+    {
+        if (MMA_UNLIKELY(updating_blockmap_)) {
+            this->fail_snapshot("Internal error: nested BlockMap update");
+        }
+
+        updating_blockmap_ = true;
+        try {
+            this->do_with_reserved_allocator([&](){
+                blockmap_ctr_->upsert_key(id.value(), UID64{at, static_cast<uint64_t>(level)});
+            });
+        }
+        catch (...) {
+            updating_blockmap_ = false;
+            throw;
+        }
+        updating_blockmap_ = false;
+    }
+
     virtual Shared* allocate_block(uint64_t at, size_t size, bool for_idmap) override
     {
         uint8_t* block_addr = buffer_.data() + at * BASIC_BLOCK_SIZE;
@@ -275,7 +309,7 @@ public:
 
         if (!for_idmap) {
             id = newId();
-            blockmap_ctr_->upsert_key(id.value(), UID64{at, static_cast<uint64_t>(allocation_level(size))});
+            register_block_id(id, at, allocation_level(size));
         }
         else {
             id = BlockID{UID256::make_type3(UID256{}, static_cast<uint64_t>(allocation_level(size)), at)};
@@ -307,7 +341,7 @@ public:
 
         if (!for_idmap) {
             id = newId();
-            blockmap_ctr_->upsert_key(id.value(), UID64{at, static_cast<uint64_t>(allocation_level(block_size))});
+            register_block_id(id, at, allocation_level(block_size));
         }
         else {
             id = BlockID{UID256::make_type3(UID256{}, static_cast<uint64_t>(allocation_level(block_size)), at)};
@@ -329,7 +363,7 @@ public:
     }
 
 
-    virtual void updateBlock(Shared* block) override {
+    virtual void update_block_legacy(Shared* block) override {
     }
 
     virtual void releaseBlock(Shared* block) noexcept override {
@@ -344,7 +378,8 @@ public:
     }
 
     virtual AllocationMetadataT get_allocation_metadata(const BlockID& block_id) override {
-        return AllocationMetadataT::from_ln(block_id.value(), 1, 0);
+        // A Cow block ID is logical; where the block is comes from the block map.
+        return resolve_block_allocation(block_id);
     }
 
     void check_storage_specific(
@@ -352,6 +387,29 @@ public:
             const CheckResultConsumerFn& consumer
     ) override
     {}
+
+    // The BlockMap is not listed in the directory, so the base class check
+    // does not visit its blocks.
+    void check_profile_ctrs(const CheckResultConsumerFn& consumer) override {
+        if (blockmap_ctr_) {
+            blockmap_ctr_->check(consumer);
+        }
+    }
+
+    // U from the comment on block allocation in
+    // SWMRStoreWritableSnapshotBase: inserting the ID of a new block into the
+    // BlockMap copies at most the H nodes of its path and creates at most
+    // H + 1 nodes by splitting. H is the height plus one, so that the bound
+    // holds after a root split during the budgeted update.
+    virtual uint64_t blockmap_update_cost() const override
+    {
+        if (!blockmap_ctr_) {
+            return 0;
+        }
+
+        uint64_t height = blockmap_ctr_->tree_height() + 1;
+        return (2 * height + 1) * Base::node_blocks(*blockmap_ctr_);
+    }
 };
 
 }

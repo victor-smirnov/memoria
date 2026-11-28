@@ -1,5 +1,6 @@
  
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -98,13 +99,13 @@ int main(int argc, char** argv, char** envp)
                 return 1;
             }
 
-            IPAddress address = parse_ipv4(app().options()["server"].as<std::string>());
+            IPAddress address = value_or_throw(parse_ipv4(app().options()["server"].as<std::string>()));
             uint16_t port = app().options()["port"].as<uint16_t>();
             size_t worker_num = app().options()["worker-num"].as<size_t>();
 
             println("Starting worker {}, server {}, port {}", worker_num, address.to_string(), port);
 
-            boost::filesystem::path output_folder(app().options()["output"].as<std::string>());
+            std::filesystem::path output_folder(app().options()["output"].as<std::string>());
 
             tests::Worker worker(address, port, worker_num, output_folder);
             worker.run();
@@ -121,9 +122,14 @@ int main(int argc, char** argv, char** envp)
                 workers = app().options()["workers"].as<size_t>();
             }
 
-            tests::run_tests2(workers);
+            size_t failed = tests::run_tests2(workers);
 
-            engine().println("Done...");
+            if (failed) {
+                engine().println("Done, {} test(s) failed", failed);
+                return 1;
+            }
+
+            engine().println("Done, all tests passed");
         }
 
         return 0;

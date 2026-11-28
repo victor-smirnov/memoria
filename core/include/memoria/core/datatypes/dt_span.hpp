@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,11 +16,12 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/memory/shared_ptr.hpp>
 #include <memoria/core/memory/object_pool.hpp>
 
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 
 #include <boost/iterator/iterator_facade.hpp>
@@ -201,11 +203,11 @@ public:
     }
 
     iterator begin() const {
-        return iterator(*this, 0, span_.length());
+        return iterator(*this, 0, span_.size());
     }
 
     iterator end() const {
-        return iterator(*this, span_.length(), span_.length());
+        return iterator(*this, span_.size(), span_.size());
     }
 
     const_iterator cbegin() const {
@@ -226,16 +228,16 @@ public:
 
     T get(size_t idx) const
     {
-        if (idx < span_.length()) {
+        if (idx < span_.size()) {
             return T(mem_holder_, span_[idx]);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Range check in OSpan {}::{}", idx, span_.length()).do_throw();
+            panic("OSpan index {} out of range, size {}", idx, span_.size());
         }
     }
 
     size_t size() const noexcept {
-        return span_.length();
+        return span_.size();
     }
 
     bool is_null() const {
@@ -270,7 +272,7 @@ public:
 
     OSpan first(size_t size) const
     {
-        if (size < span_.length())
+        if (size < span_.size())
         {
             return OSpan(mem_holder_, span_.subspan(0, size));
         }
@@ -282,7 +284,7 @@ public:
     // FIXME. This is needed for SWMRStore, should be
     // removed after refactoring
     Span<const StorageT> raw_span() const {
-        return Span<const StorageT>(span_.data(), span_.length());
+        return Span<const StorageT>(span_.data(), span_.size());
     }
 };
 

@@ -1,4 +1,5 @@
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,13 +15,14 @@
 
 #pragma once
 
+#include <memoria/core/construct.hpp>
 #include <memoria/core/tools/bzero_struct.hpp>
 #include <memoria/reactor/message/fiber_io_message.hpp>
 #include <memoria/reactor/timer.hpp>
 #include <memoria/reactor/linux/linux_io_poller.hpp>
 #include <memoria/reactor/reactor.hpp>
 
-#include <boost/fiber/fiber.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 
 #include "linux_io_messages.hpp"
@@ -32,18 +34,26 @@ namespace memoria {
 namespace reactor {
 
 
+// Made by make_local_shared_init() (core/construct.hpp): the epoll
+// registration points at epoll_message_.
 class TimerImpl {
+    friend struct memoria::Construct;
+
     int timer_fd_{-1};
     TimerFn timer_fn_;
 
     TimerMessage epoll_message_;
 
     bool stopped_{false};
+    bool registered_{false};
 
     uint64_t count_;
 
+    TimerImpl(Error& err, Timer::TimeUnit start_after, Timer::TimeUnit repeat_after, uint64_t count, TimerFn fn);
+
+    Expected<void> start(Timer::TimeUnit start_after, Timer::TimeUnit repeat_after);
+
 public:
-    TimerImpl(Timer::TimeUnit start_after, Timer::TimeUnit repeat_after, uint64_t count, TimerFn fn);
     ~TimerImpl() noexcept;
 
     void cancel();

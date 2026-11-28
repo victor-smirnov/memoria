@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,41 +50,8 @@ public:
 
     //==========================================================================================
 
-    struct InsertBufferIntoLeafFn
-    {
-        template <typename NTypes, typename LeafPosition, typename Buffer>
-        VoidResult treeNode(bt::LeafNode<NTypes>* node, LeafPosition pos, LeafPosition start, LeafPosition size, const Buffer* buffer)
-        {
-            return node->processAll(*this, pos, start, size, buffer);
-        }
-
-        template <typename StreamType, typename LeafPosition, typename Buffer>
-        VoidResult stream(StreamType* obj, LeafPosition pos, LeafPosition start, LeafPosition size, const Buffer* buffer)
-        {
-            return obj->insert(buffer, pos, start, size);
-        }
-    };
 
 
-    template <typename LeafPosition, typename Buffer>
-    MMA_NODISCARD bool doInsertBufferIntoLeaf(TreeNodePtr& leaf, BlockUpdateMgr& mgr, LeafPosition pos, LeafPosition start, LeafPosition size, const Buffer* buffer)
-    {
-        InsertBufferIntoLeafFn fn;
-        VoidResult status = self().leaf_dispatcher().dispatch(leaf, fn, pos, start, size - start, buffer);
-
-        if (status.is_ok()) {
-            mgr.checkpoint(leaf);
-            return true;
-        }
-        else if (status.memoria_error()->error_category() == ErrorCategory::PACKED) {
-            mgr.restoreNodeState();
-        }
-        else {
-            status.throw_if_error();
-        }
-
-        return false;
-    }
 
 
 

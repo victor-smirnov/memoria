@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,7 +38,6 @@ protected:
 
     using typename Base::Store;
     using typename Base::CtrID;
-    using typename Base::CtrReferenceableResult;
     using typename Base::StoreT;
     using typename Base::BlockID;
     using typename Base::Shared;
@@ -73,58 +73,48 @@ public:
     using Base::getBlock;
 
     LMDBStoreReadOnlySnapshot(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             MDB_env* mdb_env,
             MDB_dbi system_db,
             MDB_dbi data_db
     ):
-        Base(maybe_error, store, mdb_env),
+        Base(store, mdb_env),
         block_shared_cache_(16*1024)
     {
         system_db_ = system_db;
         data_db_ = data_db;
 
-        wrap_construction(maybe_error, [&]() -> VoidResult {
-            if (const int rc = mdb_txn_begin(mdb_env_, nullptr, MDB_RDONLY, &transaction_)) {
-                return make_generic_error("Can't start read-only transaction, error = {}", mdb_strerror(rc));
-            }
+        if (const int rc = mdb_txn_begin(mdb_env_, nullptr, MDB_RDONLY, &transaction_)) {
+            make_generic_error("Can't start read-only transaction, error = {}", mdb_strerror(rc)).do_throw();
+        }
 
-            auto superblock_ptr = get_data_addr(DirectoryCtrID, system_db_);
+        auto superblock_ptr = get_data_addr(DirectoryCtrID, system_db_);
 
-            // FIXME: handle errors here
-            if (superblock_ptr.mv_data) {
-                superblock_ = ptr_cast<Superblock>(superblock_ptr.mv_data);
-            }
-            else {
-                return make_generic_error("Superblock is empty!");
-            }
+        // FIXME: handle errors here
+        if (superblock_ptr.mv_data) {
+            superblock_ = ptr_cast<Superblock>(superblock_ptr.mv_data);
+        }
+        else {
+            make_generic_error("Superblock is empty!").do_throw();
+        }
 
-            return VoidResult::of();
-        });
     }
 
 
-    VoidResult post_init()
+    void post_init()
     {
         auto root_block_id = superblock_->directory_root_id();
         if (root_block_id.is_set())
         {
-            auto directory_ctr_ref = wrap_throwing([&](){
-                return this->template internal_find_by_root_typed<DirectoryCtrType>(root_block_id);
-            });
-
-            if (!directory_ctr_ref.is_error()) {
-                directory_ctr_ = directory_ctr_ref.get();
-                directory_ctr_->internal_detouch_from_store();
+            try {
+                directory_ctr_ = this->template internal_find_by_root_typed<DirectoryCtrType>(root_block_id);
             }
-            else {
+            catch (...) {
                 mdb_txn_abort(transaction_);
-                return std::move(directory_ctr_ref).transfer_error();
+                throw;
             }
+            directory_ctr_->internal_detouch_from_store();
         }
-
-        return VoidResult::of();
     }
 
     virtual ~LMDBStoreReadOnlySnapshot() noexcept {
@@ -134,7 +124,7 @@ public:
     }
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl, const CtrID& ctr_id
+            const TypeSignature& decl, const CtrID& ctr_id
     )
     {
         auto ptr = this->create_ctr_instance(decl, ctr_id);
@@ -151,12 +141,12 @@ protected:
         return this->shared_from_this();
     }
 
-    virtual void updateBlock(Shared* block) {
-        MEMORIA_MAKE_GENERIC_ERROR("updateBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual void update_block_legacy(Shared* block) {
+        MEMORIA_MAKE_GENERIC_ERROR("update_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
-    virtual void resizeBlock(Shared* block, int32_t new_size) {
-        MEMORIA_MAKE_GENERIC_ERROR("resizeBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual void resize_block_legacy(Shared* block, int32_t new_size) {
+        MEMORIA_MAKE_GENERIC_ERROR("resize_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
     virtual void releaseBlock(Shared* block) noexcept
@@ -166,7 +156,7 @@ protected:
         });
     }
 
-    virtual SharedBlockConstPtr getBlock(const BlockID& id)
+    virtual SharedBlockConstPtr get_block_legacy(const BlockID& id)
     {
         if (MMA_UNLIKELY(id.is_null())) {
             return SharedBlockConstPtr{};
@@ -181,6 +171,16 @@ protected:
             if (block_ptr.mv_data) {
                 BlockType* block = ptr_cast<BlockType>(block_ptr.mv_data);
 
+                // Load-time validation, once per block entering the cache. An
+                // inspection open reads blocks unvalidated, to show corrupt
+                // ones; introspection validates each node it shows.
+                if (!this->store_->is_inspection()) {
+                    auto valid = validate_loaded_block<Profile>(block, block_ptr.mv_size, id);
+                    if (MMA_UNLIKELY(!valid)) {
+                        throw_error(std::move(valid.error()));
+                    }
+                }
+
                 BlockCacheEntry* entry = block_shared_cache_pool_.construct(id, block);
                 entry->set_store(this);
 
@@ -194,21 +194,21 @@ protected:
         }
     }
 
-    virtual void removeBlock(const BlockID& id) {
-        MEMORIA_MAKE_GENERIC_ERROR("removeBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual void remove_block_legacy(const BlockID& id) {
+        MEMORIA_MAKE_GENERIC_ERROR("remove_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
-    virtual SharedBlockPtr createBlock(int32_t initial_size, const CtrID&) {
-        MEMORIA_MAKE_GENERIC_ERROR("createBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID&) {
+        MEMORIA_MAKE_GENERIC_ERROR("create_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
-    virtual SharedBlockPtr cloneBlock(const SharedBlockConstPtr& block, const CtrID&) {
-        MEMORIA_MAKE_GENERIC_ERROR("cloneBlock() is not implemented for ReadOnly snapshots").do_throw();
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID&) {
+        MEMORIA_MAKE_GENERIC_ERROR("clone_block_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
-    virtual void setRoot(const CtrID& ctr_id, const BlockID& root)
+    virtual void set_root_legacy(const CtrID& ctr_id, const BlockID& root)
     {
-        MEMORIA_MAKE_GENERIC_ERROR("setRoot() is not implemented for ReadOnly snapshots").do_throw();
+        MEMORIA_MAKE_GENERIC_ERROR("set_root_legacy() is not implemented for ReadOnly snapshots").do_throw();
     }
 
 

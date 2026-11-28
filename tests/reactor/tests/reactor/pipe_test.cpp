@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -56,8 +57,8 @@ struct PipeTestState: TestState {
 
 
 auto pipe_test = register_test_in_suite<FnTest<PipeTestState>>("ReactorSuite", "PipeTest", [](auto& state){
-    auto outbound_pipe = reactor::open_pipe();
-    auto inbound_pipe  = reactor::open_pipe();
+    auto outbound_pipe = assert_ok(reactor::open_pipe());
+    auto inbound_pipe  = assert_ok(reactor::open_pipe());
 
     TestRunner runner(
             [&]{return outbound_pipe.output;},

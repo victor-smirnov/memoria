@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/core/tools/pimpl_base.hpp>
 #include <memoria/core/tools/optional.hpp>
 
-#include <boost/fiber/all.hpp>
+#include <memoria/fibers/fibers.hpp>
 
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/reactor/reactor.hpp>
@@ -27,16 +28,8 @@
 #include <memoria/reactor/timer.hpp>
 #include <memoria/reactor/socket.hpp>
 
-#ifdef MMA_LINUX
 #include <memoria/reactor/linux/linux_smp.hpp>
 #include <memoria/reactor/linux/linux_file.hpp>
-#elif defined (MMA_MACOSX)
-#include <memoria/reactor/macosx/macosx_smp.hpp>
-#include <memoria/reactor/macosx/macosx_file.hpp>
-#elif defined (MMA_WINDOWS)
-#include <memoria/reactor/msvc/msvc_smp.hpp>
-#include <memoria/reactor/msvc/msvc_file.hpp>
-#endif
 
 #include <boost/program_options.hpp>
 
@@ -58,7 +51,8 @@ public:
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(Environment)
 
     Optional<U8String> get(const U8String& name);
-    void set(const U8String& name, const U8String& value);
+    // ErrorCode::INVALID_ARGUMENT for a name that setenv() refuses.
+    [[nodiscard]] Expected<void> set(const U8String& name, const U8String& value);
 
 	EnvironmentMap entries() const;
 	EnvironmentList entries_list() const;
@@ -107,13 +101,52 @@ class Application final: protected ApplicationInit {
 public:
 
     //Application(int argc, char** argv): Application(argc, argv, nullptr) {}
-    Application(int argc, char** argv, char** envp = nullptr): 
-        Application(options_description(), argc, argv, envp)
+    //
+    // The constructors that parse the command line, CommandLine and
+    // default_options are templates so that the parser (which has try/catch)
+    // is instantiated only in the callers. GCC rejects try/catch in a
+    // -fno-exceptions TU even inside system headers; Clang lets it pass there.
+    template <typename Descr = options_description>
+    Application(int argc, char** argv, char** envp = nullptr):
+        Application(Descr(), argc, argv, envp)
     {
 
     }
     
-    Application(const options_description& descr, int argc, char** argv, char** envp = nullptr);
+    // Parses the command line with `descr` and the default options. TEMPORARY:
+    // boost::program_options throws for a malformed command line; the parsing
+    // is in this header, so it runs in the caller's code (built with
+    // exceptions), not in the reactor library, which is built without.
+    template <typename Descr>
+    Application(const Descr& descr, int argc, char** argv, char** envp = nullptr):
+        Application(CommandLine(descr, argc, argv), argv, envp)
+    {}
+
+private:
+    struct CommandLine {
+        options_description descr;
+        variables_map options;
+
+        template <typename Descr>
+        CommandLine(const Descr& d, int argc, char** argv):
+            descr(d)
+        {
+            default_options(descr);
+            boost::program_options::store(
+                boost::program_options::parse_command_line(argc, argv, descr),
+                options
+            );
+            boost::program_options::notify(options);
+        }
+    };
+
+    Application(CommandLine&& cmd_line, char** argv, char** envp);
+
+    // memory::CpuOwnedPtr's sender: runs the task on `cpu`'s reactor as a
+    // one-way message; false if that reactor's event loop is not running.
+    static bool send_cpu_task(int cpu, void (*task)(void*) noexcept, void* arg) noexcept;
+
+public:
     
     
     Application(const Application&) = delete;
@@ -131,6 +164,13 @@ public:
     void set_iopoll_timeout(uint64_t value_ms) {
         iopoll_timeout_ = value_ms;
     }
+
+    // Starts the CPU heaps, one per thread, with the limits of --memory,
+    // --memory-per-cpu and --memory-reserve (docs/memory-design.md,
+    // "Configuration"). INVALID_ARGUMENT for a size that does not parse or
+    // limits that do not fit together. run() calls it before the reactors
+    // start; start_engines() calls it if nobody did.
+    [[nodiscard]] Expected<void> start_memory();
 
     void start_engines();
 
@@ -161,9 +201,13 @@ public:
         smp_->submit_to(0, msg.get());
         
         reactors_[0]->event_loop(iopoll_timeout_);
-        
+
         join();
-        
+
+        // Batches of remote frees sent to CPUs that stopped before taking
+        // them.
+        smp_->free_batches_left();
+
         return msg->result();
     }
     
@@ -182,6 +226,17 @@ public:
     
     friend Application& app();
     
+    // Sends `message` to `cpu`. For threads that are not reactors;
+    // a reactor's fibers use Reactor::send_message().
+    void send_message(int cpu, Message* message) {
+        smp_->submit_to(cpu, message);
+    }
+
+    // True while `cpu`'s event loop runs and takes messages.
+    bool accepting(int cpu) const {
+        return reactors_[cpu]->accepting_.load(std::memory_order_acquire);
+    }
+
     void shutdown() 
     {
         for (auto& r: reactors_) 
@@ -193,13 +248,20 @@ public:
     
     int start_main_event_loop();
     
-    static void default_options(options_description& descr)
+    template <typename Descr>
+    static void default_options(Descr& descr)
     {
         descr.add_options()
             ("help,h", "Prints command line switches")
             ("threads,t", boost::program_options::value<uint32_t>()->default_value(1), "Specifies number of threads to use")
             ("debug,d", boost::program_options::value<bool>()->default_value(false), "Enable debug output")
-            ("io-timeout", boost::program_options::value<uint64_t>()->default_value(20), "Event poller timeout value, in milliseconds.");
+            ("io-timeout", boost::program_options::value<uint64_t>()->default_value(20), "Event poller timeout value, in milliseconds.")
+            ("memory", boost::program_options::value<std::string>()->default_value(""),
+                "The process memory limit, over all CPU heaps and the global heap: bytes, or a number with K, M, G or T. None by default")
+            ("memory-per-cpu", boost::program_options::value<std::string>()->default_value(""),
+                "The limit of each CPU heap. By default the process limit, less an eighth for the global heap, divided by the threads")
+            ("memory-reserve", boost::program_options::value<std::string>()->default_value(""),
+                "Address space reserved per CPU heap (default: 64G, or four times the per-CPU limit if that is more)");
     }
     
     template <typename Fn, typename... Args>
@@ -230,8 +292,19 @@ public:
     ) noexcept 
     {
         try {
-            default_options(options);
+            // CommandLine adds the default options; adding them here as well
+            // registered --help twice ("option '--help' is ambiguous").
             Application app(options, argc, argv);
+
+            if (app.threads() == 0) {
+                std::cerr << "--threads must be greater than zero" << std::endl;
+                return 1;
+            }
+
+            if (auto memory = app.start_memory(); !memory) {
+                std::cerr << to_string(memory.error()) << std::endl;
+                return 1;
+            }
 
             app.start_engines();
 
@@ -243,6 +316,8 @@ public:
                 return app.run(std::forward<Fn>(fn), std::forward<Args>(args)...);
             }
         }
+        // TEMPORARY: the command line parser (boost::program_options) and the
+        // application's function may throw.
         catch (MemoriaThrowable& ex) {
             ex.dump(std::cout);
         }
@@ -266,6 +341,16 @@ public:
             //default_options(options);
             Application app(options, argc, argv, envp);
 
+            if (app.threads() == 0) {
+                std::cerr << "--threads must be greater than zero" << std::endl;
+                return 1;
+            }
+
+            if (auto memory = app.start_memory(); !memory) {
+                std::cerr << to_string(memory.error()) << std::endl;
+                return 1;
+            }
+
             app.start_engines();
 
 			if (app.is_help()) {
@@ -276,6 +361,8 @@ public:
 				return app.run(std::forward<Fn>(fn), std::forward<Args>(args)...);
 			}
 		}
+        // TEMPORARY: the command line parser (boost::program_options) and the
+        // application's function may throw.
 		catch (MemoriaThrowable& ex) {
 			ex.dump(std::cout);
 		}

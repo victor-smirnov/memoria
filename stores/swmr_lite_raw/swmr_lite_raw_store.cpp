@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -45,6 +46,15 @@ void InitLiteRawSWMRStore() {
 
 
 SharedPtr<ISWMRStore<ApiProfileT>> open_lite_raw_swmr_store(Span<uint8_t> buffer)
+{
+    auto ptr = MakeShared<SWMRLiteRawStore<Profile>>(buffer);
+
+    ptr->do_open_store();
+
+    return ptr;
+}
+
+SharedPtr<ISWMRStore<ApiProfileT>> inspect_lite_raw_swmr_store(Span<const uint8_t> buffer)
 {
     auto ptr = MakeShared<SWMRLiteRawStore<Profile>>(buffer);
 

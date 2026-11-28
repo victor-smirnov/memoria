@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,75 +16,13 @@
 
 #include <memoria/core/reflection/reflection.hpp>
 
-#include <memoria/core/hermes/hermes.hpp>
-
-#include <memoria/core/datatypes/reflection.hpp>
-#include <memoria/core/datatypes/core.hpp>
-
-#include <memoria/core/tools/uid_256.hpp>
-#include <memoria/core/tools/uid_64.hpp>
-
-#include "reflection_internal.hpp"
-
 namespace memoria {
 
-using namespace hermes;
-
-namespace {
-
-template <typename DTList> struct DataObjectReflectionListBuilder;
-
-template <typename DT, typename... Tail>
-struct DataObjectReflectionListBuilder<TL<DT, Tail...>> {
-    static void build() {
-        register_type_reflection(*std::make_shared<HermesTypeReflectionDatatypeImpl<DT>>());
-        DataObjectReflectionListBuilder<TL<Tail...>>::build();
-    }
-};
-
-template <>
-struct DataObjectReflectionListBuilder<TL<>> {
-    static void build() {}
-};
-
-}
-
-
+// The type reflections Core registers itself (ADR 0062 R11h): Hermes's went with
+// it; container types register theirs from their profiles.
 void InitTypeReflections()
 {
-    HermesCtrView::init_hermes_doc_parser();
-
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<Object>, TypedGenericArray<Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<Integer>, TypedGenericArray<Integer>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<UInteger>, TypedGenericArray<UInteger>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<Real>, TypedGenericArray<Real>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<Double>, TypedGenericArray<Double>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<UBigInt>, TypedGenericArray<UBigInt>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<BigInt>, TypedGenericArray<BigInt>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<SmallInt>, TypedGenericArray<SmallInt>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<USmallInt>, TypedGenericArray<USmallInt>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<TinyInt>, TypedGenericArray<TinyInt>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Array<UTinyInt>, TypedGenericArray<UTinyInt>>>());
-
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<UTinyInt, Object>, TypedGenericMap<UTinyInt, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<Varchar, Object>, TypedGenericMap<Varchar, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<Integer, Object>, TypedGenericMap<Integer, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<BigInt, Object>, TypedGenericMap<BigInt, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<Double, Object>, TypedGenericMap<Double, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<Real, Object>, TypedGenericMap<Real, Object>>>());
-    register_type_reflection(*std::make_shared<HermesContainerTypeReflectionImpl<Map<UBigInt, Object>, TypedGenericMap<UBigInt, Object>>>());
-
-
-    register_type_reflection(*std::make_shared<HermesTypeReflectionImpl<Datatype>>());
-    register_type_reflection(*std::make_shared<HermesTypeReflectionImpl<TypedValue>>());
-    register_type_reflection(*std::make_shared<HermesTypeReflectionImpl<Parameter>>());
-
-    DataObjectReflectionListBuilder<AllHermesDatatypes>::build();
-
-    for_each_type_reflection([](const ShortTypeCode& type_code, TypeReflection& reflection) {
-        register_type_reflection_256(reflection);
-    });
-
+    register_writ_datatypes();
 }
 
 }

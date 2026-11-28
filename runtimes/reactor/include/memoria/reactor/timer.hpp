@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,15 +16,7 @@
 
 #pragma once
 
-#ifdef _WIN32
-#include "msvc/msvc_timer.hpp"
-#elif __APPLE__
-#include "macosx/macosx_timer.hpp"
-#elif __linux__
 #include "linux/linux_timer.hpp"
-#else
-#error "Unsupported platform"
-#endif
 
 #include <memoria/core/tools/pimpl_base.hpp>
 
@@ -43,21 +36,24 @@ public:
 
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(Timer)
 
-    static Timer schedule(TimeUnit start_after, TimeUnit repeat_after, uint64_t count, TimerFn fn);
+    // Runs fn in a new fiber of the calling reactor after start_after, then
+    // every repeat_after, count times. ErrorCode::IO if the timerfd can't be
+    // set up.
+    [[nodiscard]] static Expected<Timer> schedule(TimeUnit start_after, TimeUnit repeat_after, uint64_t count, TimerFn fn);
 
-    static Timer schedule(TimeUnit start_after, TimeUnit repeat_after, TimerFn fn) {
+    [[nodiscard]] static Expected<Timer> schedule(TimeUnit start_after, TimeUnit repeat_after, TimerFn fn) {
         return Timer::schedule(start_after, repeat_after, std::numeric_limits<uint64_t>::max(), fn);
     }
 
-    static Timer schedule(TimeUnit repeat_after, uint64_t count, TimerFn fn) {
+    [[nodiscard]] static Expected<Timer> schedule(TimeUnit repeat_after, uint64_t count, TimerFn fn) {
         return Timer::schedule(repeat_after, repeat_after, count, fn);
     }
 
-    static Timer schedule(TimeUnit repeat_after, TimerFn fn) {
+    [[nodiscard]] static Expected<Timer> schedule(TimeUnit repeat_after, TimerFn fn) {
         return Timer::schedule(repeat_after, repeat_after, std::numeric_limits<uint64_t>::max(), fn);
     }
 
-    static Timer schedule_one(TimeUnit start_after, TimerFn fn) {
+    [[nodiscard]] static Expected<Timer> schedule_one(TimeUnit start_after, TimerFn fn) {
         return Timer::schedule(start_after, start_after, 1, fn);
     }
 

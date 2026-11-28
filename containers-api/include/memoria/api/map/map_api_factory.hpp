@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,29 +40,29 @@ public:
 
 template <typename Key, typename Value>
 class MapInputBuffer: public CtrBatchInputBase<TL<TL<
-        HermesDTBuffer<Key>,
-        HermesDTBuffer<Value>
+        BatchDTBuffer<Key>,
+        BatchDTBuffer<Value>
 >>>{
     using Base = CtrBatchInputBase<TL<TL<
-        HermesDTBuffer<Key>,
-        HermesDTBuffer<Value>
+        BatchDTBuffer<Key>,
+        BatchDTBuffer<Value>
     >>>;
 public:
     MapInputBuffer(): Base() {}
 
-    HermesDTBuffer<Key>& keys() {
+    BatchDTBuffer<Key>& keys() {
         return Base::template get<0, 1>();
     }
 
-    const HermesDTBuffer<Key>& keys() const {
+    const BatchDTBuffer<Key>& keys() const {
         return Base::template get<0, 1>();
     }
 
-    HermesDTBuffer<Value>& values() {
+    BatchDTBuffer<Value>& values() {
         return Base::template get<0, 2>();
     }
 
-    const HermesDTBuffer<Value>& values() const {
+    const BatchDTBuffer<Value>& values() const {
         return Base::template get<0, 2>();
     }
 };

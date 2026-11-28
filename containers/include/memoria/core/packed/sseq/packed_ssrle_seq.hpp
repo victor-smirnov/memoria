@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -399,6 +400,116 @@ public:
 
 
 
+
+    // Load-time validation, for a sequence with `available` bytes (its slot):
+    // the allocator's layout, the metadata slot, the code units inside the
+    // symbols block; each run decodes inside the code units without crossing
+    // a segment, its symbols are in the alphabet, a padding run is not empty;
+    // the runs hold `size` symbols; when the sequence has indexes, both are
+    // valid buffers with a row per block of code units and the size index
+    // sums to `size`. Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PkdSSRLESeq";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(TOTAL_SEGMENTS_, NAME));
+        LOGOS_TRY_VOID(Base::validate_slot_size(METADATA, sizeof(Metadata), NAME, "metadata"));
+
+        const Metadata* meta = this->metadata();
+        size_t capacity = symbols_block_size() / sizeof(CodeUnitT);
+        if (meta->code_units() > capacity) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: {} code units, the symbols block holds {}", NAME, meta->code_units(), capacity
+            );
+        }
+        size_t code_units = meta->code_units();
+
+        const CodeUnitT* units = ptr_cast<const CodeUnitT>(Base::base() + Base::element_offset(SYMBOLS));
+
+        SeqSizeT total{};
+        size_t idx = 0;
+        while (idx < code_units)
+        {
+            size_t unit_size = (units[idx] & RunTraits::make_mask(RunTraits::CODE_WORD_SIZE_BITS)) + 1;
+            if (idx + unit_size > code_units) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the run at code unit {} takes {} units, past the end at {}", NAME, idx, unit_size, code_units
+                );
+            }
+
+            if (idx / SegmentSizeInAtoms != (idx + unit_size - 1) / SegmentSizeInAtoms) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the run at code unit {} ({} units) crosses a segment boundary", NAME, idx, unit_size
+                );
+            }
+
+            SymbolsRunT run;
+            RunTraits::decode_unit_to(units + idx, run);
+
+            if (run) {
+                for (size_t s = 0; s < run.pattern_length(); s++) {
+                    if (run.symbol(s) >= AlphabetSize) {
+                        return make_error(ErrorCode::CORRUPT_DATA,
+                            "{}: the run at code unit {} has symbol {}, the alphabet has {}", NAME, idx, run.symbol(s), AlphabetSize
+                        );
+                    }
+                }
+                total += SeqSizeT{run.full_run_length()};
+                idx += unit_size;
+            }
+            else if (run.is_padding()) {
+                size_t length = run.run_length();
+                if (length == 0 || idx + length > code_units) {
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "{}: the padding at code unit {} has {} units, the code units end at {}", NAME, idx, length, code_units
+                    );
+                }
+                idx += length;
+            }
+            else {
+                // Readers stop at a unit that is neither a run nor a padding.
+                break;
+            }
+        }
+
+        if (total != meta->size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: the runs hold {} symbols, the size is {}", NAME, total, meta->size()
+            );
+        }
+
+        if (has_size_index() || has_sum_index())
+        {
+            if (!(has_size_index() && has_sum_index())) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: one of the size and sum indexes is missing", NAME
+                );
+            }
+
+            MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<SizeIndex>(this, SIZE_INDEX), "{}: the size index", NAME);
+            MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<SumIndex>(this, SUM_INDEX), "{}: the sum index", NAME);
+
+            size_t blocks = div_up(code_units, AtomsPerBlock);
+            if (size_index()->size() != blocks || sum_index()->size() != blocks) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the size and sum indexes have {} and {} rows, the code units make {} blocks",
+                    NAME, size_index()->size(), sum_index()->size(), blocks
+                );
+            }
+
+            typename SizeIndex::ExtData ext_data{};
+            SizeIndexSO sizes(&ext_data, const_cast<SizeIndex*>(size_index()));
+            SeqSizeT indexed = sizes.sum(0);
+            if (indexed != meta->size()) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the size index sums to {}, the size is {}", NAME, indexed, meta->size()
+                );
+            }
+        }
+
+        return {};
+    }
 
     template <typename SerializationData>
     void serialize(SerializationData& buf) const

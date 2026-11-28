@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +25,7 @@ st::InputChannelImplPtr ReactorHRPCCall::make_input_channel(ChannelCode code)
     static thread_local auto pool =
             boost::make_local_shared<pool::SimpleObjectPool<ReactorHRPCInputChannel>>();
 
-    return pool->allocate_shared(session_, call_id_, code, batch_size_limit_, true);
+    return pool->allocate_shared(session_, call_id_, code, true);
 }
 
 st::OutputChannelImplPtr ReactorHRPCCall::make_output_channel(ChannelCode code)
@@ -32,7 +33,7 @@ st::OutputChannelImplPtr ReactorHRPCCall::make_output_channel(ChannelCode code)
     static thread_local auto pool =
             boost::make_local_shared<pool::SimpleObjectPool<ReactorHRPCOutputChannel>>();
 
-    return pool->allocate_shared(session_, call_id_, code, batch_size_limit_, true);
+    return pool->allocate_shared(session_, call_id_, code, true);
 }
 
 

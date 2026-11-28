@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,7 +29,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/optional.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 
@@ -131,22 +132,22 @@ public:
         handler->endStruct();
     }
 
-    void check() const
+    Expected<void> check() const
     {
-        keys_.check();
-        values_.check();
+        LOGOS_TRY_VOID(keys_.check());
+        LOGOS_TRY_VOID(values_.check());
 
         auto keys_size = keys_.size();
         auto values_size = values_.size();
 
         if (keys_size != values_size)
         {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "PackedMap: keys size != values size: {} {}",
-                keys_size,
-                values_size
-            ).do_throw();
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedMap: keys size {} != values size {}", keys_size, values_size
+            );
         }
+
+        return {};
     }
 
     size_t size() const {

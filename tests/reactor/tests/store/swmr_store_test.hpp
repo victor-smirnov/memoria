@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,7 +45,23 @@ public:
     }
 
     static void init_suite(TestSuite& suite) {
-        MMA_CLASS_TESTS(suite, testSWMRLite, testSWMRFull, testLMDB, testMemCoW);
+        MMA_CLASS_TESTS(
+            suite,
+            testSWMRLite, testSWMRFull, testLMDB, testMemCoW,
+            testSWMRLiteOutOfSpace, testSWMRFullOutOfSpace
+        );
+    }
+
+    void testSWMRLiteOutOfSpace() {
+        fill_until_out_of_space([](U8StringView file) {
+            return create_lite_swmr_store(file, OUT_OF_SPACE_STORE_MB);
+        });
+    }
+
+    void testSWMRFullOutOfSpace() {
+        fill_until_out_of_space([](U8StringView file) {
+            return create_swmr_store(file, OUT_OF_SPACE_STORE_MB);
+        });
     }
 
     void testSWMRLite()
@@ -136,8 +153,78 @@ public:
         bench.run_queries();
     }
 
+private:
+    static constexpr uint64_t OUT_OF_SPACE_STORE_MB = 32;
 
+    // Fills a small store until a snapshot runs out of space. That snapshot
+    // must fail cleanly: the error is reported, the snapshot is rolled back
+    // when it is dropped, the writer lock is released, and the committed
+    // data and the store's allocation state stay consistent.
+    template <typename CreateFn>
+    void fill_until_out_of_space(CreateFn&& create_store)
+    {
+        using CtrType = Set<Varchar>;
+        using CtrID   = ApiProfileCtrID<CoreApiProfile>;
 
+        auto wd = Base::working_directory_;
+        wd.append("file.mma2");
+        U8String file = wd.string();
+        std::filesystem::remove(file.data());
+
+        auto store = create_store(file);
+        CtrID ctr_id = CtrID::make_random();
+
+        {
+            auto snp = store->begin();
+            create(snp, CtrType(), ctr_id);
+            snp->commit(ConsistencyPoint::AUTO);
+        }
+
+        constexpr size_t batch_size = 1000;
+        uint64_t committed = 0;
+        Optional<U8String> failure;
+
+        for (size_t batch = 0; !failure; batch++)
+        {
+            auto snp = store->begin();
+            try {
+                auto ctr = find<CtrType>(snp, ctr_id);
+                for (size_t c = 0; c < batch_size; c++) {
+                    ctr->upsert(format_u8("Entry {:012} with some padding to fill the store", batch * batch_size + c));
+                }
+                snp->commit(ConsistencyPoint::AUTO);
+                committed += batch_size;
+            }
+            catch (const ErrorException& ex) {
+                failure = U8String(ex.what());
+            }
+            // An uncommitted snapshot is rolled back when it is dropped here.
+        }
+
+        out() << "Committed " << committed << " entries, then: " << failure.value() << std::endl;
+        assert_equals(
+            true,
+            std::string_view(failure.value().data()).find("free space") != std::string_view::npos,
+            "Unexpected failure: {}", failure.value()
+        );
+
+        // A new writer can start, so the failed snapshot released the lock.
+        {
+            auto snp = store->begin();
+            auto ctr = find<CtrType>(snp, ctr_id);
+            assert_equals(committed, static_cast<uint64_t>(ctr->size()));
+            snp->rollback();
+        }
+
+        store->check([](CheckSeverity svr, const U8String& msg) {
+            if (svr == CheckSeverity::ERROR) {
+                MEMORIA_MAKE_GENERIC_ERROR("Store check error: {}", msg).do_throw();
+            }
+        });
+
+        store->close();
+        std::filesystem::remove(file.data());
+    }
 };
 
 

@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -66,7 +67,6 @@ class BlockIOOLTPStoreWritableSnapshot<CowLiteProfileT<ChildProfile>>:
     using typename Base::AllocationMetadataT;
 
     using CtrID = ProfileCtrID<Profile>;
-    using CtrReferenceableResult = Result<CtrReferenceable<ApiProfile<Profile>>>;
 
     using typename Base::State;
     using Base::BASIC_BLOCK_SIZE;
@@ -115,6 +115,12 @@ public:
             auto vv = block_id.value().value() * BASIC_BLOCK_SIZE;
 
             BlockType* block = ptr_cast<BlockType>(buffer_.data() + vv);
+
+            // Blocks of this snapshot were made in memory by this process.
+            if (block->snapshot_id() != snapshot_id()) {
+                this->validate_device_block(block, block_id.value().metadata(), block_id);
+            }
+
             Shared* shared = shared_pool_.construct(block_id, block);
             shared->set_store(this);
             shared->set_mutable(block->snapshot_id() == snapshot_id());
@@ -183,7 +189,7 @@ public:
     }
 
 
-    virtual void updateBlock(Shared* block) override {
+    virtual void update_block_legacy(Shared* block) override {
     }
 
     virtual void releaseBlock(Shared* block) noexcept override {
@@ -214,7 +220,7 @@ public:
         int32_t expected_block_size = (1 << block->id().value().metadata()) * BASIC_BLOCK_SIZE;
 
         if (block_size != expected_block_size) {
-            consumer(CheckSeverity::ERROR, make_string_document("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
+            consumer(CheckSeverity::ERROR, format_u8("Block size mismatch for block {}. Expected {}, actual {}", expected_block_size, block_size));
         }
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,10 @@
 
 #pragma once
 
+#include <memoria/core/tools/assert.hpp>
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <vector>
 
@@ -113,12 +115,8 @@ public:
     }
 
     void set(size_t idx, const NodeT& node) {
-        if (MMA_LIKELY(idx >= 0 && idx <= size_)) {
-            path_[idx] = node;
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Range check in TreePath: {} {}", idx, size()).do_throw();
-        }
+        MEMORIA_ASSERT(idx, <=, size_);
+        path_[idx] = node;
     }
 
     size_t size() const  {
@@ -140,13 +138,9 @@ public:
 
     void remove_root()
     {
-        if (size_ > 0) {
-            path_[size_ - 1] = NodeT{};
-            size_--;
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("TreePath is empty").do_throw();
-        }
+        MEMORIA_ASSERT(size_, >, 0);
+        path_[size_ - 1] = NodeT{};
+        size_--;
     }
 
     void clear() {

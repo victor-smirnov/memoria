@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -150,24 +151,24 @@ public:
     virtual EntryIterSharedPtr next(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual EntryIterSharedPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual EntryIterSharedPtr prev(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual EntryIterSharedPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
-    virtual EntryIterSharedPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const {
+    virtual EntryIterSharedPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const {
         return EntryIterSharedPtr{};
     }
 

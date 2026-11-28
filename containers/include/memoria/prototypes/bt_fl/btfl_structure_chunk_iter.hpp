@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -129,7 +130,7 @@ public:
     ChunkPtr select_fw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const
     {
         using ShuttleT = bt::SelectForwardShuttle<ShuttleTypes, LeafPath, ChunkT>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op);
+        return value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op));
     }
 
     ChunkPtr select_bw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const {

@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <boost/utility/string_view.hpp>
+#include <string_view>
 
 #include <string>
 #include <sstream>
@@ -28,7 +29,7 @@
 
 namespace memoria {
 
-using U32StringView = boost::u32string_view;
+using U32StringView = std::u32string_view;
 
 class U8String;
 class U16String;

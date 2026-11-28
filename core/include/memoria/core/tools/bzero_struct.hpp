@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +26,7 @@ namespace tools {
 template <typename StructT>
 StructT make_zeroed()
 {
-    static_assert(std::is_trivial<StructT>::value, "Requested zeroed type is not trivial");
+    static_assert(std::is_trivially_default_constructible_v<StructT> && std::is_trivially_copyable_v<StructT>, "Requested zeroed type is not trivial");
     
     StructT result;
     

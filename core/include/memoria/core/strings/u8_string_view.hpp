@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,10 +32,6 @@ namespace memoria {
 
 class U8StringOView;
 
-namespace hermes {
-class HermesCtrView;
-}
-
 template<>
 class HoldingView<U8StringOView>: public U8StringView {
     using Base = U8StringView;
@@ -43,8 +40,6 @@ protected:
 
     template <typename, OwningKind>
     friend class Own;
-
-    friend class hermes::HermesCtrView;
 
 public:
     HoldingView() noexcept:
@@ -116,10 +111,6 @@ public:
         Base(ph, StringV(str.data(), str.size()))
     {}
 
-    U8StringOView(PH ph, boost::string_view view) noexcept:
-        Base(ph, StringV(view.data(), view.size()))
-    {}
-
     U8StringOView(PH ph, std::string_view view) noexcept:
         Base(ph, StringV(view.data(), view.size()))
     {}
@@ -145,9 +136,6 @@ public:
 
 template <>
 struct ViewToDTMapping<U8StringView>: HasType<Varchar> {};
-
-template <>
-struct ViewToDTMapping<boost::string_view>: HasType<Varchar> {};
 
 template <>
 struct ViewToDTMapping<std::string_view>: HasType<Varchar> {};
@@ -176,28 +164,10 @@ struct ViewToDTMapping<char[N]>: HasType<Varchar> {};
 
 }
 
+// U8StringOView derives from std::string_view through U8StringView, so fmt
+// formats it as a string without a formatter here.
+
 namespace fmt {
-
-template <>
-struct formatter<memoria::U8StringOView> {
-    constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
-
-    template <typename FormatContext>
-    auto format(const memoria::U8StringOView& d, FormatContext& ctx) const {
-        return fmt::format_to(ctx.out(), "{}", d.to_string());
-    }
-};
-
-template <>
-struct formatter<memoria::U8StringView> {
-    constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
-
-    template <typename FormatContext>
-    auto format(const memoria::U8StringView& d, FormatContext& ctx) const {
-        return fmt::format_to(ctx.out(), "{}", d.to_string());
-    }
-};
-
 
 template <memoria::OwningKind KT>
 struct formatter<memoria::Own<memoria::U8StringOView, KT>> {

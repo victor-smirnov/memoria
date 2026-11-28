@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -58,6 +59,18 @@ private:
     PackedAllocatable header_;
 public:
     PackedEmptyStruct() = default;
+
+    // Load-time validation: the slot holds the structure. Fails with
+    // ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        if (available < sizeof(MyType)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedEmptyStruct: {} bytes, the structure needs {}", available, sizeof(MyType)
+            );
+        }
+        return {};
+    }
 
     Value access(size_t column, size_t row) const noexcept {
         return Value{};

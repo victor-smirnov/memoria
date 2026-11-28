@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -141,7 +142,7 @@ public:
     {
         //using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
         //return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
-        return iter_next(num);
+        return value_or_throw(iter_next(num));
     }
 
     auto iter_next(CtrSizeT num = 1) const
@@ -151,20 +152,20 @@ public:
     }
 
     virtual ChunkPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
         using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
-    virtual ChunkPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const {
+    virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const {
         return ChunkPtr{};
     }
 

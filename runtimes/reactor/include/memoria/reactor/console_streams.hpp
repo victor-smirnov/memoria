@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,8 +31,8 @@ public:
     ConsoleInputStream(int32_t fd) noexcept : fd_(fd) {}
 
     virtual ~ConsoleInputStream() noexcept {}
-    virtual size_t read(uint8_t* data, size_t size);
-    virtual void close() {}
+    [[nodiscard]] virtual Expected<size_t> read(uint8_t* data, size_t size);
+    [[nodiscard]] virtual Expected<void> close() {return {};}
     virtual bool is_closed() const {return false;}
 };
 
@@ -43,9 +44,12 @@ public:
     ConsoleOutputStream(int32_t fd) noexcept : fd_(fd){}
 
     virtual ~ConsoleOutputStream() noexcept {}
-    virtual size_t write(const uint8_t* data, size_t size);
-    virtual void flush();
-    virtual void close() {ext_closed_ = true;}
+    [[nodiscard]] virtual Expected<size_t> write(const uint8_t* data, size_t size);
+    [[nodiscard]] virtual Expected<void> flush();
+    [[nodiscard]] virtual Expected<void> close() {
+        ext_closed_ = true;
+        return {};
+    }
     virtual bool is_closed() const {return ext_closed_;}
 };
 

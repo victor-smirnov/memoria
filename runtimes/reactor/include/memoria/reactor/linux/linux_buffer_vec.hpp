@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +16,7 @@
 
 #pragma once
 
-#include <memoria/core/exceptions/exceptions.hpp>
+#include <memoria/core/error.hpp>
 
 #include <memoria/reactor/message/message.hpp>
 #include <memoria/core/tools/bzero_struct.hpp>
@@ -123,24 +124,27 @@ public:
         return blocks_[idx].status;
     }
     
-    void check_status(int idx) const 
+    // ErrorCode::IO if the block's operation failed.
+    [[nodiscard]] Expected<void> check_status(int idx) const
     {
         auto& block = blocks_[idx];
-        
-        if (block.processed < 0) 
+
+        if (block.processed < 0)
         {
-            MMA_THROW(SystemException(-block.processed))
-                    << format_ex(
-                           "AIO {} operation failed", (block.aio_lio_opcode == IOCB_CMD_PREAD ? "read" : "write")
-                       );
+            return make_io_error(
+                static_cast<int>(-block.processed), "AIO {} of block {} failed",
+                (block.aio_lio_opcode == IOCB_CMD_PREAD ? "read" : "write"), idx
+            );
         }
+        return {};
     }
-    
-    void check_status() const 
+
+    [[nodiscard]] Expected<void> check_status() const
     {
         for (size_t c = 0; c < blocks_.size(); c++){
-            check_status(c);
+            LOGOS_TRY_VOID(check_status(c));
         }
+        return {};
     }
     
     

@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,13 +41,13 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(btfl::LeafCommonName)
         return pos.sum() >= sizes.sum();
     }
 
-    BlockIteratorStatePtr ctr_remove_range(BlockIteratorStatePtr&& from, BlockIteratorStatePtr&& to)
+    Expected<BlockIteratorStatePtr> ctr_remove_range(BlockIteratorStatePtr&& from, BlockIteratorStatePtr&& to)
     {
         auto& self = this->self();
         auto start = from->iter_leafrank();
         auto end   = to->iter_leafrank();
 
-        self.ctr_remove_entries(from->path(), start, to->path(), end, true);
+        LOGOS_TRY_VOID(self.ctr_remove_entries(from->path(), start, to->path(), end, true));
         to->iter_finish_update(end);
 
         return std::move(to);
