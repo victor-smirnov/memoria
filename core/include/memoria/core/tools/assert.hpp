@@ -78,7 +78,11 @@ private:
 };
 
 namespace detail_ {
-extern thread_local bool assertions_throw_;
+// constinit: no dynamic initialization, so no TLS init call. Without it, GCC
+// 16.2 with -fsanitize=null reports a store to a null pointer on every access
+// from another TU (the address check reuses the flags of the test for the
+// weak TLS init function).
+extern thread_local constinit bool assertions_throw_;
 }
 
 // True inside an AssertionScope on this thread.

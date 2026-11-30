@@ -1,3 +1,4 @@
+.claude/
 build*
 mkbuild.sh
 build.sh

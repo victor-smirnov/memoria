@@ -404,6 +404,10 @@ public:
             case SeqOpType::LE : return select_bw_le(rank, symbol);
             case SeqOpType::GT : return select_bw_gt(rank, symbol);
             case SeqOpType::GE : return select_bw_ge(rank, symbol);
+            case SeqOpType::EQ_NLT : {
+                SeqSizeT size = this->size();
+                return size ? select_bw_eq_nlt(size - SeqSizeT{1}, rank, symbol) : SelectResult{size, SeqSizeT{0}};
+            }
 
             default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
@@ -417,6 +421,7 @@ public:
             case SeqOpType::LE : return select_bw_le(idx, rank, symbol);
             case SeqOpType::GT : return select_bw_gt(idx, rank, symbol);
             case SeqOpType::GE : return select_bw_ge(idx, rank, symbol);
+            case SeqOpType::EQ_NLT : return select_bw_eq_nlt(idx, rank, symbol);
 
             default: panic("unsupported SeqOpType: {}", (size_t)op_type);
         }
@@ -508,6 +513,26 @@ public:
         return res_eq;
     }
 
+
+    // EQ_NLT backward, the mirror of select_fw_eq_nlt and of the branch's
+    // find_for_select_bw_nlt: the symbol `symbol` number `rank` counting back
+    // from `idx`, or the symbol less than `symbol` number `rank` when that one
+    // is nearer to `idx`. Not found: idx + 1.
+    SelectResult select_bw_eq_nlt(SeqSizeT idx, SeqSizeT rank, SymbolT symbol) const
+    {
+        SelectResult res_eq = select_bw_eq(idx, rank, symbol);
+        if (symbol > 0)
+        {
+            SelectResult res_lt = select_bw_lt(idx, rank, symbol);
+            bool lt_found = res_lt.idx <= idx;
+            bool eq_found = res_eq.idx <= idx;
+            if (lt_found && (!eq_found || res_lt.idx > res_eq.idx)) {
+                return res_lt;
+            }
+        }
+
+        return res_eq;
+    }
 
     SelectResult select_bw_eq(SeqSizeT rank, SymbolT symbol) const
     {

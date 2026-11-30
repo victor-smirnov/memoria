@@ -21,6 +21,7 @@
 #include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/bitmap.hpp>
+#include <memoria/core/tools/type_name.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 
 #include <memoria/core/exceptions/exceptions.hpp>

@@ -19,10 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/types/list/sublist.hpp>
-
-#include <memoria/core/types/fn_traits.hpp>
-#include <memoria/core/types/list/tuple.hpp>
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
@@ -47,7 +44,7 @@ class MakeRtnTypeList<TypeList<SubstreamDescr<Head, Index>, Tail...>, GroupIdx, 
     using RtnType = details::pd::FnRtnType<Fn, GroupIdx, Index, StreamIdx, typename Head::SparseObject&, Args...>;
 
 public:
-    using Type = MergeLists<
+    using Type = meta::concat<
             RtnType,
             typename MakeRtnTypeList<TypeList<Tail...>, GroupIdx, StreamIdx + 1, Fn, Args...>::Type
     >;
@@ -106,7 +103,7 @@ class MakeRtnTypeListConst<TypeList<SubstreamDescr<Head, Index>, Tail...>, Group
 
 public:
 
-    using Type = MergeLists<
+    using Type = meta::concat<
             RtnType,
             typename MakeRtnTypeListConst<TypeList<Tail...>, GroupIdx, StreamIdx + 1, Fn, Args...>::Type
     >;

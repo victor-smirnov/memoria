@@ -136,8 +136,20 @@ protected:
 
     std::unique_ptr<LiteAllocationMap<ApiProfileT>> allocations_;
 
+    // See ISWMRStore::set_pool_refill_limit().
+    uint64_t pool_refill_limit_{Base::NO_POOL_REFILL_LIMIT};
+
 public:
     using Base::flush;
+
+    void set_pool_refill_limit(uint64_t extra_blocks) override {
+        LockGuard lock(writer_mutex_);
+        pool_refill_limit_ = extra_blocks;
+    }
+
+    uint64_t pool_refill_limit() const {
+        return pool_refill_limit_;
+    }
 
     SWMRStoreBase() {
         store_params_ = writ_ok(logos::writ::WritCtr::make(), "store parameters");
@@ -145,6 +157,7 @@ public:
         history_tree_.set_superblock_fn([&](uint64_t file_pos){
             return this->get_superblock(file_pos * BASIC_BLOCK_SIZE);
         });
+        history_tree_.set_mutex(&history_mutex_);
     }
 
     auto& allocation_pool()  {
@@ -701,7 +714,11 @@ public:
         check_if_open();
 
         LockGuard lock(history_mutex_);
-        auto head = do_open_readonly(history_tree_.consistency_point1());
+        // The history of the head: every commit adds its snapshot to the
+        // store-wide history it takes from the head (init_snapshot()). The
+        // last consistency point's history lacks the snapshots committed
+        // after it without one, and the branch heads may be among them.
+        auto head = do_open_readonly(history_tree_.head());
 
         auto view = MakeShared<SWMRStoreHistoryViewImpl<Profile>>();
 
@@ -740,7 +757,8 @@ public:
     }
 
     U8String profile_name() const override {
-        return TypeNameFactory<Profile>::name();
+        constexpr std::string_view name = profiles::profile_name<Profile>;
+        return U8String(name.data(), name.size());
     }
 
     Optional<SWMRSuperblockInfo<ApiProfileT>> superblock_info(uint64_t file_pos) override
@@ -853,7 +871,9 @@ public:
     {
         LockGuard lock(history_mutex_);
         for (auto& descr: history_tree_.eviction_queue()) {
-            fn(&descr);
+            if (descr.is_evicting()) {
+                fn(&descr);
+            }
         }
     }
 
@@ -982,6 +1002,14 @@ protected:
     {
         auto ptr = do_open_readonly(history_tree_.head());
         ptr->add_system_blocks(*allocations_.get());
+
+        // The frees deferred to the next consistency point: no snapshot
+        // uses these blocks, and the head's map keeps them allocated until
+        // then (docs/allocation-pool.md, "Frees").
+        for (const auto& alc: history_tree_.head()->postponed_deallocations().span()) {
+            allocations_->append(alc);
+        }
+
         ptr->check_allocation_map(*allocations_.get(), consumer);
     }
 
@@ -1341,8 +1369,11 @@ protected:
             }
         }
         else {
+            // Loaded data: a corrupted pool fails the open (CORRUPT_DATA).
             allocation_pool_.load(
-                cp1_sb->allocation_pool_data()
+                cp1_sb->allocation_pool_data(),
+                HEADER_SIZE / BASIC_BLOCK_SIZE,
+                buffer_size() / BASIC_BLOCK_SIZE
             );
 
             if (main_sb->is_clean()) {

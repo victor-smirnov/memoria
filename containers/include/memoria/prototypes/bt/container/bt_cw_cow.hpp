@@ -18,10 +18,9 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 
 #include <vector>
@@ -29,35 +28,39 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
+namespace bt {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::cow) CoWOpsWPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
-    using typename Base::SnapshotID;
-    using typename Base::BlockID;
-    using typename Base::Profile;
-    using typename Base::BlockType;
-    using typename Base::ContainerTypeName;
 
-    bool ctr_is_mutable_node(const TreeNodeConstPtr& node) const {
-        return node->header().snapshot_id() == self().snapshot_id();
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using SnapshotID = ProfileSnapshotID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using BlockType = ProfileBlockType<typename Ctx::profile>;
+    using ContainerTypeName = typename Ctx::name;
+
+    bool ctr_is_mutable_node(this const MyType& self, const TreeNodeConstPtr& node) {
+        return node->header().snapshot_id() == self.snapshot_id();
     }
 
 
-    Expected<void> ctr_cow_clone_path(TreePathT& path, size_t level)
+    Expected<void> ctr_cow_clone_path(this MyType& self, TreePathT& path, size_t level)
     {
-        auto& self = this->self();
 
         size_t path_size = path.size();
 
         if (level < path_size && !self.ctr_is_mutable_node(path[level].as_immutable()))
         {
-            LOGOS_TRY_VOID(ctr_cow_clone_path(path, level + 1));
+            LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level + 1));
 
-            LOGOS_TRY(auto new_node, ctr_clone_block(path[level].as_immutable()));
+            LOGOS_TRY(auto new_node, self.ctr_clone_block(path[level].as_immutable()));
 
             if (level + 1 < path_size)
             {
@@ -79,41 +82,45 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
         return {};
     }
 
-    Expected<void> ctr_ref_block(TreeNodeConstPtr block)
+    Expected<void> ctr_ref_block(this MyType& self, TreeNodeConstPtr block)
     {
-        auto& self = this->self();
         block.clear_orphan();
         return self.store().ref_block(block->id());
     }
 
-    Expected<void> ctr_ref_block(TreeNodePtr block)
+    Expected<void> ctr_ref_block(this MyType& self, TreeNodePtr block)
     {
-        auto& self = this->self();
         block.clear_orphan();
         return self.store().ref_block(block->id());
     }
 
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(RefLeafChildren, cow_ref_children);
-    Expected<TreeNodePtr> ctr_clone_block(const TreeNodeConstPtr& src)
+    struct RefLeafChildren {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.cow_ref_children(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<TreeNodePtr> ctr_clone_block(this MyType& self, const TreeNodeConstPtr& src)
     {
-        auto& self = this->self();
 
         LOGOS_TRY(auto new_block_tmp, self.store().cloneBlock(src, self.name()));
         TreeNodePtr new_block = new_block_tmp;
 
-        LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(new_block));
+        LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(new_block.as_immutable()));
 
         return new_block;
     }
 
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(CopyDataToFn, copy_node_data_to);
-    Expected<void> ctr_resize_block(TreePathT& path, size_t level, int32_t new_size)
+    struct CopyDataToFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.copy_node_data_to(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<void> ctr_resize_block(this MyType& self, TreePathT& path, size_t level, int32_t new_size)
     {
-        auto& self = this->self();
 
         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
@@ -143,39 +150,38 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsWName)
     // must clone the path first. That the snapshot can be updated at all is
     // checked once per mutation, by ctr_mutate()'s reservation, and by the
     // store's createBlock()/cloneBlock(), not per node here.
-    Expected<void> ctr_update_block_guard(const TreeNodePtr& node)
+    Expected<void> ctr_update_block_guard(this MyType& self, const TreeNodePtr& node)
     {
-        if (MMA_UNLIKELY(!ctr_is_mutable_node(node.as_immutable()))) {
+        if (MMA_UNLIKELY(!self.ctr_is_mutable_node(node.as_immutable()))) {
             panic("CoW error: trying to update immutable node {}", node->id());
         }
 
         return {};
     }
 
-    Expected<void> ctr_update_block_guard(const TreeNodeConstPtr& node)
+    Expected<void> ctr_update_block_guard(this MyType& self, const TreeNodeConstPtr& node)
     {
-        if (MMA_UNLIKELY(!ctr_is_mutable_node(node))) {
+        if (MMA_UNLIKELY(!self.ctr_is_mutable_node(node))) {
             panic("CoW error: trying to update immutable node {}", node->id());
         }
 
         return {};
     }
 
-
-    bool is_cascade_tree_removal() const {
-        return self().store().is_cascade_tree_removal();
-    }
 
 
 public:
-    Expected<void> ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
+    Expected<void> ctr_remove_all_nodes(this MyType& self, TreePathT& start_path, TreePathT& stop_path)
     {
-        auto& self = this->self();
+        // The new root has the old root's node size, as a root made by a
+        // split has: a root holds the container's metadata, which a node of
+        // the size set for new nodes may have no room for.
+        const int32_t root_size = start_path.root()->header().memory_block_size();
 
         start_path.clear();
         stop_path.clear();
 
-        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, -1));
+        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, root_size));
 
         LOGOS_TRY_VOID(self.set_root(new_root->id()));
 
@@ -190,9 +196,8 @@ public:
     }
 
 
-    void drop()
+    void drop(this MyType& self)
     {
-        auto& self = this->self();
 
         if (self.store().isActive())
         {
@@ -210,10 +215,9 @@ public:
     }
 
 
-    void cleanup()
+    void cleanup(this MyType& self)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
 
             LOGOS_TRY(TreeNodePtr new_root, self.ctr_create_node(0, true, true, metadata.memory_block_size()));
@@ -223,9 +227,8 @@ public:
     }
 
 
-    Expected<void> ctr_remove_redundant_root(TreePathT& path, size_t level)
+    Expected<void> ctr_remove_redundant_root(this MyType& self, TreePathT& path, size_t level)
     {
-        auto& self = this->self();
 
         if (level + 1 < path.size())
         {
@@ -233,7 +236,7 @@ public:
 
             if (!parent->is_root())
             {
-                LOGOS_TRY_VOID(ctr_remove_redundant_root(path, level + 1));
+                LOGOS_TRY_VOID(self.ctr_remove_redundant_root(path, level + 1));
             }
 
             if (parent->is_root())
@@ -244,7 +247,7 @@ public:
                     TreeNodeConstPtr node = path[level];
 
                     // FIXME redesign it to use tryConvertToRoot(node) instead
-                    if (self.ctr_can_convert_to_root(node, parent->root_metadata_size()))
+                    if (self.ctr_can_convert_to_root(node, parent->root_metadata_size(), parent->header().memory_block_size()))
                     {
                         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
@@ -264,15 +267,17 @@ public:
         return {};
     }
 
-    Expected<void> ctr_cow_ref_children_after_merge(const TreeNodePtr& block)
+    // References the children of a node whose content was copied into
+    // another one (a clone, a merge). Reads the node only, so it may belong
+    // to an older snapshot.
+    Expected<void> ctr_cow_ref_children_after_merge(this MyType& self, const TreeNodeConstPtr& block)
     {
-        auto& self = this->self();
 
         if (self.store().cow_has_counters())
         {
             if (!block->is_leaf())
             {
-                for (const BlockID& child_id: self.ctr_get_child_ids(block.as_immutable())) {
+                for (const BlockID& child_id: self.ctr_get_child_ids(block)) {
                     LOGOS_TRY_VOID(self.store().ref_block(child_id));
                 }
             }
@@ -285,15 +290,9 @@ public:
 
         return {};
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::CoWOpsWName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

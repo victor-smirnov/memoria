@@ -54,3 +54,36 @@ catch_discover_tests(memoria_malloc_tests
   TEST_PREFIX "malloc."
   PROPERTIES LABELS "unit"
 )
+
+# The errors of memoria::meta (meta_errors.cpp): each test compiles the file
+# with -DMETA_ERROR=n, must fail, and its diagnostic must contain the
+# expected message. The file needs only core/include.
+function(meta_error_test n regex)
+    set(test unit.meta.error.${n})
+    add_test(NAME ${test}
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++26 -fsyntax-only -DMETA_ERROR=${n}
+            -I${CMAKE_SOURCE_DIR}/core/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/meta_errors.cpp)
+    set_tests_properties(${test} PROPERTIES TIMEOUT 120 LABELS "unit" PASS_REGULAR_EXPRESSION "${regex}")
+endfunction()
+
+# Without META_ERROR the file compiles.
+add_test(NAME unit.meta.error.none
+    COMMAND ${CMAKE_CXX_COMPILER} -std=c++26 -fsyntax-only
+        -I${CMAKE_SOURCE_DIR}/core/include ${CMAKE_CURRENT_SOURCE_DIR}/meta_errors.cpp)
+set_tests_properties(unit.meta.error.none PROPERTIES TIMEOUT 120 LABELS "unit")
+
+meta_error_test(1  "meta::at: index 3 is out of range for a list of 3 elements")
+meta_error_test(2  "meta::value_at: index 2 is out of range for a list of 2 elements")
+meta_error_test(3  "meta::take: 4 elements asked from a list of 3 elements")
+meta_error_test(4  "meta::drop: 4 elements asked from a list of 3 elements")
+meta_error_test(5  "meta::sublist: elements \\[2, 1\\) asked from a list of 3 elements")
+meta_error_test(6  "meta::replace: index 3 is out of range for a list of 3 elements")
+meta_error_test(7  "meta::size: the argument is not a TypeList, std::tuple or ValueList")
+meta_error_test(8  "meta::at: the argument is not a TypeList or std::tuple")
+meta_error_test(9  "meta::value_at: the argument is not a ValueList")
+meta_error_test(10 "meta::concat_values: an argument is not a ValueList or ConstValue")
+meta_error_test(11 "meta::take, meta::drop, meta::sublist: the argument is not a TypeList")
+meta_error_test(12 "meta::transform: the argument is not a TypeList")
+meta_error_test(13 "meta::to_tuple: the argument is not a TypeList or std::tuple")
+meta_error_test(14 "meta::at: index 5 is out of range for a list of 3 elements")

@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -61,13 +62,13 @@ struct DataTypeTraits<Varchar>: DataTypeTraitsBase<Varchar>
 
     using DataSpan = Span<const AtomType>;
     using SpanList = TL<DataSpan>;
-    using SpanTuple = AsTuple<SpanList>;
+    using SpanTuple = meta::as_tuple<SpanList>;
 
     using DataDimensionsList  = TL<DataSpan>;
-    using DataDimensionsTuple = AsTuple<DataDimensionsList>;
+    using DataDimensionsTuple = meta::as_tuple<DataDimensionsList>;
 
     using TypeDimensionsList  = TL<>;
-    using TypeDimensionsTuple = AsTuple<TypeDimensionsList>;
+    using TypeDimensionsTuple = meta::as_tuple<TypeDimensionsList>;
 
     static DataDimensionsTuple describe_data(ViewType view) {
         return std::make_tuple(DataSpan(view.data(), view.size()));

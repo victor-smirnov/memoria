@@ -18,9 +18,8 @@
 #pragma once
 
 #include <memoria/prototypes/bt/bt_names.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <limits>
 #include <optional>
@@ -28,21 +27,30 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BlockName)
+namespace bt {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) BlockPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
 public:
-    using Types = TypesType;
+    // Types: the context Ctx
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Position;
-    using typename Base::CtrSizeT;
-    using typename Base::TreePathT;
-    using typename Base::ProfileT;
-    using typename Base::BlockID;
-    using typename Base::CtrID;
-    using typename Base::ROAllocatorPtr;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Position = typename Ctx::layout::Position;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using ProfileT = typename Ctx::profile;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using CtrID = ProfileCtrID<typename Ctx::profile>;
+    using ROAllocatorPtr = SnpSharedPtr<ProfileStoreType<typename Ctx::profile>>;
 
-    MEMORIA_V1_DECLARE_NODE_FN(PackedStructsFn, packed_structs);
+    struct PackedStructsFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.packed_structs(std::forward<decltype(args)>(args)...);
+        }
+    };
 
     // A node of this container's tree. It holds the container and the block, so
     // reading the node and walking to its children looks nothing up again.
@@ -159,7 +167,7 @@ public:
             ctr_->ctr_dump_node(block_, out);
         }
 
-    private:
+    public:
         const std::vector<BlockID>& ids() const
         {
             if (!child_ids_) {
@@ -175,17 +183,16 @@ public:
 
     // The container API (CtrReferenceable) still throws: these are the
     // boundary (TEMPORARY, value_or_throw()).
-    virtual size_t tree_height() const {
-        return value_or_throw(this->self().ctr_get_root_node())->level() + 1;
+    size_t tree_height(this const MyType& self) {
+        return value_or_throw(self.ctr_get_root_node())->level() + 1;
     }
 
-    virtual CtrStats stats(bool count_nodes) const {
-        return value_or_throw(ctr_stats(count_nodes));
+    CtrStats stats(this const MyType& self, bool count_nodes) {
+        return value_or_throw(self.ctr_stats(count_nodes));
     }
 
-    Expected<CtrStats> ctr_stats(bool count_nodes) const
+    Expected<CtrStats> ctr_stats(this const MyType& self, bool count_nodes)
     {
-        auto& self = this->self();
 
         CtrStats stats;
         LOGOS_TRY(auto root, self.ctr_get_root_node());
@@ -220,31 +227,22 @@ public:
         return stats;
     }
 
-    virtual CtrBlockPtr<ApiProfile<ProfileT>> root_block()
+    CtrBlockPtr<ApiProfile<ProfileT>> root_block(this MyType& self)
     {
-        auto& self = this->self();
         return std::make_shared<CtrBlockImpl>(self.shared_self_typed(), value_or_throw(self.ctr_get_root_node()));
     }
 
-    virtual CtrBlockPtr<ApiProfile<ProfileT>> find_block(const AnyID& block_id)
+    CtrBlockPtr<ApiProfile<ProfileT>> find_block(this MyType& self, const AnyID& block_id)
     {
-        auto& self = this->self();
         return std::make_shared<CtrBlockImpl>(self.shared_self_typed(), value_or_throw(self.ctr_get_block(cast_to<BlockID>(block_id))));
     }
 
-    CtrSharedPtr<MyType> shared_self_typed() {
-        return memoria_static_pointer_cast<MyType>(this->shared_self());
+    CtrSharedPtr<MyType> shared_self_typed(this MyType& self) {
+        return memoria_static_pointer_cast<MyType>(self.shared_self());
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::FindName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

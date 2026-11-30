@@ -18,9 +18,13 @@
 
 #include <memoria/api/allocation_map/allocation_map_api.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
+#include <memoria/core/tools/assert.hpp>
+#include <memoria/core/error_adapters.hpp>
 
 #include <algorithm>
 #include <list>
+#include <utility>
+#include <vector>
 
 namespace memoria {
 
@@ -193,7 +197,13 @@ class AllocationPool {
 
     size_t capacity_{};
 
+    // A refill stops once the pool holds this many L0 blocks, see
+    // refill_units(). No limit by default: a refill fills the pool's slots.
+    uint64_t refill_target_{NO_REFILL_TARGET};
+
 public:
+    static constexpr uint64_t NO_REFILL_TARGET = ~uint64_t{0};
+
     AllocationPool(size_t capacity):
         capacity_(capacity)
     {
@@ -259,20 +269,130 @@ public:
         return capacity_;
     }
 
+    // A refill stops once the pool holds `l0_blocks` blocks; NO_REFILL_TARGET
+    // lifts the limit. The stores set it for the length of one refill.
+    void set_refill_target(uint64_t l0_blocks) {
+        refill_target_ = l0_blocks;
+    }
+
+    uint64_t refill_target() const {
+        return refill_target_;
+    }
+
+    bool refill_done() const {
+        return refill_target_ != NO_REFILL_TARGET && level0_total_ >= refill_target_;
+    }
+
+    // How many of `units` free units of the level a refill takes into the
+    // pool: all of them without a target, else as many as bring the pool to
+    // the target, at least one. 0 when the target is reached.
+    uint64_t refill_units(SizeT level, uint64_t units) const
+    {
+        if (refill_target_ == NO_REFILL_TARGET) {
+            return units;
+        }
+        if (level0_total_ >= refill_target_) {
+            return 0;
+        }
+
+        uint64_t missing = refill_target_ - level0_total_;
+        uint64_t unit_l0 = uint64_t{1} << level;
+        return std::min<uint64_t>(units, (missing + unit_l0 - 1) / unit_l0);
+    }
+
+    // The first broken invariant of the pool, empty if there is none:
+    //  - every extent is non-empty, of its queue's level, and aligned to its
+    //    level's unit;
+    //  - a queue's total is the sum of its extents, level0_total() is the
+    //    sum of the totals in L0 blocks;
+    //  - the pool holds at most capacity() extents;
+    //  - no two extents overlap;
+    //  - with file_blocks > 0, every extent lies in [first_block, file_blocks).
+    // A pool the code built that breaks one is a bug (assert_invariants());
+    // a pool loaded from a superblock that breaks one is corrupted data
+    // (load()).
+    U8String broken_invariant(uint64_t first_block = 0, uint64_t file_blocks = 0) const
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> extents;
+        uint64_t l0_total = 0;
+
+        for (size_t ll = 0; ll < Levels; ll++)
+        {
+            SizeT total = 0;
+            for (const AlcMetadata& meta: levels_[ll])
+            {
+                if (meta.level() != ll) {
+                    return format_u8("extent {} is in the queue of level {}", meta, ll);
+                }
+                if (meta.size_at_level() == 0) {
+                    return format_u8("extent {} is empty", meta);
+                }
+                if (meta.position() % (uint64_t{1} << ll) != 0) {
+                    return format_u8("extent {} is not aligned to its level", meta);
+                }
+                if (file_blocks > 0 && (meta.position() < first_block || meta.limit() > file_blocks)) {
+                    return format_u8("extent {} is outside of the blocks [{}, {})", meta, first_block, file_blocks);
+                }
+                total += meta.size_at_level();
+                extents.emplace_back(meta.position(), meta.limit());
+            }
+
+            if (total != levels_[ll].total()) {
+                return format_u8("the queue of level {} holds {} units, its total is {}", ll, total, levels_[ll].total());
+            }
+            l0_total += static_cast<uint64_t>(total) << ll;
+        }
+
+        if (l0_total != level0_total_) {
+            return format_u8("the extents hold {} L0 blocks, level0_total() is {}", l0_total, level0_total_);
+        }
+
+        if (extents.size() > capacity_) {
+            return format_u8("the pool holds {} extents, its capacity is {}", extents.size(), capacity_);
+        }
+
+        std::sort(extents.begin(), extents.end());
+        for (size_t c = 1; c < extents.size(); c++) {
+            if (extents[c].first < extents[c - 1].second) {
+                return format_u8("extents [{}, {}) and [{}, {}) overlap",
+                    extents[c - 1].first, extents[c - 1].second, extents[c].first, extents[c].second);
+            }
+        }
+
+        return U8String{};
+    }
+
+    // The code keeps the invariants of broken_invariant(); this checks them.
+    void assert_invariants() const
+    {
+#ifndef MEMORIA_V1_NO_ASSERTS
+        U8String problem = broken_invariant();
+        MEMORIA_ASSERT(problem, ==, U8String{});
+#endif
+    }
+
     // The data was written by store() from a pool of the same capacity, so
-    // every extent fits. One that does not means the data is corrupted, and
-    // dropping it would leak its blocks.
+    // every extent fits. One that does not, or a pool that breaks an
+    // invariant (see broken_invariant()), means the data is corrupted:
+    // CORRUPT_DATA. Dropping such an extent would leak its blocks, using it
+    // could hand out a block twice. With file_blocks > 0 the extents must lie
+    // in [first_block, file_blocks).
     template <size_t Size>
-    void load(const AllocationPoolData<Size>& data)
+    void load(const AllocationPoolData<Size>& data, uint64_t first_block = 0, uint64_t file_blocks = 0)
     {
         for (auto raw: data.span())
         {
             AlcMetadata meta = AlcMetadata::from_raw(raw);
             if (MMA_UNLIKELY(meta.level() >= Levels || !add(meta))) {
-                MEMORIA_MAKE_GENERIC_ERROR(
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
                     "Can't load allocation pool entry {}: invalid level or the pool is full", meta
-                ).do_throw();
+                ));
             }
+        }
+
+        U8String problem = broken_invariant(first_block, file_blocks);
+        if (MMA_UNLIKELY(!problem.is_empty())) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "The stored allocation pool is corrupted: {}", problem));
         }
     }
 

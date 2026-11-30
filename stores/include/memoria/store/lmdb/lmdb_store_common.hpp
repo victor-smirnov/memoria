@@ -278,7 +278,7 @@ public:
     }
 
     virtual CtrID createCtrName() {
-        return ProfileTraits<Profile>::make_random_ctr_id();
+        return profiles::make_random_ctr_id<Profile>();
     }
 
     virtual SnapshotID snaphsot_Id() const {

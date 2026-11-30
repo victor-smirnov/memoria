@@ -70,8 +70,6 @@ template <bool Value>
 using BoolValue = ConstValue<bool, Value>;
 
 
-template <typename...> using VoidT = void;
-
 
 template <typename T> struct TypeHash; // must define Value constant
 
@@ -99,9 +97,6 @@ using IntList = ValueList<int32_t, Values...>;
 template <size_t... Values>
 using SizeTList = ValueList<size_t, Values...>;
 
-template <uint32_t... Values>
-using UInt32List = ValueList<uint32_t, Values...>;
-
 template <uint64_t... Values>
 using UInt64List = ValueList<uint64_t, Values...>;
 
@@ -113,8 +108,6 @@ template <typename> struct TypeHash;
  */
 
 struct BT {};
-
-struct Composite    {};
 
 template <typename ChildType = void>
 class CoreApiProfileT {};
@@ -132,15 +125,7 @@ struct IDType {};
 
 
 
-struct NullType {};
 struct EmptyType {};
-
-struct IncompleteType;
-struct TypeIsNotDefined {};
-
-template <typename Name>
-struct TypeNotFound;
-struct TypeIsNotDefined;
 
 struct SerializationData {
     char* buf;
@@ -169,50 +154,6 @@ extern int64_t DebugCounter;
 extern int64_t DebugCounter1;
 extern int64_t DebugCounter2;
 extern int64_t DebugCounter3;
-
-namespace detail {
-template <typename T>  struct AsTupleH {
-    using Type = T;
-};
-
-template <typename... TypeT>
-struct AsTupleH<TL<TypeT...>> {
-    using Type = std::tuple<typename AsTupleH<TypeT>::Type ...>;
-};
-
-}
-
-template <typename List>
-using AsTuple = typename detail::AsTupleH<List>::Type;
-
-
-template <typename T>
-struct HasType {
-    using Type = T;
-};
-
-template <typename T, T V_>
-struct HasValue {
-    static constexpr T Value = V_;
-};
-
-template <uint64_t V>
-using HasU64Value = HasValue<uint64_t, V>;
-
-namespace detail {
-    template <typename T, bool Flag, typename... AdditionalTypes>
-    struct FailIfT {
-        static_assert(!Flag, "Template failed");
-        using Type = T;
-    };
-}
-
-template <bool Flag, typename T, typename... AdditionalTypes>
-using FailIf = typename detail::FailIfT<T, Flag, AdditionalTypes...>::Type;
-
-template <bool Flag, size_t V, typename... AdditionalTypes>
-constexpr size_t FailIfV = detail::FailIfT<IntValue<V>, Flag, AdditionalTypes...>::Type::Value;
-
 
 template <typename T> class ValueCodec;
 template <typename T> struct FieldFactory;
@@ -251,13 +192,13 @@ struct IsComplete : detail::IsCompleteHelper<T>::Type {};
 
 
 template <typename T>
-struct HasValueCodec: HasValue<bool, IsComplete<ValueCodec<T>>::type::value> {};
+struct HasValueCodec: std::bool_constant<IsComplete<ValueCodec<T>>::type::value> {};
 
 template <typename T>
-struct HasFieldFactory: HasValue<bool, IsComplete<FieldFactory<T>>::type::value> {};
+struct HasFieldFactory: std::bool_constant<IsComplete<FieldFactory<T>>::type::value> {};
 
 template <typename T>
-struct IsExternalizable: HasValue<bool, HasValueCodec<T>::Value || HasFieldFactory<T>::Value || DataTypeTraits<T>::isDataType> {};
+struct IsExternalizable: std::bool_constant<HasValueCodec<T>::value || HasFieldFactory<T>::value || DataTypeTraits<T>::isDataType> {};
 
 
 struct Referenceable {
@@ -303,10 +244,6 @@ enum class SeqOpType: size_t {
     EQ_NLT
 };
 
-// This helper class is usable when we need to provide a type
-// to a template method, and don't want to pepend keyword
-// 'template' at the call site.
-template <typename T> struct TypeTag{};
 
 
 template <typename T>

@@ -71,7 +71,7 @@ private:
 
     template <typename> friend class HistoryTree;
 
-    // FIXME: Do we need the refcounter to be thread safe?
+    // Counted under the history mutex (intrusive_ptr_add_ref()).
 public:
     int32_t references_{};
 private:
@@ -105,6 +105,10 @@ private:
     int64_t  cp_timeout_{};
 
     Status status_{Status::NEW};
+
+    // In the eviction queue when this commit's prepare took it: the commit
+    // evicts only these (HistoryTree::prepare_eviction()).
+    bool evicting_{false};
 
 private:
     SnapshotDescriptor(HistoryTreeT* history_tree, U8StringView branch) :
@@ -146,6 +150,14 @@ public:
 
     void set_new()  {
         status_ = Status::NEW;
+    }
+
+    bool is_evicting() const noexcept {
+        return evicting_;
+    }
+
+    void set_evicting(bool value) noexcept {
+        evicting_ = value;
     }
 
     void enqueue_for_eviction();
@@ -197,13 +209,20 @@ public:
         return postponed_deallocations_;
     }
 
+    // The deallocations deferred to the next consistency point move to the
+    // snapshot that becomes the head without making one.
     void transfer_postponed_deallocations_to(SnapshotDescriptor* other)
     {
-        if (other->postponed_deallocations_.size() == 0)
-        {
-            other->postponed_deallocations_ = std::move(postponed_deallocations_);
-            // FIXME: is it necessary?
-            other->saved_deallocations_size_ = saved_deallocations_size_;
+        other->postponed_deallocations_.push_back(Span<const AllocationMetadata<ApiProfile<Profile>>>(postponed_deallocations_.span()));
+        clear_postponed_deallocations();
+    }
+
+    // Drops the entries after the first `size`: a snapshot that added them
+    // was rolled back.
+    void truncate_postponed_deallocations(size_t size)
+    {
+        if (postponed_deallocations_.size() > size) {
+            postponed_deallocations_.resize(size);
         }
     }
 
@@ -333,6 +352,8 @@ public:
         return children_;
     }
 
+    std::recursive_mutex* history_tree_mutex() const noexcept;
+
     bool is_read_only_openable() const  {
         return (!transient_) || references_ > 2;
     }
@@ -370,15 +391,33 @@ private:
 template <typename Profile>
 using SnapshotDescriptorsList = boost::intrusive::list<SnapshotDescriptor<Profile>>;
 
+// Readers take and release descriptors in their own threads, while the
+// writer updates the history: the count and what a release does with the
+// descriptor (queue it for eviction, delete it) go under the history mutex.
 template <typename Profile>
 inline void intrusive_ptr_add_ref(SnapshotDescriptor<Profile>* x) {
-    ++x->references_;
+    auto* mutex = x->history_tree_mutex();
+    if (mutex) {
+        std::lock_guard<std::recursive_mutex> lock(*mutex);
+        ++x->references_;
+    }
+    else {
+        ++x->references_;
+    }
 }
 
 template <typename Profile>
 inline void intrusive_ptr_release(SnapshotDescriptor<Profile>* x) noexcept {
-    --x->references_;
-    x->handle_descriptior_state();
+    auto* mutex = x->history_tree_mutex();
+    if (mutex) {
+        std::lock_guard<std::recursive_mutex> lock(*mutex);
+        --x->references_;
+        x->handle_descriptior_state();
+    }
+    else {
+        --x->references_;
+        x->handle_descriptior_state();
+    }
 }
 
 }

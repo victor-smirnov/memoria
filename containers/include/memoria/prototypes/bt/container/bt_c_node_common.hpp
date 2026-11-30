@@ -17,60 +17,65 @@
 
 #pragma once
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 
 #include <functional>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NodeCommonName)
+namespace bt {
 
-    using typename Base::CtrID;
-    using typename Base::BlockID;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Position;
-    using typename Base::TreePathT;
-    using typename Base::BranchNodeEntry;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) NodeCommonPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
+
+    using CtrID = ProfileCtrID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Position = typename Ctx::layout::Position;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
 
     struct LeftMergeResult {
         bool merged;
         Position original_left_sizes;
     };
 
-    Expected<LeftMergeResult> ctr_merge_leaf_with_left_sibling(TreePathT& path);
-    Expected<bool> ctr_merge_leaf_with_right_sibling(TreePathT& path);
+    Expected<LeftMergeResult> ctr_merge_leaf_with_left_sibling(this MyType& self, TreePathT& path);
+    Expected<bool> ctr_merge_leaf_with_right_sibling(this MyType& self, TreePathT& path);
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(ShouldBeMergedNodeFn, shouldBeMergedWithSiblings);
-    bool ctr_should_merge_node(const TreeNodeConstPtr& node) const
+    struct ShouldBeMergedNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.shouldBeMergedWithSiblings(std::forward<decltype(args)>(args)...);
+        }
+    };
+    bool ctr_should_merge_node(this const MyType& self, const TreeNodeConstPtr& node)
     {
-       return self().node_dispatcher().dispatch(node, ShouldBeMergedNodeFn());
+       return self.node_dispatcher().dispatch(node, ShouldBeMergedNodeFn());
     }
 
     ////  ------------------------ CONTAINER PART PRIVATE API ------------------------
-    bool ctr_is_the_same_parent(const TreePathT& left, const TreePathT& right, size_t level)
+    bool ctr_is_the_same_parent(this MyType& self, const TreePathT& left, const TreePathT& right, size_t level)
     {
         if (MMA_UNLIKELY(level + 1 >= left.size())) {
             panic("Invalid tree path. Level = {}, height = {}", level, left.size());
         }
         return left[level + 1]->id() == right[level + 1]->id();
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::NodeCommonName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace bt
 
 
-M_PARAMS
-Expected<typename M_TYPE::LeftMergeResult> M_TYPE::ctr_merge_leaf_with_left_sibling(TreePathT& path)
+
+template <typename Ctx>
+Expected<typename bt::NodeCommonPart<Ctx>::LeftMergeResult> bt::NodeCommonPart<Ctx>::ctr_merge_leaf_with_left_sibling(this MyType& self, TreePathT& path)
 {
-    auto& self = this->self();
 
     LeftMergeResult status{false};
 
@@ -100,12 +105,11 @@ Expected<typename M_TYPE::LeftMergeResult> M_TYPE::ctr_merge_leaf_with_left_sibl
 
 
 
-M_PARAMS
-Expected<bool> M_TYPE::ctr_merge_leaf_with_right_sibling(TreePathT& path)
+template <typename Ctx>
+Expected<bool> bt::NodeCommonPart<Ctx>::ctr_merge_leaf_with_right_sibling(this MyType& self, TreePathT& path)
 {
     bool merged = false;
 
-    auto& self = this->self();
 
     auto should_merge = self.ctr_should_merge_node(path.leaf());
     if (should_merge)
@@ -122,10 +126,6 @@ Expected<bool> M_TYPE::ctr_merge_leaf_with_right_sibling(TreePathT& path)
 
     return merged;
 }
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 
 }

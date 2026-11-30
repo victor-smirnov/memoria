@@ -211,6 +211,11 @@ public:
         return t > h ? t - h : 0;
     }
 
+    // The sequence number of cell `c`, for state dumps.
+    uint64_t cell_seq(uint64_t c) const noexcept {
+        return cells_[c & mask_].seq.load(std::memory_order_acquire);
+    }
+
     // With no other thread using the ring: calls fn(value) on every filled
     // cell from the head on and releases it.
     template <typename Fn>

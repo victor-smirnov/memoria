@@ -63,9 +63,11 @@ std::string_view to_string(StoreKind k) noexcept;
 // The kind of the store file at `path`, from its first blocks:
 //   swmr-cow, swmr-cowlite  both SWMR superblock magic numbers at offset 0 and the
 //                           profile hash of CowProfile or CowLiteProfile after them
-//   lmdb                    the LMDB meta page magic 0xBEEFC0DE at offset 16 of a
-//                           file of at least two 4 KiB pages (a no-subdir LMDB
-//                           data file; its lock file is not needed)
+//   lmdb                    the LMDB meta page magic 0xBEEFC0DE after the page
+//                           header (offset 16 in LMDB 0.9, 24 in 1.0: that of the
+//                           library Memoria is built with) of a file of at least
+//                           two 4 KiB pages (a no-subdir LMDB data file; its lock
+//                           file is not needed)
 //   memory                  the "MEMORIA" signature and the CowProfile hash of a
 //                           memory store dump
 // Throws std::invalid_argument naming the reason when the file is missing, not a

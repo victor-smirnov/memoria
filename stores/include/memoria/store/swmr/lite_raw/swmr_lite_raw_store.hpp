@@ -147,12 +147,12 @@ public:
 
     virtual SWMRReadOnlySnapshotPtr do_open_readonly(CDescrPtr snapshot_descr) override
     {
-        // A transient snapshot may be evicted by the next commit. Nothing
-        // commits in an inspection, so every snapshot in the history stays
-        // readable.
-        if (!this->read_only_ && !snapshot_descr->is_read_only_openable()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} is transient.", snapshot_descr->snapshot_id()).do_throw();
-        }
+        // No check of is_read_only_openable() here, as in the other SWMR
+        // stores: the store's open reads the history from the last
+        // consistency point's descriptor, which is transient when the last
+        // commit was (the store could not open its own buffer then), and a
+        // branch head is transient too. Opens by id check persistence in
+        // open_persistent().
 
         MappedReadOnlySnapshotPtr ptr = snp_make_shared<MappedSWMRStoreReadOnlySnapshot<Profile>>(
                 this->owner_ptr(), buffer_, snapshot_descr

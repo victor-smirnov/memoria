@@ -1,0 +1,45 @@
+# mbt --explain, MBT built by GNU 16.2.0.
+MapBigIntVarchar_CowProfile_.cpp
+  instance 6: memoria::Map<memoria::BigInt, memoria::Varchar>
+  from: core_instances[6] in memoria/generator/registry.hpp, a core instance, made for every enabled profile
+  profile: CowProfile (enabled)
+  factory: BTSS, the kind of memoria::Map; the file calls MMA_INSTANTIATE_CTR_BTSS
+  file: containers/generated/MapBigIntVarchar_CowProfile_.cpp (group core, library Containers)
+  headers:
+    memoria/containers/map/map_factory.hpp
+      the factory of memoria::Map (BTSS)
+    memoria/containers/map/map_impl.hpp
+      the factory of memoria::Map (BTSS)
+    memoria/api/map/map_api_factory.hpp
+      declares memoria::Map, the container
+    memoria/core/datatypes/core.hpp
+      declares memoria::BigInt, an argument of memoria::Map
+    memoria/profiles/impl/cow_profile.hpp
+      the implementation of profile CowProfile (its slot 'implementation')
+    memoria/generator/registry.hpp
+      the registry; the file names its instance by index
+MapUID256CowBlockIDUID64_CowLiteProfile_.cpp
+  instance 20: memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> >
+  from: profile 'CowLiteProfile', service_containers[1] in the profile's description, the rule memoria::Map<memoria::UID256, block_id>
+        monomorphized for CowLiteProfile: memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> >
+        with block_id = memoria::CowBlockID<memoria::UID64>
+  profile: CowLiteProfile (enabled)
+  factory: BTSS, the kind of memoria::Map; the file calls MMA_INSTANTIATE_CTR_BTSS
+  file: stores/generated/MapUID256CowBlockIDUID64_CowLiteProfile_.cpp (group store, library Stores)
+  headers:
+    memoria/containers/map/map_factory.hpp
+      the factory of memoria::Map (BTSS)
+    memoria/containers/map/map_impl.hpp
+      the factory of memoria::Map (BTSS)
+    memoria/api/map/map_api_factory.hpp
+      declares memoria::Map, the container
+    memoria/core/tools/uid_256.hpp
+      declares memoria::UID256, an argument of memoria::Map
+    memoria/core/tools/cow.hpp
+      declares memoria::CowBlockID, an argument of memoria::Map
+    memoria/core/tools/uid_64.hpp
+      declares memoria::UID64, an argument of memoria::CowBlockID
+    memoria/profiles/impl/cow_lite_profile.hpp
+      the implementation of profile CowLiteProfile (its slot 'implementation')
+    memoria/generator/registry.hpp
+      the registry; the file names its instance by index

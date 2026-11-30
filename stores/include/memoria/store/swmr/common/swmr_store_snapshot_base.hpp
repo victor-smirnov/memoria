@@ -357,7 +357,7 @@ public:
     }
 
     virtual CtrID createCtrName() {
-        return ProfileTraits<Profile>::make_random_ctr_id();
+        return profiles::make_random_ctr_id<Profile>();
     }
 
     virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID&) {
@@ -1024,7 +1024,13 @@ public:
     {
         auto sb = get_superblock();
         AllocationPool<ApiProfileT, ALLOCATION_MAP_LEVELS> pool(Superblock::alc_pool_data_capacity());
-        pool.load(sb->allocation_pool_data());
+        try {
+            pool.load(sb->allocation_pool_data(), HEADER_SIZE / BASIC_BLOCK_SIZE, store_->buffer_size() / BASIC_BLOCK_SIZE);
+        }
+        catch (const std::exception& ex) {
+            consumer(CheckSeverity::ERROR, format_u8("Allocation pool check failure: {}", ex.what()));
+            return;
+        }
 
         init_allocator_ctr();
         pool.for_each([&](const AllocationMetadataT& meta) {

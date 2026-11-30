@@ -17,26 +17,29 @@
 
 #pragma once
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/strings/string.hpp>
 
 #include <memoria/prototypes/bt/nodes/branch_node.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 
 #include <iostream>
 
 namespace memoria {
 
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsPLName)
+namespace bt {
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) ToolsPLPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    void ctr_dump_path(const TreePathT& path, size_t level, std::ostream& out = std::cout) const
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+
+    void ctr_dump_path(this const MyType& self, const TreePathT& path, size_t level, std::ostream& out = std::cout)
     {
-        auto& self = this->self();
 
         out << "Path:" << std::endl;
 
@@ -50,7 +53,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsPLName)
 public:
     // The parent of a node of the path. Asking for the parent of the root is
     // a caller bug.
-    TreeNodeConstPtr ctr_get_node_parent(const TreePathT& path, size_t level) const
+    TreeNodeConstPtr ctr_get_node_parent(this const MyType& self, const TreePathT& path, size_t level)
     {
         if (MMA_UNLIKELY(level + 1 >= path.size())) {
             panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
@@ -59,7 +62,7 @@ public:
     }
 
 
-    Expected<TreeNodePtr> ctr_get_node_parent_for_update(TreePathT& path, size_t level) const
+    Expected<TreeNodePtr> ctr_get_node_parent_for_update(this const MyType& self, TreePathT& path, size_t level)
     {
         if (MMA_UNLIKELY(level + 1 >= path.size())) {
             panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
@@ -73,42 +76,38 @@ public:
 
 public:
 
-    Expected<bool> ctr_get_next_node(TreePathT& path, size_t level) const;
-    Expected<bool> ctr_get_prev_node(TreePathT& path, size_t level) const;
+    Expected<bool> ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level);
+    Expected<bool> ctr_get_prev_node(this const MyType& self, TreePathT& path, size_t level);
 
     // The tree has a next (previous) node at the level: the caller knows it
     // from the sizes it has just read, so its absence is a broken invariant.
-    Expected<void> ctr_expect_next_node(TreePathT& path, size_t level) const
+    Expected<void> ctr_expect_next_node(this const MyType& self, TreePathT& path, size_t level)
     {
-        LOGOS_TRY(auto has_next, self().ctr_get_next_node(path, level));
+        LOGOS_TRY(auto has_next, self.ctr_get_next_node(path, level));
         if (MMA_UNLIKELY(!has_next)) {
-            panic("Next node not found at level {} of container {}", level, self().name());
+            panic("Next node not found at level {} of container {}", level, self.name());
         }
         return {};
     }
 
-    Expected<void> ctr_expect_prev_node(TreePathT& path, size_t level) const
+    Expected<void> ctr_expect_prev_node(this const MyType& self, TreePathT& path, size_t level)
     {
-        LOGOS_TRY(auto has_prev, self().ctr_get_prev_node(path, level));
+        LOGOS_TRY(auto has_prev, self.ctr_get_prev_node(path, level));
         if (MMA_UNLIKELY(!has_prev)) {
-            panic("Previous node not found at level {} of container {}", level, self().name());
+            panic("Previous node not found at level {} of container {}", level, self.name());
         }
         return {};
     }
 
-protected:
+public:
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::ToolsPLName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace bt
 
 
-
-M_PARAMS
-Expected<bool> M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
+template <typename Ctx>
+Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level)
 {
-    auto& self = this->self();
 
     TreeNodeConstPtr node = path[level];
 
@@ -125,7 +124,7 @@ Expected<bool> M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
             return true;
         }
         else {
-            LOGOS_TRY(auto has_next_parent, ctr_get_next_node(path, level + 1));
+            LOGOS_TRY(auto has_next_parent, self.ctr_get_next_node(path, level + 1));
 
             if (has_next_parent)
             {
@@ -139,10 +138,9 @@ Expected<bool> M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
 }
 
 
-M_PARAMS
-Expected<bool> M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
+template <typename Ctx>
+Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_prev_node(this const MyType& self, TreePathT& path, size_t level)
 {
-    auto& self = this->self();
 
     TreeNodeConstPtr node = path[level];
 
@@ -157,7 +155,7 @@ Expected<bool> M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
             return true;
         }
         else {
-            LOGOS_TRY(auto has_prev_parent, ctr_get_prev_node(path, level + 1));
+            LOGOS_TRY(auto has_prev_parent, self.ctr_get_prev_node(path, level + 1));
 
             if (has_prev_parent)
             {
@@ -170,8 +168,5 @@ Expected<bool> M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
 
     return false;
 }
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

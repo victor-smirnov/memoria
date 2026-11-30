@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,10 +26,10 @@ namespace memoria {
 
 namespace detail {
     template <typename T>
-    struct AllocationSizeH: HasValue<size_t, sizeof(T)> {};
+    struct AllocationSizeH: std::integral_constant<size_t, sizeof(T)> {};
 
     template <>
-    struct AllocationSizeH<void>: HasValue<size_t, 1> {};
+    struct AllocationSizeH<void>: std::integral_constant<size_t, 1> {};
 }
 
 template <typename T>
@@ -37,7 +38,7 @@ using UniquePtr = std::unique_ptr<T, void (*)(void*)>;
 template <typename T>
 UniquePtr<T> allocate_system(size_t size)
 {
-    size_t alc_size = size * detail::AllocationSizeH<T>::Value;
+    size_t alc_size = size * detail::AllocationSizeH<T>::value;
     void* ptr = ::malloc(alc_size);
 
     T* tptr = ptr_cast<T>(ptr);
@@ -62,14 +63,14 @@ UniquePtr<T> uptr_from_raw(T* ptr) {
 template <typename T>
 UniquePtr<T> reallocate_system(void* ptr, size_t size)
 {
-    return UniquePtr<T>(ptr_cast<T>(::realloc(ptr, size * detail::AllocationSizeH<T>::Value)), ::free);
+    return UniquePtr<T>(ptr_cast<T>(::realloc(ptr, size * detail::AllocationSizeH<T>::value)), ::free);
 }
 
 template <typename T>
 UniquePtr<T> allocate_system_zeroed(size_t size)
 {
-    void* ptr = ::malloc(size * detail::AllocationSizeH<T>::Value);
-    std::memset(ptr, 0, size * detail::AllocationSizeH<T>::Value);
+    void* ptr = ::malloc(size * detail::AllocationSizeH<T>::value);
+    std::memset(ptr, 0, size * detail::AllocationSizeH<T>::value);
 
     return UniquePtr<T>(ptr_cast<T>(ptr), ::free);
 }

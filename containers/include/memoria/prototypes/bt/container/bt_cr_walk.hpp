@@ -19,7 +19,7 @@
 
 #include <iostream>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/common/container_operations.hpp>
@@ -27,36 +27,40 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
+namespace bt {
 
-    using typename Base::Types;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Profile;
-    using typename Base::CtrID;
-    using typename Base::BlockID;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) WalkRPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
 
-    Expected<void> ctr_walk_tree(ContainerWalker<Profile>* walker) const
+    // Types: the context Ctx
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Profile = typename Ctx::profile;
+    using CtrID = ProfileCtrID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+
+
+    Expected<void> ctr_walk_tree(this const MyType& self, ContainerWalker<Profile>* walker)
     {
-        auto& self = this->self();
 
         LOGOS_TRY(auto root, self.ctr_get_root_node());
 
         walker->beginCtr(
-            TypeNameFactory<typename Types::ContainerTypeName>::name().data(),
+            TypeNameFactory<typename Ctx::name>::name().data(),
             self.name(),
             root->id()
         );
 
-        LOGOS_TRY_VOID(this->ctr_traverse_tree(root, walker));
+        LOGOS_TRY_VOID(self.ctr_traverse_tree(root, walker));
 
         walker->endCtr();
         return {};
     }
 
     // FIXME: error handling
-    void ctr_begin_node(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    void ctr_begin_node(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
         if (node->is_root())
         {
@@ -78,7 +82,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
     }
 
     // TODO: error handling
-    void ctr_end_node(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    void ctr_end_node(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
         if (node->is_root())
         {
@@ -95,11 +99,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
 
 
 
-private:
+public:
 
-    Expected<void> ctr_traverse_tree(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    Expected<void> ctr_traverse_tree(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
-        auto& self = this->self();
 
         self.ctr_begin_node(node, walker);
 
@@ -114,14 +117,10 @@ private:
         self.ctr_end_node(node, walker);
         return {};
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::WalkRName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

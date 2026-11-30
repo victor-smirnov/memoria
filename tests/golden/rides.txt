@@ -1,0 +1,273 @@
+# Produced by GCC 16.2.0, C++ 202400, with reflection.
+
+Map<BigInt, BigInt>
+ride 'find_ge': from the root
+  guide: max(stream 0, substream 1, column 0) >= target
+    max(stream 0, substream 1, column 0):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_ge(0, key)
+      leaf: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_ge(0, key)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated (the MAX guide accumulates nothing)
+ride 'find_gt': from the root
+  guide: max(stream 0, substream 1, column 0) > target
+    max(stream 0, substream 1, column 0):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_gt(0, key)
+      leaf: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_gt(0, key)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated (the MAX guide accumulates nothing)
+ride 'find_sum_ge': from the root
+  guide: size(stream 0) >= target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GE, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'seek': from the root
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'skip_fw': from a position forward
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'skip_bw': from a position backward
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findGTBackward(0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start - (target - prefix)
+  not found: before the start: the first leaf, position 0, everything from the start back accumulated
+ride 'end': from the root
+  guide: rightmost
+    branch: the last child
+    leaf: the end
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: none, the descent always finds
+
+Sequence<4ul>
+ride 'select': from the root
+  guide: count(stream 0, substream 1, symbol 2) reaches rank
+    count(stream 0, substream 1, symbol 2):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 2: find_for_select_fw(start, rank - prefix, 2, EQ)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >, symbol 2: select_fw(start, rank - prefix, 2, EQ)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'select_fw': from a position forward
+  guide: count(stream 0, substream 1, symbols < 1) reaches rank
+    count(stream 0, substream 1, symbols < 1):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: find_for_select_fw(start, rank - prefix, 1, LT)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >, symbol 1: select_fw(start, rank - prefix, 1, LT)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'select_bw': from a position backward
+  guide: count(stream 0, substream 1, symbol 3 EQ_NLT) reaches rank
+    count(stream 0, substream 1, symbol 3 EQ_NLT):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 3: find_for_select_bw(start, rank - prefix, 3, EQ_NLT)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >, symbol 3: select_bw(start, rank - prefix, 3, EQ_NLT)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, child + 1, start + 1)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: start - position (size arithmetic)
+  not found: before the start: the first leaf, position 0, everything from the start back accumulated
+ride 'rank_uptree': the prefix at a position (uptree)
+  guide: leftmost
+    branch: the first child
+    leaf: position 0
+  also: count(stream 0, substream 1, symbols >= 2)
+    branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 2: sum_for_rank(start, child, 2, GE)
+    leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 2, GE)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: none, no search
+ride 'seek_rank': from the root
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  also: count(stream 0, substream 1, symbol 1)
+    branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, EQ)
+    leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 1, EQ)
+  also: count(stream 0, substream 1, symbols != 1)
+    branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, NEQ)
+    leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 1, NEQ)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'skip_fw_count': from a position forward
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  also: count(stream 0, substream 1, symbols != 0)
+    branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 0: sum_for_rank(start, child, 0, NEQ)
+    leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 0, NEQ)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'select_eq_nlt': from the root
+  guide: eq_nlt(count(stream 0, substream 1, symbol 2), count(stream 0, substream 1, symbols < 2), target)
+    count(stream 0, substream 1, symbol 2):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 2: a loop over children, sum_for_rank(i, i + 1, 2, EQ)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >, symbol 2: a loop over elements, access(i) in class (2, EQ)
+    count(stream 0, substream 1, symbols < 2):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 2: a loop over children, sum_for_rank(i, i + 1, 2, LT)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >, symbol 2: a loop over elements, access(i) in class (2, LT)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+
+AllocationMap
+ride 'select0': from the root
+  guide: count(stream 0, substream 1, symbol 0) reaches rank
+    count(stream 0, substream 1, symbol 0):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 9, memoria::DTOrdering::SUM> >, column 0: find_for_select_fw(start, rank - prefix, 0, EQ)
+      leaf: struct 1 memoria::PkdAllocationMap<memoria::PkdAllocationMapTypes>, symbol 0: select0(units_from(start, level 0), rank - prefix), units of level 0 to level-0 positions
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'select0': from the root
+  guide: count(stream 0, substream 1, symbol 5) reaches rank
+    count(stream 0, substream 1, symbol 5):
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 9, memoria::DTOrdering::SUM> >, column 5: find_for_select_fw(start, rank - prefix, 5, EQ)
+      leaf: struct 1 memoria::PkdAllocationMap<memoria::PkdAllocationMapTypes>, symbol 5: select0(units_from(start, level 5), rank - prefix), units of level 5 to level-0 positions
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'seek_free_units': from the root
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  also: count(stream 0, substream 1, symbol 3)
+    branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 9, memoria::DTOrdering::SUM> >, column 3: sum_for_rank(start, child, 3, EQ)
+    leaf: struct 1 memoria::PkdAllocationMap<memoria::PkdAllocationMapTypes>: rank(units_from(position, level 3)) - rank(units_from(start, level 3))
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+
+Multimap<UBigInt, UBigInt>
+ride 'next_key_with_values': from a position forward
+  guide: count(structure, symbol 0) reaches rank
+    count(structure, symbol 0):
+      branch: struct 5 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >, column 0: find_for_select_fw(start, rank - prefix, 0, EQ)
+      leaf: struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >, symbol 0: select_fw(start, rank - prefix, 0, EQ)
+  also: count(structure, symbol 1)
+    branch: struct 5 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, EQ)
+    leaf: struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: rank(start, position, 1, EQ)
+  also: size(structure)
+    branch: struct 4 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 4 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  also: size(stream 1)
+    branch: struct 2 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed structure positions, as positions of stream 1 (rank(0, P, 1, EQ))
+    leaf: struct 2 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'seek_key': from the root
+  guide: size(stream 0) > target
+    size(stream 0):
+      branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  also: size(stream 1)
+    branch: struct 2 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed positions of stream 0 as structure positions (select_fw(0, p, 0, EQ)), as positions of stream 1 (rank(0, P, 1, EQ))
+    leaf: struct 2 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  also: size(structure)
+    branch: struct 4 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed positions of stream 0 as structure positions (select_fw(0, p, 0, EQ))
+    leaf: struct 4 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'select_in': from the root
+  guide: count(structure, symbol 1) reaches rank
+    count(structure, symbol 1):
+      branch: struct 5 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >, column 1: find_for_select_fw(start, rank - prefix, 1, EQ)
+      leaf: struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >, symbol 1: select_fw(start, rank - prefix, 1, EQ)
+  also: size(structure)
+    branch: struct 4 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 4 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'rank_in': from the root
+  guide: size(structure) > target
+    size(structure):
+      branch: struct 4 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+      leaf: struct 4 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed structure positions, as positions of stream 0 (rank(0, P, 0, EQ))
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+ride 'find_ge': from the root
+  guide: max(stream 0, substream 1, column 0) >= target
+    max(stream 0, substream 1, column 0):
+      branch: struct 1 memoria::PackedDataTypeOptBuffer<memoria::PackedDataTypeOptBufferTypes<memoria::UBigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_ge(0, key)
+      leaf: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UBigInt, true, 1, memoria::DTOrdering::MAX> >, column 0: find_fw_ge(0, key)
+  also: size(stream 0)
+    branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+    leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+  not found: after the end: the last leaf, position = its size, everything from the start on accumulated (the MAX guide accumulates nothing)
+
+Sequence<4ul>, sequences
+sequence 'rank_range': 2 rides
+step 0: start from the root; target argument 0
+  ride 'seek_rank': from the root
+    guide: size(stream 0) > target
+      size(stream 0):
+        branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+        leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+    also: count(stream 0, substream 1, symbol 1)
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, EQ)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 1, EQ)
+    also: count(stream 0, substream 1, symbols != 1)
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, NEQ)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 1, NEQ)
+    not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+step 1: start where step 0 ended; target argument 1 minus the guide of step 0
+  ride 'skip_fw_count': from a position forward
+    guide: size(stream 0) > target
+      size(stream 0):
+        branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+        leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+    also: count(stream 0, substream 1, symbol 1)
+      branch: struct 1 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, EQ)
+      leaf: struct 1 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> >: rank(start, position, 1, EQ)
+    not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+
+Multimap<UBigInt, UBigInt>, sequences
+sequence 'values_window': 2 rides
+step 0: start from the root; target argument 0
+  ride 'seek_key': from the root
+    guide: size(stream 0) > target
+      size(stream 0):
+        branch: struct 0 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: findForward(GT, 0, start, target - prefix)
+        leaf: struct 0 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>, column 0: position arithmetic: start + (target - prefix)
+    also: size(stream 1)
+      branch: struct 2 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+      leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed positions of stream 0 as structure positions (select_fw(0, p, 0, EQ)), as positions of stream 1 (rank(0, P, 1, EQ))
+      leaf: struct 2 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+    also: size(structure)
+      branch: struct 4 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+      leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed positions of stream 0 as structure positions (select_fw(0, p, 0, EQ))
+      leaf: struct 4 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+    not found: after the end: the last leaf, position = its size, everything from the start on accumulated
+step 1: start where step 0 ended, its position translated in the leaf from stream 0 to stream 2; target argument 1
+  ride 'key_values': from a position forward
+    guide: count(structure, symbol 0) reaches rank
+      count(structure, symbol 0):
+        branch: struct 5 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >, column 0: find_for_select_fw(start, rank - prefix, 0, EQ)
+        leaf: struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >, symbol 0: select_fw(start, rank - prefix, 0, EQ)
+    also: count(structure, symbol 1)
+      branch: struct 5 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >, column 1: sum_for_rank(start, child, 1, EQ)
+      leaf: struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: rank(start, position, 1, EQ)
+    also: size(stream 1)
+      branch: struct 2 memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >, column 0: sum(0, start, child)
+      leaf: translated through struct 5 memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> >: the passed structure positions, as positions of stream 1 (rank(0, P, 1, EQ))
+      leaf: struct 2 memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM>: position - start (size arithmetic)
+    not found: after the end: the last leaf, position = its size, everything from the start on accumulated

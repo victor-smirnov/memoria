@@ -19,6 +19,8 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/bt_leaf_scan.hpp>
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/containers/allocation_map/allocation_map_names.hpp>
 #include <memoria/containers/allocation_map/allocation_map_tools.hpp>
 #include <memoria/containers/allocation_map/allocation_map_api_impl.hpp>
@@ -33,7 +35,8 @@
 #include <memoria/prototypes/bt/nodes/leaf_node_so.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 #include <memoria/core/memory/memory.hpp>
 
 #include <memoria/core/tools/optional.hpp>
@@ -45,21 +48,26 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
+namespace alcmap {
 
-    using typename Base::ContainerTypeName;
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
-    using typename Base::CtrSizeT;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreePathT;
-    using typename Base::Position;
-    using typename Base::OnLeafListener;
-    using typename Base::ShuttleTypes;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) CtrRApiPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    using Base::LEVELS;
+
+    using ContainerTypeName = typename Ctx::name;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using Position = typename Ctx::layout::Position;
+    using OnLeafListener = typename ICtrApi<AllocationMap, ApiProfile<typename Ctx::profile>>::OnLeafListener;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+
+    static constexpr int32_t LEVELS = ICtrApi<AllocationMap, ApiProfile<typename Ctx::profile>>::LEVELS;
 
     using ALCMeta           = AllocationMetadata<ApiProfileT>;
     using AllocationPoolT   = AllocationPool<ApiProfileT, LEVELS>;
@@ -68,8 +76,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     using ChunkPtr = IterSharedPtr<ChunkT>;
     using LeafPath = IntList<0, 1>;
 
-    struct AlcMapChunkTypes: TypesType {
-        using ShuttleTypes = typename Base::ShuttleTypes;
+    struct AlcMapChunkTypes: bt::ChunkTypes<Ctx> {
     };
 
     using ChunkImplT = AllocationMapChunkImpl<AlcMapChunkTypes>;
@@ -77,146 +84,143 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
 
 
 
-    void configure_types(
-        const ContainerTypeName& type_name,
+    void configure_types(this MyType& self, const ContainerTypeName& type_name,
         BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data
-    )  {
+        LeafNodeExtData& leaf_node_ext_data)  {
 
     }
 
-    Expected<ChunkImplPtr> ctr_alcmap_seek(CtrSizeT pos) const
+    Expected<ChunkImplPtr> ctr_alcmap_seek(this const MyType& self, CtrSizeT pos)
     {
-        auto& self = this->self();
-        return self.ctr_descend(
-            TypeTag<ChunkImplT>{},
-            TypeTag<bt::SkipForwardShuttle<ShuttleTypes, 0, ChunkImplT>>{},
-            pos
-        );
+        return self.template ctr_ride_root<bt::rides::standard::seek>(std::type_identity<ChunkImplT>{}, static_cast<uint64_t>(pos));
     }
 
-    ChunkPtr seek(CtrSizeT pos) const {
-        return value_or_throw(ctr_alcmap_seek(pos));
+    ChunkPtr seek(this const MyType& self, CtrSizeT pos) {
+        return value_or_throw(self.ctr_alcmap_seek(pos));
     }
 
-    Expected<ChunkImplPtr> ctr_alcmap_select0(size_t level, CtrSizeT rank) const
+    // The free unit number `rank` (from 0) of a level. Typed: item 1 found
+    // this call with the level and the rank swapped, which does not compile
+    // now.
+    Expected<ChunkImplPtr> ctr_alcmap_select0(this const MyType& self, bt::rides::Level level, bt::rides::Rank rank)
     {
-        auto& self = this->self();
-        return self.ctr_descend(
-            TypeTag<ChunkImplT>{},
-            TypeTag<bt::SelectForwardShuttle<ShuttleTypes, LeafPath, ChunkImplT>>{},
-            level, rank, SeqOpType::EQ
-        );
+        return self.template ctr_ride_root<bt::rides::standard::select_free>(
+            std::type_identity<ChunkImplT>{},
+            bt::rides::ClassTarget{static_cast<uint64_t>(rank.value()), static_cast<int>(level.value()), SeqOpType::EQ});
     }
 
-    Expected<ChunkImplPtr> ctr_alcmap_seek_end() const
+    Expected<ChunkImplPtr> ctr_alcmap_seek_end(this const MyType& self)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto size, self.ctr_size());
         return self.ctr_alcmap_seek(size);
     }
 
 
 
-    virtual CtrSizeT rank(size_t level, CtrSizeT pos) const
+    CtrSizeT rank(this const MyType& self, size_t level, CtrSizeT pos)
     {
         return value_or_throw([&]() -> Expected<CtrSizeT> {
-            LOGOS_TRY(auto ii, self().ctr_alcmap_seek(pos));
-            return ii->rank(level);
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(pos));
+            return static_cast<CtrSizeT>(ii->iter_rank(bt::rides::Level{static_cast<uint32_t>(level)}).value());
         }());
     }
 
-    virtual CtrSizeT count_leaves(Span<const ALCMeta> allocations) const
+    // The leaves the (sorted) allocations touch: one leaf scan from the
+    // first one, skipping (a ride from the scan's position, not from the
+    // root) to the next allocation that starts in a later leaf.
+    CtrSizeT count_leaves(this const MyType& self, Span<const ALCMeta> allocations)
     {
         return value_or_throw([&]() -> Expected<CtrSizeT> {
-            auto& self = this->self();
-
             CtrSizeT leaves = 0;
+            if (allocations.size() == 0) {
+                return leaves;
+            }
+
+            const CtrSizeT first = allocations[0].position();
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(first));
+            if (!is_valid_chunk(ii) || ii->is_after_end()) {
+                MEMORIA_MAKE_GENERIC_ERROR("Position {} is out of the allocation map range", first).do_throw();
+            }
+
             size_t idx = 0;
+            CtrSizeT pos = first;
+            LOGOS_TRY(bool done, self.template ctr_scan_leaves<0>(ii.get(), [&](const auto& chunk) {
+                const CtrSizeT leaf_limit = chunk.iter_leaf_prefix(0) + chunk.chunk_size();
+                leaves++;
 
-            if (allocations.size() > 0)
-            {
-                // Start of the first part of the allocations not yet counted.
-                CtrSizeT pos = allocations[0].position();
-                while (true)
-                {
-                    LOGOS_TRY(auto ii, self.ctr_alcmap_seek(pos));
-                    if (!is_valid_chunk(ii)) {
-                        MEMORIA_MAKE_GENERIC_ERROR(
-                            "Position {} is out of the allocation map range", pos
-                        ).do_throw();
-                    }
-
-                    CtrSizeT leaf_limit = ii->level0_pos() - ii->iter_leaf_position() + ii->chunk_size();
-                    leaves++;
-
-                    while (idx < allocations.size() && allocations[idx].limit() <= leaf_limit) {
-                        idx++;
-                    }
-
-                    if (idx == allocations.size()) {
-                        break;
-                    }
-
-                    // Either the next allocation starts in a later leaf, or the
-                    // current one continues past this leaf.
-                    pos = std::max(leaf_limit, static_cast<CtrSizeT>(allocations[idx].position()));
+                while (idx < allocations.size() && allocations[idx].limit() <= leaf_limit) {
+                    idx++;
                 }
+                if (idx == allocations.size()) {
+                    return bt::LeafScanStep::stop();
+                }
+
+                // Either the next allocation starts in a later leaf, or the
+                // current one continues past this leaf.
+                pos = std::max(leaf_limit, static_cast<CtrSizeT>(allocations[idx].position()));
+                return pos == leaf_limit ? bt::LeafScanStep::go_on()
+                                         : bt::LeafScanStep::skip_to(static_cast<uint64_t>(pos));
+            }));
+            if (!done) {
+                MEMORIA_MAKE_GENERIC_ERROR("Position {} is out of the allocation map range", pos).do_throw();
             }
 
             return leaves;
         }());
     }
 
-    // A run of `len` units of `level` at `level0_pos`, as allocations of at
-    // most ALC_SIZE_MAX - 1 units each.
-    static void push_pieces(ArenaBuffer<ALCMeta>& buffer, CtrSizeT level0_pos, CtrSizeT len, int32_t level)
+    // A run of `len` units of a level from level-0 position `pos`, as
+    // allocations of at most ALC_SIZE_MAX - 1 units each.
+    static void push_pieces(ArenaBuffer<ALCMeta>& buffer, bt::rides::StreamPos<0> pos, bt::rides::UnitCount len)
     {
-        constexpr CtrSizeT max_units = ALCMeta::ALC_SIZE_MAX - 1;
-        while (len > 0) {
-            CtrSizeT n = len < max_units ? len : max_units;
-            buffer.push_back(ALCMeta::from_ln(level0_pos, n, level));
-            level0_pos += n << level;
+        using namespace bt::rides;
+        const UnitCount max_units{static_cast<CoordValue>(ALCMeta::ALC_SIZE_MAX - 1), len.level};
+        while (len.value() > 0) {
+            const UnitCount n = len < max_units ? len : max_units;
+            buffer.push_back(ALCMeta::from_ln(static_cast<CtrSizeT>(pos.value()), static_cast<CtrSizeT>(n.value()),
+                                              static_cast<int32_t>(len.level.value())));
+            pos = pos + level0(n);
             len -= n;
         }
     }
 
-    virtual CtrSizeT find_unallocated(
-        int32_t level,
+    // The free units of the level in order, run by run, until `required` are
+    // found. Counted and selected in units of the level (typed: item 1 found
+    // both done at level 0).
+    CtrSizeT find_unallocated(this MyType& self, int32_t level,
         CtrSizeT required,
-        ArenaBuffer<ALCMeta>& buffer
-    )
+        ArenaBuffer<ALCMeta>& buffer)
     {
         return value_or_throw([&]() -> Expected<CtrSizeT> {
-            auto& self = this->self();
-            LOGOS_TRY(auto ii, self.ctr_alcmap_select0(level, 0));
+            using namespace bt::rides;
+            const Level lvl{static_cast<uint32_t>(level)};
+            const UnitCount wanted{static_cast<CoordValue>(required), lvl};
 
+            LOGOS_TRY(auto ii, self.ctr_alcmap_select0(lvl, Rank{0}));
 
-            CtrSizeT sum{};
+            UnitCount sum{0, lvl};
             while (is_valid_chunk(ii))
             {
-                auto level0_pos = ii->level0_pos();
-                CtrSizeT available;
-                LOGOS_TRY(auto count, ii->iter_count_fw());
-                std::tie(available, ii) = std::move(count);
+                const StreamPos<0> pos = ii->iter_level0_pos();
+                UnitCount len;
+                LOGOS_TRY(auto count, ii->iter_count_fw(lvl));
+                std::tie(len, ii) = std::move(count);
 
-                auto len = available;
-
-                if (sum + len < required)
+                if (sum + len < wanted)
                 {
-                    push_pieces(buffer, level0_pos, len, level);
-                    LOGOS_TRY(ii, ii->iter_select_fw(level, 0));
+                    self.push_pieces(buffer, pos, len);
+                    LOGOS_TRY(ii, ii->iter_select_fw(lvl, Rank{0}));
                     sum += len;
                 }
                 else {
-                    auto remainder = required - sum;
-                    push_pieces(buffer, level0_pos, remainder, level);
+                    const UnitCount remainder = wanted - sum;
+                    self.push_pieces(buffer, pos, remainder);
                     sum += remainder;
                     break;
                 }
             }
 
-            return sum;
+            return static_cast<CtrSizeT>(sum.value());
         }());
     }
 
@@ -271,19 +275,19 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     };
 
 
-    virtual void scan(const std::function<bool (Span<ALCMeta>)>& fn) const
+    void scan(this const MyType& self, const std::function<bool (Span<ALCMeta>)>& fn)
     {
         return value_or_throw([&]() -> Expected<void> {
-            auto& self = this->self();
 
-            int32_t level = 0;
-            LOGOS_TRY(auto iter, self.ctr_alcmap_select0(level, 0));
+            const bt::rides::Level level{0};
+            LOGOS_TRY(auto iter, self.ctr_alcmap_select0(level, bt::rides::Rank{0}));
 
             ArenaBuffer<ALCMeta> arena;
 
             while (is_valid_chunk(iter))
             {
-                CtrSizeT offset = iter->level0_pos();
+                // The leaf's first bit; the iterator is at its first free one.
+                CtrSizeT offset = iter->iter_leaf_prefix(0);
 
                 arena.clear();
                 self.leaf_dispatcher().dispatch(
@@ -303,7 +307,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
                 LOGOS_TRY(iter, iter->iter_next_chunk());
 
                 if (is_valid_chunk(iter)) {
-                    LOGOS_TRY(iter, iter->iter_select_fw(level, 0));
+                    LOGOS_TRY(iter, iter->iter_select_fw(level, bt::rides::Rank{0}));
                 }
                 else {
                     break;
@@ -352,29 +356,26 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
         }
     };
 
-    virtual CtrSizeT unallocated_at(int32_t level) const
+    CtrSizeT unallocated_at(this const MyType& self, int32_t level)
     {
         return value_or_throw([&]() -> Expected<CtrSizeT> {
-            auto& self = this->self();
             LOGOS_TRY(auto root_node, self.ctr_get_root_node());
             return self.node_dispatcher().dispatch(root_node, UnallocatedFn(), level);
         }());
     }
 
-    virtual void unallocated(Span<CtrSizeT> ranks) const
+    void unallocated(this const MyType& self, Span<CtrSizeT> ranks)
     {
         return value_or_throw([&]() -> Expected<void> {
-            auto& self = this->self();
             LOGOS_TRY(auto root_node, self.ctr_get_root_node());
             self.node_dispatcher().dispatch(root_node, UnallocatedFn(), ranks);
             return {};
         }());
     }
 
-    virtual Optional<AllocationMapEntryStatus> get_allocation_status(int32_t level, CtrSizeT position) const
+    Optional<AllocationMapEntryStatus> get_allocation_status(this const MyType& self, int32_t level, CtrSizeT position)
     {
         return value_or_throw([&]() -> Expected<Optional<AllocationMapEntryStatus>> {
-            auto& self = this->self();
 
             LOGOS_TRY(auto ii, self.ctr_alcmap_seek(position));
 
@@ -390,10 +391,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     }
 
 
-    virtual bool check_allocated(const ALCMeta& meta) const
+    bool check_allocated(this const MyType& self, const ALCMeta& meta)
     {
         for (CtrSizeT c = 0; c < meta.size_at_level(); c++) {
-            auto status = get_allocation_status(meta.level(), meta.position() + (c << meta.level()));
+            auto status = self.get_allocation_status(meta.level(), meta.position() + (c << meta.level()));
             if ((!status) || status.value() == AllocationMapEntryStatus::FREE) {
                 return false;
             }
@@ -478,11 +479,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
     };
 
 
-    CtrSizeT compare_with(
-        CtrSharedPtr<ICtrApi<AllocationMap, ApiProfileT>> other,
-        const std::function<bool (AllocationMapCompareHelper<ApiProfileT>&)>& consumer
-    ) const {
-        auto my_ii = self().seek(0);
+    CtrSizeT compare_with(this const MyType& self, CtrSharedPtr<ICtrApi<AllocationMap, ApiProfileT>> other,
+        const std::function<bool (AllocationMapCompareHelper<ApiProfileT>&)>& consumer) {
+        auto my_ii = self.seek(0);
         auto other_ii = other->seek(0);
 
         CompareHelper helper(my_ii, other_ii);
@@ -557,8 +556,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
         return mismatches;
     }
 
-    void dump(ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) const {
-        auto& self = this->self();
+    void dump(this const MyType& self, ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) {
 
         auto ii = self.iterator();
         while (is_valid_chunk(ii)) {
@@ -566,13 +564,71 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrRApiName)
             ii = ii->next_chunk();
         }
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace alcmap
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(alcmap::CtrRApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
 
-#undef M_PARAMS
-#undef M_TYPE
+}
+
+namespace memoria::alcmap {
+
+// The read functions of ICtrApi<AllocationMap>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct ReadApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using ChunkPtr  = typename Api::ChunkPtr;
+    using ALCMeta   = typename Api::ALCMeta;
+    using OnLeafListener = typename Api::OnLeafListener;
+
+    CtrSizeT size() const override {
+        return this->adapted().bt::FindPart<Ctx>::size();
+    }
+
+    ChunkPtr seek(CtrSizeT position) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::seek(position);
+    }
+
+    Optional<AllocationMapEntryStatus> get_allocation_status(int32_t level, CtrSizeT position) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::get_allocation_status(level, position);
+    }
+
+    bool check_allocated(const ALCMeta& meta) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::check_allocated(meta);
+    }
+
+    CtrSizeT rank(size_t level, CtrSizeT pos) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::rank(level, pos);
+    }
+
+    CtrSizeT count_leaves(Span<const ALCMeta> allocations) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::count_leaves(allocations);
+    }
+
+    CtrSizeT find_unallocated(int32_t level, CtrSizeT required, ArenaBuffer<ALCMeta>& buffer) override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::find_unallocated(level, required, buffer);
+    }
+
+    void scan(const std::function<bool (Span<ALCMeta>)>& fn) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::scan(fn);
+    }
+
+    CtrSizeT unallocated_at(int32_t level) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::unallocated_at(level);
+    }
+
+    void unallocated(Span<CtrSizeT> ranks) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::unallocated(ranks);
+    }
+
+    CtrSizeT compare_with(CtrSharedPtr<Api> other, const std::function<bool (AllocationMapCompareHelper<ApiProfile<typename Ctx::profile>>&)>& consumer) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::compare_with(other, consumer);
+    }
+
+    void dump(ChunkDumpMode mode, std::ostream& out) const override {
+        return this->adapted().alcmap::CtrRApiPart<Ctx>::dump(mode, out);
+    }
+};
 
 }

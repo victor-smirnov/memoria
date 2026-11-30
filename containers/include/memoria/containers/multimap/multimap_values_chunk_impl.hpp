@@ -28,14 +28,14 @@ template <typename Types> class MultimapKeysChunkImpl;
 
 template<typename Types>
 class MultimapValuesChunkImpl:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public MultimapValuesChunk<
             typename Types::KeyType,
             typename Types::ValueType,
             ApiProfile<typename Types::Profile>
         >
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
 
 protected:
     using Profile  = typename Types::Profile;
@@ -61,7 +61,6 @@ protected:
     using Position = typename Types::Position;
 
 
-
     static constexpr size_t Stream = 1;
     static constexpr size_t Column = 0;
 
@@ -69,9 +68,7 @@ protected:
     using KeysPath = IntList<0, 1>;
     using ValuesPath = IntList<Stream, 1>;
 
-    using SymsPath = IntList<Types::StructureStreamIdx, 1>;
-
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
     size_t size_;
     bool before_start_ {};
@@ -94,13 +91,14 @@ protected:
 
 public:
 
-    void configure(const TreePathT& path, CtrSizeT value_off, CtrSizeT run_size)
+    // At the position of another chunk (its path and its prefixes).
+    void configure(const Base& at, CtrSizeT value_off, CtrSizeT run_size)
     {
-        Base::set_path(path);
+        Base::iter_copy_path(at);
         size_ = values_struct().size();
         run_size_ = run_size;
         leaf_run_start_ = value_off;
-        leaf_position_ = value_off;
+        Base::iter_set_leaf_position(value_off, Stream);
         run_offset_ = 0;
 
         update_run_size();
@@ -124,7 +122,7 @@ public:
 
     virtual DTView<Value> current_value() const
     {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
             if (!view_) {
                 init_current();
             }
@@ -141,9 +139,6 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-//        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-//        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-//        return shuttle.prefix();
 
         return CtrSizeT{};
     }
@@ -153,7 +148,7 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_ - leaf_run_start_;
+        return leaf_pos() - leaf_run_start_;
     }
 
     virtual DTSpan<Value> values() const {
@@ -169,7 +164,7 @@ public:
     }
 
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_ || run_offset_ >= run_size_;
+        return leaf_pos() >= size_ || run_offset_ >= run_size_;
     }
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
@@ -182,14 +177,12 @@ public:
         else {
             delta = run_size_ - run_offset_;
         }
-
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        auto next_ptr = value_or_throw(Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, delta));
+        auto next_ptr = value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, delta));
 
         next_ptr->run_offset_ += delta;
         next_ptr->before_start_ = false;
 
-        if (leaf_position_ + delta >= size_) {
+        if (leaf_pos() + delta >= size_) {
             next_ptr->leaf_run_start_ = 0;
         }
 
@@ -197,7 +190,6 @@ public:
 
         return next_ptr;
     }
-
 
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
@@ -213,9 +205,7 @@ public:
             delta = run_offset_;
             before_start = true;
         }
-
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        auto prev_ptr = value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, delta));
+        auto prev_ptr = value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, delta));
 
         prev_ptr->run_offset_ -= delta;
         prev_ptr->before_start_ = before_start;
@@ -225,12 +215,12 @@ public:
 
     virtual ChunkPtr next_chunk() const
     {
-        CtrSizeT remainder = (leaf_run_start_ + leaf_run_size_) - leaf_position_;
+        CtrSizeT remainder = (leaf_run_start_ + leaf_run_size_) - leaf_pos();
         return next(remainder);
     }
 
     virtual ChunkPtr prev_chunk() const {
-        CtrSizeT prefix = leaf_position_ - leaf_run_start_;
+        CtrSizeT prefix = leaf_pos() - leaf_run_start_;
         return prev(prefix);
     }
 
@@ -254,7 +244,7 @@ public:
 
     void finish_ride(size_t pos, size_t size, bool before_start)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
     }
@@ -262,7 +252,7 @@ public:
 
     virtual void dump(ChunkDumpMode mode, std::ostream& out) const
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -272,11 +262,14 @@ public:
     }
 
 
-
     virtual void iter_reset_caches()
     {
-        if (leaf_position_ < size_ && !before_start_) {
-            view_ = values_struct().access(0, leaf_position_);
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = values_struct().size();
+        update_run_size();
+        if (leaf_pos() < size_ && !before_start_) {
+            view_ = values_struct().access(0, leaf_pos());
         }
         else {
             view_.reset();
@@ -287,7 +280,7 @@ public:
 
     virtual bool is_found(const ValueView& key) const
     {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
             init_current();
             return view_.value() == key;
         }
@@ -301,7 +294,7 @@ public:
 
 protected:
     void init_current() const {
-        view_ = values_struct().access(Column, leaf_position_);
+        view_ = values_struct().access(Column, leaf_pos());
     }
 
 
@@ -315,24 +308,6 @@ protected:
 
     const auto values_struct() const {
         return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetStructFn<ValuesPath>{});
-    }
-
-    const auto syms_struct() const {
-        return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetStructFn<SymsPath>{});
-    }
-
-
-    virtual Position iter_leafrank() const {
-        auto ss = syms_struct();
-
-        auto res = ss.select_fw_eq(leaf_position_, 1);
-        auto key_pos = ss.rank_eq(res.idx, 0);
-
-        return Position::create({key_pos, leaf_position_, res.idx});
-    }
-
-    void iter_finish_update(const Position& pos)
-    {}
-};
+    }};
 
 }

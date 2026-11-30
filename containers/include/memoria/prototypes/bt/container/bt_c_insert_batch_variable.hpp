@@ -18,24 +18,28 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <vector>
 #include <algorithm>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchVariableName)
+namespace bt {
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::BlockID;
-    using typename Base::CtrSizeT;
-    using typename Base::TreePathT;
-    using typename Base::Checkpoint;
-    using typename Base::ILeafProvider;
-    using typename Base::BranchNodeEntry;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::branch_variable) InsertBatchVariablePart {
+    using MyType = bt::WriteCtr<Ctx>;
+
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using Checkpoint = typename bt::InsertBatchCommonPart<Ctx>::Checkpoint;
+    using ILeafProvider = typename bt::InsertBatchCommonPart<Ctx>::ILeafProvider;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
 
 public:
     class InsertBatchResult {
@@ -44,23 +48,23 @@ public:
     public:
         InsertBatchResult(size_t idx, CtrSizeT size): idx_(idx), subtree_size_(size) {}
 
-        size_t local_pos() const {return idx_;}
         size_t idx() const {return idx_;}
 
         CtrSizeT subtree_size() const {return subtree_size_;}
     };
 
-    MEMORIA_V1_DECLARE_NODE_FN(InsertChildFn, insert);
-    Expected<InsertBatchResult> ctr_insert_subtree(
-            TreePathT& path,
+    struct InsertChildFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.insert(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<InsertBatchResult> ctr_insert_subtree(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
             ILeafProvider& provider,
             std::function<Expected<TreeNodePtr> ()> child_fn,
-            bool update_hierarchy
-    )
+            bool update_hierarchy)
     {
-        auto& self = this->self();
 
         TreeNodeConstPtr node = path[level];
 
@@ -90,7 +94,7 @@ public:
             else {
                 provider.rollback(checkpoint);
                 if (!child->is_leaf()) {
-                    LOGOS_TRY_VOID(self.ctr_remove_branch_nodes(child->id()));
+                    LOGOS_TRY_VOID(self.ctr_remove_subtree(child->id()));
                 }
                 idx += c;
                 break;
@@ -109,9 +113,8 @@ public:
     }
 
 
-    Expected<TreeNodePtr> ctr_build_subtree(ILeafProvider& provider, size_t level)
+    Expected<TreeNodePtr> ctr_build_subtree(this MyType& self, ILeafProvider& provider, size_t level)
     {
-        auto& self = this->self();
 
         if (provider.size() > 0)
         {
@@ -123,8 +126,7 @@ public:
                 size_t height = level + 1;
                 TreePathT path = TreePathT::build(node.as_immutable(), height);
 
-                LOGOS_TRY_VOID(self.ctr_insert_subtree(path, level, 0, provider, [this, level, &provider]() {
-                    auto& self = this->self();
+                LOGOS_TRY_VOID(self.ctr_insert_subtree(path, level, 0, provider, [&self, level, &provider]() {
                     return self.ctr_build_subtree(provider, level - 1);
                 }, false));
 
@@ -140,33 +142,20 @@ public:
     }
 
 
-    Expected<InsertBatchResult> ctr_insert_batch_to_node(
-            TreePathT& path,
+    Expected<InsertBatchResult> ctr_insert_batch_to_node(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
             ILeafProvider& provider,
-            bool update_hierarchy = true
-    )
+            bool update_hierarchy = true)
     {
-        auto& self = this->self();
-        return self.ctr_insert_subtree(path, level, idx, provider, [&provider, &level, this]() {
-            auto& self = this->self();
+        return self.ctr_insert_subtree(path, level, idx, provider, [&provider, &level, &self]() {
             return self.ctr_build_subtree(provider, level - 1);
         },
         update_hierarchy);
     }
+};
 
+} // namespace bt
 
-
-
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::InsertBatchVariableName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

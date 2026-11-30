@@ -22,8 +22,7 @@
 
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/optional.hpp>
-#include <memoria/core/types/algo/select.hpp>
-
+#include <memoria/core/meta/list.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
 
 #include <memoria/core/packed/sseq/packed_ssrle_seq_so.hpp>
@@ -92,7 +91,7 @@ public:
     using CodeUnitT   = typename RunTraits::CodeUnitT;
     using SymbolT     = typename RunTraits::SymbolT;
     using RunSizeT    = typename RunTraits::RunSizeT;
-    using SeqSizeT    = IfThenElse<Types::Use64BitSize, uint64_t, UAcc128T>;
+    using SeqSizeT    = std::conditional_t<Types::Use64BitSize, uint64_t, UAcc128T>;
 
     using Iterator = ssrleseq::SymbolsRunIterator<MyType>;
 

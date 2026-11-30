@@ -62,7 +62,7 @@ private:
 
 public:
 
-    using FieldsList = MergeLists<
+    using FieldsList = meta::concat<
         typename PackedAllocatable::FieldsList,
 
         UInt32Value<VERSION>,

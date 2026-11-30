@@ -62,7 +62,7 @@ struct BISubstreamHelper<0> {
 template <typename StreamsList>
 class CtrBatchInputBase {
 public:
-    using Streams = AsTuple<StreamsList>;
+    using Streams = meta::as_tuple<StreamsList>;
 protected:
     Streams streams_;
 public:

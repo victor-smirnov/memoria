@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -60,12 +61,18 @@ class Watchdog {
     bool done_{false};
     std::thread thread_;
 public:
-    Watchdog(std::string name, std::chrono::seconds limit)
+    // On a timeout `dump` prints what the threads wait for, twice, a second
+    // apart: positions that moved in between mean a slow run, positions that
+    // did not mean a stuck ring.
+    Watchdog(std::string name, std::chrono::seconds limit, std::function<void()> dump)
     {
-        thread_ = std::thread([this, name = std::move(name), limit] {
+        thread_ = std::thread([this, name = std::move(name), limit, dump = std::move(dump)] {
             std::unique_lock<std::mutex> lk(mutex_);
             if (!cv_.wait_for(lk, limit, [this] { return done_; })) {
                 std::printf("FAIL %s: timed out after %lld s\n", name.c_str(), static_cast<long long>(limit.count()));
+                dump();
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                dump();
                 std::fflush(stdout);
                 _exit(2);
             }
@@ -90,6 +97,33 @@ uint64_t value_of(int producer, uint64_t seq) {
     return (static_cast<uint64_t>(producer) << SEQ_BITS) | seq;
 }
 
+// What a thread does after a push into a full ring or a pop from an empty
+// one. Yielding at once ran at one value per scheduler slice on a loaded
+// machine: the kernel gives a yielding thread's CPU to other processes for
+// their whole slice, and with a ring of 2 nearly every call needs the other
+// side to have run in between (240 values a second with 48 busy processes
+// on 24 CPUs, 8 million to go). Spinning a while first lets the two sides
+// meet while both are on a CPU; the yield still lets a thread that was
+// preempted between its claim and its writes run on an oversubscribed CPU.
+class Backoff {
+    int misses_{0};
+public:
+    void miss()
+    {
+        if (++misses_ < 64) {
+            __builtin_ia32_pause();
+        }
+        else {
+            misses_ = 0;
+            std::this_thread::yield();
+        }
+    }
+
+    void hit() {
+        misses_ = 0;
+    }
+};
+
 struct Case {
     uint64_t capacity;
     int producers;
@@ -103,8 +137,6 @@ void run_case(const Case& c)
     std::string name = "capacity " + std::to_string(c.capacity) + ", " + std::to_string(c.producers) +
                        " producers, " + std::to_string(c.consumers) + " consumers, batches 1 to " +
                        std::to_string(c.max_batch);
-    Watchdog watchdog(name, std::chrono::seconds(240));
-
     BatchRing<uint64_t> ring(c.capacity);
     // runs[p][seq]: how many times the value came out.
     std::vector<std::unique_ptr<std::atomic<uint8_t>[]>> runs;
@@ -117,6 +149,27 @@ void run_case(const Case& c)
     std::atomic<long> bad_values{0};
     std::atomic<uint64_t> push_calls{0}, pop_calls{0}, full{0}, empty{0};
     const uint64_t total = c.per_producer * static_cast<uint64_t>(c.producers);
+    // What each producer has pushed so far, for the watchdog's dump.
+    std::unique_ptr<std::atomic<uint64_t>[]> pushed_by(new std::atomic<uint64_t>[c.producers]());
+
+    Watchdog watchdog(name, std::chrono::seconds(240), [&] {
+        std::string cells;
+        for (uint64_t i = 0; i < c.capacity && i < 16; i++) {
+            cells += " " + std::to_string(ring.cell_seq(i));
+        }
+        std::string producers;
+        for (int p = 0; p < c.producers; p++) {
+            producers += " " + std::to_string(pushed_by[p].load(std::memory_order_relaxed));
+        }
+        std::printf("  tail %llu, head %llu, popped %llu of %llu, producers done %d, %llu full and %llu empty "
+                    "calls by finished threads; pushed by producer:%s; cell seqs:%s\n",
+                    static_cast<unsigned long long>(ring.pushed()), static_cast<unsigned long long>(ring.popped()),
+                    static_cast<unsigned long long>(popped.load()), static_cast<unsigned long long>(total),
+                    producers_done.load(), static_cast<unsigned long long>(full.load()),
+                    static_cast<unsigned long long>(empty.load()), producers.c_str(), cells.c_str());
+        std::fflush(stdout);
+    });
+    auto started = std::chrono::steady_clock::now();
 
     std::vector<std::thread> threads;
     for (int p = 0; p < c.producers; p++) {
@@ -125,6 +178,7 @@ void run_case(const Case& c)
             std::vector<uint64_t> buf(c.max_batch);
             uint64_t seq = 0;
             uint64_t calls = 0, fulls = 0;
+            Backoff backoff;
             while (seq < c.per_producer) {
                 size_t want = 1 + rnd() % c.max_batch;
                 want = std::min<uint64_t>(want, c.per_producer - seq);
@@ -134,9 +188,13 @@ void run_case(const Case& c)
                 size_t k = ring.try_push(buf.data(), want);
                 calls++;
                 seq += k;
+                pushed_by[p].store(seq, std::memory_order_relaxed);
                 if (k == 0) {
                     fulls++;
-                    std::this_thread::yield();
+                    backoff.miss();
+                }
+                else {
+                    backoff.hit();
                 }
             }
             push_calls += calls;
@@ -150,15 +208,17 @@ void run_case(const Case& c)
             std::vector<uint64_t> buf(c.max_batch);
             std::vector<int64_t> last(c.producers, -1);
             uint64_t calls = 0, empties = 0;
+            Backoff backoff;
             while (popped.load(std::memory_order_relaxed) < total) {
                 size_t want = 1 + rnd() % c.max_batch;
                 size_t n = ring.try_pop(buf.data(), want);
                 calls++;
                 if (n == 0) {
                     empties++;
-                    std::this_thread::yield();
+                    backoff.miss();
                     continue;
                 }
+                backoff.hit();
                 for (size_t i = 0; i < n; i++) {
                     uint64_t v = buf[i];
                     int p = static_cast<int>(v >> SEQ_BITS);
@@ -204,7 +264,9 @@ void run_case(const Case& c)
           name + ": positions " + std::to_string(ring.pushed()) + " pushed, " + std::to_string(ring.popped()) +
           " popped, laps " + std::to_string(total / c.capacity) + ", " + std::to_string(push_calls.load()) +
           " push calls (" + std::to_string(full.load()) + " full), " + std::to_string(pop_calls.load()) +
-          " pop calls (" + std::to_string(empty.load()) + " empty)");
+          " pop calls (" + std::to_string(empty.load()) + " empty), " +
+          std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                               started).count()) + " ms");
 }
 
 // One thread: the counts a push and a pop return at the edges.

@@ -28,31 +28,6 @@
 namespace memoria {
 namespace bt {
 
-//namespace detail {
-//    template <typename Fn>
-//    struct ReturnsResultT {
-//        static constexpr bool Value = false;
-//        using ReturnType = Fn;
-//    };
-
-//    template <typename T>
-//    struct ReturnsResultT<Result<T>> {
-//        static constexpr bool Value = true;
-//        using ReturnType = Result<T>;
-//    };
-//}
-
-
-//template <typename Fn, typename... Args>
-//bool NodeHasResultT = detail::ReturnsResultT<
-//    decltype(std::declval<Fn>().treeNode(std::declval<Args>()...))
-//>::Value;
-
-
-//template <typename Fn, typename... Args>
-//using NodeResultT = typename detail::ReturnsResultT<
-//    decltype(std::declval<Fn>().treeNode(std::declval<Args>()...))
-//>::ReturnType;
 
 template <
     template <typename> class TreeNode,
@@ -64,9 +39,9 @@ template <typename CtrT, typename Types, int idx> class NDT0;
 template <typename CtrT, typename Types> class NDT0<CtrT, Types, -1>;
 
 template <typename CtrT, typename Types>
-struct NDT: public NDT0<CtrT, Types, ListSize<typename Types::List> - 1> {
-    NDT() : NDT0<CtrT, Types, ListSize<typename Types::List> - 1>() {}
-    NDT(CtrT* ctr) : NDT0<CtrT, Types, ListSize<typename Types::List> - 1>(ctr)
+struct NDT: public NDT0<CtrT, Types, meta::size<typename Types::List> - 1> {
+    NDT() : NDT0<CtrT, Types, meta::size<typename Types::List> - 1>() {}
+    NDT(CtrT* ctr) : NDT0<CtrT, Types, meta::size<typename Types::List> - 1>(ctr)
     {}
 };
 
@@ -89,13 +64,12 @@ struct IsTreeNode<TreeNode, NodePageAdaptor<TreeNode, Types>> {
 };
 
 
-
 template <typename CtrT, typename Types, int Idx>
 class NDT0 {
 
     using MyType = NDT0<CtrT, Types, Idx>;
 public:
-    using Head = Select<Idx, typename Types::List>;
+    using Head = meta::at<Idx, typename Types::List>;
 
 private:
     static constexpr uint64_t HASH  = Head::BLOCK_HASH;
@@ -203,8 +177,6 @@ public:
     }
 
 
-
-
     template <
         template <typename> class TreeNode,
         typename Functor,
@@ -251,16 +223,12 @@ public:
 };
 
 
-
-
-
-
 template <typename CtrT, typename Types>
 class NDT0<CtrT, Types, 0> {
 
     static const int32_t Idx = 0;
 public:
-    using Head      = Select<Idx, typename Types::List>;
+    using Head      = meta::at<Idx, typename Types::List>;
 
 private:
     static const uint64_t HASH  = Head::BLOCK_HASH;

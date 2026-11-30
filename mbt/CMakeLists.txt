@@ -1,4 +1,4 @@
-# Copyright 2022-2025 Victor Smirnov
+# Copyright 2022-2026 Victor Smirnov
 # Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,48 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-if (NOT MEMORIA_HAS_TOP_LEVEL)
-  # Standalone build: the top-level build configures MBT this way at
-  # configure time, because MBT must run before the main targets exist.
-  cmake_minimum_required (VERSION 3.22)
-  project (MBT VERSION 0.1.0)
+# MBT, the generator (main.cpp). The top-level build configures and builds
+# this project at configure time, in build/<preset>/mbt-explicit, because
+# MBT must run before the main targets exist. MBT reads the container
+# registry by C++26 reflection when it is compiled, so it is built by GCC 16
+# with -freflection, from the same headers as the product.
 
-  include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/LogosWrit.cmake)
-  set(CMAKE_CXX_STANDARD 23)
-  set(CMAKE_CXX_STANDARD_REQUIRED ON)
-  set(CMAKE_CXX_EXTENSIONS OFF)
+cmake_minimum_required (VERSION 3.22)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/MemoriaToolchain.cmake)
+project (MBT VERSION 0.2.0)
 
-  include(${CMAKE_CURRENT_LIST_DIR}/../cmake/MemoriaDependencies.cmake)
-  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core ${CMAKE_BINARY_DIR}/core)
-endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/LogosWrit.cmake)
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-if (NOT LogosWrit_FOUND)   # found by the top level, or above (standalone)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/LogosWrit.cmake)
-endif()
-include(${CMAKE_CURRENT_LIST_DIR}/../cmake/MemoriaClang.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/MemoriaDependencies.cmake)
+# For Core's headers and their dependencies; MBT calls nothing of Core.
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core ${CMAKE_BINARY_DIR}/core)
 
-add_executable(mbt)
+set(MEMORIA_SOURCE_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
 
-target_include_directories(mbt PRIVATE include)
-target_include_directories(mbt PRIVATE ${CLANG_INCLUDE_DIRS})
-target_include_directories(mbt PRIVATE ${CMAKE_BINARY_DIR})
-
-target_link_libraries(mbt PRIVATE Core)
-target_link_libraries(mbt PRIVATE Boost::program_options)
-target_link_libraries(mbt PRIVATE clangBasic clangLex clangParse clangAST clangFrontend clangTooling)
-target_link_libraries(mbt PRIVATE Logos::writ)
-
-file(GLOB MBT_SOURCES *.cpp *.hpp)
-file(GLOB_RECURSE MBT_HEADERS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "include/*.*" )
-
-target_sources(
-  mbt
-  PRIVATE ${MBT_SOURCES}
-  PRIVATE ${MBT_HEADERS}
+add_executable(mbt main.cpp)
+target_compile_options(mbt PRIVATE -freflection)
+# The registry and the headers of the types it names.
+target_include_directories(mbt PRIVATE
+    ${MEMORIA_SOURCE_ROOT}/containers-api/include
+    ${MEMORIA_SOURCE_ROOT}/containers/include
+    ${MEMORIA_SOURCE_ROOT}/stores/include
 )
-
-install(TARGETS
-  mbt
-    EXPORT MemoriaTargets
-    RUNTIME DESTINATION ${MEMORIA_TOOLS_INSTALL_DIR}
-)
+target_link_libraries(mbt PRIVATE Core Logos::writ)

@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Spike, part C: Map<BigInt, Varchar> layout computed with reflection, checked
-// against today's CtrTF<CowProfile, Map<BigInt, Varchar>, ...>.
+// against the structures CtrTF computed then, which the container factory's
+// layout (bt::Layout, prototypes/bt/factory) computes now.
 //
 // Error demos (-DSPIKE_ERROR=N):
 //   1  a stream without StreamSize (its first struct is MAX)
@@ -45,8 +46,8 @@ constexpr ContainerSpec MapSpec = map_spec(^^BigInt, ^^Varchar);
 static_assert(validate(MapSpec) == nullptr, std::string_view(validate(MapSpec) ? validate(MapSpec) : ""));
 constexpr Layout MapLayout = layout_of(MapSpec);
 
-// Today's answers.
-using TF = CtrTF<CowProfile, Map<BigInt, Varchar>, Map<BigInt, Varchar>>;
+// The factory's answers.
+using TF = bt::Layout<CowProfile, Map<BigInt, Varchar>>;
 
 using BranchStreamsStructList = [: branch_streams_struct_list(MapLayout) :];
 using LeafStreamsStructList   = [: leaf_streams_struct_list(MapSpec) :];
@@ -60,21 +61,21 @@ static_assert(std::is_same_v<LeafStreamsStructList,   TF::LeafStreamsStructList>
 static_assert(std::is_same_v<IteratorBranchNodeEntry, TF::IteratorBranchNodeEntry>);
 static_assert(std::is_same_v<LeafRangeOffsetList,     TF::LeafRangeOffsetList>);
 static_assert(std::is_same_v<LeafRangeList,           TF::LeafRangeList>);
-static_assert(std::is_same_v<BranchNodeEntry,         TF::BranchNodeEntry_>);
+static_assert(std::is_same_v<BranchNodeEntry,         TF::BranchNodeEntry>);
 
 // define_aggregate: the branch entry with named members.
 struct MapBranchEntry;
 consteval { define_branch_entry(^^MapBranchEntry, MapLayout); }
-static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g0), std::tuple_element_t<0, TF::BranchNodeEntry_>>);
-static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g1), std::tuple_element_t<1, TF::BranchNodeEntry_>>);
-static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g2), std::tuple_element_t<2, TF::BranchNodeEntry_>>);
+static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g0), std::tuple_element_t<0, TF::BranchNodeEntry>>);
+static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g1), std::tuple_element_t<1, TF::BranchNodeEntry>>);
+static_assert(std::is_same_v<decltype(MapBranchEntry::s0_g2), std::tuple_element_t<2, TF::BranchNodeEntry>>);
 
 // The same spec function gives other Map instances.
 constexpr ContainerSpec MapSpec2 = map_spec(^^UBigInt, ^^BigInt);
 constexpr Layout MapLayout2 = layout_of(MapSpec2);
-using TF2 = CtrTF<CowProfile, Map<UBigInt, BigInt>, Map<UBigInt, BigInt>>;
+using TF2 = bt::Layout<CowProfile, Map<UBigInt, BigInt>>;
 static_assert(std::is_same_v<typename [: branch_streams_struct_list(MapLayout2) :], TF2::BranchStreamsStructList>);
-static_assert(std::is_same_v<typename [: branch_node_entry(MapLayout2) :], TF2::BranchNodeEntry_>);
+static_assert(std::is_same_v<typename [: branch_node_entry(MapLayout2) :], TF2::BranchNodeEntry>);
 static_assert(std::is_same_v<typename [: iterator_branch_node_entry(MapLayout2) :], TF2::IteratorBranchNodeEntry>);
 
 #if SPIKE_ERROR == 1

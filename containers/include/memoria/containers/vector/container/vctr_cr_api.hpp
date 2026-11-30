@@ -17,50 +17,56 @@
 
 #pragma once
 
+#include <memoria/prototypes/bt/bt_leaf_scan.hpp>
 #include <memoria/api/collection/collection_api.hpp>
 
 #include <memoria/containers/collection/collection_entry_impl.hpp>
-#include <memoria/containers/collection/collection_shuttles.hpp>
 
 #include <memoria/containers/vector/vctr_names.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
+#include <memoria/containers/collection/collection_cr_api.hpp>
 
 #include <memoria/api/vector/vector_api.hpp>
 
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(mvector::CtrApiRName)
+namespace mvector {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) CtrApiRPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
 
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
 
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::CtrSizeT;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
 
-protected:
-    using Value = typename Types::Value;
-    using ValueDataType = typename Types::ValueDataType;
+public:
+    using Value = bt::ctr_param<Ctx, "value">;
+    using ValueDataType = bt::ctr_param<Ctx, "value">;
     using ViewType  = DTTViewType<ValueDataType>;
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, Profile>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, Profile>;
 
-    using BufferT = typename Types::CtrInputBuffer;
+    using BufferT = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
-    using CtrInputBuffer = typename Types::CtrInputBuffer;
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
     using CollectionChunkT = CollectionChunk<Value, ApiProfile<Profile>>;
     using ChunkSharedPtr = IterSharedPtr<CollectionChunkT>;
 
-    struct CollectionChunkTypes: Types {
+    struct CollectionChunkTypes: bt::ChunkTypes<Ctx> {
         using CollectionKeyType = Value;
-        using ShuttleTypes = typename Base::ShuttleTypes;
     };
 
 
@@ -68,47 +74,84 @@ protected:
 
     using EntriesPath = IntList<0, 1>;
 
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, EntriesPath, CollectionChunkImplT>;
 
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
 public:
 
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::ContainerTypeName;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using ContainerTypeName = typename Ctx::name;
 
-    void configure_types(
-        const ContainerTypeName& type_name,
+    void configure_types(this MyType& self, const ContainerTypeName& type_name,
         BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data
-    ) {
+        LeafNodeExtData& leaf_node_ext_data) {
 
     }
 
 
-    virtual void read_to(BufferT& buffer, CtrSizeT start, CtrSizeT length) const
+    // Appends the elements [start, start + length) to the buffer, fewer if
+    // the vector ends before.
+    void read_to(this const MyType& self, BufferT& buffer, CtrSizeT start, CtrSizeT length)
     {
-
+        // One leaf scan from `start`: keys() is the whole leaf, the first
+        // leaf is read from `start`'s position, the next ones from 0.
+        if (length <= 0) {
+            return;
+        }
+        auto ii = value_or_throw(self.ctr_seek_entry(start));
+        CtrSizeT cnt{};
+        value_or_throw(self.template ctr_scan_leaves<0>(ii.get(), [&](const auto& chunk) {
+            auto keys = chunk.keys().subspan(chunk.entry_offset_in_chunk());
+            const CtrSizeT n = std::min(static_cast<CtrSizeT>(keys.size()), length - cnt);
+            buffer.append(keys.first(static_cast<size_t>(n)));
+            cnt += n;
+            return cnt < length ? bt::LeafScanStep::go_on() : bt::LeafScanStep::stop();
+        }));
     }
 
-    ProfileCtrSizeT<Profile> size() const
-    {
-        auto sizes = value_or_throw(self().ctr_sizes());
-        return sizes[0];
-    }
 
-
-    DTView<Value> get(CtrSizeT pos) const
+    DTView<Value> get(this const MyType& self, CtrSizeT pos)
     {
-        auto& self = this->self();
         auto iter = value_or_throw(self.ctr_seek_entry(pos));
         return iter->current_key();
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace mvector
+
+
+}
+
+namespace memoria::mvector {
+
+// The read functions of ICtrApi<Vector<V>>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct ReadApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using ChunkPtr  = typename Api::ChunkIteratorPtr;
+    using CtrInputBuffer = typename Api::CtrInputBuffer;
+    using DataType  = typename Api::DataTypeT;
+    using ViewType  = typename Api::ViewType;
+
+    CtrSizeT size() const override {
+        return this->adapted().bt::FindPart<Ctx>::size();
+    }
+
+    void read_to(CtrInputBuffer& buffer, CtrSizeT start, CtrSizeT length) const override {
+        return this->adapted().mvector::CtrApiRPart<Ctx>::read_to(buffer, start, length);
+    }
+
+    DTView<DataType> get(CtrSizeT pos) const override {
+        return this->adapted().mvector::CtrApiRPart<Ctx>::get(pos);
+    }
+
+    typename Api::ChunkSharedPtr seek_entry(CtrSizeT num) const override {
+        return this->adapted().collection::CtrApiRPart<Ctx>::seek_entry(num);
+    }
+};
 
 }

@@ -50,8 +50,8 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
     using SnapshotID    = ProfileSnapshotID<Profile>;
     using CtrID         = ProfileCtrID<Profile>;
 
-    using SharedBlockPtr        = typename ProfileTraits<Profile>::SharedBlockPtr;
-    using SharedBlockConstPtr   = typename ProfileTraits<Profile>::SharedBlockConstPtr;
+    using SharedBlockPtr        = ProfileSharedBlockPtr<Profile>;
+    using SharedBlockConstPtr   = ProfileSharedBlockConstPtr<Profile>;
     
     // The block interface of the B-tree (docs/error-model.md). Reading a
     // block fails with I/O errors and with CORRUPT_DATA: a block is validated

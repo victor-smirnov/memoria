@@ -1,5 +1,6 @@
 
 // Copyright 2013-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,10 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
-#include <memoria/prototypes/bt_ss/btss_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 
 #include <memoria/containers/vector/vctr_tools.hpp>
 #include <memoria/containers/vector/vctr_names.hpp>
@@ -28,7 +28,6 @@
 #include <memoria/containers/collection/collection_cr_api.hpp>
 #include <memoria/containers/collection/collection_cw_api.hpp>
 
-
 #include <memoria/containers/vector/vctr_names.hpp>
 
 #include <memoria/core/packed/packed.hpp>
@@ -38,52 +37,18 @@
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/datatypes/varchars/varchar_dt.hpp>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-template <typename Profile, typename Value_>
-struct BTTypes<Profile, Vector<Value_> >:
-        public BTTypes<Profile, BTSingleStream>,
-        ICtrApiTypes<Vector<Value_>, Profile>
-{
-
-    using Base = BTTypes<Profile, BTSingleStream>;
-
-    using Value = Value_;
-    using Key   = Value_;
-
-
-    using ValueDataType = Value;
-    using ValueView = typename DataTypeTraits<Value>::ViewType;
-
-    using CommonContainerPartsList = MergeLists<
-            typename Base::CommonContainerPartsList,
-            collection::CtrApiRName,
-            mvector::CtrApiRName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-            typename Base::RWCommonContainerPartsList,
-            collection::CtrApiWName,
-            mvector::CtrApiWName
-    >;
-
-
-    using LeafValueStruct = typename mvector::VectorValueStructTF<Value_>::Type;
-
-
-    using StreamDescriptors = TL<bt::StreamTF<
-        TL<
-            TL<StreamSize>,
-            TL<LeafValueStruct>
-        >,
-        bt::DefaultBranchStructTF//,
-        //TL<TL<>, TL<>>
-    >>;
-};
-
-
-template <typename Profile, typename Value, typename T>
-class CtrTF<Profile, Vector<Value>, T>: public CtrTF<Profile, BTSingleStream, T> {
-};
+template <typename Value>
+constexpr ContainerSpec ctr_spec<Vector<Value>> = SpecBuilder(^^Vector<Value>)
+    .param("value", ^^Value)
+    .param("key", ^^Value)    // the key of the collection parts
+    .stream(^^bt::DefaultBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^typename mvector::VectorValueStructTF<Value>::Type})
+    .parts({^^collection::CtrApiRPart, ^^mvector::CtrApiRPart, ^^collection::CtrApiWPart, ^^mvector::CtrApiWPart})
+    .api(^^mvector::ReadApi, ^^mvector::WriteApi)
+    .build();
 
 }
+

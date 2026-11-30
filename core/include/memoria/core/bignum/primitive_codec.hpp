@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,7 +29,7 @@ template <typename> class ValueCodec;
 
 template <typename V>
 class PrimitiveTypeCodec {
-    using Codec = IfThenElse<
+    using Codec = std::conditional_t<
             std::is_signed<V>::value,
             ValueCodec<int64_t>,
             ValueCodec<uint64_t>

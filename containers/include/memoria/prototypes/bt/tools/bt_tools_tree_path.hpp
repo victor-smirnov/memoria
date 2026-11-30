@@ -92,10 +92,6 @@ public:
         return path_[size_ - 1];
     }
 
-    const NodeT& root() const  {
-        return path_[size_ - 1];
-    }
-
     NodeT& operator[](size_t idx)
     {
         if (MMA_UNLIKELY(idx >= size_)) {

@@ -48,7 +48,7 @@ public:
     using DataDimenstionsList = typename DataTypeTraits<DataType>::DataDimensionsList;
 
     static constexpr uint32_t VERSION   = 1;
-    static constexpr size_t Dimensions  = ListSize<DataDimenstionsList>;
+    static constexpr size_t Dimensions  = meta::size<DataDimenstionsList>;
     static constexpr bool Indexed       = Indexed_;
     static constexpr size_t Columns     = Columns_;
     static constexpr size_t Indexes     = Indexed ? Columns : 0;
@@ -80,7 +80,7 @@ public:
     >::Type;
 
     template <size_t Idx>
-    using Dimension = Select<Idx, DataDimensionsStructs>;
+    using Dimension = meta::at<Idx, DataDimensionsStructs>;
 
     using ExtData       = DTTTypeDimensionsTuple<DataType>;
     using SparseObject  = PackedDataTypeBufferSO<ExtData, MyType>;

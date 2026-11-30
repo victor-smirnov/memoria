@@ -1,0 +1,593 @@
+# Produced by GCC 16.2.0, C++ 202400, with reflection.
+Constants
+  int8_t                       0x0000000000000001
+  uint8_t                      0x0000000000000002
+  int16_t                      0x0000000000000003
+  uint16_t                     0x0000000000000004
+  int32_t                      0x0000000000000005
+  uint32_t                     0x0000000000000006
+  int64_t                      0x0000000000000007
+  uint64_t                     0x0000000000000008
+  float                        0x0000000000000009
+  double                       0x000000000000000a
+  void                         0x000000000000000b
+  TinyInt                      0x0000000000000014
+  UTinyInt                     0x0000000000000015
+  SmallInt                     0x0000000000000016
+  USmallInt                    0x0000000000000018
+  Integer                      0x0000000000000017
+  UInteger                     0x0000000000000019
+  BigInt                       0x000000000000001a
+  UBigInt                      0x000000000000001b
+  Varchar                      0x000000000000001c
+  Varbinary                    0x000000000000001d
+  Real                         0x000000000000001e
+  Double                       0x000000000000001f
+  Timestamp                    0x0000000000000020
+  TimestampWithTZ              0x0000000000000021
+  Date                         0x0000000000000022
+  Time                         0x0000000000000023
+  TimeWithTZ                   0x0000000000000024
+  Boolean                      0x0000000000000025
+  BigDecimal                   0x0000000000000026
+  Decimal                      0x0000000000000027
+  Uid256                       0x0000000000000028
+  Uid128                       0x0000000000000029
+  Uid64                        0x000000000000002a
+  UUID                         0x00000000000b4f6f
+  UID64                        0x0056a0f551608616
+  UID256                       0x00002b18dcec4de3
+  CowBlockID<UID64>            0x060357b9f504fbfe
+  CowBlockID<UID256>           0xfc4e0d91d1a38e41
+  FixedArray<16>               0x5bc1867b638bfb69
+  BigInteger                   0x0000000000000032
+  StdString                    0x0000000000000041
+  CoreApiProfile               0x00021d003bcbe803
+  CoreApiProfileDT             0x010d48d097e9a3d1
+  SWMRSnapshotMetadata<CoreApiProfile> 0x5aa019791a538da0
+  SnapshotMetadataDT<CoreApiProfileDT> 0xb1dd879422cccab8
+
+CowProfile
+  profile         0x4380491c1951e684
+  api profile     0x00021d003bcbe803
+  block id        0xfc4e0d91d1a38e41
+  tree metadata   0xec9397d669993bdc
+
+CowProfile Set<FixedArray<16> >
+  container       0x996ee895924c4c7c
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xc4b4a1cb4793f305
+  leaf  [0]       0xc864aeb7f86f14a7
+
+CowProfile Set<Varchar>
+  container       0x8df8e4bdc3438c36
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x8352380c68e1e209
+  leaf  [0]       0x85ba4af741b8614e
+
+CowProfile Set<UUID>
+  container       0x5a763fdbeee89973
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xc4375279d341717f
+  leaf  [0]       0x125aa5df4e13e7d0
+
+CowProfile Vector<Varchar>
+  container       0xdb8369355aa4d8e6
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xc08300f73e02d62a
+  leaf  [0]       0xb11be57578ac8866
+
+CowProfile Vector<UTinyInt>
+  container       0x4ee958337120e4b3
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xa6eb2fa01ee2de16
+  leaf  [0]       0x80c8dab0c93ff188
+
+CowProfile Map<Varchar, Varchar>
+  container       0x703d18dd7a39c255
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xe7720a08bc1a9e84
+  leaf  [0]       0x63714211c57738d4
+
+CowProfile Map<BigInt, Varchar>
+  container       0x4ad275d7caee776b
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xc8fb6b49a33dcd30
+  leaf  [0]       0x0e1d30c726930a8c
+
+CowProfile Multimap<Varchar, Varchar>
+  container       0xef307c5664f77896
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xbb38ad9cdb773ca5
+  leaf  [0]       0xc5005d51e2fd91d5
+
+CowProfile Map<BigInt, BigInt>
+  container       0x8d86b7745cec6c1a
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xa5421846b88776fe
+  leaf  [0]       0x9e9f841b323a3073
+
+CowProfile Map<UID256, UID256>
+  container       0x1350c0798710fd5b
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x996beda0acd3e986
+  leaf  [0]       0xfb4a1ef3803c9b50
+
+CowProfile Map<UID256, UID64>
+  container       0x8490cba17d450f7c
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xb799d0e7cecc83c4
+  leaf  [0]       0x0e58ccb7b47379c7
+
+CowProfile Multimap<BigInt, UTinyInt>
+  container       0xf04b187cb4f0c31a
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x7fc8db456c4f0b2f
+  leaf  [0]       0x1ecd4c142c0516a7
+
+CowProfile Multimap<UUID, UTinyInt>
+  container       0x70804bcc42aa63a2
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xef500fc0c8a4fd41
+  leaf  [0]       0xbc67751ddb8fe746
+
+CowProfile Multimap<UBigInt, UBigInt>
+  container       0x3408f6413b8f7485
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xf22ef878ecc8f9ee
+  leaf  [0]       0x3c8d7da19872ab9e
+
+CowProfile AllocationMap
+  container       0x00141eeac6e921a2
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x010726a64bd74609
+  leaf  [0]       0xb54365522534bc2c
+
+CowProfile Map<UID256, CowBlockID<UID256> >
+  container       0x7d8b02c416dde9e9
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x15d349d1f2619e6e
+  leaf  [0]       0x7c53f95b60935965
+
+CowProfile Map<UID256, SnapshotMetadataDT<CoreApiProfileDT> >
+  container       0x3aac49432553c3e0
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x8e33fc54c93687ae
+  leaf  [0]       0xb55a452ac5727bf8
+
+CowProfile Sequence<2ul>
+  container       0x42571a172368aed5
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xa9a551d6adf067d1
+  leaf  [0]       0x4c724f7e137c69cf
+
+CowProfile Sequence<4ul>
+  container       0x49560517977d51f8
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xbbb845df9ecc4d40
+  leaf  [0]       0x4b56566ac175190a
+
+CowLiteProfile
+  profile         0x04d704756fe17829
+  api profile     0x00021d003bcbe803
+  block id        0x060357b9f504fbfe
+  tree metadata   0xec9397d669993bdc
+
+CowLiteProfile Set<FixedArray<16> >
+  container       0x996ee895924c4c7c
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x50b9153b3afe26cb
+  leaf  [0]       0xcb7a981c8973c026
+
+CowLiteProfile Set<Varchar>
+  container       0x8df8e4bdc3438c36
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xa2a889d8864b69f4
+  leaf  [0]       0x6580904ba1f3a895
+
+CowLiteProfile Set<UUID>
+  container       0x5a763fdbeee89973
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x17813d2e31210c6c
+  leaf  [0]       0x274cb0dc881a69b2
+
+CowLiteProfile Vector<Varchar>
+  container       0xdb8369355aa4d8e6
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xd391a71438f83e6f
+  leaf  [0]       0x0bd64ab2434f79a9
+
+CowLiteProfile Vector<UTinyInt>
+  container       0x4ee958337120e4b3
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x111408cf7d56d1c9
+  leaf  [0]       0x04f55231511ba8dd
+
+CowLiteProfile Map<Varchar, Varchar>
+  container       0x703d18dd7a39c255
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xa85fe2d395a6176f
+  leaf  [0]       0x807a3c73695d7b6c
+
+CowLiteProfile Map<BigInt, Varchar>
+  container       0x4ad275d7caee776b
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xf98ee966d683d647
+  leaf  [0]       0x0fb8579ac471423b
+
+CowLiteProfile Multimap<Varchar, Varchar>
+  container       0xef307c5664f77896
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x6d3ffe96fb554651
+  leaf  [0]       0x77822afa78aea1dd
+
+CowLiteProfile Map<BigInt, BigInt>
+  container       0x8d86b7745cec6c1a
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x0b052d6f9a2161f9
+  leaf  [0]       0xdfc1c2927fa9de20
+
+CowLiteProfile Map<UID256, UID256>
+  container       0x1350c0798710fd5b
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xdfd9d3b4597be42d
+  leaf  [0]       0x7fcf7e18a7c3e19b
+
+CowLiteProfile Map<UID256, UID64>
+  container       0x8490cba17d450f7c
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x8b0094d71e627a1e
+  leaf  [0]       0x09c6deebf1b0dc8a
+
+CowLiteProfile Multimap<BigInt, UTinyInt>
+  container       0xf04b187cb4f0c31a
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x455cf9a3e61ef304
+  leaf  [0]       0x8682a6753726c280
+
+CowLiteProfile Multimap<UUID, UTinyInt>
+  container       0x70804bcc42aa63a2
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x5f67e8b44dd015cd
+  leaf  [0]       0x1ebd8b9a628577d6
+
+CowLiteProfile Multimap<UBigInt, UBigInt>
+  container       0x3408f6413b8f7485
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x30ca31742d86bca0
+  leaf  [0]       0xda60376c37b4e53f
+
+CowLiteProfile AllocationMap
+  container       0x00141eeac6e921a2
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x9dfd8b86e4def06f
+  leaf  [0]       0xa251e660b7ebe5d3
+
+CowLiteProfile Map<UID256, CowBlockID<UID64> >
+  container       0xbc0a9b4f02a3aa19
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x084f2b4835b88e3c
+  leaf  [0]       0x3a6da13d09f10e09
+
+CowLiteProfile Map<UID256, SnapshotMetadataDT<CoreApiProfileDT> >
+  container       0x3aac49432553c3e0
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x4cfdd6f1de2162e3
+  leaf  [0]       0x743908cadd39bb8c
+
+CowLiteProfile Sequence<2ul>
+  container       0x42571a172368aed5
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x62482a71aa0a3887
+  leaf  [0]       0x204bf1060b9ec25a
+
+CowLiteProfile Sequence<4ul>
+  container       0x49560517977d51f8
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xb850a711d9f2daa2
+  leaf  [0]       0x3b79417a98881d28
+
+NoCowProfile
+  profile         0x5508da87b22c2fde
+  api profile     0x00021d003bcbe803
+  block id        0x00002b18dcec4de3
+  tree metadata   0xec9397d669993bdc
+
+NoCowProfile Set<FixedArray<16> >
+  container       0x996ee895924c4c7c
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x1653d629c837d952
+  leaf  [0]       0xbec0bcb55367c71d
+
+NoCowProfile Set<Varchar>
+  container       0x8df8e4bdc3438c36
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x4f55d88938bd5787
+  leaf  [0]       0x0de5b8d90b968230
+
+NoCowProfile Set<UUID>
+  container       0x5a763fdbeee89973
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x9e96899c43fe69a5
+  leaf  [0]       0x705921193fe4c12f
+
+NoCowProfile Vector<Varchar>
+  container       0xdb8369355aa4d8e6
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x8d536d76ec25af95
+  leaf  [0]       0xc2366115d74292c8
+
+NoCowProfile Vector<UTinyInt>
+  container       0x4ee958337120e4b3
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xf534b650daa9176f
+  leaf  [0]       0x4fc8d418239e33e4
+
+NoCowProfile Map<Varchar, Varchar>
+  container       0x703d18dd7a39c255
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x025122d38c1c6abc
+  leaf  [0]       0xa28790b9b83e8caf
+
+NoCowProfile Map<BigInt, Varchar>
+  container       0x4ad275d7caee776b
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xf659c4f27191eb07
+  leaf  [0]       0x9304a3754955319e
+
+NoCowProfile Multimap<Varchar, Varchar>
+  container       0xef307c5664f77896
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xc487e0e92b47087d
+  leaf  [0]       0x92c0e087dbb7c0d8
+
+NoCowProfile Map<BigInt, BigInt>
+  container       0x8d86b7745cec6c1a
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x465cf828707c8c66
+  leaf  [0]       0xf0cab05b164a12bb
+
+NoCowProfile Map<UID256, UID256>
+  container       0x1350c0798710fd5b
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x7dc4e2195477216b
+  leaf  [0]       0x8ff4997d263f89c9
+
+NoCowProfile Map<UID256, UID64>
+  container       0x8490cba17d450f7c
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xc7d1d33e7c2bb5bc
+  leaf  [0]       0xf3aa5a57f1ceb0c0
+
+NoCowProfile Multimap<BigInt, UTinyInt>
+  container       0xf04b187cb4f0c31a
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x40e7a7763a1154d6
+  leaf  [0]       0x2e55ce5abdcad542
+
+NoCowProfile Multimap<UUID, UTinyInt>
+  container       0x70804bcc42aa63a2
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x1070f9c1b69498f2
+  leaf  [0]       0x4c070e3202f9a567
+
+NoCowProfile Multimap<UBigInt, UBigInt>
+  container       0x3408f6413b8f7485
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xef004ac20d3623da
+  leaf  [0]       0x9e7c81c11c4375c8
+
+Registry CowProfile
+  0x00141eeac6e921a2 memoria::AllocationMap
+    block 0x010726a64bd74609
+    block 0xb54365522534bc2c
+  0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
+    block 0x996beda0acd3e986
+    block 0xfb4a1ef3803c9b50
+  0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
+    block 0x3c8d7da19872ab9e
+    block 0xf22ef878ecc8f9ee
+  0x3aac49432553c3e0 memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>
+    block 0x8e33fc54c93687ae
+    block 0xb55a452ac5727bf8
+  0x42571a172368aed5 memoria::Sequence<2ull>
+    block 0x4c724f7e137c69cf
+    block 0xa9a551d6adf067d1
+  0x49560517977d51f8 memoria::Sequence<4ull>
+    block 0x4b56566ac175190a
+    block 0xbbb845df9ecc4d40
+  0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
+    block 0x0e1d30c726930a8c
+    block 0xc8fb6b49a33dcd30
+  0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
+    block 0x80c8dab0c93ff188
+    block 0xa6eb2fa01ee2de16
+  0x5a763fdbeee89973 memoria::Set<memoria::UUID>
+    block 0x125aa5df4e13e7d0
+    block 0xc4375279d341717f
+  0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
+    block 0x63714211c57738d4
+    block 0xe7720a08bc1a9e84
+  0x70804bcc42aa63a2 memoria::Multimap<memoria::UUID, memoria::UTinyInt>
+    block 0xbc67751ddb8fe746
+    block 0xef500fc0c8a4fd41
+  0x7d8b02c416dde9e9 memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256>>
+    block 0x15d349d1f2619e6e
+    block 0x7c53f95b60935965
+  0x8490cba17d450f7c memoria::Map<memoria::UID256, memoria::UID64>
+    block 0x0e58ccb7b47379c7
+    block 0xb799d0e7cecc83c4
+  0x8d86b7745cec6c1a memoria::Map<memoria::BigInt, memoria::BigInt>
+    block 0x9e9f841b323a3073
+    block 0xa5421846b88776fe
+  0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
+    block 0x8352380c68e1e209
+    block 0x85ba4af741b8614e
+  0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
+    block 0xc4b4a1cb4793f305
+    block 0xc864aeb7f86f14a7
+  0xdb8369355aa4d8e6 memoria::Vector<memoria::Varchar>
+    block 0xb11be57578ac8866
+    block 0xc08300f73e02d62a
+  0xef307c5664f77896 memoria::Multimap<memoria::Varchar, memoria::Varchar>
+    block 0xbb38ad9cdb773ca5
+    block 0xc5005d51e2fd91d5
+  0xf04b187cb4f0c31a memoria::Multimap<memoria::BigInt, memoria::UTinyInt>
+    block 0x1ecd4c142c0516a7
+    block 0x7fc8db456c4f0b2f
+
+Registry CowLiteProfile
+  0x00141eeac6e921a2 memoria::AllocationMap
+    block 0x9dfd8b86e4def06f
+    block 0xa251e660b7ebe5d3
+  0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
+    block 0x7fcf7e18a7c3e19b
+    block 0xdfd9d3b4597be42d
+  0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
+    block 0x30ca31742d86bca0
+    block 0xda60376c37b4e53f
+  0x3aac49432553c3e0 memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>
+    block 0x4cfdd6f1de2162e3
+    block 0x743908cadd39bb8c
+  0x42571a172368aed5 memoria::Sequence<2ull>
+    block 0x204bf1060b9ec25a
+    block 0x62482a71aa0a3887
+  0x49560517977d51f8 memoria::Sequence<4ull>
+    block 0x3b79417a98881d28
+    block 0xb850a711d9f2daa2
+  0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
+    block 0x0fb8579ac471423b
+    block 0xf98ee966d683d647
+  0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
+    block 0x04f55231511ba8dd
+    block 0x111408cf7d56d1c9
+  0x5a763fdbeee89973 memoria::Set<memoria::UUID>
+    block 0x17813d2e31210c6c
+    block 0x274cb0dc881a69b2
+  0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
+    block 0x807a3c73695d7b6c
+    block 0xa85fe2d395a6176f
+  0x70804bcc42aa63a2 memoria::Multimap<memoria::UUID, memoria::UTinyInt>
+    block 0x1ebd8b9a628577d6
+    block 0x5f67e8b44dd015cd
+  0x8490cba17d450f7c memoria::Map<memoria::UID256, memoria::UID64>
+    block 0x09c6deebf1b0dc8a
+    block 0x8b0094d71e627a1e
+  0x8d86b7745cec6c1a memoria::Map<memoria::BigInt, memoria::BigInt>
+    block 0x0b052d6f9a2161f9
+    block 0xdfc1c2927fa9de20
+  0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
+    block 0x6580904ba1f3a895
+    block 0xa2a889d8864b69f4
+  0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
+    block 0x50b9153b3afe26cb
+    block 0xcb7a981c8973c026
+  0xbc0a9b4f02a3aa19 memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64>>
+    block 0x084f2b4835b88e3c
+    block 0x3a6da13d09f10e09
+  0xdb8369355aa4d8e6 memoria::Vector<memoria::Varchar>
+    block 0x0bd64ab2434f79a9
+    block 0xd391a71438f83e6f
+  0xef307c5664f77896 memoria::Multimap<memoria::Varchar, memoria::Varchar>
+    block 0x6d3ffe96fb554651
+    block 0x77822afa78aea1dd
+  0xf04b187cb4f0c31a memoria::Multimap<memoria::BigInt, memoria::UTinyInt>
+    block 0x455cf9a3e61ef304
+    block 0x8682a6753726c280
+
+Registry NoCowProfile
+  0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
+    block 0x7dc4e2195477216b
+    block 0x8ff4997d263f89c9
+  0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
+    block 0x9e7c81c11c4375c8
+    block 0xef004ac20d3623da
+  0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
+    block 0x9304a3754955319e
+    block 0xf659c4f27191eb07
+  0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
+    block 0x4fc8d418239e33e4
+    block 0xf534b650daa9176f
+  0x5a763fdbeee89973 memoria::Set<memoria::UUID>
+    block 0x705921193fe4c12f
+    block 0x9e96899c43fe69a5
+  0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
+    block 0x025122d38c1c6abc
+    block 0xa28790b9b83e8caf
+  0x70804bcc42aa63a2 memoria::Multimap<memoria::UUID, memoria::UTinyInt>
+    block 0x1070f9c1b69498f2
+    block 0x4c070e3202f9a567
+  0x8490cba17d450f7c memoria::Map<memoria::UID256, memoria::UID64>
+    block 0xc7d1d33e7c2bb5bc
+    block 0xf3aa5a57f1ceb0c0
+  0x8d86b7745cec6c1a memoria::Map<memoria::BigInt, memoria::BigInt>
+    block 0x465cf828707c8c66
+    block 0xf0cab05b164a12bb
+  0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
+    block 0x0de5b8d90b968230
+    block 0x4f55d88938bd5787
+  0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
+    block 0x1653d629c837d952
+    block 0xbec0bcb55367c71d
+  0xdb8369355aa4d8e6 memoria::Vector<memoria::Varchar>
+    block 0x8d536d76ec25af95
+    block 0xc2366115d74292c8
+  0xef307c5664f77896 memoria::Multimap<memoria::Varchar, memoria::Varchar>
+    block 0x92c0e087dbb7c0d8
+    block 0xc487e0e92b47087d
+  0xf04b187cb4f0c31a memoria::Multimap<memoria::BigInt, memoria::UTinyInt>
+    block 0x2e55ce5abdcad542
+    block 0x40e7a7763a1154d6
+

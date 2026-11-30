@@ -281,6 +281,14 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     virtual int64_t cp_timeout() const = 0;
     virtual int64_t set_cp_timeout(int64_t value) = 0;
 
+    // For tests of the allocation pool (docs/allocation-pool.md). A refill of
+    // the pool stops once the pool holds what the allocation that started it
+    // needs plus `extra_blocks` 4 KiB blocks, so that the pool stays near its
+    // minimum and the store refills it often. NO_POOL_REFILL_LIMIT (the
+    // default) lets a refill fill the pool's slots. Not persistent.
+    static constexpr uint64_t NO_POOL_REFILL_LIMIT = ~uint64_t{0};
+    virtual void set_pool_refill_limit(uint64_t extra_blocks) = 0;
+
     virtual Optional<SnapshotID> parent(const SnapshotID& snapshot_id) = 0;
     virtual Optional<std::vector<SnapshotID>> children(const SnapshotID& snapshot_id) = 0;
     virtual Optional<bool> is_transient(const SnapshotID& snapshot_id) = 0;

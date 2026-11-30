@@ -25,41 +25,6 @@
 
 namespace memoria {
 
-template <
-        typename Config,
-        typename List,
-        template <typename Config_, typename Item, typename LastResult> class Handler,
-        typename Accumulator
->
-struct ForEachItem;
-
-
-template <
-        typename Config,
-        template <typename, typename, typename> class Handler,
-        typename Accumulator
->
-struct ForEachItem<Config, TypeList<>, Handler, Accumulator> {
-    typedef Accumulator                                                         Result;
-};
-
-template <
-        typename Config,
-        typename Head,
-        typename ... Tail,
-        template <typename, typename, typename> class Handler,
-        typename Accumulator
->
-struct ForEachItem<Config, TypeList<Head, Tail...>, Handler, Accumulator> {
-    typedef typename ForEachItem<
-                Config,
-                TypeList<Tail...>,
-                Handler,
-                Handler<Config, Head, Accumulator>
-    >::Result                                                                   Result;
-};
-
-
 template <size_t Idx>
 struct ForEachIdx {
     constexpr size_t value() const {
@@ -115,35 +80,6 @@ struct ForEach<Idx, Idx> {
 };
 
 
-
-template <int32_t Idx, int32_t Size>
-struct ForOneOf {
-    template <typename Fn, typename... Args>
-    static auto process(int32_t stream, Fn&& fn, Args&&... args){
-        if (Idx == stream)
-        {
-            return fn.template process<Idx>(std::forward<Args>(args)...);
-        }
-        else {
-            return ForEach<Idx + 1, Size>::process(std::forward<Fn>(fn), std::forward<Args>(args)...);
-        }
-    }
-};
-
-
-template <int32_t Idx>
-struct ForOneOf<Idx, Idx> {
-    template <typename Fn, typename... Args>
-    static auto process(int32_t stream, Fn&& fn, Args&&... args){
-        if (Idx == stream)
-        {
-            return fn.template process<Idx>(std::forward<Args>(args)...);
-        }
-        else {
-            panic("ForOneOf: stream {} is not in [{}, {}]", stream, Idx, Idx);
-        }
-    }
-};
 
 }
 

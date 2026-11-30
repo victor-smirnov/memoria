@@ -328,9 +328,17 @@ public:
         return false;
     }
 
+    // The first meta page: its magic follows the page header, which is 16
+    // bytes in LMDB 0.9 and 24 in 1.0 (mp_txnid). The library opens only
+    // its own format, so the offset is that of the version it is built with.
     static bool is_my_block(const uint8_t* mem_block) {
         uint32_t mdb_magick = 0xBEEFC0DE;
-        const uint32_t* meta = ptr_cast<uint32_t>(mem_block + 16);
+#if MDB_VERSION_MAJOR >= 1
+        constexpr size_t page_header_size = 24;
+#else
+        constexpr size_t page_header_size = 16;
+#endif
+        const uint32_t* meta = ptr_cast<uint32_t>(mem_block + page_header_size);
         return *meta == mdb_magick;
     }
 

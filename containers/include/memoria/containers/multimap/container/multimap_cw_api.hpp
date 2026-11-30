@@ -22,7 +22,8 @@
 #include <memoria/containers/multimap/multimap_names.hpp>
 #include <memoria/containers/multimap/multimap_tools.hpp>
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/static_array.hpp>
 
@@ -35,43 +36,46 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(multimap::CtrWApiName)
+namespace multimap {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
-protected:
-    using typename Base::Profile;
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::CtrSizeT;
-    using typename Base::CtrSizesT;
-    using typename Base::ApiProfileT;
-    using typename Base::ShuttleTypes;
+public:
+    using Profile = typename Ctx::profile;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using CtrSizesT = typename Ctx::layout::CtrSizesT;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
 
-    using Key   = typename Types::Key;
-    using Value = typename Types::Value;
+    using Key = bt::ctr_param<Ctx, "key">;
+    using Value = bt::ctr_param<Ctx, "value">;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
     using ValueView = typename DataTypeTraits<Value>::ViewType;
 
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, ApiProfileT>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, ApiProfileT>;
 
-    using typename Base::KeysChunkT;
-    using typename Base::KeysChunkPtrT;
+    using KeysChunkT = typename multimap::CtrRApiPart<Ctx>::KeysChunkT;
+    using KeysChunkPtrT = typename multimap::CtrRApiPart<Ctx>::KeysChunkPtrT;
 
-    using typename Base::MultimapChunkTypes;
+    using MultimapChunkTypes = typename multimap::CtrRApiPart<Ctx>::MultimapChunkTypes;
 
 
-    using typename Base::KeysChunkImplT;
-    using typename Base::KeysChunkImplPtrT;
+    using KeysChunkImplT = typename multimap::CtrRApiPart<Ctx>::KeysChunkImplT;
+    using KeysChunkImplPtrT = typename multimap::CtrRApiPart<Ctx>::KeysChunkImplPtrT;
 
-    using typename Base::KeysPath;
+    using KeysPath = typename multimap::CtrRApiPart<Ctx>::KeysPath;
 
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, KeysPath, KeysChunkImplT>;
 
-    using CtrInputBuffer = typename Types::CtrInputBuffer;
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
 public:
 
@@ -79,10 +83,9 @@ public:
 
 
 
-    void append_entries(CtrBatchInputFn<CtrInputBuffer> producer)
+    void append_entries(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(self.size()));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
 
@@ -90,10 +93,9 @@ public:
         });
     }
 
-    void prepend_entries(CtrBatchInputFn<CtrInputBuffer> producer)
+    void prepend_entries(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(CtrSizeT{}));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
 
@@ -104,10 +106,9 @@ public:
 
 
 
-    void insert_entries(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
+    void insert_entries(this MyType& self, KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_map_find(before));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
 
@@ -115,17 +116,17 @@ public:
         });
     }
 
-    bool upsert(KeyView key, CtrBatchInputFn<CtrInputBuffer> producer)
+    bool upsert(this MyType& self, KeyView key, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(key));
 
             if (ii->is_found(key))
             {
-                LOGOS_TRY(auto jj, ii->iter_next(1));
+                LOGOS_TRY(auto jj, ii->iter_key_end());
+                // The removal returns the key's place: the new entry goes
+                // there, no search again.
                 LOGOS_TRY(auto kk, self.ctr_remove_range(std::move(ii), std::move(jj)));
-
                 LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(kk), producer));
                 return true;
             }
@@ -139,14 +140,13 @@ public:
 
 
 
-    bool remove(const KeyView& key)
+    bool remove(this MyType& self, const KeyView& key)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(key));
             if (ii->is_found(key))
             {
-                LOGOS_TRY(auto jj, ii->iter_next(1));
+                LOGOS_TRY(auto jj, ii->iter_key_end());
                 LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
                 return true;
             }
@@ -156,10 +156,9 @@ public:
     }
 
 
-    bool remove_all(const KeyView& from, const KeyView& to)
+    bool remove_all(this MyType& self, const KeyView& from, const KeyView& to)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
 
@@ -169,10 +168,9 @@ public:
         }, 2);
     }
 
-    bool remove_from(const KeyView& from)
+    bool remove_from(this MyType& self, const KeyView& from)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_seek_key(self.size()));
 
@@ -182,10 +180,9 @@ public:
     }
 
 
-    bool remove_before(const KeyView& to)
+    bool remove_before(this MyType& self, const KeyView& to)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(0));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
 
@@ -195,16 +192,56 @@ public:
     }
 
 
-protected:
+public:
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(multimap::CtrWApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace multimap
 
 
+}
 
-#undef M_PARAMS
-#undef M_TYPE
+namespace memoria::multimap {
+
+// The write functions of ICtrApi<Multimap<K, V>>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct WriteApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using KeyView   = typename Api::KeyView;
+    using KeysChunkPtrT = typename Api::KeysChunkPtrT;
+    using CtrInputBuffer = typename Api::CtrInputBuffer;
+
+    bool remove(const KeyView& key) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::remove(key);
+    }
+
+    bool remove_all(const KeyView& from, const KeyView& to) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::remove_all(from, to);
+    }
+
+    bool remove_from(const KeyView& from) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::remove_from(from);
+    }
+
+    bool remove_before(const KeyView& up_to) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::remove_before(up_to);
+    }
+
+    bool upsert(KeyView key, CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::upsert(key, producer);
+    }
+
+    void append_entries(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::append_entries(producer);
+    }
+
+    void prepend_entries(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::prepend_entries(producer);
+    }
+
+    void insert_entries(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::insert_entries(before, producer);
+    }
+};
 
 }

@@ -18,7 +18,7 @@
 #pragma once
 
 #include <memoria/core/types.hpp>
-#include <memoria/core/types/list/append.hpp>
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/datatypes/core.hpp>
@@ -62,7 +62,7 @@ struct DimensionsListBuilder<TL<T, Types...>, PkdStruct, TotalWidth, DimensionsS
         DimensionsStart
     >;
 
-    using Type = MergeLists<
+    using Type = meta::concat<
         Dimension,
         typename DimensionsListBuilder<
             TL<Types...>,
@@ -78,11 +78,11 @@ struct DimensionsListBuilder<TL<T, Types...>, PkdStruct, TotalWidth, DimensionsS
 
 template <typename PkdStruct, size_t Dimension, size_t TotalWidth, size_t DimensionsStart, size_t Idx>
 struct DimensionsListBuilder<TL<>, PkdStruct, Dimension, TotalWidth, DimensionsStart, Idx> {
-    using Type = MergeLists<>;
+    using Type = meta::concat<>;
 };
 
 
-template <typename List, typename PkdStruct, size_t StartIdx = 0, size_t Blocks = ListSize<List>>
+template <typename List, typename PkdStruct, size_t StartIdx = 0, size_t Blocks = meta::size<List>>
 struct DimensionsListWidthBuilder;
 
 template <typename T, typename PkdStruct, typename... Types, size_t Idx, size_t Blocks>

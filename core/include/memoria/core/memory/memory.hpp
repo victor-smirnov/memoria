@@ -125,21 +125,21 @@ auto memoria_dynamic_pointer_cast(const SharedPtr<TT>& ptr)
 namespace detail_ {
 
 template <typename T>
-struct UnPtrH: HasType<T> {};
+struct UnPtrH: std::type_identity<T> {};
 
 template <typename T>
-struct UnPtrH<std::shared_ptr<T>>: HasType<T> {};
+struct UnPtrH<std::shared_ptr<T>>: std::type_identity<T> {};
 
 template <typename T, typename Delete>
-struct UnPtrH<std::unique_ptr<T, Delete>>: HasType<T> {};
+struct UnPtrH<std::unique_ptr<T, Delete>>: std::type_identity<T> {};
 
 template <typename T>
-struct UnPtrH<boost::shared_ptr<T>>: HasType<T> {};
+struct UnPtrH<boost::shared_ptr<T>>: std::type_identity<T> {};
 
 }
 
 template <typename T>
-using UnPtr = typename detail_::UnPtrH<T>::Type;
+using UnPtr = typename detail_::UnPtrH<T>::type;
 
 
 }

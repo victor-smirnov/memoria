@@ -18,8 +18,7 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 
 
@@ -29,13 +28,18 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BranchCommonName)
+namespace bt {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) BranchCommonPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
 public:
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreePathT;
-    using typename Base::BranchNodeEntry;
-    using typename Base::BlockID;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
 
 
 public:
@@ -54,84 +58,90 @@ public:
         }
     };
 
-    Expected<BlockID> ctr_set_child_id(const TreeNodePtr& node, size_t child_idx, const BlockID& child_id)
+    Expected<BlockID> ctr_set_child_id(this MyType& self, const TreeNodePtr& node, size_t child_idx, const BlockID& child_id)
     {
-        LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
-        return self().branch_dispatcher().dispatch(node, SetChildIDFn(), child_idx, child_id);
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
+        return self.branch_dispatcher().dispatch(node, SetChildIDFn(), child_idx, child_id);
     }
 
-    Expected<void> ctr_create_new_root_block(TreePathT& path);
+    Expected<void> ctr_create_new_root_block(this MyType& self, TreePathT& path);
 
-    MEMORIA_V1_DECLARE_NODE_FN(GetNonLeafCapacityFn, capacity);
-    size_t ctr_get_branch_node_capacity(const TreeNodeConstPtr& node) const
+    struct GetNonLeafCapacityFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.capacity(std::forward<decltype(args)>(args)...);
+        }
+    };
+    size_t ctr_get_branch_node_capacity(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        return self().branch_dispatcher().dispatch(node, GetNonLeafCapacityFn());
+        return self.branch_dispatcher().dispatch(node, GetNonLeafCapacityFn());
     }
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(SplitNodeFn, split_to);
-    void ctr_split_branch_node(const TreeNodePtr& src, const TreeNodePtr& tgt, size_t split_at);
+    struct SplitNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.split_to(std::forward<decltype(args)>(args)...);
+        }
+    };
+    void ctr_split_branch_node(this MyType& self, const TreeNodePtr& src, const TreeNodePtr& tgt, size_t split_at);
 
-    MEMORIA_V1_DECLARE_NODE_FN(TryMergeNodesFn, merge_with);
-    Expected<bool> ctr_try_merge_branch_nodes(TreePathT& tgt_path, const TreePathT& src_path, size_t level);
-    Expected<bool> ctr_merge_branch_nodes(TreePathT& tgt_path, TreePathT& src_path, size_t level, bool only_if_same_parent = false);
+    struct TryMergeNodesFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.merge_with(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<bool> ctr_try_merge_branch_nodes(this MyType& self, TreePathT& tgt_path, const TreePathT& src_path, size_t level);
+    Expected<bool> ctr_merge_branch_nodes(this MyType& self, TreePathT& tgt_path, TreePathT& src_path, size_t level, bool only_if_same_parent = false);
 
-    MEMORIA_V1_DECLARE_NODE_FN(InsertFn, insert);
-    Expected<PkdUpdateStatus> ctr_insert_to_branch_node(
-            TreePathT& path,
+    struct InsertFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.insert(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<PkdUpdateStatus> ctr_insert_to_branch_node(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
             const BranchNodeEntry& keys,
-            const BlockID& id
-    );
+            const BlockID& id);
 
-    Expected<void> ctr_split_path(
-            TreePathT& path,
+    Expected<void> ctr_split_path(this MyType& self, TreePathT& path,
             size_t level,
-            size_t split_at
-    );
+            size_t split_at);
 
-    Expected<void> ctr_split_path_raw(
-            TreePathT& path,
+    Expected<void> ctr_split_path_raw(this MyType& self, TreePathT& path,
             size_t level,
-            size_t split_at
-    );
+            size_t split_at);
 
-    Expected<void> ctr_split_node(
-            TreePathT& path,
+    Expected<void> ctr_split_node(this MyType& self, TreePathT& path,
             size_t level,
-            const SplitFn& split_fn
-    )
+            const SplitFn& split_fn)
     {
-        LOGOS_TRY_VOID(ctr_split_node_raw(path, level, split_fn));
-        return self().ctr_expect_prev_node(path, level);
+        LOGOS_TRY_VOID(self.ctr_split_node_raw(path, level, split_fn));
+        return self.ctr_expect_prev_node(path, level);
     }
 
-    Expected<void> ctr_split_node_raw(
-            TreePathT& path,
+    Expected<void> ctr_split_node_raw(this MyType& self, TreePathT& path,
             size_t level,
-            const SplitFn& split_fn
-    );
+            const SplitFn& split_fn);
 
-    MEMORIA_V1_DECLARE_NODE_FN(RemoveSpaceFn, try_remove_entries);
-    Expected<void> ctr_remove_branch_content(TreePathT& path, size_t level, size_t start, size_t end);
+    struct RemoveSpaceFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.try_remove_entries(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<void> ctr_remove_branch_content(this MyType& self, TreePathT& path, size_t level, size_t start, size_t end);
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::BranchCommonName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
 
-M_PARAMS
-Expected<PkdUpdateStatus> M_TYPE::ctr_insert_to_branch_node(
-        TreePathT& path,
+template <typename Ctx>
+Expected<PkdUpdateStatus> bt::BranchCommonPart<Ctx>::ctr_insert_to_branch_node(this MyType& self, TreePathT& path,
         size_t level,
         size_t idx,
         const BranchNodeEntry& sums,
-        const BlockID& id
-)
+        const BlockID& id)
 {
-        auto& self = this->self();
 
         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
@@ -150,18 +160,16 @@ Expected<PkdUpdateStatus> M_TYPE::ctr_insert_to_branch_node(
 }
 
 
-M_PARAMS
-void M_TYPE::ctr_split_branch_node(const TreeNodePtr& src, const TreeNodePtr& tgt, size_t split_at)
+template <typename Ctx>
+void bt::BranchCommonPart<Ctx>::ctr_split_branch_node(this MyType& self, const TreeNodePtr& src, const TreeNodePtr& tgt, size_t split_at)
 {
-    auto& self = this->self();
     return self.branch_dispatcher().dispatch(src, tgt, SplitNodeFn(), split_at);
 }
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_create_new_root_block(TreePathT& path)
+template <typename Ctx>
+Expected<void> bt::BranchCommonPart<Ctx>::ctr_create_new_root_block(this MyType& self, TreePathT& path)
 {
-    auto& self = this->self();
 
     LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
@@ -184,10 +192,9 @@ Expected<void> M_TYPE::ctr_create_new_root_block(TreePathT& path)
     return self.set_root(new_root->id());
 }
 
-M_PARAMS
-Expected<bool> M_TYPE::ctr_try_merge_branch_nodes(TreePathT& tgt_path, const TreePathT& src_path, size_t level)
+template <typename Ctx>
+Expected<bool> bt::BranchCommonPart<Ctx>::ctr_try_merge_branch_nodes(this MyType& self, TreePathT& tgt_path, const TreePathT& src_path, size_t level)
 {
-    auto& self = this->self();
 
     self.ctr_check_same_paths(tgt_path, src_path, level + 1);
 
@@ -208,10 +215,7 @@ Expected<bool> M_TYPE::ctr_try_merge_branch_nodes(TreePathT& tgt_path, const Tre
     // the tree is in inconsistent state. So we need to backup the parent node too.
     LOGOS_TRY_VOID(self.ctr_remove_branch_node_entry(tgt_path, level + 1, parent_idx));
 
-    // FIXME. Here src is actually immutable.
-    // So ctr_cow_ref_children_after_merge should take const block ptr.
-
-    LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src.as_mutable()));
+    LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src));
 
     LOGOS_TRY_VOID(self.ctr_update_path(tgt_path, level));
     LOGOS_TRY_VOID(self.ctr_unref_block(src->id()));
@@ -220,15 +224,12 @@ Expected<bool> M_TYPE::ctr_try_merge_branch_nodes(TreePathT& tgt_path, const Tre
 }
 
 
-M_PARAMS
-Expected<bool> M_TYPE::ctr_merge_branch_nodes(
-        TreePathT& tgt_path,
+template <typename Ctx>
+Expected<bool> bt::BranchCommonPart<Ctx>::ctr_merge_branch_nodes(this MyType& self, TreePathT& tgt_path,
         TreePathT& src_path,
         size_t level,
-        bool only_if_same_parent
-)
+        bool only_if_same_parent)
 {
-    auto& self = this->self();
 
     auto is_same_parent = self.ctr_is_the_same_parent(tgt_path, src_path, level);
     if (is_same_parent)
@@ -244,7 +245,7 @@ Expected<bool> M_TYPE::ctr_merge_branch_nodes(
     }
     else if (!only_if_same_parent)
     {
-        LOGOS_TRY(auto merged, ctr_merge_branch_nodes(tgt_path, src_path, level + 1));
+        LOGOS_TRY(auto merged, self.ctr_merge_branch_nodes(tgt_path, src_path, level + 1));
         if (merged)
         {
             self.ctr_assign_path_nodes(tgt_path, src_path, level);
@@ -265,14 +266,11 @@ Expected<bool> M_TYPE::ctr_merge_branch_nodes(
 
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_split_node_raw(
-        TreePathT& path,
+template <typename Ctx>
+Expected<void> bt::BranchCommonPart<Ctx>::ctr_split_node_raw(this MyType& self, TreePathT& path,
         size_t level,
-        const SplitFn& split_fn
-)
+        const SplitFn& split_fn)
 {
-    auto& self = this->self();
 
     if (level + 1 == path.size())
     {
@@ -298,7 +296,7 @@ Expected<void> M_TYPE::ctr_split_node_raw(
         auto parent_size = self.ctr_get_node_size(path[level + 1], 0);
         size_t parent_split_idx = parent_size / 2;
 
-        LOGOS_TRY_VOID(ctr_split_path_raw(path, level + 1, parent_split_idx));
+        LOGOS_TRY_VOID(self.ctr_split_path_raw(path, level + 1, parent_split_idx));
 
         if (new_parent_idx < parent_split_idx)
         {
@@ -338,18 +336,15 @@ Expected<void> M_TYPE::ctr_split_node_raw(
     return {};
 }
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_split_path(
-        TreePathT& path,
+template <typename Ctx>
+Expected<void> bt::BranchCommonPart<Ctx>::ctr_split_path(this MyType& self, TreePathT& path,
         size_t level,
-        size_t split_at
-)
+        size_t split_at)
 {
     // it is assumed that level > 0
 
-    auto& self = this->self();
 
-    return ctr_split_node(
+    return self.ctr_split_node(
                 path,
                 level,
                 [&self, split_at](const TreeNodePtr& left, const TreeNodePtr& right)
@@ -358,15 +353,12 @@ Expected<void> M_TYPE::ctr_split_path(
     });
 }
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_split_path_raw(
-        TreePathT& path,
+template <typename Ctx>
+Expected<void> bt::BranchCommonPart<Ctx>::ctr_split_path_raw(this MyType& self, TreePathT& path,
         size_t level,
-        size_t split_at
-)
+        size_t split_at)
 {
-    auto& self = this->self();
-    return ctr_split_node_raw(
+    return self.ctr_split_node_raw(
                 path,
                 level,
                 [&self, split_at](const TreeNodePtr& left, const TreeNodePtr& right)
@@ -375,10 +367,9 @@ Expected<void> M_TYPE::ctr_split_path_raw(
     });
 }
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_remove_branch_content(TreePathT& path, size_t level, size_t start, size_t end)
+template <typename Ctx>
+Expected<void> bt::BranchCommonPart<Ctx>::ctr_remove_branch_content(this MyType& self, TreePathT& path, size_t level, size_t start, size_t end)
 {
-    auto& self = this->self();
 
     LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
     LOGOS_TRY_VOID(self.ctr_update_block_guard(path[level]));
@@ -393,8 +384,5 @@ Expected<void> M_TYPE::ctr_remove_branch_content(TreePathT& path, size_t level, 
 
     return {};
 }
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

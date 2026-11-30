@@ -18,45 +18,49 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/containers/collection/collection_entry_impl.hpp>
 #include <memoria/containers/collection/collection_names.hpp>
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
-#include <memoria/containers/collection/collection_shuttles.hpp>
 
 #include <vector>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(collection::CtrApiRName)
+namespace collection {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) CtrApiRPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
+
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
 
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::ShuttleTypes;
-    using typename Base::TreePathT;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
-protected:
-    using Key = typename Types::Key;
+public:
+    using Key = bt::ctr_param<Ctx, "key">;
 
-    using CtrSizeT = typename Types::CtrSizeT;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
 
-    using Profile   = typename Types::Profile;
+    using Profile = typename Ctx::profile;
 
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, Profile>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, Profile>;
 
-    struct CollectionChunkTypes: Types {
+    struct CollectionChunkTypes: bt::ChunkTypes<Ctx> {
         using CollectionKeyType = Key;
-        using ShuttleTypes = typename Base::ShuttleTypes;
     };
 
 
@@ -68,35 +72,25 @@ public:
     using CollectionChunkImplT = CollectionChunkImpl<CollectionChunkTypes>;
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
 
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::ContainerTypeName;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using ContainerTypeName = typename Ctx::name;
 
-    virtual ChunkSharedPtr seek_entry(CtrSizeT num) const
+    ChunkSharedPtr seek_entry(this const MyType& self, CtrSizeT num)
     {
-        auto& self = this->self();
         return value_or_throw(self.ctr_seek_entry(num));
     }
 
-    Expected<IterSharedPtr<CollectionChunkImplT>> ctr_seek_entry(CtrSizeT num) const
+    Expected<IterSharedPtr<CollectionChunkImplT>> ctr_seek_entry(this const MyType& self, CtrSizeT num)
     {
-        auto& self = this->self();
-        return self.ctr_descend(
-                    TypeTag<CollectionChunkImplT>{},
-                    TypeTag<bt::SkipForwardShuttle<ShuttleTypes, 0, CollectionChunkImplT>>{},
-                    num
-        );
+        return self.template ctr_ride_root<bt::rides::standard::seek>(std::type_identity<CollectionChunkImplT>{}, static_cast<uint64_t>(num));
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace collection
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(set::CtrApiRName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_PARAMS
-#undef M_TYPE
 
 }

@@ -64,16 +64,16 @@ template <typename Profile> struct DataTypeFromProfileTF;
 struct CoreApiProfileDT {};
 
 template <>
-struct ProfileFromDataTypeTF<CoreApiProfileDT>: HasType<CoreApiProfile> {};
+struct ProfileFromDataTypeTF<CoreApiProfileDT>: std::type_identity<CoreApiProfile> {};
 
 template <>
-struct DataTypeFromProfileTF<CoreApiProfile>: HasType<CoreApiProfileDT> {};
+struct DataTypeFromProfileTF<CoreApiProfile>: std::type_identity<CoreApiProfileDT> {};
 
 template <typename DT>
-using ProfileFromDataType = typename ProfileFromDataTypeTF<DT>::Type;
+using ProfileFromDataType = typename ProfileFromDataTypeTF<DT>::type;
 
 template <typename DT>
-using DataTypeFromProfile = typename DataTypeFromProfileTF<DT>::Type;
+using DataTypeFromProfile = typename DataTypeFromProfileTF<DT>::type;
 
 enum class ViewKind {
     BY_VALUE, BY_REF
@@ -217,12 +217,9 @@ using RealNumericDatatypes = TL<
     Real, Double
 >;
 
-using AllNumericDatatypes = MergeLists<
+using AllNumericDatatypes = meta::concat<
     IntegerNumericDatatypes, RealNumericDatatypes
 >;
-
-template <typename ViewT>
-struct ViewToDTMapping;
 
 
 }

@@ -28,7 +28,7 @@ file(GLOB_RECURSE PUBLIC_CTR_HEADERS include/*.*)
 
 target_sources(Containers
     PRIVATE ${PUBLIC_CTR_HEADERS}
-    PRIVATE ${GENERATED_MAIN_SOURCES} ${CTR_SOURCES}
+    PRIVATE ${CTR_SOURCES}
 )
 
 install(

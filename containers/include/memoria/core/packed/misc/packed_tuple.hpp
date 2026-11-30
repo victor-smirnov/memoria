@@ -36,7 +36,7 @@ namespace memoria {
 
 namespace detail {
 
-    template <typename PkdTuple, typename T, bool HasFF = HasFieldFactory<T>::Value>
+    template <typename PkdTuple, typename T, bool HasFF = HasFieldFactory<T>::value>
     struct PkdTupleValueHandler;
 
 
@@ -256,7 +256,7 @@ public:
 
         return ForEach<0, TupleSize>::process_expected_fn([&](auto idx) -> Expected<void> {
             using T = std::tuple_element_t<idx, Tuple>;
-            if constexpr (HasFieldFactory<T>::Value && !std::is_same_v<T, std::tuple<>>) {
+            if constexpr (HasFieldFactory<T>::value && !std::is_same_v<T, std::tuple<>>) {
                 size_t size = Base::element_size(idx);
                 if (size > 0 && size < sizeof(T)) {
                     return make_error(ErrorCode::CORRUPT_DATA,

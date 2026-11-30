@@ -23,6 +23,8 @@ target_link_libraries(ContainersApi PUBLIC Core)
 target_include_directories(ContainersApi PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/${MEMORIA_INCLUDES_INSTALL_DIR}/containers-api/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  # memoria/generator/profile_switches.hpp, written by CMake
+  $<BUILD_INTERFACE:${MEMORIA_GENERATED_INCLUDE_DIR}>
 )
 
 file(GLOB CTR_API_SOURCES *.cpp)

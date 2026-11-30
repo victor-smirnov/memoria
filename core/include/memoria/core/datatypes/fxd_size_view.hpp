@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -110,11 +111,6 @@ public:
     }
 };
 
-template <>
-struct ViewToDTMapping<bool>: HasType<Boolean> {};
-
-template <>
-struct ViewToDTMapping<FxdSizeView<bool, ViewKind::BY_VALUE>>: HasType<Boolean> {};
 
 
 }

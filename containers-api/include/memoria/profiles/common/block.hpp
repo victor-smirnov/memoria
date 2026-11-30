@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/profiles/forward.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
 
 #include <memoria/core/tools/id.hpp>
@@ -94,10 +95,6 @@ public:
 };
 
 
-
-
-template <typename Profile>
-struct ProfileSpecificBlockTools;
 
 
 template <
@@ -360,7 +357,8 @@ struct BlockPtrCastable<BasicBlockHeader, AbstractPage<BlockIdT, SnapshotID>, X>
 }
 
 
-template <typename StoreT, typename PageT, typename BlockID, typename Base = EmptyType>
+// The default of Base is in memoria/profiles/forward.hpp.
+template <typename StoreT, typename PageT, typename BlockID, typename Base>
 class PageShared: public Base {
 protected:
     BlockID id_;

@@ -57,7 +57,7 @@ public:
     using Array     = PackedDataTypeBufferT<DataType, Indexed, Columns, Ordering>;
     using Bitmap    = PkdSSRLESeqT<2, 256, true> ;//  PkdFSSeq<typename PkdFSSeqTF<1>::Type>;
 
-    using FieldsList = MergeLists<
+    using FieldsList = meta::concat<
                 typename Base::FieldsList,
                 typename Array::FieldsList,
                 typename Bitmap::FieldsList,

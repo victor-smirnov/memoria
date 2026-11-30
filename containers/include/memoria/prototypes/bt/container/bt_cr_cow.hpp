@@ -18,10 +18,9 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 
 #include <vector>
@@ -29,33 +28,31 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsRName)
+namespace bt {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read, bt::When::cow) CoWOpsRPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
-    using typename Base::SnapshotID;
-    using typename Base::BlockID;
-    using typename Base::Profile;
-    using typename Base::BlockType;
-    using typename Base::ContainerTypeName;
 
-    Expected<void> ctr_unref_block(const BlockID& block_id)
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using SnapshotID = ProfileSnapshotID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using BlockType = ProfileBlockType<typename Ctx::profile>;
+    using ContainerTypeName = typename Ctx::name;
+
+    Expected<void> ctr_unref_block(this MyType& self, const BlockID& block_id)
     {
-        auto& self = this->self();
         return self.store().unref_block(block_id);
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::CoWOpsRName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

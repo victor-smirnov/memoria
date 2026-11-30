@@ -159,6 +159,12 @@ protected:
 
     RemovingBlocksConsumerFn removing_blocks_consumer_fn_{};
     CDescrPtr head_snapshot_descriptor_{};
+
+    // The size of the head's list of deallocations deferred to the next
+    // consistency point when this snapshot started. This snapshot appends
+    // to the list (add_cp_postponed_deallocation()); a rollback drops what
+    // it appended, the blocks are still used by the head.
+    size_t head_cp_deallocations_at_start_{};
     CDescrPtr consistency_point_snapshot_descriptor_{};
 
 
@@ -316,6 +322,65 @@ public:
         return blockmap_update_cost() + allocation_map_leaf_cost();
     }
 
+    // The budget of system allocations (L0 blocks) from the last safe point
+    // on, and what they have taken. Each safe point opens a window with the
+    // bound above that covers the work up to the next one:
+    //
+    //  - init_snapshot(): 1, the superblock;
+    //  - allocate_ordinary_block(): U, the BlockMap update of the block;
+    //  - ensure_leaf_update_budget(): L, one leaf of an allocation map update;
+    //  - a refill: unbounded here, populate_allocation_pool() pays each leaf
+    //    from the pool and return_small_extents() counts its leaves;
+    //  - prepare(), after the leaves of the deallocations are copied: 0.
+    //
+    // A system allocation beyond the window's budget means that a bound is
+    // wrong, and a pool at its minimum would have run out in the middle of
+    // an update: an assertion.
+    static constexpr uint64_t UNBOUNDED_WINDOW = ~uint64_t{0};
+    uint64_t system_window_budget_{UNBOUNDED_WINDOW};
+    uint64_t system_window_spent_{};
+    const char* system_window_name_{"store initialization"};
+
+    // R + L at the last ensure_leaf_update_budget().
+    uint64_t last_leaf_budget_{};
+
+    void open_system_window(uint64_t budget, const char* name)
+    {
+        system_window_budget_ = budget;
+        system_window_spent_ = 0;
+        system_window_name_ = name;
+    }
+
+    void count_system_allocation(int32_t level)
+    {
+        system_window_spent_ += uint64_t{1} << level;
+#ifndef MEMORIA_V1_NO_ASSERTS
+        if (MMA_UNLIKELY(system_window_spent_ > system_window_budget_)) {
+            assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "system_window_spent_ <= system_window_budget_",
+                format_u8("ASSERT FAILURE: system allocations of {} L0 blocks exceed the budget of {} for {}",
+                          system_window_spent_, system_window_budget_, system_window_name_));
+        }
+#endif
+    }
+
+    // Restores the window it found, for a refill inside another window.
+    class UnboundedWindowScope {
+        SWMRStoreWritableSnapshotBase& snp_;
+        uint64_t budget_, spent_;
+        const char* name_;
+    public:
+        UnboundedWindowScope(SWMRStoreWritableSnapshotBase& snp):
+            snp_(snp), budget_(snp.system_window_budget_), spent_(snp.system_window_spent_), name_(snp.system_window_name_)
+        {
+            snp_.system_window_budget_ = UNBOUNDED_WINDOW;
+        }
+        ~UnboundedWindowScope() noexcept {
+            snp_.system_window_budget_ = budget_;
+            snp_.system_window_spent_ = spent_;
+            snp_.system_window_name_ = name_;
+        }
+    };
+
     bool is_system_allocation(const CtrID& ctr_id) const
     {
         return ctr_id == AllocationMapCtrID ||
@@ -345,6 +410,7 @@ public:
     {
         auto alc = allocation_pool_->allocate_reserved(level);
         if (MMA_LIKELY(alc.has_value())) {
+            count_system_allocation(level);
             return alc.value();
         }
 
@@ -363,14 +429,22 @@ public:
         // yet. The pool then holds the whole file and is not refilled.
         if (MMA_LIKELY(!init_store_mode_))
         {
-            allocation_pool_->set_reserve(allocation_pool_reserve());
+            uint64_t reserve = allocation_pool_reserve();
+            allocation_pool_->set_reserve(reserve);
             if (!allocation_pool_->can_allocate(level)) {
-                refill_allocation_pool(level);
+                // A refill of the level adds extents of the level and above
+                // only, so adding 2^level blocks gives a block of the level.
+                uint64_t block = uint64_t{1} << level;
+                uint64_t needed = std::max<uint64_t>(reserve, allocation_pool_->level0_total()) + block;
+                refill_allocation_pool(level, needed);
             }
         }
 
         auto alc = allocation_pool_->allocate_one(level);
         if (MMA_LIKELY(alc.has_value())) {
+            if (MMA_LIKELY(!init_store_mode_)) {
+                open_system_window(blockmap_update_cost(), "the BlockMap update of a new block");
+            }
             return alc.value();
         }
 
@@ -485,6 +559,7 @@ public:
 
         // HEAD is always defined here
         head_snapshot_descriptor_ = head;
+        head_cp_deallocations_at_start_ = head->postponed_deallocations().size();
         consistency_point_snapshot_descriptor_ = consistency_point;
 
         auto head_snp = store_->do_open_readonly(head);
@@ -503,10 +578,13 @@ public:
         // parent, see SWMRSuperblock::init_from().
         auto head_sb   = get_superblock(head_snapshot_descriptor_->superblock_ptr());
         auto parent_sb = get_superblock(parent_snapshot_descriptor->superblock_ptr());
+
+        // The previous prepare() left the pool holding the superblock.
+        open_system_window(1, "the superblock of a new snapshot");
         auto superblock = allocate_superblock(
             head_sb.get(),
             parent_sb.get(),
-            ProfileTraits<Profile>::make_random_snapshot_id()
+            profiles::make_random_snapshot_id<Profile>()
         );
 
         uint64_t sb_pos = std::get<0>(superblock);
@@ -564,7 +642,7 @@ public:
         awaiting_init_allocations_.push_back(allocation_pool_->allocate_one(0).value());
         awaiting_init_allocations_.push_back(allocation_pool_->allocate_one(0).value());
 
-        SnapshotID snapshot_id = ProfileTraits<Profile>::make_random_snapshot_id();
+        SnapshotID snapshot_id = profiles::make_random_snapshot_id<Profile>();
 
         auto superblock = allocate_superblock(nullptr, nullptr, snapshot_id, buffer_size);
         uint64_t sb_pos = std::get<0>(superblock);
@@ -695,13 +773,33 @@ public:
     // on block allocation above. Every leaf the refill updates is paid from
     // the reserve, and the refill stops when the pool can't pay for another
     // leaf.
-    void refill_allocation_pool(int32_t level)
+    //
+    // `needed` is what the caller wants the pool to hold, in L0 blocks. A
+    // refill normally takes more, as much as the pool's slots hold; with the
+    // store's refill limit (ISWMRStore::set_pool_refill_limit()) it stops at
+    // `needed` plus the limit.
+    void refill_allocation_pool(int32_t level, uint64_t needed)
     {
         if (MMA_UNLIKELY(populating_allocation_pool_)) {
             MEMORIA_MAKE_GENERIC_ERROR("Internal error: refill_allocation_pool() re-entry.").do_throw();
         }
 
         FlagScope scope(populating_allocation_pool_);
+        UnboundedWindowScope window(*this);
+
+        uint64_t extra = store_->pool_refill_limit();
+        uint64_t target = AllocationPoolT::NO_REFILL_TARGET;
+        if (extra != Store::NO_POOL_REFILL_LIMIT) {
+            target = needed + std::min<uint64_t>(extra, AllocationPoolT::NO_REFILL_TARGET - 1 - needed);
+        }
+
+        struct TargetScope {
+            AllocationPoolT* pool;
+            ~TargetScope() noexcept {
+                pool->set_refill_target(AllocationPoolT::NO_REFILL_TARGET);
+            }
+        } target_scope{allocation_pool_};
+        allocation_pool_->set_refill_target(target);
 
         uint64_t leaf_cost = allocation_map_leaf_cost();
 
@@ -710,6 +808,8 @@ public:
         }
 
         allocation_map_ctr_->populate_allocation_pool(*allocation_pool_, level, leaf_cost);
+
+        allocation_pool_->assert_invariants();
     }
 
     // Returns a few of the smallest extents from the pool to the allocation
@@ -785,6 +885,18 @@ public:
         head_snapshot_descriptor_->postponed_deallocations().push_back(meta);
     }
 
+    // The block is allocated in the map of the last consistency point: the
+    // head's map when the head is the consistency point.
+    bool allocated_in_consistency_point(const AllocationMetadataT& meta)
+    {
+        auto& map = consistency_point_allocation_map_ctr_ ? consistency_point_allocation_map_ctr_ : head_allocation_map_ctr_;
+        if (!map || !head_snapshot_descriptor_) {
+            return false;
+        }
+        auto status = map->get_allocation_status(meta.level(), meta.position());
+        return status && status.value() != AllocationMapEntryStatus::FREE;
+    }
+
 
     // Makes the pool hold the reserve plus the cost of one allocation map
     // leaf update (R + L, see the comment on block allocation). Called
@@ -815,7 +927,7 @@ public:
         while (allocation_pool_->level0_total() < required)
         {
             uint64_t before = allocation_pool_->level0_total();
-            refill_allocation_pool(0);
+            refill_allocation_pool(0, required);
 
             if (allocation_pool_->level0_total() <= before) {
                 fail_snapshot(fmt::format(
@@ -828,6 +940,9 @@ public:
                 ));
             }
         }
+
+        last_leaf_budget_ = required;
+        open_system_window(allocation_map_leaf_cost(), "one allocation map leaf update");
     }
 
     // Copies the allocation map leaves of the allocations (touch_bits), so
@@ -889,16 +1004,20 @@ public:
             }
         }
 
-        // The leaves are copied, so the updates below allocate nothing.
+        // The leaves are copied, so the updates below, and the ones of the
+        // evicted blocks in prepare(), allocate nothing.
+        open_system_window(0, "the deallocations in prepare() after their leaves are copied");
+
         if (all_postponed_deallocations.size() > 0)
         {            
             // Mark blocks as free            
             allocation_map_ctr_->setup_bits(all_postponed_deallocations.span(), false);
         }
 
+        // The list is cleared by commit(): a rollback after prepare() keeps
+        // the entries of the snapshots before this one.
         if (consistency_point && head_snapshot_descriptor_) {
             allocation_map_ctr_->setup_bits(head_snapshot_descriptor_->postponed_deallocations().span(), false);
-            head_snapshot_descriptor_->clear_postponed_deallocations();
         }
     }
 
@@ -992,14 +1111,25 @@ private:
 
             history_ctr_->upsert_key(sb->snapshot_id(), meta);
 
+            // The history of the last consistency point still has the evicted
+            // snapshots, and a crash restores it. Without a new consistency
+            // point, a block the last one has allocated waits in the head's
+            // deferred list for the next one; the others are free now.
             ArenaBuffer<AllocationMetadataT> evicting_blocks;
             store_->for_all_evicting_snapshots([&](SnapshotDescriptorT* snapshot_descriptor){
                 auto snp = store_->do_open_writable(snapshot_descriptor, [&](const BlockID& id, const AllocationMetadataT& meta){
-                    evicting_blocks.push_back(meta);
+                    if (!do_consistency_point_ && allocated_in_consistency_point(meta)) {
+                        add_cp_postponed_deallocation(meta);
+                    }
+                    else {
+                        evicting_blocks.push_back(meta);
+                    }
                 }, true);
                 snp->remove_all_blocks(&counters_);
             });
 
+            // Also with no evicted blocks: its budget leaves the pool holding
+            // R + L, see the assertion before the pool is stored.
             touch_allocation_map(evicting_blocks);
 
             // Note: All deallocation before this line MUST do 'touch bits' to
@@ -1031,6 +1161,12 @@ private:
                 allocation_map_ctr_->setup_bits(evicting_blocks.span(), false);
             }
 
+            // touch_allocation_map() above runs even without evicted blocks,
+            // and its budget is the last update of the pool: the next
+            // snapshot finds R + L blocks, its superblock and the first leaf
+            // of a refill.
+            MEMORIA_ASSERT(allocation_pool_->level0_total(), >=, last_leaf_budget_);
+            allocation_pool_->assert_invariants();
             allocation_pool_->store(sb->allocation_pool_data());
 
             if (MMA_UNLIKELY(allocation_pool_->level0_total() < 1))
@@ -1062,6 +1198,17 @@ public:
             ).do_throw();
         }
 
+        // The deallocations deferred to a consistency point are done if this
+        // snapshot made one, else they wait in the new head.
+        if (head_snapshot_descriptor_) {
+            if (do_consistency_point_) {
+                head_snapshot_descriptor_->clear_postponed_deallocations();
+            }
+            else {
+                head_snapshot_descriptor_->transfer_postponed_deallocations_to(snapshot_descriptor_.get());
+            }
+        }
+
         store_->do_commit(Base::snapshot_descriptor_, do_consistency_point_, this);
         state_ = State::COMMITTED;
     }
@@ -1078,6 +1225,10 @@ public:
         }
 
         *allocation_pool_ = pool_checkpoint_;
+        allocation_pool_->assert_invariants();
+        if (head_snapshot_descriptor_) {
+            head_snapshot_descriptor_->truncate_postponed_deallocations(head_cp_deallocations_at_start_);
+        }
         state_ = State::ROLLED_BACK;
         store_->do_rollback(Base::snapshot_descriptor_);
     }
@@ -1382,7 +1533,9 @@ public:
             uint64_t before = allocation_pool_->level0_total();
             bool had_room = allocation_pool_->has_room(level);
 
-            refill_allocation_pool(level);
+            uint64_t at_level = allocation_pool_->blocks_at(level);
+            uint64_t needed = std::max<uint64_t>(required, before + (blocks > at_level ? (blocks - at_level) << level : 0));
+            refill_allocation_pool(level, needed);
 
             if (allocation_pool_->level0_total() <= before)
             {
@@ -1521,8 +1674,10 @@ public:
         }
         else
         {
+            // get_allocation_status() takes the position in 4 KiB blocks and
+            // reads the bit of the level that covers it.
             int32_t level = block_alc.level();
-            int64_t ll_allocator_block_pos = block_alc.position() >> block_alc.level();
+            int64_t ll_allocator_block_pos = block_alc.position();
 
             if (head_allocation_map_ctr_)
             {
@@ -1744,16 +1899,36 @@ public:
         {
             SnapshotDescriptorT* cd = head.get();
 
-            while (cd && visit_snapshot(cd))
+            // Up to the snapshot the branch started from: the snapshots
+            // above it are another branch's (the walk took them before,
+            // when that branch had not moved on since: their persistent
+            // snapshots and head became transient, and past the root it
+            // dereferenced null).
+            //
+            // Each snapshot of the branch is marked as of a removed branch:
+            // they stay in the history until the next commit evicts them,
+            // and a crash before it restores that history, where the
+            // branch's head would be a head again (HistoryTree::load()).
+            while (cd && cd->branch() == branch_name && visit_snapshot(cd))
             {
                 if (!cd->is_transient()){
                     remove_snapshot(cd->snapshot_id());
                 }
+                set_removed_branch(cd->snapshot_id(), true);
 
                 cd = cd->parent();
             }
 
-            set_removed_branch(cd->snapshot_id(), true);
+            // The walk stops at a snapshot other branches started from: it
+            // and the branch's snapshots before it stay, for them. They are
+            // still of the removed branch: marked, a reopen does not make
+            // the last of them the branch's head again.
+            while (cd && cd->branch() == branch_name)
+            {
+                set_removed_branch(cd->snapshot_id(), true);
+                cd = cd->parent();
+            }
+
             return true;
         }
         else {

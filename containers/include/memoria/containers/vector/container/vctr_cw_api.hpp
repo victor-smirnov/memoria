@@ -21,7 +21,10 @@
 #include <memoria/containers/vector/vctr_names.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
+#include <memoria/containers/collection/collection_cr_api.hpp>
+#include <memoria/containers/collection/collection_cw_api.hpp>
 
 #include <memoria/api/vector/vector_api.hpp>
 
@@ -29,26 +32,31 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(mvector::CtrApiWName)
+namespace mvector {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrApiWPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
 
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
 
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::CtrSizeT;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
 
-protected:
-    using Value = typename Types::Value;
-    using ValueDataType = typename Types::ValueDataType;
+public:
+    using Value = bt::ctr_param<Ctx, "value">;
+    using ValueDataType = bt::ctr_param<Ctx, "value">;
     using ViewType  = DTTViewType<ValueDataType>;
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, Profile>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, Profile>;
 
-    using CtrInputBuffer = typename Types::CtrInputBuffer;
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
     using ValuesPath = IntList<0, 1>;
 
@@ -58,13 +66,12 @@ public:
     using ChunkSharedPtr = IterSharedPtr<CollectionChunkT>;
 
 
-    using typename Base::CollectionChunkTypes;
-    using typename Base::CollectionChunkImplT;
+    using CollectionChunkTypes = typename collection::CtrApiRPart<Ctx>::CollectionChunkTypes;
+    using CollectionChunkImplT = typename collection::CtrApiRPart<Ctx>::CollectionChunkImplT;
 
-    ChunkSharedPtr insert(CtrSizeT at, CtrInputBuffer& buffer)
+    ChunkSharedPtr insert(this MyType& self, CtrSizeT at, CtrInputBuffer& buffer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
 
@@ -73,10 +80,9 @@ public:
         });
     }
 
-    ChunkSharedPtr insert(CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr insert(this MyType& self, CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
 
@@ -98,10 +104,9 @@ public:
     };
 
 
-    void set(CtrSizeT pos, ViewType view)
+    void set(this MyType& self, CtrSizeT pos, ViewType view)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(pos));
 
             LOGOS_TRY_VOID(self.template ctr_update_entry2<ValuesPath>(std::move(iter), ValueBuffer<ViewType>(view)));
@@ -110,10 +115,9 @@ public:
         });
     }
 
-    ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
 
@@ -122,10 +126,9 @@ public:
         });
     }
 
-    ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
 
@@ -133,7 +136,56 @@ public:
             return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
         });
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace mvector
+
+
+}
+
+namespace memoria::mvector {
+
+// The write functions of ICtrApi<Vector<V>>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct WriteApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using ChunkPtr  = typename Api::ChunkIteratorPtr;
+    using CtrInputBuffer = typename Api::CtrInputBuffer;
+    using DataType  = typename Api::DataTypeT;
+    using ViewType  = typename Api::ViewType;
+
+    ChunkPtr insert(CtrSizeT at, CtrInputBuffer& buffer) override {
+        return this->adapted().mvector::CtrApiWPart<Ctx>::insert(at, buffer);
+    }
+
+    ChunkPtr insert(CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().mvector::CtrApiWPart<Ctx>::insert(at, producer);
+    }
+
+    void set(CtrSizeT pos, const ViewType& view) override {
+        return this->adapted().mvector::CtrApiWPart<Ctx>::set(pos, view);
+    }
+
+    ChunkPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().mvector::CtrApiWPart<Ctx>::prepend(producer);
+    }
+
+    ChunkPtr append(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().mvector::CtrApiWPart<Ctx>::append(producer);
+    }
+
+    void remove(CtrSizeT from, CtrSizeT to) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove(from, to);
+    }
+
+    void remove_from(CtrSizeT from) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove_from(from);
+    }
+
+    void remove_up_to(CtrSizeT pos) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove_up_to(pos);
+    }
+};
 
 }

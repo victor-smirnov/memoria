@@ -248,25 +248,27 @@ public:
         return mem_holder_ != nullptr;
     }
 
+    // The elements from `start` (and at most `size` of them); empty past the
+    // end. std::span has no length(): these had never been instantiated.
     OSpan subspan(size_t start) const
     {
-        if (start < span_.length()) {
+        if (start < span_.size()) {
             return OSpan(mem_holder_, span_.subspan(start));
         }
         else {
-            return OSpan(mem_holder_, span_.subspan(span_.length()));
+            return OSpan(mem_holder_, span_.subspan(span_.size()));
         }
     }
 
     OSpan subspan(size_t start, size_t size) const
     {
-        if (start < span_.length())
+        if (start < span_.size())
         {
-            size_t sz = (start + size) <= size ? size : (span_.length() - start);
+            size_t sz = (start + size) <= span_.size() ? size : (span_.size() - start);
             return OSpan(mem_holder_, span_.subspan(start, sz));
         }
         else {
-            return OSpan(mem_holder_, span_.subspan(span_.length(), 0));
+            return OSpan(mem_holder_, span_.subspan(span_.size(), 0));
         }
     }
 

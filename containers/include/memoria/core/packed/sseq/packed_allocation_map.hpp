@@ -540,7 +540,10 @@ public:
 
     size_t rank(size_t pos, size_t level) const noexcept
     {
-        size_t block_start = (pos / ValuesPerBranch) * ValuesPerBranch;
+        // The block that holds the bit before `pos`: at the end of the
+        // bitmap that is its last block, whose zeroes the index does not
+        // hold (a rank at the end of a leaf of one block was 0).
+        size_t block_start = pos ? ((pos - 1) / ValuesPerBranch) * ValuesPerBranch : 0;
 
         const BitmapType* bitmap = symbols(level);
 
@@ -550,7 +553,7 @@ public:
         if (MMA_LIKELY(block_start > 0))
         {
             const IndexType* idxs = index(level);
-            for (size_t c  = 0; c < pos / ValuesPerBranch; c++)
+            for (size_t c  = 0; c < block_start / ValuesPerBranch; c++)
             {
                 zeroes += idxs[c];
             }
@@ -748,11 +751,14 @@ public:
             // Marking a run leaves this level's index stale only for blocks
             // the scan has passed; rank() and select_fw() read the same stale
             // prefix, so the scan stays exact.
+            // A pool with a refill target takes a part of the run
+            // (AllocationPool::refill_units()), and the scan stops there.
             scan_unallocated(level, [&](size_t pos, size_t size) {
-                if (pool.add(base + (pos << level), size << level, level)) {
+                size_t units = pool.refill_units(level, size);
+                if (units > 0 && pool.add(base + (pos << level), units << level, level)) {
                     updated = true;
-                    set_bits(level, pos, size);
-                    return true;
+                    set_bits(level, pos, units);
+                    return units == size;
                 }
                 else {
                     return false;

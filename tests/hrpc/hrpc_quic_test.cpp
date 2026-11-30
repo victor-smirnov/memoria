@@ -528,6 +528,8 @@ public:
         bool closed{false};
         bool close_code_set{false};
         uint64_t close_code{};
+        // MAX_STREAM_DATA frames the server sent for this stream.
+        int extended{0};
     };
     std::map<int64_t, Stream> streams;
     quic::QuicConnection* c{};
@@ -571,6 +573,7 @@ public:
     }
     int extend_max_stream_data(int64_t id, uint64_t) noexcept override {
         streams[id].blocked = false;
+        streams[id].extended++;
         c->kick();
         return 0;
     }
@@ -1854,6 +1857,54 @@ TEST_CASE( "QUIC limits: a consumer that stalls is not taken for a slow peer" ) 
     require_value(out->close());
     CHECK(result_i64(require_value(call->wait())) == 300);
     CHECK(server.stats().slow_messages_stopped == 0);
+}
+
+
+// The message timeout counts from the moment the window opens. A peer that
+// filled the window with half a message, then waited out a stalled
+// consumer, has the whole timeout to send the rest; before the fix the
+// clock ran from the last byte before the stall, and the stream was stopped
+// at the first check after the consumer came back.
+TEST_CASE( "QUIC limits: the message timeout starts when a closed window opens" ) {
+    if (skip_unless_quic()) {
+        SKIP("--transport quic only");
+    }
+    QuicSessionOptions options;
+    options.message_timeout = 300ms;
+    options.channel_window_bytes = 4096;
+    LocalServer server(server_config(options));
+    RawPeer peer(server.port());
+    peer.start_session();
+
+    int64_t call = peer.open(true);
+    auto rq = Request::make();
+    rq.set_output_channels(1);
+    rq.set_parameter(ARG1, 600);        // reads nothing for 600 ms
+    peer.app->write(call, call_frame(static_cast<CallID>(call), STALL, rq));
+
+    // Whole messages past three quarters of the window, then half of one:
+    // the peer may not send, and a message is in progress.
+    int64_t ch = peer.open(false);
+    Bytes data = preamble(1, 0, static_cast<CallID>(call));
+    int64_t n = 0;
+    while (data.size() < 3 * 4096 / 4) {
+        data = data + channel_frame(MessageType::CALL_CHANNEL_MESSAGE, static_cast<CallID>(call), 0, n++);
+    }
+    Bytes last = channel_frame(MessageType::CALL_CHANNEL_MESSAGE, static_cast<CallID>(call), 0, n++);
+    std::size_t half = last.size() / 2;
+    REQUIRE(data.size() + half < 4096);
+    data.insert(data.end(), last.begin(), last.begin() + half);
+    peer.app->write(ch, data);
+
+    // The consumer comes back and credits what it read; the peer answers
+    // late, but within the timeout of the window's opening.
+    REQUIRE(eventually([&] { return peer.app->streams[ch].extended > 0; }, 5s));
+    sleep_ms(150);
+    peer.app->write(ch, Bytes(last.begin() + half, last.end()), true);
+
+    REQUIRE(eventually([&] { return frame_types(peer.stream(call).in).size() == 1; }, 5s));
+    CHECK(server.stats().slow_messages_stopped == 0);
+    CHECK(!peer.quic->ended());
 }
 
 

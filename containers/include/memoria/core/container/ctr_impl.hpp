@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,15 +20,18 @@
 #include <memoria/core/container/container.hpp>
 
 #include <memoria/api/common/ctr_api.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <memory>
 
 namespace memoria {
 
-
+// The read-only and the writable container of CtrName for Profile, as the
+// stores create them (bt::ReadCtr and bt::WriteCtr, prototypes/bt/factory).
 template <typename CtrName, typename ROAllocator, typename Profile>
-class SharedCtr: public CtrTF<Profile, CtrName, CtrName>::Type {
-    using Base = typename CtrTF<Profile, CtrName, CtrName>::Type;
+class SharedCtr: public bt::ReadCtr<bt::Ctx<Profile, CtrName>> {
+    using Base = bt::ReadCtr<bt::Ctx<Profile, CtrName>>;
+    static_assert(sizeof(bt::ReadChecks<bt::Ctx<Profile, CtrName>>) > 0);   // the checks of the assembly
 public:
 
     SharedCtr(const SharedCtr&) = delete;
@@ -48,11 +52,10 @@ public:
     {}
 };
 
-
-
 template <typename CtrName, typename ROAllocator, typename Profile>
-class RWSharedCtr: public CtrTF<Profile, CtrName, CtrName>::RWType {
-    using Base = typename CtrTF<Profile, CtrName, CtrName>::RWType;
+class RWSharedCtr: public bt::WriteCtr<bt::Ctx<Profile, CtrName>> {
+    using Base = bt::WriteCtr<bt::Ctx<Profile, CtrName>>;
+    static_assert(sizeof(bt::WriteChecks<bt::Ctx<Profile, CtrName>>) > 0);  // the checks of the assembly
 public:
     RWSharedCtr(const RWSharedCtr&) = delete;
     RWSharedCtr(RWSharedCtr&&) = delete;
@@ -64,7 +67,6 @@ public:
     ):
         Base(allocator, name, type_decl)
     {}
-
 
     RWSharedCtr(
             const SnpSharedPtr<ROAllocator>& allocator,
@@ -80,38 +82,5 @@ public:
         Base(allocator, root_block)
     {}
 };
-
-
-
-
-template <typename CtrName, typename Profile>
-class SharedIter: public Iter<typename CtrTF<Profile, CtrName, CtrName>::Types::IterTypes> {
-    
-    using MyType1 = SharedIter<CtrName,Profile>;
-    
-    using CtrT = typename CtrTF<Profile, CtrName, CtrName>::Type;
-    using IterT = Iter<typename CtrTF<Profile, CtrName, CtrName>::Types::IterTypes>;
-
-    using CtrPtr = CtrSharedPtr<CtrT>;
-    using ConstCtrPtr = CtrSharedPtr<const CtrT>;
-    
-    using Base = Iter<typename CtrTF<Profile, CtrName, CtrName>::Types::IterTypes>;
-public:
-    SharedIter(): Base(){}
-
-    SharedIter(CtrPtr ptr): Base(std::move(ptr))
-    {
-        Base::iter_local_pos() = 0;
-    }
-
-    SharedIter(ConstCtrPtr ptr): Base(std::move(ConstPointerCast<CtrT>(ptr)))
-    {
-        Base::iter_local_pos() = 0;
-    }
-    
-    SharedIter(const MyType1& other): Base(other) {}
-    SharedIter(const IterT& other): Base(other) {}
-};
-
 
 }

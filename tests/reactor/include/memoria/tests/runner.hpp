@@ -130,6 +130,14 @@ void install_crash_handler();
 TestStatus replay_single_test(const U8String& test_path);
 
 void run_tests();
+/// Restricts run_tests2() to the suites whose name, up to the first '.', is
+/// one of `groups` ("Map" selects "Map.UID256" and "Map.Varchar"). An empty
+/// list selects every suite.
+void set_suite_groups(std::vector<std::string> groups);
+
+/// True if the suite is selected by set_suite_groups().
+bool suite_selected(std::string_view suite_name);
+
 /// Runs all tests in worker processes. Returns the number of failed tests.
 size_t run_tests2(size_t threads);
 

@@ -164,7 +164,7 @@ public:
     }
 
     virtual BlockID newId() override {
-        return ProfileTraits<Profile>::make_random_block_id();
+        return profiles::make_random_block_id<Profile>();
     }
 
     virtual SnpSharedPtr<StoreT> my_self_ptr()  override {

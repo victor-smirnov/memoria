@@ -286,7 +286,7 @@ public:
 }
 
 template <typename T>
-struct IsWrappingView: HasValue<bool, false> {};
+struct IsWrappingView: std::integral_constant<bool, false> {};
 
 struct MoveOwnershipTag{};
 
@@ -346,7 +346,7 @@ struct OwnNonNullHolding: BoolValue<false>{};
 template <typename ViewT>
 constexpr OwningKind OwningKindOf = detail::HasGetMemHolderMethod<ViewT>::Value ?
         (OwnNonNullHolding<ViewT>::Value ? OwningKind::HOLDING_NON_NULL : OwningKind::HOLDING):
-            IsWrappingView<ViewT>::Value ?
+            IsWrappingView<ViewT>::value ?
                 OwningKind::WRAPPING :
         OwningKind::EMBEDDED;
 

@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,62 +17,15 @@
 
 #pragma once
 
+// The implementation headers of NoCowProfile. The profile itself is its
+// description, memoria/profiles/defs/no_cow.hpp.
+
+#include <memoria/profiles/defs/no_cow.hpp>
+
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/profiles/common/block_nocow.hpp>
 #include <memoria/profiles/core_api/core_api_profile.hpp>
-#include <memoria/core/container/store.hpp>
 
+#include <memoria/core/container/store.hpp>
 #include <memoria/core/tools/uid_256.hpp>
 
-namespace memoria {
-
-template <typename ChildType = void>
-class NoCowProfileT  {};
-
-using NoCowProfile = NoCowProfileT<>;
-
-template <>
-struct ProfileTraits<NoCowProfile>: ApiProfileTraits<CoreApiProfile> {
-    using Base = ApiProfileTraits<CoreApiProfile>;
-
-    using typename Base::CtrID;
-    using typename Base::CtrSizeT;
-    using typename Base::SnapshotID;
-
-    using BlockGUID = UID256;
-    using BlockID = BlockGUID;
-    using Profile = NoCowProfile;
-
-    using Block = AbstractPage <BlockID, SnapshotID>;
-    using BlockType = Block;
-
-    using StoreType = IStore<Profile>;
-
-    using BlockShared = PageShared<StoreType, Block, BlockID>;
-
-    template <typename TargetBlockType>
-    using SharedBlockPtrTF = NoCowSharedBlockPtr<TargetBlockType, StoreType, BlockShared>;
-
-    using SharedBlockPtr       = NoCowSharedBlockPtr<Block, StoreType, BlockShared>;
-    using SharedBlockConstPtr  = NoCowSharedBlockPtr<const Block, StoreType, BlockShared>;
-
-    static constexpr bool IsCoW = false;
-
-    static BlockID make_random_block_id() {
-        return BlockID::make_random();
-    }
-
-    static BlockID make_random_block_guid() {
-        return BlockID::make_random();
-    }
-};
-
-template <>
-struct ProfileSpecificBlockTools<NoCowProfile>{
-    template <typename BlockT>
-    static void after_deserialization(BlockT*) noexcept {
-        // do nothing here
-    }
-};
-
-}

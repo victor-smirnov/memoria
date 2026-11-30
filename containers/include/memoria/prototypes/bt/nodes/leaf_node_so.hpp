@@ -57,19 +57,22 @@ public:
     using BranchSubstreamsStructList    = typename NodeType_::TypesT::BranchStreamsStructList;
     using LeafSubstreamsStructList      = typename NodeType_::TypesT::LeafStreamsStructList;
 
+    // Substream paths, looked up in the layout table (bt/factory/paths.hpp).
+    using LayoutPaths = bt::factory::Paths<typename NodeType_::TypesT::LayoutT>;
+
     template <typename PkdT>
     using PkdExtDataT = typename PkdT::ExtData;
 
-    using LeafSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<LeafSubstreamsStructList>>;
-    using LeafExtData = MakeTuple<LeafSubstreamExtensionsList>;
+    using LeafSubstreamExtensionsList = meta::transform<PkdExtDataT, typename NodeType_::TypesT::LeafStructList>;
+    using LeafExtData = meta::to_tuple<LeafSubstreamExtensionsList>;
 
-    using BranchSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<BranchSubstreamsStructList>>;
-    using BranchExtData = MakeTuple<BranchSubstreamExtensionsList>;
+    using BranchSubstreamExtensionsList = meta::transform<PkdExtDataT, typename NodeType_::TypesT::BranchStructList>;
+    using BranchExtData = meta::to_tuple<BranchSubstreamExtensionsList>;
 
     using CtrPropertiesMap = PackedMap<Varchar, Varchar>;
     using CtrReferencesMap = PackedMap<Varchar, ProfileCtrID<typename NodeType_::TypesT::Profile>>;
 
-    using RootMetadataList = MergeLists<
+    using RootMetadataList = meta::concat<
         typename NodeType_::TypesT::Metadata,
         PackedTuple<BranchExtData>,
         PackedTuple<LeafExtData>,
@@ -78,7 +81,7 @@ public:
     >;
 
     using StreamDispatcherStructList = typename PackedStatefulDispatchersListBuilder<
-            Linearize<LeafSubstreamsStructList>,
+            typename NodeType_::TypesT::LeafStructList,
             NodeType_::StreamsStart
     >::Type;
 
@@ -95,8 +98,8 @@ public:
 
     template <typename SubstreamsPath>
     using SubstreamsDispatcher = SubrangeDispatcher<
-            list_tree::LeafCountInf<LeafSubstreamsStructList, SubstreamsPath>,
-            list_tree::LeafCountSup<LeafSubstreamsStructList, SubstreamsPath>
+            LayoutPaths::template leaf_range<SubstreamsPath>.start,
+            LayoutPaths::template leaf_range<SubstreamsPath>.end
     >;
 
 
@@ -105,21 +108,16 @@ public:
 
 
     template <size_t StreamIdx>
-    using StreamStartIdx = IntValue<
-            list_tree::LeafCountInf<LeafSubstreamsStructList, IntList<StreamIdx>>
-    >;
+    using StreamStartIdx = IntValue<LayoutPaths::stream_first_leaf(StreamIdx)>;
 
     template <size_t StreamIdx>
-    using StreamSize = IntValue<
-            list_tree::LeafCountSup<LeafSubstreamsStructList, IntList<StreamIdx>> -
-            list_tree::LeafCountInf<LeafSubstreamsStructList, IntList<StreamIdx>>
-    >;
+    using StreamSize = IntValue<LayoutPaths::stream_leafs(StreamIdx)>;
 
 
     template <size_t Stream, typename SubstreamIdxList>
     using SubstreamsByIdxDispatcher = typename Dispatcher::template SubsetDispatcher<
-            list_tree::AddToValueList<
-                list_tree::LeafCount<LeafSubstreamsStructList, IntList<Stream>>,
+            bt::factory::AddToIndexes<
+                LayoutPaths::stream_first_leaf(Stream),
                 SubstreamIdxList
             >,
             Stream
@@ -154,10 +152,10 @@ public:
 
 
     template <size_t SubstreamIdx>
-    using LeafPathT = typename list_tree::BuildTreePath<LeafSubstreamsStructList, SubstreamIdx>::Type;
+    using LeafPathT = typename LayoutPaths::template LeafPath<SubstreamIdx>;
 
     template <size_t SubstreamIdx>
-    using BranchPathT = typename list_tree::BuildTreePath<BranchSubstreamsStructList, SubstreamIdx>::Type;
+    using BranchPathT = typename LayoutPaths::template BranchPath<SubstreamIdx>;
 
 
 
@@ -170,7 +168,7 @@ public:
 
     template <typename SubstreamPath>
     using PackedStruct = typename Dispatcher::template StreamTypeT<
-            list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>
+            LayoutPaths::template leaf_index<SubstreamPath>
     >::Type;
 
 
@@ -178,20 +176,20 @@ public:
     using SubstreamByLeafPath = PackedStruct<LeafPath>;
 
     template <typename LeafPath>
-    static constexpr size_t SubstreamIdxByLeafPath = list_tree::LeafCount<LeafSubstreamsStructList, LeafPath>;
+    static constexpr size_t SubstreamIdxByLeafPath = LayoutPaths::template leaf_index<LeafPath>;
 
     template <typename PkdStruct>
-    using PkdStructToUpdateStateMap = HasType<typename PkdStruct::Type::SparseObject::UpdateState>;
+    using PkdStructToUpdateStateMap = typename PkdStruct::Type::SparseObject::UpdateState;
 
     template <typename LeafPath = IntList<>>
-    using UpdateState = AsTuple<
-        MergeLists<
+    using UpdateState = meta::as_tuple<
+        meta::concat<
             typename SubstreamsDispatcher<LeafPath>::template ForAllStructs<PkdStructToUpdateStateMap>,
             PackedAllocatorUpdateState
         >
     >;
 
-    static constexpr size_t Streams            = ListSize<LeafSubstreamsStructList>;
+    static constexpr size_t Streams            = meta::size<LeafSubstreamsStructList>;
 
     static constexpr size_t Substreams         = Dispatcher::Size;
     static constexpr size_t DataStreams        = Streams == 1 ? Streams : Streams - 1;
@@ -199,32 +197,13 @@ public:
     static constexpr size_t SubstreamsStart    = Dispatcher::AllocatorIdxStart;
     static constexpr size_t SubstreamsEnd      = Dispatcher::AllocatorIdxEnd;
 
-    static const PackedDataTypeSize SizeType = PackedListStructSizeType<Linearize<LeafSubstreamsStructList>>::Value;
+    static const PackedDataTypeSize SizeType = PackedListStructSizeType<typename NodeType_::TypesT::LeafStructList>::Value;
 
     LeafNodeSO() : Base() {}
     LeafNodeSO(CtrT* ctr) : Base(ctr, nullptr) {}
     LeafNodeSO(CtrT* ctr, NodeType_* node) :
         Base(ctr, node)
     {}
-
-    void setup()  {
-        ctr_ = nullptr;
-        node_ = nullptr;
-    }
-
-    void setup(CtrT* ctr)  {
-        ctr_ = ctr;
-        node_ = nullptr;
-    }
-
-    void setup(CtrT* ctr, NodeType_* node)  {
-        ctr_ = ctr;
-        node_ = node;
-    }
-
-    void setup(NodeType_* node)  {
-        node_ = node;
-    }
 
     LeafExtData& state() const  {
         return ctr_->leaf_node_ext_data();
@@ -254,8 +233,10 @@ public:
     // References the blocks a leaf stores as values (containers of block
     // IDs: the BlockMap, the directory). Stops at the first error.
     struct CoWRefChildrenFn {
+        // As in ForAllCtrRootIDsFn: the node is const, and this overload
+        // must be less specialized than the one for block IDs below.
         template <typename Tree, typename WCtrT>
-        void stream(Tree&&, WCtrT&, Expected<void>*) const
+        void stream(const Tree&, WCtrT&, Expected<void>*) const
         {
         }
 
@@ -271,7 +252,7 @@ public:
                             DTOrdering::UNORDERED
                         >
                     >
-                >& buffer,
+                > const& buffer,
                 WCtrT& ctr,
                 Expected<void>* result
         ) const {
@@ -286,7 +267,7 @@ public:
     };
 
     template <typename WCtrT>
-    void cow_ref_children(WCtrT& ctr, Expected<void>* result)  {
+    void cow_ref_children(WCtrT& ctr, Expected<void>* result) const {
         return processAll(CoWRefChildrenFn(), ctr, result);
     }
 
@@ -491,22 +472,6 @@ public:
     }
 
 
-    struct MemUsedFn {
-        template <size_t StreamIdx, size_t AllocatorIdx, size_t Idx, typename Tree>
-        void stream(Tree&& tree, const Position& sizes, size_t* mem_used, size_t except)
-        {
-            using PkdTree = typename std::decay_t<Tree>::PkdStructT;
-            if (StreamIdx != except)
-            {
-                size_t size = sizes[StreamIdx];
-
-                if (tree || size > 0)
-                {
-                    *mem_used += PkdTree::packed_block_size(size);
-                }
-            }
-        }
-    };
 
 
 
@@ -538,24 +503,6 @@ public:
         }
     };
 
-
-    bool checkCapacities(const Position& sizes) const
-    {
-        auto fillment = this->sizes();
-
-        for (size_t c = 0; c < Streams; c++)
-        {
-            fillment[c] += sizes[c];
-        }
-
-        size_t mem_size = 0;
-
-        this->processSubstreamGroups(CheckCapacitiesFn(), fillment, &mem_size);
-
-        size_t client_area = node_->compute_streams_available_space();
-
-        return client_area >= mem_size;
-    }
 
 
     template <typename Entropy>
@@ -656,11 +603,6 @@ public:
         processAllSubstreamsAcc(BranchNodeEntryMaxHandler(), entry);
     }
 
-
-    void sums(const Position& start, const Position& end, BranchNodeEntry& sums) const
-    {
-        return processAllSubstreamsAcc(BranchNodeEntriesSumHandler(), sums, start, end);
-    }
 
     struct PrepareRemoveSpaceFn {
         PkdUpdateStatus status{PkdUpdateStatus::SUCCESS};
@@ -1003,31 +945,9 @@ public:
 
 
 
-    struct DumpFn {
-        template <typename Tree>
-        void stream(Tree&& tree)
-        {
-            tree->dump();
-        }
-    };
 
 
-    void dump() const {
-        Dispatcher(state()).dispatchNotEmpty(allocator(), DumpFn());
-    }
 
-
-    struct DumpBlockSizesFn {
-        template <typename Tree>
-        void stream(Tree&& tree)
-        {
-            std::cout << tree->memory_block_size() << std::endl;
-        }
-    };
-
-    void dumpBlockSizes() const {
-        Dispatcher(state()).dispatchNotEmpty(allocator(), DumpBlockSizesFn());
-    }
 
 
     /*********************************************************/
@@ -1111,9 +1031,10 @@ public:
         {
             constexpr size_t LeafIdx = BranchNodeEntryIdx - SubstreamsStart;
 
-            constexpr size_t BranchStructIdx   = bt::LeafToBranchIndexByValueTranslator<LeafSubstreamsStructList, LeafIdx>::BranchStructIdx;
-            constexpr size_t LeafOffset        = bt::LeafToBranchIndexByValueTranslator<LeafSubstreamsStructList, LeafIdx>::LeafOffset;
-            constexpr bool IsStreamStart        = bt::LeafToBranchIndexByValueTranslator<LeafSubstreamsStructList, LeafIdx>::IsStreamStart;
+            constexpr bt::factory::LeafRow Row = LayoutPaths::template leaf_at<static_cast<int>(LeafIdx)>;
+            constexpr size_t BranchStructIdx   = static_cast<size_t>(Row.branch);
+            constexpr size_t LeafOffset        = static_cast<size_t>(Row.offset);
+            constexpr bool IsStreamStart       = Row.substream == 0;
 
             return fn.template stream<LeafOffset, IsStreamStart, ListIdx>(
                     std::forward<StreamType>(obj),
@@ -1165,7 +1086,7 @@ public:
     >
     auto processStreamAccP(Fn&& fn, BranchNodeEntry& accum, Args&&... args) const
     {
-        const size_t SubstreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t SubstreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return SubrangeDispatcher<SubstreamIdx, SubstreamIdx + 1>(state()).dispatchAll(
                 allocator(),
                 ProcessSubstreamsAccFnAdaptor(),
@@ -1183,7 +1104,7 @@ public:
     >
     auto processStreamAccP(Fn&& fn, BranchNodeEntry& accum, Args&&... args)
     {
-        const size_t SubstreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t SubstreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return SubrangeDispatcher<SubstreamIdx, SubstreamIdx + 1>(state()).dispatchAll(
                 allocator(),
                 ProcessSubstreamsAccFnAdaptor(),
@@ -1298,14 +1219,14 @@ public:
     template <typename SubstreamPath>
     auto substream()
     {
-        const size_t SubstreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t SubstreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return Dispatcher(state()).template get<SubstreamIdx>(allocator());
     }
 
     template <typename SubstreamPath>
     auto substream() const
     {
-        const size_t SubstreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t SubstreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return Dispatcher(state()).template get<SubstreamIdx>(allocator());
     }
 
@@ -1328,14 +1249,14 @@ public:
     template <typename SubstreamPath, typename Fn, typename... Args>
     auto processStream(Fn&& fn, Args&&... args) const
     {
-        const size_t StreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t StreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return Dispatcher(state()).template dispatch<StreamIdx>(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 
     template <typename SubstreamPath, typename Fn, typename... Args>
     auto processStream(Fn&& fn, Args&&... args)
     {
-        const size_t StreamIdx = list_tree::LeafCount<LeafSubstreamsStructList, SubstreamPath>;
+        const size_t StreamIdx = LayoutPaths::template leaf_index<SubstreamPath>;
         return Dispatcher(state()).template dispatch<StreamIdx>(allocator(), std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
 
@@ -1343,7 +1264,7 @@ public:
     template <typename Fn, typename... Args>
     auto processSubstreamGroups(Fn&& fn, Args&&... args)
     {
-        using GroupsList = bt::BuildTopLevelLeafSubsets<LeafSubstreamsStructList>;
+        using GroupsList = typename LayoutPaths::LeafStreamRanges;
 
         return bt::GroupDispatcher<Dispatcher, GroupsList>::dispatchGroups(
                 state(),
@@ -1357,7 +1278,7 @@ public:
     template <typename Fn, typename... Args>
     auto processSubstreamGroups(Fn&& fn, Args&&... args) const
     {
-        using GroupsList = bt::BuildTopLevelLeafSubsets<LeafSubstreamsStructList>;
+        using GroupsList = typename LayoutPaths::LeafStreamRanges;
 
         return bt::GroupDispatcher<Dispatcher, GroupsList>::dispatchGroups(
                 state(),
@@ -1370,7 +1291,7 @@ public:
     template <typename Fn, typename... Args>
     static auto processSubstreamGroupsStatic(Fn&& fn, Args&&... args)
     {
-        using GroupsList = bt::BuildTopLevelLeafSubsets<LeafSubstreamsStructList>;
+        using GroupsList = typename LayoutPaths::LeafStreamRanges;
         return bt::GroupDispatcher<Dispatcher, GroupsList>::dispatchGroupsStatic(
                 std::forward<Fn>(fn),
                 std::forward<Args>(args)...
@@ -1383,7 +1304,7 @@ public:
     template <typename Fn, typename... Args>
     auto processStreamsStart(Fn&& fn, Args&&... args)
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return typename Dispatcher::template SubsetDispatcher<Subset>(state()).dispatchAll(
                 allocator(),
                 std::forward<Fn>(fn),
@@ -1395,7 +1316,7 @@ public:
     template <typename Fn, typename... Args>
     auto processStreamsStart(Fn&& fn, Args&&... args) const
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return typename Dispatcher::template SubsetDispatcher<Subset>(state()).dispatchAll(
                 allocator(),
                 std::forward<Fn>(fn),
@@ -1407,7 +1328,7 @@ public:
     template <typename Fn, typename... Args>
     auto processStreamStart(size_t stream, Fn&& fn, Args&&... args)
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return typename Dispatcher::template SubsetDispatcher<Subset>(state()).dispatch(
                 stream,
                 allocator(),
@@ -1420,7 +1341,7 @@ public:
     template <typename Fn, typename... Args>
     auto processStreamStart(size_t stream, Fn&& fn, Args&&... args) const
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return typename Dispatcher::template SubsetDispatcher<Subset>(state()).dispatch(
                 stream,
                 allocator(),
@@ -1435,7 +1356,7 @@ public:
     template <typename Fn, typename... Args>
     static auto processStreamsStartStatic(Fn&& fn, Args&&... args)
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return Dispatcher::template SubsetDispatcher<Subset>::dispatchAllStatic(
                 std::forward<Fn>(fn),
                 std::forward<Args>(args)...
@@ -1448,7 +1369,7 @@ public:
     template <typename Fn, typename Accum, typename... Args>
     static auto processStreamsStartStaticAcc(Fn&& fn, Accum&& accum, Args&&... args)
     {
-        using Subset = bt::StreamsStartSubset<LeafSubstreamsStructList>;
+        using Subset = typename LayoutPaths::LeafStreamStarts;
         return Dispatcher::template SubsetDispatcher<Subset>::dispatchAllStatic(
                 ProcessSubstreamsAccFnAdaptor(),
                 std::forward<Fn>(fn),

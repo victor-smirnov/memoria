@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,15 +21,16 @@
 #include <memoria/core/packed/tools/packed_allocator.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
 #include <memoria/core/tools/assert.hpp>
-#include <memoria/core/types/fn_traits.hpp>
-#include <memoria/core/types/list/misc.hpp>
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/prototypes/bt/nodes/branch_node.hpp>
-#include <memoria/prototypes/bt/tools/bt_tools_packed_struct_list_builder.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_core.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_index_range.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_streamdescr_factory.hpp>
 
-#include <memoria/prototypes/bt/tools/bt_tools_size_list_builder.hpp>
+#include <memoria/prototypes/bt/factory/paths.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools_substreamgroup_dispatcher.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools_batch_input.hpp>
 
@@ -67,16 +69,16 @@ public:
     template <typename PkdT>
     using PkdExtDataT = typename PkdT::ExtData;
 
-    using BranchSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<BranchSubstreamsStructList>>;
-    using BranchExtData = MakeTuple<BranchSubstreamExtensionsList>;
+    using BranchSubstreamExtensionsList = meta::transform<PkdExtDataT, typename Types::BranchStructList>;
+    using BranchExtData = meta::to_tuple<BranchSubstreamExtensionsList>;
 
-    using LeafSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<LeafSubstreamsStructList>>;
-    using LeafExtData = MakeTuple<LeafSubstreamExtensionsList>;
+    using LeafSubstreamExtensionsList = meta::transform<PkdExtDataT, typename Types::LeafStructList>;
+    using LeafExtData = meta::to_tuple<LeafSubstreamExtensionsList>;
 
     using CtrPropertiesMap = PackedMap<Varchar, Varchar>;
     using CtrReferencesMap = PackedMap<Varchar, ProfileCtrID<typename Types::Profile>>;
 
-    using RootMetadataList = MergeLists<
+    using RootMetadataList = meta::concat<
         typename Types::Metadata,
         PackedTuple<BranchExtData>,
         PackedTuple<LeafExtData>,
@@ -86,7 +88,7 @@ public:
 
 
     using StreamDispatcherStructList = typename PackedDispatchersListBuilder<
-            Linearize<LeafSubstreamsStructList>,
+            typename Types::LeafStructList,
             Base::StreamsStart
     >::Type;
 
@@ -280,8 +282,6 @@ public:
     {
         Base::template deserialize<RootMetadataList>(buf);
         Dispatcher::dispatchNotEmpty(allocator(), DeserializeFn(), &buf);
-
-        ProfileSpecificBlockTools<typename Types::Profile>::after_deserialization(this);
     }
 
 };

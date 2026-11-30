@@ -21,6 +21,10 @@
 #include <memoria/tests/runner.hpp>
 #include <memoria/tests/arg_helper.hpp>
 
+#include <ranges>
+#include <string>
+#include <vector>
+
 
 
 using namespace memoria;
@@ -45,6 +49,8 @@ int main(int argc, char** argv, char** envp)
         ("worker-num", po::value<size_t>(), "Worker's numeric identifier")
         ("workers", po::value<size_t>(), "Number of workers (default is number of cores/2)")
         ("print", "Print available test names")
+        ("suites", po::value<std::string>(),
+            "Comma-separated suite groups to run, by the suite name up to the first '.' (Map, SSRleSeq, SWMRStores...)")
         ("config", po::value<std::string>(), "Path to config file, defaults to tests2.yaml")
         ("output", po::value<std::string>(), "Path to tests' output directory, defaults to tests2.out in the CWD")
         ("coverage",
@@ -120,6 +126,17 @@ int main(int argc, char** argv, char** envp)
 
             if (app().options().count("workers") != 0) {
                 workers = app().options()["workers"].as<size_t>();
+            }
+
+            if (app().options().count("suites") != 0) {
+                std::vector<std::string> groups;
+                std::string list = app().options()["suites"].as<std::string>();
+                for (auto part: std::views::split(list, ',')) {
+                    if (!part.empty()) {
+                        groups.emplace_back(part.begin(), part.end());
+                    }
+                }
+                tests::set_suite_groups(std::move(groups));
             }
 
             size_t failed = tests::run_tests2(workers);

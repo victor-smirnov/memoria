@@ -59,8 +59,8 @@ class MultimapTest: public BTTestBase<Multimap<KeyDataType, ValueDataType>, Prof
     using Base::getRandom;
     using Base::check;
 
-    using CxxKeyType    = typename DTTCxxValueType<KeyDataType>::Type;
-    using CxxValueType  = typename DTTCxxValueType<ValueDataType>::Type;
+    using CxxKeyType    = typename DTTCxxValueType<KeyDataType>::type;
+    using CxxValueType  = typename DTTCxxValueType<ValueDataType>::type;
 
     using StlMap = std::map<CxxKeyType, CxxValueType>;
 

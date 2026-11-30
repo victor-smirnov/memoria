@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Spike, part B: queries over the reflected CowLite profile, checked
-// against today's ProfileTraits<CowLiteProfile>.
+// against the product's queries for CowLiteProfile
+// (memoria/profiles/common/common.hpp).
 //
 // Error demos (compile with -DSPIKE_ERROR=N, see docs/metaprogramming-prototype.md):
 //   1  misspelled path, static_assert form       profile_type<CowLite, "blokc_id">
@@ -29,27 +30,27 @@
 
 namespace memoria::spike {
 
-using Traits = ProfileTraits<CowLiteProfile>;
+using P = CowLiteProfile;
 
 static_assert(profile_complete<CowLite>(), profile_missing_message<CowLite>());
 
-static_assert(std::is_same_v<profile_type<CowLite, "block_id">,        Traits::BlockID>);
-static_assert(std::is_same_v<profile_type<CowLite, "block_guid">,      Traits::BlockGUID>);
-static_assert(std::is_same_v<profile_type<CowLite, "block">,           Traits::Block>);
-static_assert(std::is_same_v<profile_type<CowLite, "api.snapshot_id">, Traits::SnapshotID>);
-static_assert(std::is_same_v<profile_type<CowLite, "api.ctr_id">,      Traits::CtrID>);
-static_assert(std::is_same_v<profile_type<CowLite, "api.ctr_size">,    Traits::CtrSizeT>);
-static_assert(std::is_same_v<profile_type<CowLite, "store.interface">, Traits::StoreType>);
-static_assert(std::is_same_v<profile_type<CowLite, "store.block_shared">, Traits::BlockShared>);
-static_assert(std::is_same_v<profile_block_ptr<CowLite, Traits::Block>,       Traits::SharedBlockPtr>);
-static_assert(std::is_same_v<profile_block_ptr<CowLite, const Traits::Block>, Traits::SharedBlockConstPtr>);
-static_assert(profile_value<CowLite, "cow"> == Traits::IsCoW);
+static_assert(std::is_same_v<profile_type<CowLite, "block_id">,        ProfileBlockID<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "block_guid">,      ProfileBlockGUID<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "block">,           ProfileBlockType<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "api.snapshot_id">, ProfileSnapshotID<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "api.ctr_id">,      ProfileCtrID<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "api.ctr_size">,    ProfileCtrSizeT<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "store.interface">, ProfileStoreType<P>>);
+static_assert(std::is_same_v<profile_type<CowLite, "store.block_shared">, ProfileBlockShared<P>>);
+static_assert(std::is_same_v<profile_block_ptr<CowLite, ProfileBlockType<P>>,       ProfileSharedBlockPtr<P>>);
+static_assert(std::is_same_v<profile_block_ptr<CowLite, const ProfileBlockType<P>>, ProfileSharedBlockConstPtr<P>>);
+static_assert(profile_value<CowLite, "cow"> == ProfileIsCoW<P>);
 static_assert(profile_value<CowLite, "type_hash"> == TypeHashV<CowLiteProfile>);
 
 // The throwing form gives the same type.
-static_assert(std::is_same_v<typename [: profile_slot(CowLite, "store.interface") :], Traits::StoreType>);
+static_assert(std::is_same_v<typename [: profile_slot(CowLite, "store.interface") :], ProfileStoreType<P>>);
 
-// A piece of real code: today these read ProfileTraits<Profile>::BlockID etc.
+// A piece of real code, the way the product's short names read the slots.
 template <typename Profile>
 using ProfileBlockIDR = profile_type<profile_of<Profile>, "block_id">;
 

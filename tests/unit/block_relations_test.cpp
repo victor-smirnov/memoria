@@ -535,8 +535,11 @@ TEST_CASE("block_relations.raw_bytes_reproduce_headers", "[datascope][blocks]") 
     // Other kinds: the file itself.
     auto m = raw(env, "m", 0, 16);
     CHECK(std::string(m.begin(), m.begin() + 7) == "MEMORIA");
-    auto d = raw(env, "d", 16, 4);
-    CHECK(le(d, 0, 4) == 0xBEEFC0DEull);
+    // The LMDB meta page's magic follows the page header: 16 bytes in LMDB
+    // 0.9, 24 in 1.0.
+    auto d = raw(env, "d", 16, 12);
+    REQUIRE(d.size() == 12);
+    CHECK((le(d, 0, 4) == 0xBEEFC0DEull || le(d, 8, 4) == 0xBEEFC0DEull));
 
     // Bounds: a range past the end gives the bytes up to the end and an error row.
     auto size = static_cast<std::int64_t>(fs::file_size(cow.path));

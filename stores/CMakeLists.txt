@@ -15,7 +15,7 @@
 
 #add_library(Stores STATIC)
 
-if (NO_COW_PROFILE)
+if ("NoCowProfile" IN_LIST MEMORIA_ENABLED_PROFILES)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LMDB REQUIRED IMPORTED_TARGET lmdb)
 
@@ -25,7 +25,7 @@ if (NO_COW_PROFILE)
     target_link_libraries(Stores PRIVATE PkgConfig::LMDB)
 endif()
 
-if (COW_PROFILE)
+if ("CowProfile" IN_LIST MEMORIA_ENABLED_PROFILES)
     file (GLOB_RECURSE MEMORY_COW_THREADS_SOURCES memory_cow_threads/*.cpp)
     file (GLOB_RECURSE MEMORY_COW_THREADS_HEADERS memory_cow_threads/*.hpp)
     target_include_directories(Stores PRIVATE memory_cow_threads)
@@ -35,7 +35,7 @@ if (COW_PROFILE)
     target_include_directories(Stores PRIVATE swmr_mapped)
 endif()
 
-if (COW_LITE_PROFILE)
+if ("CowLiteProfile" IN_LIST MEMORIA_ENABLED_PROFILES)
   file (GLOB_RECURSE SWMR_LITE_MAPPED_SOURCES swmr_lite_mapped/*.cpp)
   file (GLOB_RECURSE SWMR_LITE_MAPPED_HEADERS swmr_lite_mapped/*.hpp)
   target_include_directories(Stores PRIVATE swmr_lite_mapped)

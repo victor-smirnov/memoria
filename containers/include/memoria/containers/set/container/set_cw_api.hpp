@@ -17,14 +17,16 @@
 
 #pragma once
 
-#include <memoria/prototypes/bt/shuttles/bt_shuttle_base.hpp>
 
 
 #include <memoria/containers/set/set_names.hpp>
 #include <memoria/containers/set/set_tools.hpp>
 #include <memoria/containers/set/set_api_impl.hpp>
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
+#include <memoria/containers/collection/collection_cr_api.hpp>
+#include <memoria/containers/collection/collection_cw_api.hpp>
 
 #include <memoria/api/set/set_api.hpp>
 
@@ -34,34 +36,39 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(set::CtrWApiName)
+namespace set {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
+
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
 
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::ShuttleTypes;
-    using typename Base::TreePathT;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
 
-protected:
+public:
 
-    using Key = typename Types::Key;
+    using Key = bt::ctr_param<Ctx, "key">;
 
-    using CtrSizeT = typename Types::CtrSizeT;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
 
-    using Profile   = typename Types::Profile;
+    using Profile = typename Ctx::profile;
 
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, Profile>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, Profile>;
 
-    using CtrInputBuffer = typename Types::CtrInputBuffer;
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
 public:
 
@@ -69,27 +76,24 @@ public:
     using ChunkSharedPtr = IterSharedPtr<CollectionChunkT>;
 
 
-    using typename Base::CollectionChunkTypes;
-    using typename Base::CollectionChunkImplT;
+    using CollectionChunkTypes = typename collection::CtrApiRPart<Ctx>::CollectionChunkTypes;
+    using CollectionChunkImplT = typename collection::CtrApiRPart<Ctx>::CollectionChunkImplT;
 
-    using typename Base::EntriesPath;
+    using EntriesPath = typename set::CtrRApiPart<Ctx>::EntriesPath;
 
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, EntriesPath, CollectionChunkImplT>;
 
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
 
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::ContainerTypeName;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using ContainerTypeName = typename Ctx::name;
 
-    ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
 
@@ -98,20 +102,18 @@ public:
         });
     }
 
-    ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
             return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
         });
     }
 
-    ChunkSharedPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr insert(this MyType& self, const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_set_find(before));
 
@@ -128,16 +130,16 @@ public:
     /**
      * Returns true if set is already containing the element
      */
-    bool upsert(const KeyView& k)
+    bool upsert(this MyType& self, const KeyView& k)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            LOGOS_TRY(auto iter, self().ctr_set_find(k));
+        return self.ctr_mutate([&]() -> Expected<bool> {
+            LOGOS_TRY(auto iter, self.ctr_set_find(k));
 
             if (iter->is_found(k)) {
                 return true;
             }
             else {
-                LOGOS_TRY_VOID(self().ctr_insert_entry(
+                LOGOS_TRY_VOID(self.ctr_insert_entry(
                     std::move(iter),
                     set::KeyEntry<KeyView, CtrSizeT>(k)
                 ));
@@ -150,10 +152,9 @@ public:
     /**
      * Returns true if the set contained the element
      */
-    bool remove(const KeyView& key)
+    bool remove(this MyType& self, const KeyView& key)
     {
-        return self().ctr_mutate([&]() -> Expected<bool> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto iter, self.ctr_set_find(key));
 
             if (iter->is_found(key))
@@ -168,40 +169,55 @@ public:
         });
     }
 
-    ChunkSharedPtr insert(CtrSizeT at, const CtrInputBuffer& buffer, size_t start, size_t size)
-    {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+};
 
-            if (start + size > buffer.size()) {
-                MEMORIA_MAKE_GENERIC_ERROR("Vector insert_buffer range check error: {}, {}, {}", start, size, buffer.size()).do_throw();
-            }
+} // namespace set
 
-            CtrSizeT appended_size{};
 
-            auto producer = [&](auto& values){
-                size_t batch_size = 8192;
-                size_t limit = (appended_size + batch_size <= size) ? batch_size : size - appended_size;
+}
 
-                for (size_t c = 0; c < limit; c++) {
-                    values.append(buffer[start + appended_size + c]);
-                }
+namespace memoria::set {
 
-                return limit != batch_size;
-            };
+// The write functions of ICtrApi<Set<K>>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct WriteApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using KeyView   = typename Api::KeyView;
+    using ChunkPtr  = typename Api::ChunkIteratorPtr;
+    using CtrInputBuffer = typename Api::CtrInputBuffer;
 
-            LOGOS_TRY(auto ii, self.ctr_seek_entry(at));
-            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(ii), producer));
-            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
-        });
+    bool remove(const KeyView& key) override {
+        return this->adapted().set::CtrWApiPart<Ctx>::remove(key);
     }
 
-MEMORIA_V1_CONTAINER_PART_END
+    bool upsert(const KeyView& key) override {
+        return this->adapted().set::CtrWApiPart<Ctx>::upsert(key);
+    }
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(set::CtrWApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+    ChunkPtr append(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().set::CtrWApiPart<Ctx>::append(producer);
+    }
 
-#undef M_PARAMS
-#undef M_TYPE
+    ChunkPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().set::CtrWApiPart<Ctx>::prepend(producer);
+    }
+
+    ChunkPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().set::CtrWApiPart<Ctx>::insert(before, producer);
+    }
+
+    void remove(CtrSizeT from, CtrSizeT to) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove(from, to);
+    }
+
+    void remove_from(CtrSizeT from) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove_from(from);
+    }
+
+    void remove_up_to(CtrSizeT pos) override {
+        return this->adapted().collection::CtrApiWPart<Ctx>::remove_up_to(pos);
+    }
+};
 
 }

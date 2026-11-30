@@ -4,8 +4,6 @@ ninja-build
 pkg-config
 git
 clang-21
-libclang-21-dev
-llvm-21-dev
 libboost-all-dev
 libfmt-dev
 libicu-dev

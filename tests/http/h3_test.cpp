@@ -954,20 +954,48 @@ HTTP_TEST(h3_initial_flood)
     auto server = REQUIRE_OK(Server::start(config, test_routes()));
     reactor::SocketAddress to(LOCALHOST, server->h3_port());
     RawUdp raw;
-    for (int i = 0; i < 200; i++) {
-        raw.send(client_flight(raw.socket.local_address(), to), to);
+    constexpr uint64_t FLIGHTS = 200;
+    auto flood_start = std::chrono::steady_clock::now();
+    uint64_t sent = 0, per_flight = 0;
+    for (uint64_t i = 0; i < FLIGHTS; i++) {
+        auto flight = client_flight(raw.socket.local_address(), to);
+        per_flight = flight.size();
+        sent += flight.size();
+        raw.send(flight, to);
     }
-    raw.receive_until(std::chrono::steady_clock::now() + 200ms, [](std::span<const uint8_t>) {});
+    // The server takes the packets in batches between other fibers, and on a
+    // loaded machine it may not get through 400 of them in any fixed time:
+    // wait for all of them, then count.
+    CHECK(wait_until([&] { return server->stats().h3_packets_received >= sent; }, 30s),
+          fmt::format("the server took the {} packets", sent));
     ServerStats st = server->stats();
     CHECK(st.h3_max_handshakes <= 8, fmt::format("at most 8 handshakes held state: {}", st.h3_max_handshakes));
-    CHECK(st.h3_retries >= 190, fmt::format("the rest got Retry: {}", st.h3_retries));
+    // A flight that began a handshake sends the rest of its packets to that
+    // connection; every packet of the other flights gets a Retry. If the
+    // first handshakes reach their timeout before the server is through,
+    // more flights begin handshakes (never more than 8 at once): count those
+    // as handshakes too.
+    CHECK(st.h3_connections >= 8 && st.h3_retries >= per_flight * (FLIGHTS - st.h3_connections),
+          fmt::format("the rest got Retry: {} Retries for {} packets of {} flights, {} handshakes begun, {} dropped",
+                      st.h3_retries, st.h3_packets_received, FLIGHTS, st.h3_connections, st.h3_dropped));
+    TIMING_CHECK(st.h3_connections == 8, fmt::format("no handshake timed out during the flood: {} begun", st.h3_connections));
 
-    // A real client still gets in, through a Retry.
+    // A real client still gets in, through a Retry while the 8 half-open
+    // handshakes hold their places. They began after flood_start; once
+    // their timeout may have passed, the client may find a free place and
+    // need no Retry.
     auto client = h3(server->h3_port());
     auto r = REQUIRE_OK(client->get("/hello"));
-    CHECK(r.status == 200 && client->stats().retries == 1, "a real client connects through a Retry");
-    CHECK(wait_until([&] { return server->stats().live_connections == 1; }, 3s),
-          fmt::format("the half-open ones end at the handshake timeout: {} left", server->stats().live_connections));
+    bool held = std::chrono::steady_clock::now() < flood_start + config.timeouts.header;
+    CHECK(r.status == 200, "a real client connects");
+    if (held) {
+        CHECK(client->stats().retries == 1, "a real client connects through a Retry");
+    }
+    else {
+        TIMING_CHECK(client->stats().retries == 1, "a real client connects through a Retry (the half-open ones may be gone)");
+    }
+    bool ended = wait_until([&] { return server->stats().live_connections == 1; }, 3s);
+    CHECK(ended, fmt::format("the half-open ones end at the handshake timeout: {} left", server->stats().live_connections));
     REQUIRE_OK(client->close());
     REQUIRE_OK(server->stop());
 }

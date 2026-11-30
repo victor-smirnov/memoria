@@ -250,7 +250,7 @@ public:
         auto head_sb = get_superblock(head_snapshot_descriptor_->superblock_id());
         auto sb = this->allocate_superblock(
             head_sb.get(),
-            ProfileTraits<Profile>::make_random_snapshot_id()
+            profiles::make_random_snapshot_id<Profile>()
         );
 
         snapshot_descriptor_->set_superblock(sb.get());

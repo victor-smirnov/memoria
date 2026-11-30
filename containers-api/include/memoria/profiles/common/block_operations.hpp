@@ -156,7 +156,18 @@ struct IBlockOperationsBase {
 
 template <typename Profile>
 struct IBlockOperations: IBlockOperationsBase<Profile> {
+};
 
+// A CoW profile's blocks also resolve the IDs they store (CoW serialization).
+// Chosen by the profile's `cow` slot, so every CoW profile has it.
+template <typename Profile>
+    requires (ProfileIsCoW<Profile>)
+struct IBlockOperations<Profile>: IBlockOperationsBase<Profile> {
+    using Base = IBlockOperationsBase<Profile>;
+    using typename Base::IDValueResolver;
+    using typename Base::BlockType;
+
+    virtual void cow_resolve_ids(BlockType* block, const IDValueResolver* id_resolver) const = 0;
 };
 
 

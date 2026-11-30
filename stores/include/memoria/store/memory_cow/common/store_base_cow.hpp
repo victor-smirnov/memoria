@@ -92,7 +92,10 @@ public:
         using HLockGuardT 	= typename MyType::SnapshotLockGuardT;
 
     private:
-        MyType* allocator_;
+        // The store as its base class: the master node is made in
+        // MemoryStoreBase's constructor, before the derived store exists, so
+        // the pointer is converted to MyType only when it is used.
+        MemoryStoreBase* store_base_;
 
         HistoryNode* parent_;
         U8String metadata_;
@@ -113,19 +116,19 @@ public:
 
     public:
 
-        HistoryNode(MyType* allocator, Status status = Status::ACTIVE):
-        	allocator_(allocator),
+        HistoryNode(MemoryStoreBase* store_base, Status status = Status::ACTIVE):
+        	store_base_(store_base),
             parent_(nullptr),
             status_(status),
-            snapshot_id_(ProfileTraits<Profile>::make_random_snapshot_id())
+            snapshot_id_(profiles::make_random_snapshot_id<Profile>())
         {
         }
 
         HistoryNode(HistoryNode* parent, Status status = Status::ACTIVE):
-        	allocator_(parent->allocator_),
+        	store_base_(parent->store_base_),
 			parent_(parent),
             status_(status),
-            snapshot_id_(ProfileTraits<Profile>::make_random_snapshot_id())
+            snapshot_id_(profiles::make_random_snapshot_id<Profile>())
         {
             if (parent_)
             {
@@ -134,8 +137,8 @@ public:
         	}
         }
 
-        HistoryNode(MyType* allocator, const SnapshotID& snapshot_id, HistoryNode* parent, Status status):
-        	allocator_(allocator),
+        HistoryNode(MemoryStoreBase* store_base, const SnapshotID& snapshot_id, HistoryNode* parent, Status status):
+        	store_base_(store_base),
             parent_(parent),
             status_(status),
             snapshot_id_(snapshot_id)
@@ -159,19 +162,19 @@ public:
         }
 
 
-        auto* store() {
-        	return allocator_;
+        MyType* store() {
+        	return static_cast<MyType*>(store_base_);
         }
 
-        const auto* cstore() const {
-        	return allocator_;
+        const MyType* cstore() const {
+        	return static_cast<const MyType*>(store_base_);
         }
 
-        auto& allocator_mutex() {return allocator_->mutex_;}
-        const auto& allocator_mutex() const {return allocator_->mutex_;}
+        auto& allocator_mutex() {return store()->mutex_;}
+        const auto& allocator_mutex() const {return cstore()->mutex_;}
 
-        auto& store_mutex() {return allocator_->store_mutex_;}
-        const auto& store_mutex() const {return allocator_->store_mutex_;}
+        auto& store_mutex() {return store()->store_mutex_;}
+        const auto& store_mutex() const {return cstore()->store_mutex_;}
 
         auto& snapshot_mutex() {return mutex_;}
         const auto& snapshot_mutex() const {return mutex_;}
@@ -249,7 +252,7 @@ public:
         }
 
         BlockID new_node_id() {
-            return ProfileTraits<Profile>::make_random_block_id();
+            return profiles::make_random_block_id<Profile>();
         }
 
         const auto& parent() const  {return parent_;}
@@ -440,7 +443,7 @@ protected:
 public:
     MemoryStoreBase()
     {
-        master_ = history_tree_ = new HistoryNode(&self(), HistoryNode::Status::ACTIVE);
+        master_ = history_tree_ = new HistoryNode(this, HistoryNode::Status::ACTIVE);
         snapshot_map_[history_tree_->snapshot_id()] = history_tree_;
     }
 

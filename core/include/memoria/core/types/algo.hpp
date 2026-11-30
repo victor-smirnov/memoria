@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,4 +18,4 @@
 #pragma once
 
 #include <memoria/core/types/algo/for_each.hpp>
-#include <memoria/core/types/algo/select.hpp>
+#include <memoria/core/meta/list.hpp>

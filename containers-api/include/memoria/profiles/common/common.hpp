@@ -1,5 +1,5 @@
-
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,62 +17,75 @@
 #pragma once
 
 #include <memoria/core/types.hpp>
+#include <memoria/profiles/query.hpp>
 
 namespace memoria {
 
-template <typename ApiProfile> struct ApiProfileTraits;
-
-template <typename Profile> struct ProfileTraits;
-
-template <typename Profile>
-using ApiProfile = typename ProfileTraits<Profile>::ApiProfileT;
+// Short names for the profile queries (memoria/profiles/query.hpp), by the
+// profile's tag type. Profile is an implementation profile (CowProfile),
+// ApiProfileT an API profile (CoreApiProfile).
 
 template <typename Profile>
-using ProfileBlockType = typename ProfileTraits<Profile>::BlockType;
+using ApiProfile = profiles::profile_type<Profile, "api.tag">;
 
 template <typename Profile>
-using ProfileStoreType = typename ProfileTraits<Profile>::StoreType;
-
-
-template <typename Profile>
-using ProfileBlockID = typename ProfileTraits<Profile>::BlockID;
+using ProfileBlockType = profiles::profile_type<Profile, "block">;
 
 template <typename Profile>
-using ProfileBlockGUID = typename ProfileTraits<Profile>::BlockGUID;
+using ProfileStoreType = profiles::profile_type<Profile, "store.type">;
 
 template <typename Profile>
-using ProfileCtrID = typename ProfileTraits<Profile>::CtrID;
+using ProfileBlockID = profiles::profile_type<Profile, "block_id">;
 
 template <typename Profile>
-using ApiProfileCtrID = typename ApiProfileTraits<Profile>::CtrID;
-
-
-template <typename Profile>
-using ProfileSnapshotID = typename ProfileTraits<Profile>::SnapshotID;
+using ProfileBlockGUID = profiles::profile_type<Profile, "block_guid">;
 
 template <typename Profile>
-using ApiProfileSnapshotID = typename ApiProfileTraits<Profile>::SnapshotID;
+using ProfileCtrID = profiles::profile_type<Profile, "api.ctr_id">;
+
+template <typename ApiProfileT>
+using ApiProfileCtrID = profiles::api_type<ApiProfileT, "ctr_id">;
 
 template <typename Profile>
-using ProfileCtrSizeT = typename ProfileTraits<Profile>::CtrSizeT;
+using ProfileSnapshotID = profiles::profile_type<Profile, "api.snapshot_id">;
+
+template <typename ApiProfileT>
+using ApiProfileSnapshotID = profiles::api_type<ApiProfileT, "snapshot_id">;
 
 template <typename Profile>
-using ApiProfileCtrSizeT = typename ApiProfileTraits<Profile>::CtrSizeT;
+using ProfileCtrSizeT = profiles::profile_type<Profile, "api.ctr_size">;
 
-
-
-template <typename Profile>
-bool ProfileIsCopyOnWrite = ProfileTraits<Profile>::IsCoW;
+template <typename ApiProfileT>
+using ApiProfileCtrSizeT = profiles::api_type<ApiProfileT, "ctr_size">;
 
 template <typename Profile>
-using ProfileSharedBlockPtr = typename ProfileTraits<Profile>::SharedBlockPtr;
+using ProfileBlockShared = profiles::profile_type<Profile, "store.block_shared">;
+
+// The shared block pointer of the profile to a block of type BlockT.
+template <typename Profile, typename BlockT>
+using ProfileSharedBlockPtrTF = profiles::profile_template<
+    Profile, "store.block_ptr", BlockT, ProfileStoreType<Profile>, ProfileBlockShared<Profile>
+>;
 
 template <typename Profile>
-using ProfileSharedBlockConstPtr = typename ProfileTraits<Profile>::SharedBlockConstPtr;
+using ProfileSharedBlockPtr = ProfileSharedBlockPtrTF<Profile, ProfileBlockType<Profile>>;
+
+template <typename Profile>
+using ProfileSharedBlockConstPtr = ProfileSharedBlockPtrTF<Profile, const ProfileBlockType<Profile>>;
+
+template <typename Profile>
+inline constexpr bool ProfileIsCoW = profiles::profile_value<Profile, "cow">;
+
+// The type hash of every registered profile and API profile is its
+// description's type_hash.
+template <typename T>
+    requires (profiles::is_profile<T>)
+struct TypeHash<T>: UInt64Value<profiles::profile_value<T, "type_hash">> {};
+
+template <typename T>
+    requires (profiles::is_api_profile<T>)
+struct TypeHash<T>: UInt64Value<profiles::api_value<T, "type_hash">> {};
 
 template <typename ID> struct IDTools;
-
-template <typename Profile>
-struct ProfileSpecificBlockTools;
 
 }

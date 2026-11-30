@@ -24,7 +24,8 @@
 #include <memoria/containers/map/map_chunk_impl.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/optional.hpp>
 
@@ -32,20 +33,25 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
+namespace map {
 
-    using Types = typename Base::Types;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
-    using typename Base::CtrSizeT;
-    using typename Base::ShuttleTypes;
 
-    using Key   = typename Types::Key;
-    using Value = typename Types::Value;
+    // Types: the context Ctx
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+
+    using Key = bt::ctr_param<Ctx, "key">;
+    using Value = bt::ctr_param<Ctx, "value">;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
     using ValueView = typename DataTypeTraits<Value>::ViewType;
@@ -53,32 +59,29 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
     using MapChunkT = MapChunk<Key, Value, ApiProfile<Profile>>;
     using ChunkSharedPtr = IterSharedPtr<MapChunkT>;
 
-    using typename Base:: MapChunkTypes;
+    using MapChunkTypes = typename map::CtrRApiPart<Ctx>::MapChunkTypes;
 
     using ChunkImplT = MapChunkImpl<MapChunkTypes>;
 
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
-    using typename Base::KeysPath;
-    using typename Base::ValuesPath;
-
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, KeysPath, ChunkImplT>;
+    using KeysPath = typename map::CtrRApiPart<Ctx>::KeysPath;
+    using ValuesPath = typename map::CtrRApiPart<Ctx>::ValuesPath;
 
 
-    using CtrInputBuffer = typename Types::CtrInputBuffer;
+
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
 
 
     // The container API. TEMPORARY: it still throws; each mutation runs
     // through ctr_mutate(), which reserves space first and fails the
     // snapshot if the B-tree returns an error halfway.
 
-    bool upsert_key(const KeyView& key, const ValueView& value)
+    bool upsert_key(this MyType& self, const KeyView& key, const ValueView& value)
     {
-      return self().ctr_mutate([&]() -> Expected<bool> {
-        auto& self = this->self();
+      return self.ctr_mutate([&]() -> Expected<bool> {
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
         if (iter->is_found(key))
@@ -95,10 +98,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
 
 
 
-    bool remove_key(const KeyView& key)
+    bool remove_key(this MyType& self, const KeyView& key)
     {
-      return self().ctr_mutate([&]() -> Expected<bool> {
-        auto& self = this->self();
+      return self.ctr_mutate([&]() -> Expected<bool> {
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
         if (iter->is_found(key))
@@ -112,10 +114,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
     }
 
 
-    ChunkSharedPtr append(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto size, self.ctr_size());
             LOGOS_TRY(auto iter, self.ctr_seek_entry(size));
@@ -125,19 +126,17 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
         });
     }
 
-    ChunkSharedPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        return self().ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
             return memoria_static_pointer_cast<ChunkImplT>(jj);
         });
     }
 
-    ChunkSharedPtr insert(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
+    ChunkSharedPtr insert(this MyType& self, KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        auto& self = this->self();
 
         auto iter = value_or_throw(self.ctr_map_find(before));
 
@@ -158,10 +157,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
 
 
 
-    Optional<DTView<Value>> remove_and_return(const KeyView& key)
+    Optional<DTView<Value>> remove_and_return(this MyType& self, const KeyView& key)
     {
-        return self().ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
 
             LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
@@ -177,10 +175,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
         });
     }
 
-    Optional<DTView<Value>> replace_and_return(const KeyView& key, const ValueView& value)
+    Optional<DTView<Value>> replace_and_return(this MyType& self, const KeyView& key, const ValueView& value)
     {
-      return self().ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
-        auto& self = this->self();
+      return self.ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
 
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
@@ -198,13 +195,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
     }
 
 
-    virtual void with_value(
-            KeyView key,
-            std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn
-    )
+    void with_value(this MyType& self, KeyView key,
+            std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn)
     {
       using OptionalValue = Optional<DTView<Value>>;
-      auto& self = this->self();
 
       auto iter = value_or_throw(self.ctr_map_find(key));
       if (iter->is_found(key))
@@ -229,36 +223,36 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
       }
     }
 
-    void remove(CtrSizeT from, CtrSizeT to)
+    void remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
-        self().ctr_mutate([&]{
-            return self().ctr_remove(from, to);
+        self.ctr_mutate([&]{
+            return self.ctr_remove(from, to);
         }, 2);
     }
 
-    void remove_from(CtrSizeT from) {
-        self().ctr_mutate([&]{
-            return self().ctr_remove_from(from);
+    void remove_from(this MyType& self, CtrSizeT from) {
+        self.ctr_mutate([&]{
+            return self.ctr_remove_from(from);
         }, 2);
     }
 
-    void remove_up_to(CtrSizeT pos) {
-        self().ctr_mutate([&]{
-            return self().ctr_remove_up_to(pos);
+    void remove_up_to(this MyType& self, CtrSizeT pos) {
+        self.ctr_mutate([&]{
+            return self.ctr_remove_up_to(pos);
         }, 2);
     }
 
     template <typename IterT>
-    Expected<void> ctr_remove_map_entry(IterT&& iter)
+    Expected<void> ctr_remove_map_entry(this MyType& self, IterT&& iter)
     {
       auto idx = iter->iter_leaf_position();
-      LOGOS_TRY_VOID(self().ctr_remove_entry(iter->path(), idx));
+      LOGOS_TRY_VOID(self.ctr_remove_entry(iter->path(), idx));
       return {};
     }
 
     template <typename IterT>
-    Expected<void> ctr_insert_map_entry(IterT&& iter, KeyView key, ValueView value) {
-      LOGOS_TRY_VOID(self().ctr_insert_entry(
+    Expected<void> ctr_insert_map_entry(this MyType& self, IterT&& iter, KeyView key, ValueView value) {
+      LOGOS_TRY_VOID(self.ctr_insert_entry(
           std::move(iter),
           map::KeyValueEntry<KeyView, ValueView, CtrSizeT>(key, value)
       ));
@@ -266,19 +260,75 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrWApiName)
     }
 
     template <typename IterT>
-    Expected<void> ctr_update_map_entry(IterT&& iter, ValueView value)
+    Expected<void> ctr_update_map_entry(this MyType& self, IterT&& iter, ValueView value)
     {
-      LOGOS_TRY_VOID(self().template ctr_update_entry2<ValuesPath>(std::move(iter), map::ValueBuffer<ValueView>(value)));
+      LOGOS_TRY_VOID(self.template ctr_update_entry2<ValuesPath>(std::move(iter), map::ValueBuffer<ValueView>(value)));
       return {};
     }
+};
+
+} // namespace map
 
 
-MEMORIA_V1_CONTAINER_PART_END
+}
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(map::CtrWApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+namespace memoria::map {
 
-#undef M_PARAMS
-#undef M_TYPE
+// The write functions of ICtrApi<Map<K, V>>.
+template <typename Ctx, typename Base>
+struct WriteApi: Base {
+    using Part          = CtrWApiPart<Ctx>;
+    using Key           = typename Part::Key;
+    using Value         = typename Part::Value;
+    using KeyView       = typename Part::KeyView;
+    using ValueView     = typename Part::ValueView;
+    using CtrInputBuffer = typename Part::CtrInputBuffer;
+    using CtrSizeT      = ApiProfileCtrSizeT<ApiProfile<typename Ctx::profile>>;
+    using ChunkPtr      = IterSharedPtr<MapChunk<Key, Value, ApiProfile<typename Ctx::profile>>>;
+
+    void remove(CtrSizeT from, CtrSizeT to) override {
+        return this->adapted().Part::remove(from, to);
+    }
+
+    void remove_from(CtrSizeT from) override {
+        return this->adapted().Part::remove_from(from);
+    }
+
+    void remove_up_to(CtrSizeT pos) override {
+        return this->adapted().Part::remove_up_to(pos);
+    }
+
+    bool upsert_key(const KeyView& key, const ValueView& value) override {
+        return this->adapted().Part::upsert_key(key, value);
+    }
+
+    bool remove_key(const KeyView& key) override {
+        return this->adapted().Part::remove_key(key);
+    }
+
+    ChunkPtr append(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().Part::append(producer);
+    }
+
+    ChunkPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().Part::prepend(producer);
+    }
+
+    ChunkPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer) override {
+        return this->adapted().Part::insert(before, producer);
+    }
+
+    Optional<DTView<Value>> remove_and_return(const KeyView& key) override {
+        return this->adapted().Part::remove_and_return(key);
+    }
+
+    Optional<DTView<Value>> replace_and_return(const KeyView& key, const ValueView& value) override {
+        return this->adapted().Part::replace_and_return(key, value);
+    }
+
+    void with_value(KeyView key, std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn) override {
+        return this->adapted().Part::with_value(key, value_fn);
+    }
+};
 
 }

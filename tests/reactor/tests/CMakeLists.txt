@@ -28,7 +28,7 @@ if(BUILD_TESTS_PACKED)
     target_sources(tests-rr PRIVATE ${PSEQ_SRCS})
 endif()
 
-if(BUILD_TESTS_CONTAINERS AND BUILD_COW_PROFILE)
+if(BUILD_TESTS_CONTAINERS AND "CowProfile" IN_LIST MEMORIA_ENABLED_PROFILES)
   set (SRCS ${SRCS} set/set_test_suite.cpp)
   set (SRCS ${SRCS} map/map_test_suite.cpp)
   set (SRCS ${SRCS} multimap/multimap_test_suite.cpp)
@@ -51,13 +51,33 @@ target_link_libraries(tests-rr PUBLIC Stores Containers AppInit ReactorTests2 )
 target_sources(tests-rr PRIVATE tests2.cpp ${SRCS})
 
 # The runner distributes the tests over worker processes itself and writes
-# per-test output to tests-rr.out in its working directory.
-add_test(
-  NAME tests-rr
-  COMMAND tests-rr --coverage tiny
-  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-)
-set_tests_properties(tests-rr PROPERTIES TIMEOUT 1800 LABELS "containers;stores")
+# per-test output to an output directory. One ctest entry per group of
+# suites, so that a change runs only the groups it can affect (ctest -L).
+# Each entry has its own output directory and a bounded number of workers,
+# since several of them run at once under ctest -j.
+function(memoria_tests_rr NAME SUITES LABELS)
+  add_test(
+    NAME tests-rr.${NAME}
+    COMMAND tests-rr --coverage tiny --workers 4 --suites ${SUITES}
+            --output ${CMAKE_CURRENT_BINARY_DIR}/tests-rr.${NAME}.out
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  set_tests_properties(tests-rr.${NAME} PROPERTIES TIMEOUT 1800 LABELS "${LABELS}")
+endfunction()
+
+memoria_tests_rr(reactor ReactorSuite "reactor")
+if(BUILD_TESTS_PACKED)
+  memoria_tests_rr(packed "Tree,SSRleSeq" "packed")
+endif()
+if(BUILD_TESTS_CONTAINERS AND "CowProfile" IN_LIST MEMORIA_ENABLED_PROFILES)
+  memoria_tests_rr(containers "Map,Set,Multimap,Sequence" "containers")
+endif()
+if(BUILD_TESTS_DATATYPES)
+  memoria_tests_rr(datatypes Integer "datatypes")
+endif()
+if(BUILD_TESTS_STORES)
+  memoria_tests_rr(stores SWMRStores "stores")
+endif()
 
 #install(TARGETS
 #  tests-rr

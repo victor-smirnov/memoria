@@ -18,10 +18,9 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 
 #include <vector>
@@ -29,63 +28,66 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
+namespace bt {
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
-    using typename Base::BlockID;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::no_cow) NoCoWOpsWPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
-    Expected<void> ctr_cow_clone_path(TreePathT& path, size_t level) {
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+
+    Expected<void> ctr_cow_clone_path(this MyType& self, TreePathT& path, size_t level) {
         return {};
     }
 
-    Expected<void> ctr_ref_block(const TreeNodeConstPtr& block_id) {
+    Expected<void> ctr_ref_block(this MyType& self, const TreeNodeConstPtr& block_id) {
         return {};
     }
 
-    Expected<void> ctr_ref_block(const TreeNodePtr& block_id) {
+    Expected<void> ctr_ref_block(this MyType& self, const TreeNodePtr& block_id) {
         return {};
     }
 
 
-    Expected<void> ctr_unref_block(const BlockID& block_id)
+    Expected<void> ctr_unref_block(this MyType& self, const BlockID& block_id)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto block, self.ctr_get_block(block_id));
         return self.ctr_remove_node_recursively(block);
     }
 
-    Expected<void> ctr_resize_block(TreePathT& path, size_t level, int32_t new_size) {
+    Expected<void> ctr_resize_block(this MyType& self, TreePathT& path, size_t level, int32_t new_size) {
         return path[level].resize(new_size);
     }
 
-    Expected<void> ctr_update_block_guard(const TreeNodePtr& node)
+    Expected<void> ctr_update_block_guard(this MyType& self, const TreeNodePtr& node)
     {
         return node.update();
     }
 
-    Expected<void> ctr_update_block_guard(const TreeNodeConstPtr& node)
+    Expected<void> ctr_update_block_guard(this MyType& self, const TreeNodeConstPtr& node)
     {
         return node.update();
     }
 
-    bool is_cascade_tree_removal() const {
-        return false;
-    }
 
-
-    Expected<void> ctr_remove_all_nodes(TreePathT& start_path, TreePathT& stop_path)
+    Expected<void> ctr_remove_all_nodes(this MyType& self, TreePathT& start_path, TreePathT& stop_path)
     {
-        auto& self = this->self();
 
+        // The new root has the old root's node size, as a root made by a
+        // split has: a root holds the container's metadata, which a node of
+        // the size set for new nodes may have no room for.
         TreeNodeConstPtr root = start_path.root();
+        const int32_t root_size = root->header().memory_block_size();
         start_path.clear();
         stop_path.clear();
 
-        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, -1));
+        LOGOS_TRY(auto new_root, self.ctr_create_root_node(0, true, root_size));
 
         LOGOS_TRY_VOID(self.ctr_unref_block(root->id()));
 
@@ -102,9 +104,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
     }
 
 
-    Expected<void> ctr_remove_node_recursively(const TreeNodeConstPtr& node)
+    Expected<void> ctr_remove_node_recursively(this MyType& self, const TreeNodeConstPtr& node)
     {
-        auto& self = this->self();
 
         if (!node->is_leaf())
         {
@@ -118,9 +119,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         return self.store().removeBlock(node->id());
     }
 
-    void drop()
+    void drop(this MyType& self)
     {
-        auto& self = this->self();
 
         if (self.store().isActive())
         {
@@ -141,9 +141,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         }
     }
 
-    void cleanup()
+    void cleanup(this MyType& self)
     {
-        auto& self = this->self();
         auto metadata = self.mutation_value_or_throw(self.ctr_get_root_metadata());
 
         TreeNodePtr new_root = self.mutation_value_or_throw(self.ctr_create_node(0, true, true, metadata.memory_block_size()));
@@ -158,10 +157,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
     }
 
 
-
-    Expected<void> ctr_remove_redundant_root(TreePathT& path, size_t level)
+    Expected<void> ctr_remove_redundant_root(this MyType& self, TreePathT& path, size_t level)
     {
-        auto& self = this->self();
 
         if (level + 1 < path.size())
         {
@@ -169,7 +166,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
 
             if (!parent->is_root())
             {
-                LOGOS_TRY_VOID(ctr_remove_redundant_root(path, level + 1));
+                LOGOS_TRY_VOID(self.ctr_remove_redundant_root(path, level + 1));
             }
 
             if (parent->is_root())
@@ -180,7 +177,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
                     TreeNodeConstPtr node = path[level];
 
                     // FIXME redesign it to use tryConvertToRoot(node) instead
-                    if (self.ctr_can_convert_to_root(node, parent->root_metadata_size()))
+                    if (self.ctr_can_convert_to_root(node, parent->root_metadata_size(), parent->header().memory_block_size()))
                     {
                         LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
@@ -197,23 +194,14 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::NoCoWOpsWName)
         return {};
     }
 
-    Expected<void> ctr_cow_ref_children_after_merge(TreeNodePtr block)
+    Expected<void> ctr_cow_ref_children_after_merge(this MyType& self, const TreeNodeConstPtr& block)
     {
         return {};
     }
 
-//    virtual void traverse_ctr(void* node_handler) const {
-//        make_generic_error("Method is not implemented for this profile").do_throw();
-//    }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::NoCoWOpsWName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

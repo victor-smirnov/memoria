@@ -17,6 +17,16 @@
 
 set(MEMORIA_SANDBOX_CLASSIC swmr_store simple_set ingest_map point_ops)
 
+# ingest_map and point_ops are benchmarks; as tests they check what they
+# wrote. Under a sanitizer, beside the rest of ctest, the default sizes
+# (10M and 1M rows) take more than the timeout, so they run a tenth of them.
+set(MEMORIA_EXAMPLE_ARGS_ingest_map)
+set(MEMORIA_EXAMPLE_ARGS_point_ops)
+if (USE_ASAN OR USE_TSAN)
+  set(MEMORIA_EXAMPLE_ARGS_ingest_map 1000000)
+  set(MEMORIA_EXAMPLE_ARGS_point_ops 100000)
+endif()
+
 
 FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_CLASSIC})
   add_executable(${MEMORIA_TARGET} ${MEMORIA_TARGET}.cpp)
@@ -33,7 +43,7 @@ FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_CLASSIC})
     file(MAKE_DIRECTORY ${MEMORIA_EXAMPLE_WORKDIR})
     add_test(
       NAME example.${MEMORIA_TARGET}
-      COMMAND ${MEMORIA_TARGET}
+      COMMAND ${MEMORIA_TARGET} ${MEMORIA_EXAMPLE_ARGS_${MEMORIA_TARGET}}
       WORKING_DIRECTORY ${MEMORIA_EXAMPLE_WORKDIR}
     )
     set_tests_properties(example.${MEMORIA_TARGET} PROPERTIES TIMEOUT 300 LABELS "examples")

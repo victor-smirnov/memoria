@@ -23,6 +23,7 @@
 #include <memoria/core/flat_map/flat_hash_map.hpp>
 
 #include <memoria/store/oltp/block_id_set.hpp>
+#include <memoria/store/oltp/eviction_queue_scan.hpp>
 
 namespace memoria {
 
@@ -622,31 +623,19 @@ public:
 
         ArenaBuffer<AllocationMetadataT> buffer;
 
-        auto ii = this->evc_queue_ctr_->first_entry();
-        uint64_t entries{};
-        while(is_valid_chunk(ii))
-        {
-            for (auto val: ii->keys())
-            {
-                if (MMA_LIKELY(!this->is_txnid(val)))
-                {
-                    buffer.push_back(AllocationMetadataT::from_raw(val));
-                    if (MMA_UNLIKELY(buffer.size() > 10000)) {
-                        flush_buffer(buffer);
-                    }
+        // The scan stops at the first snapshot a reader can still see; a
+        // break out of the loop over one leaf went on with the next leaves.
+        uint64_t entries = oltp::scan_eviction_queue(
+            this->evc_queue_ctr_->first_entry(), oldest_reader,
+            [&](uint64_t val) {return this->is_txnid(val);},
+            [&](uint64_t val) {return this->dencode_txnid(val);},
+            [&](uint64_t val) {
+                buffer.push_back(AllocationMetadataT::from_raw(val));
+                if (MMA_UNLIKELY(buffer.size() > 10000)) {
+                    flush_buffer(buffer);
                 }
-                else {
-                    auto txn_id = this->dencode_txnid(val);
-                    if (MMA_UNLIKELY(txn_id >= oldest_reader)) {
-                        break;
-                    }
-                }
-
-                entries++;
             }
-
-            ii = ii->next_chunk();
-        }
+        );
 
         flush_buffer(buffer);
 
@@ -685,7 +674,7 @@ public:
         allocate_one_or_throw(0);
         allocate_one_or_throw(0);
 
-        SnapshotID snapshot_id = ProfileTraits<Profile>::make_random_snapshot_id();
+        SnapshotID snapshot_id = profiles::make_random_snapshot_id<Profile>();
 
         auto sb = allocate_superblock(nullptr, snapshot_id);
 

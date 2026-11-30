@@ -28,6 +28,7 @@
 #include <memoria/store/swmr/common/superblock.hpp>
 
 #include <functional>
+#include <mutex>
 #include <unordered_set>
 #include <unordered_map>
 #include <stack>
@@ -66,6 +67,9 @@ private:
     std::unordered_map<SnapshotID, CDescrPtr> snapshots_;
     std::unordered_map<U8String, CDescrPtr> branch_heads_;
 
+    // load(): the snapshots of removed branches, for parse_snapshot_tree().
+    std::unordered_set<SnapshotID> removed_branch_snapshots_;
+
     CDescrPtr root_;
     CDescrPtr consistency_point1_;
     CDescrPtr consistency_point2_;
@@ -74,6 +78,11 @@ private:
     SnapshotDescriptorsList<Profile> eviction_queue_;
 
     SuperblockFn superblock_fn_;
+
+    // The store's history mutex. Snapshot descriptors take it to count
+    // references (readers release theirs in their own threads) and to
+    // queue themselves for eviction.
+    std::recursive_mutex* mutex_{};
 
 public:
     HistoryTree()  :
@@ -108,6 +117,14 @@ public:
 
     bool can_rollback_last_consistency_point() const  {
         return head_ == consistency_point1_ && consistency_point2_ != nullptr;
+    }
+
+    void set_mutex(std::recursive_mutex* mutex) noexcept {
+        mutex_ = mutex;
+    }
+
+    std::recursive_mutex* mutex() const noexcept {
+        return mutex_;
     }
 
     void set_superblock_fn(SuperblockFn fn)  {
@@ -222,16 +239,26 @@ public:
         return false;
     }
 
+    // A commit evicts what is in the queue at its prepare, and only that:
+    // readers release descriptors in their own threads, and one may queue
+    // its snapshot between this commit's prepare, the release of the
+    // evicted blocks and cleanup_eviction_queue(). Such a snapshot is
+    // evicted by the next commit; cleaned up now, its blocks were never
+    // released and its history entry stayed.
     void prepare_eviction(const EvictionFn& eviction_fn)
     {
         std::vector<SnapshotDescriptorT*> reparenting_set;
+
+        for (SnapshotDescriptorT& descr: eviction_queue_) {
+            descr.set_evicting(true);
+        }
 
         for (SnapshotDescriptorT& descr: eviction_queue_)
         {
             eviction_fn(UpdateOp{false, descr.snapshot_id()});
 
             for (auto& chl: descr.children()) {
-                if (!chl->is_linked()) {
+                if (!chl->is_evicting()) {
                     reparenting_set.push_back(chl.get());
                 }
             }
@@ -240,7 +267,7 @@ public:
         for (SnapshotDescriptorT* descr: reparenting_set)
         {
             auto parent = descr->parent();
-            while (parent && parent->is_linked()) {
+            while (parent && parent->is_evicting()) {
                 parent = parent->parent();
             }
 
@@ -279,6 +306,10 @@ public:
     {
         for (SnapshotDescriptorT& descr: eviction_queue_)
         {
+            if (!descr.is_evicting()) {
+                continue;
+            }
+
             if (descr.parent())
             {
                 SnapshotDescriptorT* parent = descr.parent();
@@ -297,10 +328,12 @@ public:
             }
         }
 
-        eviction_queue_.erase_and_dispose(
-            eviction_queue_.begin(),
-            eviction_queue_.end(),
+        eviction_queue_.remove_and_dispose_if(
+            [](const SnapshotDescriptorT& descr) {
+                return descr.is_evicting();
+            },
             [&](SnapshotDescriptorT* snapshot_descr)  {
+                snapshot_descr->set_evicting(false);
                 snapshot_descr->set_new();
                 snapshots_.erase(snapshot_descr->snapshot_id());
             }
@@ -376,6 +409,9 @@ public:
             descr->set_system_snapshot(meta.is_system_snapshot());
 
             snapshots_[snapshot_id] = descr;
+            if (meta.is_removed_branch()) {
+                removed_branch_snapshots_.insert(snapshot_id);
+            }
         }
 
         for (const auto& pair: metas)
@@ -524,7 +560,21 @@ private:
 
 //            println("Loading snapshot: {}", descr->snapshot_id());
 
-            if (descr->children().empty()) {
+            // A branch's head is its snapshot with no child on the same
+            // branch: a head other branches started from has children (it
+            // was lost on a reopen when only leaves were heads, and a
+            // transient one was evicted).
+            bool head = true;
+            for (const auto& chl: descr->children()) {
+                if (get_branch_name(chl) == get_branch_name(descr)) {
+                    head = false;
+                    break;
+                }
+            }
+
+            // A removed branch's snapshots wait for the eviction a crash
+            // undid: no head of a branch.
+            if (head && !removed_branch_snapshots_.count(descr->snapshot_id())) {
                 branch_heads_[get_branch_name(descr)] = descr;
             }
             else if (descr == consistency_point2_ || descr == consistency_point1_ || !descr->parent()) {
@@ -539,8 +589,15 @@ private:
         if (counter != snapshots_.size()) {
             println("Inconsistent history tree: {} :: {}", counter, snapshots_.size());
         }
+
+        removed_branch_snapshots_.clear();
     }
 };
+
+template <typename Profile>
+inline std::recursive_mutex* SnapshotDescriptor<Profile>::history_tree_mutex() const noexcept {
+    return history_tree_ ? history_tree_->mutex() : nullptr;
+}
 
 template <typename Profile>
 inline void SnapshotDescriptor<Profile>::enqueue_for_eviction()

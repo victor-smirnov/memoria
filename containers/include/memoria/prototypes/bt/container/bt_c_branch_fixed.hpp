@@ -18,8 +18,7 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/tools/generic_error.hpp>
 
 #include <vector>
@@ -27,86 +26,76 @@
 namespace memoria {
 
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BranchFixedName)
+namespace bt {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::branch_fixed) BranchFixedPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
 
 public:
-    using typename Base::BlockID;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::BranchNodeEntry;
-    using typename Base::TreePathT;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
     using SplitFn = std::function<void (const TreeNodePtr&, const TreeNodePtr&)>;
 
 public:
 
-    Expected<void> ctr_update_path(TreePathT& path, size_t level)
+    Expected<void> ctr_update_path(this MyType& self, TreePathT& path, size_t level)
     {
-        auto& self = this->self();
 
         if (!path[level]->is_root())
         {
             auto max_entry = self.ctr_get_node_max_keys(path[level]);
-            return ctr_update_path(path, level, max_entry);
+            return self.ctr_update_path(path, level, max_entry);
         }
 
         return {};
     }
 
-    Expected<void> ctr_update_path(TreePathT& path, size_t level, const BranchNodeEntry& entry);
+    Expected<void> ctr_update_path(this MyType& self, TreePathT& path, size_t level, const BranchNodeEntry& entry);
 
 
 public:
 
-    MEMORIA_V1_DECLARE_NODE_FN(RemoveNonLeafNodeEntryFn, remove_entries);
-    Expected<void> ctr_remove_branch_node_entry(TreePathT& path, size_t level, size_t idx) ;
+    struct RemoveNonLeafNodeEntryFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.remove_entries(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<void> ctr_remove_branch_node_entry(this MyType& self, TreePathT& path, size_t level, size_t idx) ;
 
-    MEMORIA_V1_DECLARE_NODE_FN(UpdateNodeFn,  commit_update);
-    Expected<void> ctr_update_branch_node(
-            const TreeNodePtr& node,
+    struct UpdateNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.commit_update(std::forward<decltype(args)>(args)...);
+        }
+    };
+
+    Expected<void> ctr_update_branch_node(this MyType& self, const TreeNodeConstPtr& node,
             size_t idx,
-            const BranchNodeEntry& entry
-    );
+            const BranchNodeEntry& entry);
 
-    Expected<void> ctr_update_branch_node(
-            const TreeNodeConstPtr& node,
-            size_t idx,
-            const BranchNodeEntry& entry
-    );
-
-    Expected<void> ctr_update_branch_nodes(
-            TreePathT& path,
+    Expected<void> ctr_update_branch_nodes(this MyType& self, TreePathT& path,
             size_t level,
             size_t& idx,
-            const BranchNodeEntry& entry
-    );
+            const BranchNodeEntry& entry);
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::BranchFixedName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace bt
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_update_branch_node(const TreeNodePtr& node, size_t idx, const BranchNodeEntry& keys)
+
+
+template <typename Ctx>
+Expected<void> bt::BranchFixedPart<Ctx>::ctr_update_branch_node(this MyType& self, const TreeNodeConstPtr& node, size_t idx, const BranchNodeEntry& keys)
 {
-    LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
+    LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
-    auto update_state = self().ctr_make_branch_update_state();
-    self().branch_dispatcher().dispatch(node, UpdateNodeFn(), idx, keys, update_state);
-
-    return {};
-}
-
-
-M_PARAMS
-Expected<void> M_TYPE::ctr_update_branch_node(const TreeNodeConstPtr& node, size_t idx, const BranchNodeEntry& keys)
-{
-    LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
-
-    auto update_state = self().ctr_make_branch_update_state(node);
-    self().branch_dispatcher().dispatch(node.as_mutable(), UpdateNodeFn(), idx, keys, update_state);
+    auto update_state = self.ctr_make_branch_update_state(node);
+    self.branch_dispatcher().dispatch(node.as_mutable(), UpdateNodeFn(), idx, keys, update_state);
 
     return {};
 }
@@ -114,15 +103,12 @@ Expected<void> M_TYPE::ctr_update_branch_node(const TreeNodeConstPtr& node, size
 
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_update_branch_nodes(
-        TreePathT& path,
+template <typename Ctx>
+Expected<void> bt::BranchFixedPart<Ctx>::ctr_update_branch_nodes(this MyType& self, TreePathT& path,
         size_t level,
         size_t& idx,
-        const BranchNodeEntry& entry
-)
+        const BranchNodeEntry& entry)
 {
-    auto& self = this->self();
 
     LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
@@ -149,10 +135,9 @@ Expected<void> M_TYPE::ctr_update_branch_nodes(
 }
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_update_path(TreePathT& path, size_t level, const BranchNodeEntry& entry)
+template <typename Ctx>
+Expected<void> bt::BranchFixedPart<Ctx>::ctr_update_path(this MyType& self, TreePathT& path, size_t level, const BranchNodeEntry& entry)
 {
-    auto& self = this->self();
     auto parent_idx = self.ctr_get_parent_idx(path, level);
     LOGOS_TRY_VOID(self.ctr_update_branch_nodes(path, level + 1, parent_idx, entry));
 
@@ -160,10 +145,9 @@ Expected<void> M_TYPE::ctr_update_path(TreePathT& path, size_t level, const Bran
 }
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_remove_branch_node_entry(TreePathT& path, size_t level, size_t start)
+template <typename Ctx>
+Expected<void> bt::BranchFixedPart<Ctx>::ctr_remove_branch_node_entry(this MyType& self, TreePathT& path, size_t level, size_t start)
 {
-    auto& self = this->self();
 
     LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
 
@@ -177,8 +161,5 @@ Expected<void> M_TYPE::ctr_remove_branch_node_entry(TreePathT& path, size_t leve
 }
 
 
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

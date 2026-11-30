@@ -1,5 +1,6 @@
 
 // Copyright 2014-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
 #include <memoria/containers/set/container/set_cr_api.hpp>
@@ -24,12 +24,9 @@
 #include <memoria/containers/collection/collection_cr_api.hpp>
 #include <memoria/containers/collection/collection_cw_api.hpp>
 
-#include <memoria/prototypes/bt_ss/btss_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 
 #include <memoria/core/packed/packed.hpp>
-
-
-
 
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/string_codec.hpp>
@@ -41,52 +38,17 @@
 
 #include <tuple>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-
-template <
-    typename Profile,
-    typename Key_
->
-struct BTTypes<Profile, Set<Key_>>:
-        public BTTypes<Profile, BTSingleStream>,
-        public ICtrApiTypes<Set<Key_>, Profile> {
-
-    using Base = BTTypes<Profile, BTSingleStream>;
-
-    using Key = Key_;
-
-    using CommonContainerPartsList = MergeLists<
-                typename Base::CommonContainerPartsList,
-                collection::CtrApiRName,
-                set::CtrRApiName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-                typename Base::RWCommonContainerPartsList,
-                collection::CtrApiWName,
-                set::CtrWApiName
-    >;
-
-    using LeafKeyStruct = typename set::SetKeyStructTF<Key_>::Type;
-
-    using StreamDescriptors = TL<
-            bt::StreamTF<
-                TL<
-                    TL<StreamSize>,
-                    TL<LeafKeyStruct>
-                >,
-                bt::DefaultBranchStructTF
-            >
-    >;
-
-};
-
-
-template <typename Profile, typename Key, typename T>
-class CtrTF<Profile, Set<Key>, T>: public CtrTF<Profile, BTSingleStream, T> {
-};
-
-
+template <typename Key>
+constexpr ContainerSpec ctr_spec<Set<Key>> = SpecBuilder(^^Set<Key>)
+    .param("key", ^^Key)
+    .stream(^^bt::DefaultBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^typename set::SetKeyStructTF<Key>::Type})
+    .parts({^^collection::CtrApiRPart, ^^set::CtrRApiPart, ^^collection::CtrApiWPart, ^^set::CtrWApiPart})
+    .api(^^set::ReadApi, ^^set::WriteApi)
+    .build();
 
 }
+

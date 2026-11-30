@@ -1141,6 +1141,10 @@ void MultiProcessRunner::handle_connections()
 
     for (const auto& suite: suites)
     {
+        if (!suite_selected(suite.first.to_u8().to_std_string())) {
+            continue;
+        }
+
         auto suite_node    = config[suite.first.to_u8().data()];
         auto suite_enabled = is_enabled(suite_node);
 
@@ -1444,6 +1448,28 @@ R"({{
             return;
         }
     }
+}
+
+namespace {
+std::vector<std::string>& suite_groups() {
+    static std::vector<std::string> groups;
+    return groups;
+}
+}
+
+void set_suite_groups(std::vector<std::string> groups) {
+    suite_groups() = std::move(groups);
+}
+
+bool suite_selected(std::string_view suite_name)
+{
+    const auto& groups = suite_groups();
+    if (groups.empty()) {
+        return true;
+    }
+
+    std::string_view group = suite_name.substr(0, suite_name.find('.'));
+    return std::find(groups.begin(), groups.end(), group) != groups.end();
 }
 
 size_t run_tests2(size_t threads)

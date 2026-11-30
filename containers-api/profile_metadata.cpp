@@ -1,6 +1,7 @@
 
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,39 +23,15 @@
 
 namespace memoria {
 
-template <typename Profile>
-ProfileMetadataStore<Profile>& ProfileMetadataStore<Profile>::global()
+// The metadata store of every registered profile (memoria/profiles/all.hpp),
+// in registry order.
+void InitProfileMetadata()
 {
-    static ProfileMetadataStore<Profile> metadata;
-    return metadata;
+    template for (constexpr const profiles::ProfileDesc* p: profiles::registry) {
+        using Profile = [: p->tag :];
+        typename ProfileMetadataStore<Profile>::Init init_store;
+        (void)init_store;
+    }
 }
 
-template <typename Profile>
-const ProfileMetadataPtr<Profile>& ProfileMetadata<Profile>::local()
-{
-    static thread_local ProfileMetadataPtr<Profile> metadata(
-        std::make_shared<ProfileMetadata>(ProfileMetadataStore<Profile>::global())
-    );
-
-    return metadata;
 }
-
-template class ProfileMetadataStore<NoCowProfile>;
-template class ProfileMetadata<NoCowProfile>;
-
-template class ProfileMetadataStore<CowLiteProfile>;
-template class ProfileMetadata<CowLiteProfile>;
-
-template class ProfileMetadataStore<CowProfile>;
-template class ProfileMetadata<CowProfile>;
-
-void InitProfileMetadata() {
-    ProfileMetadataStore<NoCowProfile>::Init init_store1;
-    ProfileMetadataStore<CowLiteProfile>::Init init_store2;
-    ProfileMetadataStore<CowProfile>::Init init_store3;
-}
-
-
-
-}
-

@@ -22,18 +22,18 @@
 
 namespace memoria::hybrid {
 
-using Traits = ProfileTraits<CowLiteProfile>;
+using P = CowLiteProfile;
 
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "block_id">,           Traits::BlockID>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "block_guid">,         Traits::BlockGUID>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "block">,              Traits::Block>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.snapshot_id">,    Traits::SnapshotID>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.ctr_id">,         Traits::CtrID>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.ctr_size">,       Traits::CtrSizeT>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "store.interface">,    Traits::StoreType>);
-static_assert(std::is_same_v<profile_type<CowLiteProfile, "store.block_shared">, Traits::BlockShared>);
-static_assert(std::is_same_v<CowLiteDoc::block_ptr<Traits::Block>,               Traits::SharedBlockPtr>);
-static_assert(profile_value<CowLiteProfile, "cow"> == Traits::IsCoW);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "block_id">,           ProfileBlockID<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "block_guid">,         ProfileBlockGUID<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "block">,              ProfileBlockType<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.snapshot_id">,    ProfileSnapshotID<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.ctr_id">,         ProfileCtrID<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "api.ctr_size">,       ProfileCtrSizeT<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "store.interface">,    ProfileStoreType<P>>);
+static_assert(std::is_same_v<profile_type<CowLiteProfile, "store.block_shared">, ProfileBlockShared<P>>);
+static_assert(std::is_same_v<CowLiteDoc::block_ptr<ProfileBlockType<P>>,               ProfileSharedBlockPtr<P>>);
+static_assert(profile_value<CowLiteProfile, "cow"> == ProfileIsCoW<P>);
 static_assert(profile_value<CowLiteProfile, "type_hash"> == TypeHashV<CowLiteProfile>);
 
 template <typename Profile>

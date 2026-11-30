@@ -51,6 +51,9 @@ if (USE_ASAN)
 endif()
 
 if (USE_USAN)
+    # With the vptr check: step 3 of docs/metaprogramming-design.md removed
+    # the two casts it reported (the read-only parts' self() and the master
+    # snapshot in MemoryStoreBase's constructor).
     target_compile_options(Core PUBLIC -fsanitize=undefined)
     target_link_options(Core PUBLIC -fsanitize=undefined)
 endif()

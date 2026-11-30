@@ -58,6 +58,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <functional>
 #include <vector>
 
 using namespace memoria;
@@ -80,14 +81,21 @@ class Watchdog {
     std::condition_variable cv_;
     bool done_{false};
     std::thread thread_;
+    std::function<void()> on_timeout_;
 public:
-    Watchdog(std::string name, std::chrono::seconds limit)
+    // `on_timeout` (if set) prints what the scenario knows of its state
+    // before the process exits.
+    Watchdog(std::string name, std::chrono::seconds limit, std::function<void()> on_timeout = {}):
+        on_timeout_(std::move(on_timeout))
     {
         thread_ = std::thread([this, name = std::move(name), limit] {
             std::unique_lock<std::mutex> lk(mutex_);
             if (!cv_.wait_for(lk, limit, [this] { return done_; })) {
                 std::printf("FAIL %s: timed out after %lld s\n", name.c_str(),
                             static_cast<long long>(limit.count()));
+                if (on_timeout_) {
+                    on_timeout_();
+                }
                 std::fflush(stdout);
                 _exit(2);
             }
@@ -233,6 +241,7 @@ void produce(SharedQueue& q, Tracker& t, const std::vector<int>& reactor_cpus, i
 {
     std::atomic<long> failed{0};
     std::atomic<bool> go{false};
+    std::atomic<int> threads_done{0};
     auto thread_body = [&](int id) {
         while (!go.load()) {
             std::this_thread::yield();
@@ -243,6 +252,7 @@ void produce(SharedQueue& q, Tracker& t, const std::vector<int>& reactor_cpus, i
                 failed++;
             }
         }
+        threads_done.fetch_add(1, std::memory_order_release);
     };
 
     std::vector<std::thread> plain;
@@ -281,6 +291,14 @@ void produce(SharedQueue& q, Tracker& t, const std::vector<int>& reactor_cpus, i
     for (auto& w : workers) {
         (void)w.join();
     }
+    // The plain threads may wait on a full ring that only fibers of this
+    // reactor can empty (the subscribe scenario's controller changes the
+    // subscriptions from here). A join would block this reactor's thread
+    // and with it those fibers, so the wait is a fiber's sleep; the joins
+    // after it return at once.
+    while (threads_done.load(std::memory_order_acquire) < threads) {
+        engine().sleep_for(std::chrono::milliseconds(1));
+    }
     for (auto& p : plain) {
         p.join();
     }
@@ -295,6 +313,20 @@ void print_stats(const std::string& name, const SharedQueueStats& s)
                 (unsigned long long)s.batches, s.batches ? double(s.completed) / double(s.batches) : 0.0,
                 (unsigned long long)s.max_staged, (unsigned long long)s.full_pushes,
                 (unsigned long long)s.thread_blocked, (unsigned long long)s.thread_wakeups);
+}
+
+// Everything stats() reports, for a scenario that timed out.
+void print_state(const std::string& name, const SharedQueueStats& s)
+{
+    std::printf("     %s: capacity %llu, batch %llu, in the ring %llu, pushed %llu, taken %llu, completed %llu, "
+                "staged %llu, full pushes %llu, thread waits %llu, wake-ups %llu, rejected %llu, dropped %llu, "
+                "subscribers %u, closed %d\n",
+                name.c_str(), (unsigned long long)s.capacity, (unsigned long long)s.batch,
+                (unsigned long long)s.size, (unsigned long long)s.pushed, (unsigned long long)s.taken,
+                (unsigned long long)s.completed, (unsigned long long)s.staged,
+                (unsigned long long)s.full_pushes, (unsigned long long)s.thread_blocked,
+                (unsigned long long)s.thread_wakeups, (unsigned long long)s.rejected,
+                (unsigned long long)s.dropped, s.subscribers, int(s.closed));
 }
 
 void pool(int consumers_n)
@@ -398,7 +430,6 @@ void overflow()
 void subscribe_while_running()
 {
     std::string name = "subscribe and unsubscribe while running";
-    Watchdog watchdog(name, LIMIT);
 
     const std::vector<int> producers{0, 1};
     const std::vector<int> pool = range(2, 8);
@@ -409,6 +440,18 @@ void subscribe_while_running()
     std::atomic<bool> stop{false};
     std::atomic<long> toggles{0};
     std::atomic<long> self_toggles{0};
+    std::atomic<long> self_done{0};
+    // What the controller does now: the CPU it waits for, and 's'
+    // (subscribe), 'u' (unsubscribe), 'z' (sleeps) or '-' (between).
+    std::atomic<int> ctl_cpu{-1};
+    std::atomic<char> ctl_op{'-'};
+    Watchdog watchdog(name, LIMIT, [&] {
+        print_state(name, q->stats());
+        std::printf("     %s: ran %ld of %ld, %ld subscription changes, %ld by tasks of %ld, stop %d, "
+                    "controller '%c' on CPU %d\n",
+                    name.c_str(), t.total.load(), t.expected(), toggles.load(), self_toggles.load(),
+                    self_done.load(), int(stop.load()), ctl_op.load(), ctl_cpu.load());
+    });
     engine().subscribe(q, {2});
 
     fibers::fiber controller = in_fiber([&] {
@@ -417,6 +460,8 @@ void subscribe_while_running()
         on[2] = true;
         while (!stop.load()) {
             int cpu = pool[rnd() % pool.size()];
+            ctl_cpu.store(cpu);
+            ctl_op.store(on[cpu] ? 'u' : 's');
             if (on[cpu]) {
                 engine().unsubscribe(q, {cpu});
             }
@@ -425,14 +470,15 @@ void subscribe_while_running()
             }
             on[cpu] = !on[cpu];
             toggles++;
+            ctl_op.store('z');
             engine().sleep_for(std::chrono::milliseconds(1));
+            ctl_op.store('-');
         }
         // Everyone on, for the rest.
         engine().subscribe(q, pool);
     });
 
     // A task that unsubscribes its CPU and subscribes it again, inline.
-    std::atomic<long> self_done{0};
     fibers::fiber self = in_fiber([&] {
         for (int c = 0; c < 2000 && !stop.load(); c++) {
             (void)engine().submit(*q, [&] {

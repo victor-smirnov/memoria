@@ -19,66 +19,74 @@
 
 #include <iostream>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ChecksName)
+namespace bt {
 
-    using typename Base::BlockID;
-    using typename Base::TreePathT;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::BranchNodeEntry;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) ChecksPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
+
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
 
     // The container API (TEMPORARY boundary): I/O errors end the check with
     // an exception, corrupt nodes are findings.
-    void check(const CheckResultConsumerFn& fn) {
-        value_or_throw(self().ctr_check_tree(fn));
+    void check(this MyType& self, const CheckResultConsumerFn& fn) {
+        value_or_throw(self.ctr_check_tree(fn));
     }
 
-    void ctr_check_it(const CheckResultConsumerFn& fn)
+    void ctr_check_path(this const MyType& self, const TreePathT& path, size_t level = 0)
     {
-        value_or_throw(self().ctr_check_tree(fn));
+
+
+
     }
 
-    void ctr_check_path(const TreePathT& path, size_t level = 0) const
+    // With asserts on: `path` against the tree. Its root is the container's
+    // root, the path is as high as the tree, and each node is the child its
+    // parent in the path names, the node the store gives for it. A panic
+    // naming `where` otherwise. Nothing without asserts.
+    void ctr_check_path_in_tree(this const MyType& self, const TreePathT& path, const char* where)
     {
-//        //auto& self = this->self();
-//        for (size_t ll = level; ll < path.size(); ll++)
-//        {
-//            if (!path[ll]) {
-//                MEMORIA_MAKE_GENERIC_ERROR("Null path element: {}", ll).do_throw();
-//            }
-//            else if (path[ll]->level() != ll) {
-//                MEMORIA_MAKE_GENERIC_ERROR("Invalid node level: {} {} {}", path[ll]->id(), path[ll]->level(), ll).do_throw();
-//            }
-
-//            if (ll == 0 && !path[ll]->is_leaf()) {
-//                MEMORIA_MAKE_GENERIC_ERROR("Lowest node is not leaf: {} {} {}", path[ll]->id(), path[ll]->level(), ll).do_throw();
-//            }
-
-//            if (ll == path.size() - 1 && !path[ll]->is_root()) {
-//                MEMORIA_MAKE_GENERIC_ERROR("Topmost node is not root: {} {} {}", path[ll]->id(), path[ll]->level(), ll).do_throw();
-//            }
-
-//            //BlockID child_id = path[ll - 1]->id();
-
-//            // FIXME: handle returned index!
-//            //self.ctr_get_child_idx(path[ll], child_id);
-//        }
+#ifndef NDEBUG
+        auto root = value_or_throw(self.ctr_get_root_node());
+        if (MMA_UNLIKELY(path.size() != root->level() + 1)) {
+            panic("{}: the path has {} levels, the tree {}", where, path.size(), root->level() + 1);
+        }
+        if (MMA_UNLIKELY(path[path.size() - 1]->id() != root->id())) {
+            panic("{}: the path's root is {}, the tree's {}", where, path[path.size() - 1]->id(), root->id());
+        }
+        for (size_t ll = 0; ll + 1 < path.size(); ll++)
+        {
+            auto idx = self.ctr_find_child_idx(path[ll + 1], path[ll]->id());
+            if (MMA_UNLIKELY(idx == std::numeric_limits<size_t>::max())) {
+                panic("{}: node {} at level {} is not a child of the path's node {}",
+                      where, path[ll]->id(), ll, path[ll + 1]->id());
+            }
+            auto child = value_or_throw(self.ctr_get_node_child(path[ll + 1], idx));
+            if (MMA_UNLIKELY(child != path[ll])) {
+                panic("{}: the path holds another copy of node {} at level {}", where, path[ll]->id(), ll);
+            }
+        }
+#else
+        (void)self; (void)path; (void)where;
+#endif
     }
 
     // Two paths the update code expects to share their upper part. They are
     // built by the code itself, so a difference is a bug.
-    void ctr_check_same_paths(
-            const TreePathT& left_path,
+    void ctr_check_same_paths(this const MyType& self, const TreePathT& left_path,
             const TreePathT& right_path,
-            size_t level = 0
-    ) const
+            size_t level = 0)
     {
         if (MMA_UNLIKELY(left_path.size() != right_path.size())) {
             panic("Path sizes are different: {} {}", left_path.size(), right_path.size());
@@ -98,72 +106,97 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ChecksName)
     }
 
 public:
-    Expected<void> ctr_check_tree(const CheckResultConsumerFn& fn) const ;
+    Expected<void> ctr_check_tree(this const MyType& self, const CheckResultConsumerFn& fn) ;
 
-    MEMORIA_V1_DECLARE_NODE_FN(CheckContentFn, check);
-    MEMORIA_V1_DECLARE_NODE_FN(ValidateNodeFn, validate);
+    struct CheckContentFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.check(std::forward<decltype(args)>(args)...);
+        }
+    };
+    struct ValidateNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.validate(std::forward<decltype(args)>(args)...);
+        }
+    };
 
     // Load-time validation of a node (LeafNodeSO/BranchNodeSO::validate()).
-    Expected<void> ctr_validate_node(const TreeNodeConstPtr& node) const
+    Expected<void> ctr_validate_node(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        return self().node_dispatcher().dispatch(node, ValidateNodeFn());
+        return self.node_dispatcher().dispatch(node, ValidateNodeFn());
     }
-    void ctr_check_content(const TreeNodeConstPtr& node, const CheckResultConsumerFn& fn) const
+    // The node's own checks; with a structure stream, also that a leaf's
+    // structure stream has one symbol per entry of the data streams.
+    void ctr_check_content(this const MyType& self, const TreeNodeConstPtr& node, const CheckResultConsumerFn& fn)
     {
-        self().node_dispatcher().dispatch(node, CheckContentFn(), fn);
+        self.node_dispatcher().dispatch(node, CheckContentFn(), fn);
+
+        if constexpr (Ctx::layout::HasStructureStream)
+        {
+            if (node->is_leaf())
+            {
+                auto sizes = self.ctr_get_leaf_stream_sizes(node);
+
+                ProfileCtrSizeT<typename Ctx::profile> data_streams_size = 0;
+                for (int32_t c = 0; c < Ctx::layout::DataStreams; c++) {
+                    data_streams_size += sizes[c];
+                }
+
+                auto structure_size = sizes[Ctx::layout::StructureStreamIdx];
+                if (data_streams_size != structure_size)
+                {
+                    fn(CheckSeverity::ERROR, format_u8("Leaf streams sizes check failed: {} {}", data_streams_size, structure_size));
+                }
+            }
+        }
     }
 
-private:
+public:
     // A node the store can't load because it fails load-time validation is a
     // finding; the walk skips its subtree. Other errors (I/O) end the check.
-    Expected<bool> ctr_check_loaded(
-            Expected<TreeNodeConstPtr>& node,
+    Expected<bool> ctr_check_loaded(this const MyType& self, Expected<TreeNodeConstPtr>& node,
             const BlockID& node_id,
-            const CheckResultConsumerFn& fn
-    ) const
+            const CheckResultConsumerFn& fn)
     {
         if (node) {
             return true;
         }
 
         if (has_error_code(node.error(), ErrorCode::CORRUPT_DATA)) {
-            fn(CheckSeverity::ERROR, format_u8("Node {} of container {} is corrupt: {}", node_id, self().name(), to_string(node.error())));
+            fn(CheckSeverity::ERROR, format_u8("Node {} of container {} is corrupt: {}", node_id, self.name(), to_string(node.error())));
             return false;
         }
 
         return std::unexpected(std::move(node.error()));
     }
 
-    Expected<void> ctr_check_tree_structure(
-            const TreeNodeConstPtr& parent,
+    Expected<void> ctr_check_tree_structure(this const MyType& self, const TreeNodeConstPtr& parent,
             size_t parent_idx,
             size_t level,
             const TreeNodeConstPtr& node,
             const CheckResultConsumerFn& fn,
-            bool parent_valid = true
-    ) const ;
+            bool parent_valid = true) ;
 
 
     template <typename Node1, typename Node2>
-    void ctr_check_typed_node_content(
-            Node1&& node,
+    void ctr_check_typed_node_content(this const MyType& self, Node1&& node,
             Node2&& parent,
             size_t parent_idx,
-            const CheckResultConsumerFn& fn
-    ) const;
+            const CheckResultConsumerFn& fn);
 
-    MEMORIA_V1_CONST_FN_WRAPPER(CheckTypedNodeContentFn, ctr_check_typed_node_content);
+    struct CheckTypedNodeContentFn {
+        const MyType& me_;
+        auto treeNode(auto&& node, auto&&... args) const {
+            return me_.ctr_check_typed_node_content(std::forward<decltype(node)>(node), std::forward<decltype(args)>(args)...);
+        }
+    };
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::ChecksName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-M_PARAMS
-Expected<void> M_TYPE::ctr_check_tree(const CheckResultConsumerFn& fn) const
+template <typename Ctx>
+Expected<void> bt::ChecksPart<Ctx>::ctr_check_tree(this const MyType& self, const CheckResultConsumerFn& fn)
 {
-    auto& self = this->self();
 
     auto root_res = self.ctr_get_root_node();
     LOGOS_TRY(auto loaded, self.ctr_check_loaded(root_res, self.root(), fn));
@@ -184,24 +217,17 @@ Expected<void> M_TYPE::ctr_check_tree(const CheckResultConsumerFn& fn) const
 }
 
 
-
-
-
-
 // ------------------------ PRIVATE API -----------------------------
 
 
-M_PARAMS
-Expected<void> M_TYPE::ctr_check_tree_structure(
-        const TreeNodeConstPtr& parent,
+template <typename Ctx>
+Expected<void> bt::ChecksPart<Ctx>::ctr_check_tree_structure(this const MyType& self, const TreeNodeConstPtr& parent,
         size_t parent_idx,
         size_t level,
         const TreeNodeConstPtr& node,
         const CheckResultConsumerFn& fn,
-        bool parent_valid
-) const
+        bool parent_valid)
 {
-    auto& self = the_self();
 
     bool allocated = self.store().is_allocated(node->id());
     if (!allocated) {
@@ -281,14 +307,12 @@ Expected<void> M_TYPE::ctr_check_tree_structure(
     return {};
 }
 
-M_PARAMS
+template <typename Ctx>
 template <typename Node1, typename Node2>
-void M_TYPE::ctr_check_typed_node_content(
-        Node1&& parent,
+void bt::ChecksPart<Ctx>::ctr_check_typed_node_content(this const MyType& self, Node1&& parent,
         Node2&& node,
         size_t parent_idx,
-        const CheckResultConsumerFn& fn
-) const
+        const CheckResultConsumerFn& fn)
 {
     BranchNodeEntry sums;
     node.max(sums);
@@ -307,8 +331,5 @@ void M_TYPE::ctr_check_typed_node_content(
         );
     }
 }
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

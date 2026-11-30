@@ -37,6 +37,9 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
         CtrID ctr_id_;
         std::unique_ptr<CtrT> instance_;
         PoolPtr pool_;
+        // Removed from the pool while in use (a dropped container): the
+        // last reference does not put it back (release_ctr_instance()).
+        bool removed_{};
 
     public:
         CtrRefHolder(CtrID ctr_id, std::unique_ptr<CtrT>&& instance) noexcept :
@@ -75,6 +78,14 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
 
         const CtrID& ctr_id() const {
             return ctr_id_;
+        }
+
+        void mark_removed() noexcept {
+            removed_ = true;
+        }
+
+        bool is_removed() const noexcept {
+            return removed_;
         }
 
         void rename(CtrID& new_id) noexcept {
@@ -152,6 +163,9 @@ public:
             if (!ii->second->is_in_use()) {
                 delete ii->second;
             }
+            else {
+                ii->second->mark_removed();
+            }
 
             instances_.erase(ii);
         }
@@ -225,6 +239,15 @@ protected:
     void release_ctr_instance(CtrRefHolder* holder)
     {
         //println("Releasing CtrRefHolder: {}", (void*)holder);
+
+        // A removed instance is not the pool's any more: it goes with its
+        // holder (dispose()). Back in the pool, a container created with
+        // the dropped one's id would find its id registered.
+        if (holder->is_removed()) {
+            holder->get_instance()->internal_detouch_from_store();
+            holder->detouch_from_pool();
+            return;
+        }
 
         CtrRefHolder* new_holder = new CtrRefHolder(std::move(*holder));
 

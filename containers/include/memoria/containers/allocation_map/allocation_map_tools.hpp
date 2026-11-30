@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,7 +42,7 @@ template <typename KeyType, int32_t Indexes>
 struct MapBranchStructTF<IdxSearchType<PkdSearchType::SUM, KeyType, Indexes>>
 {
     static_assert(
-            IsExternalizable<KeyType>::Value,
+            IsExternalizable<KeyType>::value,
             "Type must either has ValueCodec or FieldFactory defined"
     );
 

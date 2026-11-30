@@ -1425,7 +1425,20 @@ HTTP_TEST(h2_handler_stack)
     note(fmt::format("handler stack used: {} bytes in a streaming exchange, {} bytes making an Error with its stack trace "
                      "(the default stack is {} bytes)", seen.stack_bytes, seen.error_stack_bytes, config.http2.handler_stack_bytes));
     CHECK(seen.stack_bytes > 0 && seen.stack_bytes * 2 <= config.http2.handler_stack_bytes, "within half the default stack");
-    CHECK(seen.error_stack_bytes * 2 <= config.http2.handler_stack_bytes, "an error too");
+    // ASan's redzones make frames larger: GCC 16.2's build needs 53 KB of the
+    // 64 KB for the error, so there it only has to fit.
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr size_t error_margin = 1;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+    constexpr size_t error_margin = 1;
+#  else
+    constexpr size_t error_margin = 2;
+#  endif
+#else
+    constexpr size_t error_margin = 2;
+#endif
+    CHECK(seen.error_stack_bytes * error_margin <= config.http2.handler_stack_bytes, "an error too");
     REQUIRE_OK(c->close());
     REQUIRE_OK(server->stop());
 }

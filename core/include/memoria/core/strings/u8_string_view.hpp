@@ -134,33 +134,7 @@ public:
     }
 };
 
-template <>
-struct ViewToDTMapping<U8StringView>: HasType<Varchar> {};
 
-template <>
-struct ViewToDTMapping<std::string_view>: HasType<Varchar> {};
-
-template <>
-struct ViewToDTMapping<std::string>: HasType<Varchar> {};
-
-template <>
-struct ViewToDTMapping<U8String>: HasType<Varchar> {};
-
-
-template <>
-struct ViewToDTMapping<U8StringOView>: HasType<Varchar> {};
-
-template <OwningKind OK>
-struct ViewToDTMapping<Own<U8StringOView, OK>>: HasType<Varchar> {};
-
-template <>
-struct ViewToDTMapping<const char*>: HasType<Varchar> {};
-
-template <size_t N>
-struct ViewToDTMapping<const char(&)[N]>: HasType<Varchar> {};
-
-template <size_t N>
-struct ViewToDTMapping<char[N]>: HasType<Varchar> {};
 
 }
 

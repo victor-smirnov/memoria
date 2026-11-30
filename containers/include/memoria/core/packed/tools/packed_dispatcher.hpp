@@ -19,13 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/types/list/sublist.hpp>
-
-#include <memoria/core/types/fn_traits.hpp>
-#include <memoria/core/types/list/tuple.hpp>
-#include <memoria/core/types/list/misc.hpp>
-#include <memoria/core/types/list/transform.hpp>
-
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/packed/tools/packed_allocator.hpp>
 #include <memoria/core/packed/tools/packed_rtn_type_list.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher_detail.hpp>
@@ -64,23 +58,23 @@ public:
     using List              = TypeList<SubstreamDescr<Head, Index>, Tail...>;
     using NextDispatcher    = PackedDispatcher<TypeList<Tail...>, GroupIdx, ListIdx + 1>;
 
-    static const size_t Size = ListSize<List>;
+    static const size_t Size = meta::size<List>;
 
     static const size_t AllocatorIdxStart  = Index;
-    static const size_t AllocatorIdxEnd    = Select<Size - 1, List>::Value + 1;
+    static const size_t AllocatorIdxEnd    = meta::at<Size - 1, List>::Value + 1;
 
     template<typename, size_t, size_t> friend class PackedDispatcher;
 
     template<size_t StreamIdx>
-    using StreamTypeT = Select<StreamIdx, List>;
+    using StreamTypeT = meta::at<StreamIdx, List>;
 
     template <typename Fn, typename... Args>
-    using RtnTuple = MakeTuple<
+    using RtnTuple = meta::to_tuple<
             typename pd::MakeRtnTypeList<List, GroupIdx, ListIdx, Fn, Args...>::Type
     >;
 
     template <typename Fn, typename... Args>
-    using ConstRtnTuple = MakeTuple<
+    using ConstRtnTuple = meta::to_tuple<
             typename pd::MakeRtnTypeListConst<List, GroupIdx, ListIdx, Fn, Args...>::Type
     >;
 
@@ -93,7 +87,7 @@ public:
 
     template <size_t From = 0, size_t To = sizeof...(Tail) + 1, size_t GroupIdx_ = GroupIdx>
     using SubrangeDispatcher = PackedDispatcher<
-                                Sublist<
+                                meta::sublist<
                                     List,
                                     From, To
                                 >,
@@ -102,7 +96,7 @@ public:
 
     template <typename Subset, size_t GroupIdx_ = GroupIdx>
     using SubsetDispatcher = PackedDispatcher<
-                                ListSubset<
+                                meta::pick<
                                     List,
                                     Subset
                                 >,
@@ -113,7 +107,7 @@ public:
     using GroupDispatcher = PackedDispatcher<List, GroupIdx>;
 
     template <template <typename> class MapFn>
-    using ForAllStructs = TransformTL<List, MapFn>;
+    using ForAllStructs = meta::transform<MapFn, List>;
 
     template <typename Fn, typename... Args>
     static auto dispatch(size_t idx, PackedAllocator* alloc, Fn&& fn, Args&&... args)
@@ -595,22 +589,22 @@ public:
     static const size_t AllocatorIdxStart  = Index;
     static const size_t AllocatorIdxEnd    = Index + 1;
 
-    static const size_t Size = ListSize<List>;
+    static const size_t Size = meta::size<List>;
 
     template<typename, size_t, size_t> friend class PackedDispatcher;
 
 
     template<size_t StreamIdx>
-    using StreamTypeT = Select<StreamIdx, List>;
+    using StreamTypeT = meta::at<StreamIdx, List>;
 
 
     template <typename Fn, typename... Args>
-    using RtnTuple = MakeTuple<
+    using RtnTuple = meta::to_tuple<
             typename pd::MakeRtnTypeList<List, GroupIdx, ListIdx, Fn, Args...>::Type
     >;
 
     template <typename Fn, typename... Args>
-    using ConstRtnTuple = MakeTuple<
+    using ConstRtnTuple = meta::to_tuple<
             typename pd::MakeRtnTypeListConst<List, GroupIdx, ListIdx, Fn, Args...>::Type
     >;
 
@@ -622,7 +616,7 @@ public:
 
     template <size_t From = 0, size_t To = 1, size_t GroupIdx_ = GroupIdx>
     using SubrangeDispatcher = PackedDispatcher<
-                                Sublist<
+                                meta::sublist<
                                     TypeList<SubstreamDescr<Head, Index>>,
                                     From, To
                                 >,
@@ -631,7 +625,7 @@ public:
 
     template <typename Subset, size_t GroupIdx_ = GroupIdx>
     using SubsetDispatcher = PackedDispatcher<
-                                    ListSubset<
+                                    meta::pick<
                                         TypeList<SubstreamDescr<Head, Index>>,
                                         Subset
                                     >,
@@ -639,7 +633,7 @@ public:
                               >;
 
     template <template <typename> class MapFn>
-    using ForAllStructs = TransformTL<List, MapFn>;
+    using ForAllStructs = meta::transform<MapFn, List>;
 
     template <typename Fn, typename... Args>
     static auto dispatch(size_t idx, PackedAllocator* alloc, Fn&& fn, Args&&... args)
@@ -1068,7 +1062,7 @@ template <typename List, size_t Idx = 0> struct PackedDispatchersListBuilder;
 
 template <typename Head, typename... Tail, size_t Idx>
 struct PackedDispatchersListBuilder<TypeList<Head, Tail...>, Idx> {
-     using Type = MergeLists<
+     using Type = meta::concat<
                 SubstreamDescr<Head, Idx>,
                 typename PackedDispatchersListBuilder<
                     TypeList<Tail...>,

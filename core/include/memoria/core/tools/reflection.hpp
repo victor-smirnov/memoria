@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,6 @@
 
 #pragma once
 
-#include <memoria/core/tools/md5.hpp>
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 #include <memoria/core/integer/accumulator_common.hpp>

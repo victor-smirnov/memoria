@@ -544,6 +544,11 @@ public:
         if (bytes == 0 || rs.dead || rs.settled) {
             return;
         }
+        // The window opens: the message timeout counts from now, not from
+        // the last byte before the consumer stalled (check_slow_peer).
+        if (options_.message_timeout.count() > 0 && !peer_may_send(rs)) {
+            rs.last_byte = Clock::now();
+        }
         rs.credited += bytes;
         conn_extended_ += bytes;
         if (ngtcp2_conn* c = conn(); c && !ended_) {
@@ -1976,9 +1981,16 @@ public:
                 now - rs.opened >= options_.header_timeout) {
                 slow_calls.push_back(id);
             }
-            else if (options_.message_timeout.count() > 0 && rs.preamble_done() && (rs.message || rs.head_fill > 0) &&
-                     now - rs.last_byte >= options_.message_timeout && peer_may_send(rs)) {
-                slow_messages.push_back(id);
+            else if (options_.message_timeout.count() > 0 && rs.preamble_done() && (rs.message || rs.head_fill > 0)) {
+                // The message's clock runs only while the peer may send:
+                // a window closed by a stalled consumer stops it, so the
+                // peer has the whole timeout after the window opens.
+                if (!peer_may_send(rs)) {
+                    rs.last_byte = now;
+                }
+                else if (now - rs.last_byte >= options_.message_timeout) {
+                    slow_messages.push_back(id);
+                }
             }
         }
         for (int64_t id: slow_calls) {

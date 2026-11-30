@@ -20,6 +20,7 @@
 #include <memoria/store/swmr/common/allocation_pool.hpp>
 #include <memoria/core/packed/sseq/packed_allocation_map.hpp>
 #include <memoria/core/tools/bitmap.hpp>
+#include <memoria/core/error_adapters.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <random>
 #include <set>
 #include <utility>
 #include <vector>
@@ -506,6 +508,141 @@ TEST_CASE("AllocationPool: drain() removes the smallest extents first", "[alloca
     CHECK(rest.size() == 2);
     CHECK(pool.level0_total() == 0);
     CHECK(pool.entries() == 0);
+}
+
+TEST_CASE("AllocationPool: load() refuses a pool that breaks an invariant", "[allocator][pool]")
+{
+    auto load = [](std::vector<Meta> extents, uint64_t file_blocks) {
+        AllocationPoolData<16> data;
+        for (auto& m: extents) {
+            data.push_back(m.raw_data());
+        }
+        Pool pool(16 + 9);
+        pool.load(data, 2, file_blocks);
+        return pool.level0_total();
+    };
+    auto code = [&](std::vector<Meta> extents, uint64_t file_blocks) -> Optional<ErrorCode> {
+        try {
+            load(extents, file_blocks);
+        }
+        catch (const ErrorException& ex) {
+            return error_code(ex.error());
+        }
+        return Optional<ErrorCode>{};
+    };
+
+    CHECK(load({Meta::from_ln(8, 2, 2), Meta::from_ln(100, 3, 0)}, 1024) == 11);
+
+    // Overlapping extents of two levels: a block would be handed out twice.
+    CHECK((code({Meta::from_ln(8, 2, 2), Meta::from_ln(10, 1, 0)}, 1024) == ErrorCode::CORRUPT_DATA));
+    // Not aligned to its level.
+    CHECK((code({Meta::from_ln(6, 1, 2)}, 1024) == ErrorCode::CORRUPT_DATA));
+    // Empty.
+    CHECK((code({Meta::from_ln(16, 0, 1)}, 1024) == ErrorCode::CORRUPT_DATA));
+    // Past the end of the file, or in the header blocks.
+    CHECK((code({Meta::from_ln(1020, 2, 2)}, 1022) == ErrorCode::CORRUPT_DATA));
+    CHECK((code({Meta::from_ln(0, 1, 1)}, 1024) == ErrorCode::CORRUPT_DATA));
+}
+
+TEST_CASE("AllocationPool: a refill target limits what a refill takes", "[allocator][pool]")
+{
+    Pool pool(32);
+    REQUIRE(pool.add(Meta::from_ln(0, 3, 0)));
+    CHECK(pool.refill_units(4, 100) == 100);
+    CHECK_FALSE(pool.refill_done());
+
+    pool.set_refill_target(40);
+    // 37 blocks missing: three units of 16 blocks.
+    CHECK(pool.refill_units(4, 100) == 3);
+    CHECK(pool.refill_units(4, 2) == 2);
+    CHECK(pool.refill_units(0, 100) == 37);
+    REQUIRE(pool.add(Meta::from_ln(64, 3, 4)));
+    CHECK(pool.refill_done());
+    CHECK(pool.refill_units(0, 100) == 0);
+
+    pool.set_refill_target(Pool::NO_REFILL_TARGET);
+    CHECK_FALSE(pool.refill_done());
+}
+
+// Random adds, allocations at every level, reserved or not, and drains: the
+// pool keeps its invariants, hands out no block twice and loses none.
+TEST_CASE("AllocationPool: random operations keep the invariants", "[allocator][pool]")
+{
+    uint64_t seed = 0x9001;
+    if (const char* s = std::getenv("MEMORIA_POOL_SEED")) {
+        seed = std::strtoull(s, nullptr, 0);
+    }
+    INFO("seed " << seed << " (MEMORIA_POOL_SEED)");
+    std::mt19937_64 rng(seed);
+    auto rnd = [&](uint64_t n) { return n ? rng() % n : 0; };
+
+    constexpr uint64_t FILE_BLOCKS = 1 << 16;
+    Pool pool(24);
+    std::set<uint64_t> free_blocks;   // not in the pool and not handed out
+    for (uint64_t b = 0; b < FILE_BLOCKS; b++) free_blocks.insert(b);
+    std::set<uint64_t> in_pool;
+
+    // A random aligned extent of free blocks, as long as it stays free.
+    auto take_free = [&](uint64_t level, uint64_t units) -> Optional<Meta> {
+        uint64_t unit = uint64_t{1} << level;
+        uint64_t start = rnd(FILE_BLOCKS / unit) * unit;
+        uint64_t got = 0;
+        while (got < units) {
+            uint64_t from = start + got * unit;
+            bool all_free = from + unit <= FILE_BLOCKS;
+            for (uint64_t b = from; all_free && b < from + unit; b++) {
+                all_free = free_blocks.count(b) > 0;
+            }
+            if (!all_free) break;
+            got++;
+        }
+        return got > 0 ? Optional<Meta>{Meta::from_ln(start, got, level)} : Optional<Meta>{};
+    };
+
+    for (int step = 0; step < 20000; step++)
+    {
+        INFO("step " << step);
+        uint64_t op = rnd(100);
+        if (op < 40) {
+            auto meta = take_free(rnd(9), rnd(4) + 1);
+            if (meta && pool.add(*meta)) {
+                for (uint64_t b = meta->position(); b < meta->limit(); b++) {
+                    free_blocks.erase(b);
+                    in_pool.insert(b);
+                }
+            }
+        }
+        else if (op < 95) {
+            uint64_t level = rnd(9);
+            bool reserved = rnd(2);
+            bool can = pool.can_allocate(level, reserved);
+            auto alc = reserved ? pool.allocate_reserved(level) : pool.allocate_one(level);
+            REQUIRE(static_cast<bool>(alc) == can);
+            if (alc) {
+                REQUIRE(alc->level() == level);
+                REQUIRE(alc->size_at_level() == 1);
+                REQUIRE(alc->position() % (uint64_t{1} << level) == 0);
+                for (uint64_t b = alc->position(); b < alc->limit(); b++) {
+                    REQUIRE(in_pool.erase(b) == 1);
+                }
+            }
+
+        }
+        else {
+            for (auto& meta: pool.drain(rnd(4), rnd(64))) {
+                for (uint64_t b = meta.position(); b < meta.limit(); b++) {
+                    REQUIRE(in_pool.erase(b) == 1);
+                    free_blocks.insert(b);
+                }
+            }
+        }
+
+        pool.set_reserve(rnd(16));
+        U8String problem = pool.broken_invariant(0, FILE_BLOCKS);
+        INFO(problem.to_std_string());
+        REQUIRE(problem.is_empty());
+        REQUIRE(pool.level0_total() == in_pool.size());
+    }
 }
 
 // ---------------------------------------------------------------- bitmaps, more

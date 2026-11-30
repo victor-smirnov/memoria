@@ -30,6 +30,7 @@
 #include <memory>
 #include <tuple>
 #include <mutex>
+#include <vector>
 #include <functional>
 
 namespace memoria {
@@ -135,7 +136,33 @@ public:
         }
     }
 
-    static ProfileMetadataStore<Profile>& global();
+    // One store per profile in the program. Defined here, not instantiated
+    // per profile in a source file, so that a profile in the registry needs
+    // no line elsewhere.
+    static ProfileMetadataStore<Profile>& global()
+    {
+        static ProfileMetadataStore<Profile> metadata;
+        return metadata;
+    }
+
+    // What is registered, for tests and tools (tests/golden): the pairs
+    // (container type hash, block type hash), and the container type hashes
+    // with their operations.
+    std::vector<Key> block_keys() const
+    {
+        LockT lock(mutex_);
+        std::vector<Key> keys;
+        for (const auto& kv: block_map_) {
+            keys.push_back(kv.first);
+        }
+        return keys;
+    }
+
+    std::vector<std::pair<uint64_t, ContainerOperationsPtr<Profile>>> containers() const
+    {
+        LockT lock(mutex_);
+        return {container_map_.begin(), container_map_.end()};
+    }
 
     struct Init {
         Init() {
@@ -221,7 +248,13 @@ public:
         }
     }
 
-    static const ProfileMetadataPtr<Profile>& local();
+    static const ProfileMetadataPtr<Profile>& local()
+    {
+        static thread_local ProfileMetadataPtr<Profile> metadata(
+            std::make_shared<ProfileMetadata>(ProfileMetadataStore<Profile>::global())
+        );
+        return metadata;
+    }
 
     static void init() {
         local();

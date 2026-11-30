@@ -46,7 +46,7 @@ public:
 
     using SparseObject = PackedMapSO<PackedMap>;
 
-    using FieldsList = MergeLists<
+    using FieldsList = meta::concat<
                 typename Base::FieldsList,
                 typename KeysPkdStruct::FieldsList,
                 typename ValuesPkdStruct::FieldsList,

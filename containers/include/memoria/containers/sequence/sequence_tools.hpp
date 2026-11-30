@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,13 +26,12 @@
 namespace memoria::sequence {
 
 
-//using bt::IdxSearchType;
-//using bt::StreamTag;
-
 /*
 
 template <typename DataType>
-struct SetKeyStructTF: HasType<PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>> {};
+struct SetKeyStructTF {
+    using Type = PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>;
+};
 
 
 template <typename T> struct SetBranchStructTF;
@@ -50,7 +50,7 @@ template <typename KeyType, int32_t Indexes>
 struct SetBranchStructTF<IdxSearchType<PkdSearchType::SUM, KeyType, Indexes>>
 {
     static_assert(
-            IsExternalizable<KeyType>::Value,
+            IsExternalizable<KeyType>::value,
             "Type must either has ValueCodec or FieldFactory defined"
     );
 
@@ -69,8 +69,6 @@ struct SequenceBranchStructTF<IdxSearchType<PkdSearchType::MAX, KeyType, Indexes
     using Type = PackedDataTypeBufferT<KeyType, Indexes == 1, 1, DTOrdering::MAX>;
     static_assert(PkdStructIndexes<Type> == Indexes, "Packed struct has different number of indexes than requested");
 };
-
-
 
 
 */

@@ -19,7 +19,7 @@
 namespace memoria {
 
 namespace detail_ {
-thread_local bool assertions_throw_ = false;
+thread_local constinit bool assertions_throw_ = false;
 }
 
 namespace {

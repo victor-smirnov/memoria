@@ -18,8 +18,7 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <memoria/prototypes/bt/tools/bt_tools_batch_input.hpp>
 
@@ -28,15 +27,20 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
+namespace bt {
 
-    using typename Base::BlockID;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Position;
-    using typename Base::CtrSizeT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) InsertBatchCommonPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
-    using typename Base::TreePathT;
+
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Position = typename Ctx::layout::Position;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
     class Checkpoint {
         TreeNodePtr head_;
@@ -70,9 +74,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
         CtrSizeT subtree_size() const {return subtree_size_;}
     };
 
-    Expected<void> ctr_remove_branch_nodes(const BlockID& node_id)
+    // The subtree under node_id goes with the node (its block is unreferenced).
+    Expected<void> ctr_remove_subtree(this MyType& self, const BlockID& node_id)
     {
-        auto& self = this->self();
         return self.ctr_unref_block(node_id);
     }
 
@@ -127,10 +131,6 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
         }
     };
 
-    MEMORIA_V1_DECLARE_NODE_FN_RTN(IsEmptyFn, ctr_is_empty, bool);
-    bool ctr_is_empty(const TreeNodePtr& node) {
-        return self().node_dispatcher().dispatch(node, IsEmptyFn());
-    }
 
 
     class BatchInsertionState {
@@ -138,10 +138,6 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
         int64_t total_;
     public:
         BatchInsertionState(int64_t total): total_(total) {}
-
-        int64_t total() const {
-            return total_;
-        }
 
         int64_t& inserted() {
             return inserted_;
@@ -164,13 +160,11 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
 
 
-    Expected<size_t> ctr_insert_subtree_one_pass(
-            TreePathT& path,
+    Expected<size_t> ctr_insert_subtree_one_pass(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
             ILeafProvider& leaf_provider,
-            BatchInsertionState& state
-    );
+            BatchInsertionState& state);
 
 
     class LeafList {
@@ -190,9 +184,6 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
         CtrSizeT size() const {return size_;}
         void set_size(CtrSizeT& size) {size_ = size;}
-
-        const TreeNodePtr& head() const {return head_;}
-        const TreeNodePtr& tail() const {return tail_;}
 
         TreeNodePtr& head() {return head_;}
         TreeNodePtr& tail() {return tail_;}
@@ -222,9 +213,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
 
     template <typename Provider>
-    Expected<Position> ctr_insert_data_into_leaf(TreePathT& path, const Position& pos, Provider& provider)
+    Expected<Position> ctr_insert_data_into_leaf(this MyType& self, TreePathT& path, const Position& pos, Provider& provider)
     {
-        auto& self = this->self();
 
         auto has_data = provider.hasData();
         if (has_data)
@@ -233,7 +223,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
             LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
             TreeNodeConstPtr leaf = path.leaf();
-            LOGOS_TRY(auto end_pos, ctr_insert_data_into_leaf(leaf, pos, provider));
+            LOGOS_TRY(auto end_pos, self.ctr_insert_data_into_leaf(leaf, pos, provider));
 
             if ((end_pos - pos).sum() > 0) {
                 LOGOS_TRY_VOID(self.ctr_update_path(path, 0));
@@ -246,9 +236,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
     }
 
     template <typename Provider>
-    Expected<Position> ctr_insert_data_into_leaf(const TreeNodeConstPtr& leaf, const Position& pos, Provider& provider)
+    Expected<Position> ctr_insert_data_into_leaf(this MyType& self, const TreeNodeConstPtr& leaf, const Position& pos, Provider& provider)
     {
-        auto& self = this->self();
 
         auto has_data = provider.hasData();
         if (has_data)
@@ -267,47 +256,41 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
 
     //template <typename Provider>
-    Expected<void> ctr_insert_provided_data(TreePathT& path, Position& pos, bt::CtrBatchInputProviderBase<MyType>& provider)
+    Expected<void> ctr_insert_provided_data(this MyType& self, TreePathT& path, Position& pos, bt::CtrBatchInputProviderBase<MyType>& provider)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto last_pos, self.ctr_insert_data_into_leaf(path, pos, provider));
 
-        auto has_data = provider.hasData();
-        if (has_data)
+        // The leaf is full and the data goes on: the rest goes into new
+        // leaves after this one, once nothing follows the insertion point
+        // in it. Otherwise the leaf is split there first, at a run's boundary
+        // (ctr_leaf_split_point()): before the insertion point the insert
+        // goes on in the right half, after it in the left one; either may be
+        // split again.
+        while (provider.hasData())
         {
-            // has to be defined in subclasses
-            auto at_end = self.ctr_is_at_the_end(path.leaf(), last_pos);
-            if (!at_end)
-            {
-                LOGOS_TRY_VOID(self.ctr_split_leaf(path, last_pos));
-
-                LOGOS_TRY(auto last_leaf_pos, self.ctr_insert_data_into_leaf(path, last_pos, provider));
-                auto has_data2 = provider.hasData();
-
-                if (has_data2) {
-                    return ctr_insert_data_rest(path, pos, provider);
-                }
-                else {
-                    pos = last_leaf_pos;
-                }
+            if (self.ctr_is_at_the_end(path.leaf(), last_pos)) {
+                return self.ctr_insert_data_rest(path, pos, provider);
             }
-            else {
-                return ctr_insert_data_rest(path, pos, provider);
+
+            const Position split_at = self.ctr_leaf_split_point(path.leaf(), last_pos);
+            LOGOS_TRY_VOID(self.ctr_split_leaf(path, split_at));
+            if (split_at.sum() < last_pos.sum()) {
+                LOGOS_TRY_VOID(self.ctr_expect_next_node(path, 0));
+                last_pos = last_pos - split_at;
             }
-        }
-        else {
-            pos = last_pos;
+
+            LOGOS_TRY(last_pos, self.ctr_insert_data_into_leaf(path, last_pos, provider));
         }
 
+        pos = last_pos;
         return {};
     }
 
 
 
     template <typename Provider>
-    Expected<std::shared_ptr<LeafList>> ctr_create_leaf_data_list(Provider& provider)
+    Expected<std::shared_ptr<LeafList>> ctr_create_leaf_data_list(this MyType& self, Provider& provider)
     {
-        auto& self = this->self();
 
         auto leaf_list = std::make_shared<LeafList>(self);
 
@@ -352,9 +335,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
 
     template <typename Provider>
-    Expected<void> ctr_insert_data_rest(TreePathT& path, Position& end_pos, Provider& provider)
+    Expected<void> ctr_insert_data_rest(this MyType& self, TreePathT& path, Position& end_pos, Provider& provider)
     {
-        auto& self = this->self();
 
         LOGOS_TRY(auto leaf_list, self.ctr_create_leaf_data_list(provider));
 
@@ -387,6 +369,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
                 insertion_state.next_pass();
             }
 
+            // The path ends after the inserted data, and so does end_pos: at
+            // the start of the leaf after the inserted leaves, at the end of
+            // the last inserted leaf, or where that leaf ended in the leaf it
+            // was merged into.
             auto parent_size = self.ctr_get_branch_node_size(path[1]);
             if (last_insertion_idx < parent_size)
             {
@@ -395,15 +381,21 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
                 TreePathT prev_path = path;
                 LOGOS_TRY_VOID(self.ctr_expect_prev_node(prev_path, 0));
+                Position inserted_end = self.ctr_leaf_sizes(prev_path.leaf());
 
                 LOGOS_TRY(auto has_merge, self.ctr_merge_leaf_nodes(prev_path, path));
                 if (has_merge) {
                     path = prev_path;
+                    end_pos = inserted_end;
+                }
+                else {
+                    end_pos = Position{};
                 }
             }
             else {
                 LOGOS_TRY(auto child, self.ctr_get_node_child(path[1], last_insertion_idx - 1));
                 path[0] = child;
+                end_pos = self.ctr_leaf_sizes(path.leaf());
             }
 
             LOGOS_TRY_VOID(leaf_list->do_finish());
@@ -411,25 +403,18 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchCommonName)
 
         return {};
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::InsertBatchCommonName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace bt
 
 
-
-
-M_PARAMS
-Expected<size_t> M_TYPE::ctr_insert_subtree_one_pass(
-        TreePathT& path,
+template <typename Ctx>
+Expected<size_t> bt::InsertBatchCommonPart<Ctx>::ctr_insert_subtree_one_pass(this MyType& self, TreePathT& path,
         size_t level,
         size_t idx,
         ILeafProvider& leaf_provider,
-        BatchInsertionState& state
-)
+        BatchInsertionState& state)
 {
-    auto& self = this->self();
 
     LOGOS_TRY(auto insertion_result, self.ctr_insert_batch_to_node(path, level, idx, leaf_provider));
     state.inserted() += insertion_result.subtree_size();
@@ -528,8 +513,5 @@ Expected<size_t> M_TYPE::ctr_insert_subtree_one_pass(
 }
 
 
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

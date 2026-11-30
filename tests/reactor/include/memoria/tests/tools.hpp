@@ -47,13 +47,13 @@ namespace tests {
 template <typename DataType> struct DTTCxxValueType;
 
 template <>
-struct DTTCxxValueType<Varchar>: HasType<U8String>{};
+struct DTTCxxValueType<Varchar>: std::type_identity<U8String>{};
 
 template <>
-struct DTTCxxValueType<UUID>: HasType<UUID>{};
+struct DTTCxxValueType<UUID>: std::type_identity<UUID>{};
 
 template <>
-struct DTTCxxValueType<UTinyInt>: HasType<uint8_t>{};
+struct DTTCxxValueType<UTinyInt>: std::type_identity<uint8_t>{};
 
 template <typename DataType> struct DTTestTools;
 

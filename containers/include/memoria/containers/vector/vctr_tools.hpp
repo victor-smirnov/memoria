@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,7 +29,9 @@ namespace memoria {
 namespace mvector {
 
 template <typename DataType>
-struct VectorValueStructTF: HasType<PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>> {};
+struct VectorValueStructTF {
+    using Type = PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>;
+};
 
 
 }}

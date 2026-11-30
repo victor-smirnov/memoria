@@ -18,19 +18,14 @@
 #pragma once
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/names.hpp>
 #include <memoria/core/types/algo.hpp>
 #include <memoria/core/tools/static_array.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/memory/object_pool.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools_tree_path.hpp>
 
-#include <memoria/prototypes/bt/shuttles/bt_shuttle_base.hpp>
 
-#include <memoria/core/types/mp11.hpp>
-#include <memoria/core/types/list/tuple.hpp>
-
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/packed/misc/packed_tuple.hpp>
 #include <memoria/core/packed/misc/packed_map.hpp>
 #include <memoria/core/packed/misc/packed_map_so.hpp>
@@ -43,75 +38,80 @@
 namespace memoria {
 
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
+namespace bt {
 
-    using typename Base::Types;
-    using typename Base::ROAllocator;
-
-    using typename Base::SharedBlockPtr;
-    using typename Base::SharedBlockConstPtr;
-    using typename Base::BlockID;
-    using typename Base::CtrID;
-    using typename Base::ContainerTypeName;
-
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
-    using typename Base::SnapshotID;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) BaseWPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
 
-    using typename Base::BranchNodeEntry;
+    // Types: the context Ctx
+    using ROAllocator = ProfileStoreType<typename Ctx::profile>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
+    using SharedBlockPtr = ProfileSharedBlockPtr<typename Ctx::profile>;
+    using SharedBlockConstPtr = ProfileSharedBlockConstPtr<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using CtrID = ProfileCtrID<typename Ctx::profile>;
+    using ContainerTypeName = typename Ctx::name;
 
-    using typename Base::TreePathT;
-
-    using typename Base::Position;
-    using typename Base::CtrSizeT;
-    using typename Base::CtrSizesT;
-
-    using typename Base::NodeDispatcher;
-    using typename Base::LeafDispatcher;
-    using typename Base::BranchDispatcher;
-    using typename Base::DefaultDispatcher;
-    using typename Base::TreeDispatcher;
-
-    using typename Base::Metadata;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using SnapshotID = ProfileSnapshotID<typename Ctx::profile>;
 
 
-    using typename Base::LeafNode;
-    using typename Base::BranchNode;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
 
-    using typename Base::LeafNodeSO;
-    using typename Base::BranchNodeSO;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
 
-    using typename Base::LeafNodeExtData;
-    using typename Base::BranchNodeExtData;
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
-    using typename Base::LeafNodeExtDataPkdTuple;
-    using typename Base::BranchNodeExtDataPkdTuple;
-    using typename Base::CtrPropertiesMap;
-    using typename Base::CtrReferencesMap;
+    using Position = typename Ctx::layout::Position;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using CtrSizesT = typename Ctx::layout::CtrSizesT;
 
-    using typename Base::BranchUpdateState;
+    using NodeDispatcher = typename Ctx::nodes::NodeDispatcher;
+    using LeafDispatcher = typename Ctx::nodes::LeafDispatcher;
+    using BranchDispatcher = typename Ctx::nodes::BranchDispatcher;
+    using DefaultDispatcher = typename Ctx::nodes::DefaultDispatcher;
+    using TreeDispatcher = typename Ctx::nodes::TreeDispatcher;
+
+    using Metadata = typename Ctx::nodes::Metadata;
+
+
+    using LeafNode = typename Ctx::nodes::LeafNode;
+    using BranchNode = typename Ctx::nodes::BranchNode;
+
+    using LeafNodeSO = typename Ctx::nodes::LeafNodeSO;
+    using BranchNodeSO = typename Ctx::nodes::BranchNodeSO;
+
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+
+    using LeafNodeExtDataPkdTuple = typename Ctx::nodes::LeafNodeExtDataPkdTuple;
+    using BranchNodeExtDataPkdTuple = typename Ctx::nodes::BranchNodeExtDataPkdTuple;
+    using CtrPropertiesMap = typename Ctx::nodes::CtrPropertiesMap;
+    using CtrReferencesMap = typename Ctx::nodes::CtrReferencesMap;
+
+    using BranchUpdateState = typename Ctx::nodes::BranchUpdateState;
 
     template <typename LeafPath>
     using LeafUpdateState = typename LeafNodeSO::template UpdateState<LeafPath>;
 
-    using typename Base::ShuttleTypes;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
 
-    using Base::CONTAINER_HASH;
+    static constexpr uint64_t CONTAINER_HASH = bt::CtrCore<Ctx>::CONTAINER_HASH;
 
-    using Base::Streams;
+    static constexpr int32_t Streams = static_cast<int32_t>(Ctx::layout::Streams);
 
-    using Base::METADATA_IDX;
-    using Base::BRANCH_EXT_DATA_IDX;
-    using Base::LEAF_EXT_DATA_IDX;
-    using Base::CTR_PROPERTIES_IDX;
-    using Base::CTR_REFERENCES_IDX;
+    static constexpr int32_t METADATA_IDX = bt::CtrCore<Ctx>::METADATA_IDX;
+    static constexpr int32_t BRANCH_EXT_DATA_IDX = bt::CtrCore<Ctx>::BRANCH_EXT_DATA_IDX;
+    static constexpr int32_t LEAF_EXT_DATA_IDX = bt::CtrCore<Ctx>::LEAF_EXT_DATA_IDX;
+    static constexpr int32_t CTR_PROPERTIES_IDX = bt::CtrCore<Ctx>::CTR_PROPERTIES_IDX;
+    static constexpr int32_t CTR_REFERENCES_IDX = bt::CtrCore<Ctx>::CTR_REFERENCES_IDX;
 
-    Expected<TreeNodePtr> createRootLeaf() const {
-        return self().ctr_create_root_node(0, true, -1);
+    Expected<TreeNodePtr> createRootLeaf(this const MyType& self) {
+        return self.ctr_create_root_node(0, true, -1);
     }
 
     struct MakeBranchUpdateStateFn {
@@ -120,8 +120,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         }
     };
 
-    BranchUpdateState ctr_make_branch_update_state(const TreeNodeConstPtr& node) const {
-        return self().branch_dispatcher().dispatch(node, MakeBranchUpdateStateFn());
+    BranchUpdateState ctr_make_branch_update_state(this const MyType& self, const TreeNodeConstPtr& node) {
+        return self.branch_dispatcher().dispatch(node, MakeBranchUpdateStateFn());
     }
 
     template <typename LeafPath>
@@ -133,45 +133,19 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
 
     template <typename LeafPath>
-    LeafUpdateState<LeafPath> ctr_make_leaf_update_state(const TreeNodeConstPtr& node) const {
-        return self().leaf_dispatcher().dispatch(node, MakeLeafUpdateStateFn<LeafPath>());
+    LeafUpdateState<LeafPath> ctr_make_leaf_update_state(this const MyType& self, const TreeNodeConstPtr& node) {
+        return self.leaf_dispatcher().dispatch(node, MakeLeafUpdateStateFn<LeafPath>());
     }
 
-    Expected<void> ctr_upsize_node(TreePathT& path, size_t level, size_t upsize)
-    {
-        size_t free_space = path[level]->allocator()->free_space();
-
-        if (free_space < upsize)
-        {
-            size_t memory_block_size = path[level]->header().memory_block_size();
-
-            size_t total_free_space = free_space;
-
-            while (total_free_space < upsize)
-            {
-                size_t next_memory_block_size = memory_block_size * 2;
-                size_t additional_free_space  = next_memory_block_size - memory_block_size;
-
-                memory_block_size = next_memory_block_size;
-                total_free_space += additional_free_space;
-            }
-
-            LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
-            return self().ctr_resize_block(path, level, memory_block_size);
-        }
-
-        return {};
-    }
-
-    Expected<void> ctr_upsize_node_2x(TreePathT& path, size_t level)
+    Expected<void> ctr_upsize_node_2x(this MyType& self, TreePathT& path, size_t level)
     {
         size_t memory_block_size = path[level]->header().memory_block_size();
 
-        LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
-        return self().ctr_resize_block(path, level, memory_block_size * 2);
+        LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
+        return self.ctr_resize_block(path, level, memory_block_size * 2);
     }
 
-    Expected<void> ctr_downsize_node(TreePathT& path, size_t level)
+    Expected<void> ctr_downsize_node(this MyType& self, TreePathT& path, size_t level)
     {
         size_t memory_block_size = path[level]->header().memory_block_size();
 
@@ -187,24 +161,23 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
                 target_memory_block_size *= 2;
             }
 
-            LOGOS_TRY_VOID(self().ctr_cow_clone_path(path, level));
-            return self().ctr_resize_block(path, level, target_memory_block_size);
+            LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
+            return self.ctr_resize_block(path, level, target_memory_block_size);
         }
 
         return {};
     }
 
 
-    virtual void set_ctr_property(U8StringView key, U8StringView value)
+    void set_ctr_property(this MyType& self, U8StringView key, U8StringView value)
     {
-        return self().ctr_mutate([&]{
-            return self().ctr_set_ctr_property(key, value);
+        return self.ctr_mutate([&]{
+            return self.ctr_set_ctr_property(key, value);
         });
     }
 
-    Expected<void> ctr_set_ctr_property(U8StringView key, U8StringView value)
+    Expected<void> ctr_set_ctr_property(this MyType& self, U8StringView key, U8StringView value)
     {
-        auto& self = this->self();
 
         LOGOS_TRY(auto root, self.ctr_get_root_node());
 
@@ -235,16 +208,15 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return {};
     }
 
-    virtual void remove_ctr_property(U8StringView key)
+    void remove_ctr_property(this MyType& self, U8StringView key)
     {
-        return self().ctr_mutate([&]{
-            return self().ctr_remove_ctr_property(key);
+        return self.ctr_mutate([&]{
+            return self.ctr_remove_ctr_property(key);
         });
     }
 
-    Expected<void> ctr_remove_ctr_property(U8StringView key)
+    Expected<void> ctr_remove_ctr_property(this MyType& self, U8StringView key)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
 
@@ -259,23 +231,22 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
 
-    virtual void set_ctr_properties(const std::vector<std::pair<U8String, U8String>>& entries)
+    void set_ctr_properties(this MyType& self, const std::vector<std::pair<U8String, U8String>>& entries)
     {
         for (const auto& entry: entries) {
-            set_ctr_property(entry.first, entry.second);
+            self.set_ctr_property(entry.first, entry.second);
         }
     }
 
-    virtual void set_ctr_reference(U8StringView key, const CtrID& value)
+    void set_ctr_reference(this MyType& self, U8StringView key, const CtrID& value)
     {
-        return self().ctr_mutate([&]{
-            return self().ctr_set_ctr_reference(key, value);
+        return self.ctr_mutate([&]{
+            return self.ctr_set_ctr_reference(key, value);
         });
     }
 
-    Expected<void> ctr_set_ctr_reference(U8StringView key, const CtrID& value)
+    Expected<void> ctr_set_ctr_reference(this MyType& self, U8StringView key, const CtrID& value)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
 
@@ -304,16 +275,15 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return {};
     }
 
-    virtual void remove_ctr_reference(U8StringView key)
+    void remove_ctr_reference(this MyType& self, U8StringView key)
     {
-        return self().ctr_mutate([&]{
-            return self().ctr_remove_ctr_reference(key);
+        return self.ctr_mutate([&]{
+            return self.ctr_remove_ctr_reference(key);
         });
     }
 
-    Expected<void> ctr_remove_ctr_reference(U8StringView key)
+    Expected<void> ctr_remove_ctr_reference(this MyType& self, U8StringView key)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
 
@@ -328,31 +298,24 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
 
-
-    virtual void set_ctr_references(const std::vector<std::pair<U8String, CtrID>>& entries)
+    void set_ctr_references(this MyType& self, const std::vector<std::pair<U8String, CtrID>>& entries)
     {
         for (const auto& entry: entries) {
-            set_ctr_reference(entry.first, entry.second);
+            self.set_ctr_reference(entry.first, entry.second);
         }
     }
 
 
-    SnapshotID snapshot_id() const noexcept {
-        return self().store().snaphsot_Id();
-    }
-
-
-    Expected<void> ctr_root_to_node(const TreeNodePtr& node)
+    Expected<void> ctr_root_to_node(this MyType& self, const TreeNodePtr& node)
     {
-        LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
         node->set_root(false);
         node->clear_metadata();
         return {};
     }
 
-    Expected<void> ctr_node_to_root(const TreeNodePtr& node)
+    Expected<void> ctr_node_to_root(this MyType& self, const TreeNodePtr& node)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto root, self.ctr_get_root_node());
 
         LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
@@ -361,84 +324,25 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return self.ctr_copy_root_metadata(root, node);
     }
 
-    Expected<void> ctr_copy_root_metadata(const TreeNodeConstPtr& src, const TreeNodePtr& tgt)
+    Expected<void> ctr_copy_root_metadata(this MyType& self, const TreeNodeConstPtr& src, const TreeNodePtr& tgt)
     {
-        LOGOS_TRY_VOID(self().ctr_update_block_guard(tgt));
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(tgt));
         tgt->copy_metadata_from(src.block());
         return {};
     }
 
-    bool ctr_can_convert_to_root(const TreeNodeConstPtr& node, psize_t metadata_size) const {
-        return node->can_convert_to_root(metadata_size);
+    // The only child of the root takes its place when it has room for the
+    // metadata and is as large as the root: a node of the size set for new
+    // nodes may hold the metadata with no room for entries next to it, and
+    // the next insert into it never ends.
+    bool ctr_can_convert_to_root(this const MyType& self, const TreeNodeConstPtr& node, psize_t metadata_size,
+                                 int32_t root_block_size) {
+        return node->header().memory_block_size() >= root_block_size && node->can_convert_to_root(metadata_size);
     }
 
 
-    template <typename Node>
-    void ctr_set_model_name_fn(const Node& node, const CtrID& name)
+    Metadata ctr_create_new_root_metadata(this const MyType& self)
     {
-        node->root_metadata().model_name() = name;
-    }
-
-    MEMORIA_V1_CONST_FN_WRAPPER(SetModelNameFn, ctr_set_model_name_fn);
-
-//    static CtrID ctr_get_model_name(const TreeNodeConstPtr& root)
-//    {
-//        return ctr_get_root_metadata(root).model_name();
-//    }
-
-//    static const Metadata& ctr_get_root_metadata(const TreeNodeConstPtr& node)
-//    {
-//        return node->root_metadata();
-//    }
-
-//    static Metadata ctr_get_ctr_root_metadata(const TreeNodeConstPtr& node)
-//    {
-//        return node->root_metadata();
-//    }
-
-
-    Expected<void> ctr_set_ctr_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
-    {
-        MEMORIA_V1_ASSERT_TRUE(node.isSet());
-
-        LOGOS_TRY_VOID(self().ctr_update_block_guard(node));
-        node->setMetadata(metadata);
-        return {};
-    }
-
-//    Metadata ctr_get_root_metadata() const
-//    {
-//        auto& self          = this->self();
-//        const auto& root_id = self.root();
-
-//        auto root = self.ctr_get_block(root_id);
-//        return root->root_metadata();
-//    }
-
-    void ctr_copy_all_root_metadata_from_to(const TreeNodePtr& from, TreeNodePtr& to) const
-    {
-        return to->copy_metadata_from(from.block());
-    }
-
-    /**
-     * \brief Set metadata into root node.
-     *
-     * \param node Must be a root node
-     * \param metadata to set
-     */
-    Expected<void> ctr_set_root_metadata(const TreeNodePtr& node, const Metadata& metadata) const
-    {
-        return ctr_set_ctr_root_metadata(node, metadata);
-    }
-
-//    CtrID ctr_get_container_name() const
-//    {
-//        return ctr_get_root_metadata().model_name();
-//    }
-
-    Metadata ctr_create_new_root_metadata() const
-    {
-        auto& self = this->self();
         Metadata metadata;
 
         memset(&metadata, 0, sizeof(Metadata));
@@ -449,18 +353,10 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return metadata;
     }
 
-//    int32_t get_new_block_size() const
-//    {
-//        auto& self = this->self();
-//        auto root_block = self.ctr_get_root_node();
-//        const Metadata* meta = get<const Metadata>(root_block->allocator(), METADATA_IDX);
-//        return meta->memory_block_size();
-//    }
 
-    void set_new_block_size(int32_t block_size)
+    void set_new_block_size(this MyType& self, int32_t block_size)
     {
-        return self().ctr_mutate([&]() -> Expected<void> {
-            auto& self = this->self();
+        return self.ctr_mutate([&]() -> Expected<void> {
 
             LOGOS_TRY(auto root_block, self.ctr_get_root_node());
 
@@ -474,11 +370,9 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
 
-
     template <typename Node>
-    Expected<TreeNodePtr> ctr_create_node_fn(int32_t size) const
+    Expected<TreeNodePtr> ctr_create_node_fn(this const MyType& self, int32_t size)
     {
-        auto& self = this->self();
         LOGOS_TRY(auto block, self.store().createBlock(size, self.name()));
         auto node = static_cast_block<TreeNodePtr>(std::move(block));
         node->header().block_type_hash() = Node::NodeType::hash();
@@ -486,10 +380,15 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
 
-    MEMORIA_V1_CONST_STATIC_FN_WRAPPER_RTN(CreateNodeFn, ctr_create_node_fn, Expected<TreeNodePtr>);
-    Expected<TreeNodePtr> createNonRootNode(int16_t level, bool leaf, int32_t size = -1) const
+    struct CreateNodeFn {
+        const MyType& me_;
+        template <typename T>
+        Expected<TreeNodePtr> treeNode(T&&, auto&&... args) const {
+            return me_.template ctr_create_node_fn<std::decay_t<T>>(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<TreeNodePtr> createNonRootNode(this const MyType& self, int16_t level, bool leaf, int32_t size = -1)
     {
-        auto& self = this->self();
 
         if (size == -1)
         {
@@ -511,7 +410,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
         node->level() = level;
 
-        ctr_prepare_node(node);
+        self.ctr_prepare_node(node);
 
         if (leaf) {
             self.ctr_layout_leaf_node(node);
@@ -523,10 +422,13 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return node;
     }
 
-    MEMORIA_V1_DECLARE_NODE_FN(InitRootMetadataFn, init_root_metadata);
-    Expected<TreeNodePtr> ctr_create_root_node(int16_t level, bool leaf, int32_t size = -1) const
+    struct InitRootMetadataFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.init_root_metadata(std::forward<decltype(args)>(args)...);
+        }
+    };
+    Expected<TreeNodePtr> ctr_create_root_node(this const MyType& self, int16_t level, bool leaf, int32_t size = -1)
     {
-        auto& self = this->self();
 
         if (size == -1 && self.root().is_set())
         {
@@ -547,7 +449,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
 
         node->level() = level;
 
-        ctr_prepare_node(node);
+        self.ctr_prepare_node(node);
 
         if (self.root().is_set())
         {
@@ -583,9 +485,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return node;
     }
 
-    Expected<TreeNodePtr> ctr_create_node(int16_t level, bool root, bool leaf, int32_t size = -1) const
+    Expected<TreeNodePtr> ctr_create_node(this const MyType& self, int16_t level, bool root, bool leaf, int32_t size = -1)
     {
-        auto& self = this->self();
         if (root) {
             return self.ctr_create_root_node(level, leaf, size);
         }
@@ -595,86 +496,38 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
     }
 
     template <typename Node>
-    void ctr_prepare_node(Node&& node) const
+    void ctr_prepare_node(this const MyType& self, Node&& node)
     {
         return node.prepare();
     }
 
-    MEMORIA_V1_CONST_FN_WRAPPER(PrepareNodeFn, ctr_prepare_node);
+    struct PrepareNodeFn {
+        const MyType& me_;
+        auto treeNode(auto&& node, auto&&... args) const {
+            return me_.ctr_prepare_node(std::forward<decltype(node)>(node), std::forward<decltype(args)>(args)...);
+        }
+    };
 
-    void ctr_prepare_node(TreeNodePtr& node) const
+    void ctr_prepare_node(this const MyType& self, TreeNodePtr& node)
     {
-        return self().node_dispatcher().dispatch(node, PrepareNodeFn(self()));
+        return self.node_dispatcher().dispatch(node, PrepareNodeFn(self));
     }
 
 
+ public:
 
 
 
-
-
-//    static CtrBlockDescription<ApiProfileT> describe_block(const BlockID& node_id, ROAllocator* alloc)
-//    {
-//        auto tmp = alloc->getBlock(node_id);
-//        TreeNodeConstPtr node = tmp;
-
-//        int32_t size = node->header().memory_block_size();
-//        bool leaf = node->is_leaf();
-//        bool root = node->is_root();
-
-//        uint64_t offset{};
-//        return CtrBlockDescription<ApiProfileT>(size, CtrID{}, root, leaf, offset);
-//    }
-
-//    void configure_types(
-//            const ContainerTypeName& type_name,
-//            BranchNodeExtData& branch_node_ext_data,
-//            LeafNodeExtData& leaf_node_ext_data
-//    ) {
-//        MMA_THROW(UnimplementedOperationException());
-//    }
-
-
-
-
- protected:
-
-//    CtrID do_init_ctr(const SharedBlockConstPtr& node)
-//    {
-//        init_dispatchers();
-//        auto& self = this->self();
-
-//        if (node->ctr_type_hash() == CONTAINER_HASH)
-//        {
-//            TreeNodeConstPtr root_node = node;
-
-//            self.set_root_id(root_node->id());
-
-//            const auto* branch_tuple = get<BranchNodeExtDataPkdTuple>(root_node->allocator(), BRANCH_EXT_DATA_IDX);
-//            const auto* leaf_tuple   = get<LeafNodeExtDataPkdTuple>(root_node->allocator(), LEAF_EXT_DATA_IDX);
-//            const auto* meta         = get<Metadata>(root_node->allocator(), METADATA_IDX);
-
-//            branch_tuple->get_value(this->branch_node_ext_data_);
-//            leaf_tuple->get_value(this->leaf_node_ext_data_);
-
-//            // TODO: Is CtrID correct here?
-//            return meta->model_name();
-//        }
-//        else {
-//            MEMORIA_MAKE_GENERIC_ERROR("Invalid container type: {}", node->ctr_type_hash()).do_throw();
-//        }
-//    }
 
     // Called from the container's constructor, which still throws
     // (TEMPORARY, the container types are the next step).
-    void do_create_ctr(const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
+    void do_create_ctr(this MyType& self, const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
     {
-        value_or_throw(ctr_create_ctr(ctr_id, ctr_type_name));
+        value_or_throw(self.ctr_create_ctr(ctr_id, ctr_type_name));
     }
 
-    Expected<void> ctr_create_ctr(const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
+    Expected<void> ctr_create_ctr(this MyType& self, const CtrID& ctr_id, const ContainerTypeName& ctr_type_name)
     {
-        auto& self = this->self();
 
         self.init_dispatchers();
 
@@ -693,17 +546,29 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::BaseWName)
         return self.set_root(node->id());
     }
 
-private:
-//    void init_dispatchers()
-//    {
-//        node_dispatcher_.set_ctr(&self());
-//        leaf_dispatcher_.set_ctr(&self());
-//        branch_dispatcher_.set_ctr(&self());
-//        default_dispatcher_.set_ctr(&self());
-//        tree_dispatcher_.set_ctr(&self());
-//    }
+public:
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+// The layout of a new leaf node. A container whose leaves need more than
+// the default layout overrides it (AllocationMap).
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) LeafLayoutPart {
+    using MyType = bt::WriteCtr<Ctx>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+
+    struct LayoutNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.layout(std::forward<decltype(args)>(args)...);
+        }
+    };
+
+    void ctr_layout_leaf_node(this const MyType& self, const TreeNodePtr& node)
+    {
+        return self.leaf_dispatcher().dispatch(node, LayoutNodeFn());
+    }
+};
+
+} // namespace bt
 
 
 }

@@ -441,11 +441,6 @@ static inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const Co
 }
 
 
-template <>
-struct ViewToDTMapping<UID256>: HasType<Uid256> {};
-
-template <>
-struct ViewToDTMapping<FxdSizeView<UID256, ViewKind::BY_VALUE>>: HasType<Uid256> {};
 
 
 UID256& get_debug_uid256_0();

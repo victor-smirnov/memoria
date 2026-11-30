@@ -17,6 +17,7 @@
 
 #include <memoria/api/store/memory_store_api.hpp>
 #include <memoria/memoria_app_init.hpp>
+#include <memoria/profiles/query.hpp>
 #include <memoria/core/tools/assert.hpp>
 
 #include <algorithm>
@@ -237,10 +238,8 @@ void InspectedStore::load_swmr() {
     auto& s = handles_->swmr;
     s = kind_ == StoreKind::swmr_cow ? open_swmr_store(path_, params) : open_lite_swmr_store(path_, params);
 
-    // "memoria::CowProfileT<void>" -> "CowProfile"
+    // The name in the profile's description (memoria/profiles/defs).
     profile_ = s->profile_name().to_std_string();
-    if (profile_.starts_with("memoria::")) profile_ = profile_.substr(9);
-    if (profile_.ends_with("T<void>")) profile_.resize(profile_.size() - 7);
     block_size_ = i64(s->basic_block_size());
     needs_recovery_ = s->needs_recovery();
     clean_ = !s->needs_recovery();
@@ -285,7 +284,7 @@ void InspectedStore::load_swmr() {
 void InspectedStore::load_lmdb() {
     auto& s = handles_->lmdb;
     s = inspect_lmdb_store(path_);
-    profile_ = "NoCowProfile";
+    profile_ = std::string(profiles::profile_name<NoCowProfile>);   // the LMDB store's profile
 
     // One snapshot: the last committed transaction.
     auto snp = s->open();
@@ -302,7 +301,7 @@ void InspectedStore::load_lmdb() {
 void InspectedStore::load_memory() {
     auto& s = handles_->memory;
     s = load_memory_store(U8String(path_));
-    profile_ = "CowProfile";
+    profile_ = std::string(profiles::profile_name<CowProfile>);     // the in-memory store's profile
 
     std::vector<std::pair<SnapshotUID, std::optional<std::string>>> pending{{s->root_shaphot_id(), std::nullopt}};
     while (!pending.empty()) {

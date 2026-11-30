@@ -19,10 +19,12 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/containers/multimap/multimap_names.hpp>
 #include <memoria/containers/multimap/multimap_tools.hpp>
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/static_array.hpp>
 
@@ -35,40 +37,43 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(multimap::CtrRApiName)
+namespace multimap {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) CtrRApiPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
-protected:
-    using typename Base::Profile;
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::CtrSizeT;
-    using typename Base::CtrSizesT;
-    using typename Base::ApiProfileT;
-    using typename Base::ShuttleTypes;
+public:
+    using Profile = typename Ctx::profile;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using CtrSizesT = typename Ctx::layout::CtrSizesT;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
 
-    using Key   = typename Types::Key;
-    using Value = typename Types::Value;
+    using Key = bt::ctr_param<Ctx, "key">;
+    using Value = bt::ctr_param<Ctx, "value">;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
     using ValueView = typename DataTypeTraits<Value>::ViewType;
 
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, ApiProfileT>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, ApiProfileT>;
 
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::ContainerTypeName;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using ContainerTypeName = typename Ctx::name;
 
     using KeysChunkT = MultimapKeysChunk<Key, Value, ApiProfileT>;
     using KeysChunkPtrT = IterSharedPtr<KeysChunkT>;
 
-    struct MultimapChunkTypes: Types {
+    struct MultimapChunkTypes: bt::ChunkTypes<Ctx> {
       using KeyType = Key;
       using ValueType = Value;
-      using ShuttleTypes = typename Base::ShuttleTypes;
-      using TreePathT    = typename Base::TreePathT;
     };
 
 
@@ -77,69 +82,74 @@ protected:
 
     using KeysPath = IntList<0, 1>;
 
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, KeysPath, KeysChunkImplT>;
 
 public:
-    void configure_types(
-        const ContainerTypeName& type_name,
+    void configure_types(this MyType& self, const ContainerTypeName& type_name,
         BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data
-    ) {
+        LeafNodeExtData& leaf_node_ext_data) {
 
     }
 
 
-    Expected<IterSharedPtr<KeysChunkImplT>> ctr_map_find(const KeyView& k) const
+    Expected<IterSharedPtr<KeysChunkImplT>> ctr_map_find(this const MyType& self, const KeyView& k)
     {
-        return self().ctr_descend(
-            TypeTag<KeysChunkImplT>{},
-            bt::ShuttleTag<FindShuttle>{},
-            k, 0, SearchType::GE
-        );
+        return self.template ctr_ride_root<bt::rides::standard::find_key>(std::type_identity<KeysChunkImplT>{}, k);
     }
 
-    Expected<IterSharedPtr<KeysChunkImplT>> ctr_seek_key(CtrSizeT num) const
+    Expected<IterSharedPtr<KeysChunkImplT>> ctr_seek_key(this const MyType& self, CtrSizeT num)
     {
-        auto& self = this->self();
-        return self.ctr_descend(
-                    TypeTag<KeysChunkImplT>{},
-                    TypeTag<bt::SkipForwardShuttle<ShuttleTypes, 0, KeysChunkImplT>>{},
-                    num
-        );
+        return self.template ctr_ride_root<bt::rides::standard::seek>(std::type_identity<KeysChunkImplT>{}, static_cast<uint64_t>(num));
     }
 
 
-    KeysChunkPtrT find_key(KeyView key) const {
-        return value_or_throw(ctr_map_find(key));
+    KeysChunkPtrT find_key(this const MyType& self, KeyView key) {
+        return value_or_throw(self.ctr_map_find(key));
     }
 
-    KeysChunkPtrT seek_key(CtrSizeT pos) const {
-        return value_or_throw(ctr_seek_key(pos));
+    KeysChunkPtrT seek_key(this const MyType& self, CtrSizeT pos) {
+        return value_or_throw(self.ctr_seek_key(pos));
     }
 
-    CtrSizeT size() const
+    bool contains(this const MyType& self, const KeyView& key)
     {
-        auto res = value_or_throw(self().ctr_sizes());
-        return res[0];
-    }
-
-    bool contains(const KeyView& key) const
-    {
-        auto iter = value_or_throw(self().ctr_map_find(key));
+        auto iter = value_or_throw(self.ctr_map_find(key));
         return iter->is_found(key);
     }
 
-protected:
+public:
+};
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(multimap::CtrRApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace multimap
 
 
+}
 
-#undef M_PARAMS
-#undef M_TYPE
+namespace memoria::multimap {
+
+// The read functions of ICtrApi<Multimap<K, V>>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct ReadApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using KeyView   = typename Api::KeyView;
+    using KeysChunkPtrT = typename Api::KeysChunkPtrT;
+    using CtrInputBuffer = typename Api::CtrInputBuffer;
+
+    KeysChunkPtrT find_key(KeyView key) const override {
+        return this->adapted().multimap::CtrRApiPart<Ctx>::find_key(key);
+    }
+
+    KeysChunkPtrT seek_key(CtrSizeT pos) const override {
+        return this->adapted().multimap::CtrRApiPart<Ctx>::seek_key(pos);
+    }
+
+    bool contains(const KeyView& key) const override {
+        return this->adapted().multimap::CtrRApiPart<Ctx>::contains(key);
+    }
+
+    CtrSizeT size() const override {
+        return this->adapted().bt::FindPart<Ctx>::size();
+    }
+};
 
 }

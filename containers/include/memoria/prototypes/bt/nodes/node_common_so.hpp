@@ -204,8 +204,6 @@ public:
         ctr_(ctr), node_(node)
     {}
 
-    CtrT* ctr() const {return ctr_;}
-
     NodeType* node() {return node_;}
     const NodeType* node() const {return node_;}
 

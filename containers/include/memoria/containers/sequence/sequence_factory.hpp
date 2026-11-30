@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
 #include <memoria/containers/sequence/sequence_cr_api.hpp>
@@ -21,7 +21,7 @@
 
 #include <memoria/containers/sequence/sequence_chunk_impl.hpp>
 
-#include <memoria/prototypes/bt_ss/btss_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 
 #include <memoria/core/packed/packed.hpp>
 
@@ -33,49 +33,17 @@
 
 #include <memoria/api/sequence/sequence_api.hpp>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-template <
-    typename Profile,
-    size_t AlphabetSize_
->
-struct BTTypes<Profile, Sequence<AlphabetSize_>>:
-        public BTTypes<Profile, BTSingleStream>,
-        public ICtrApiTypes<Sequence<AlphabetSize_>, Profile>
-{
-    using Base = BTTypes<Profile, BTSingleStream>;
-
-    static constexpr size_t AlphabetSize = AlphabetSize_;
-    static constexpr size_t BitsPerSymbol = BitsPerSymbolConstexpr(AlphabetSize);
-
-    using CommonContainerPartsList = MergeLists<
-                typename Base::CommonContainerPartsList,
-                sequence::CtrRApiName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-                typename Base::RWCommonContainerPartsList,
-                sequence::CtrWApiName
-    >;
-
-    using LeafKeyStruct = PkdSSRLESeqT<AlphabetSize, 256, true>;
-
-    using StreamDescriptors = TL<
-            bt::StreamTF<
-                TL<
-                    TL<StreamSize>,
-                    TL<LeafKeyStruct>
-                >,
-                bt::DefaultBranchStructTF
-            >
-    >;
-};
-
-
-template <typename Profile, size_t AlphabetSize, typename T>
-class CtrTF<Profile, Sequence<AlphabetSize>, T>: public CtrTF<Profile, BTSingleStream, T> {
-};
-
-
+template <size_t AlphabetSize>
+constexpr ContainerSpec ctr_spec<Sequence<AlphabetSize>> = SpecBuilder(^^Sequence<AlphabetSize>)
+    .param("alphabet_size", std::meta::reflect_constant(AlphabetSize))
+    .stream(^^bt::DefaultBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^PkdSSRLESeqT<AlphabetSize, 256, true>})
+    .parts({^^sequence::CtrRApiPart, ^^sequence::CtrWApiPart})
+    .api(^^sequence::ReadApi, ^^sequence::WriteApi)
+    .build();
 
 }
+

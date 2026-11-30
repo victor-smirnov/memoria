@@ -1388,7 +1388,10 @@ public:
         {
             auto res_lt = find_for_select_bw_fn(start, rank, symbol, FindFwLTFn());
 
-            if ((!res_lt.is_end()) && res_lt.idx > res_eq.idx) {
+            // An EQ search that finds nothing ends at start + 1; then an LT
+            // symbol found before it wins.
+            bool eq_found = res_eq.idx <= start;
+            if ((!res_lt.is_end()) && (!eq_found || res_lt.idx > res_eq.idx)) {
                 return res_lt;
             }
         }

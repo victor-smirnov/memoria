@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,25 +43,20 @@ struct ICtrApiTypes;
 
 template <typename CtrName, typename Allocator, typename Profile> class SharedCtr;
 template <typename CtrName, typename Allocator, typename Profile> class RWSharedCtr;
-template <typename CtrName, typename Profile> class SharedIter;
 
 namespace detail {
 
-template <typename Profile, int32_t Streams> struct ProfileCtrSizesTS: HasType<
-    core::StaticVector<ProfileCtrSizeT<Profile>, Streams>
-> {};
+template <typename Profile, int32_t Streams> struct ProfileCtrSizesTS: std::type_identity<core::StaticVector<ProfileCtrSizeT<Profile>, Streams>> {};
 
-template <typename Profile, int32_t Streams> struct ApiProfileCtrSizesTS: HasType<
-    core::StaticVector<ApiProfileCtrSizeT<Profile>, Streams>
-> {};
+template <typename Profile, int32_t Streams> struct ApiProfileCtrSizesTS: std::type_identity<core::StaticVector<ApiProfileCtrSizeT<Profile>, Streams>> {};
 
 }
 
 template <typename Profile, int32_t Streams> 
-using ProfileCtrSizesT = typename detail::ProfileCtrSizesTS<Profile, Streams>::Type;
+using ProfileCtrSizesT = typename detail::ProfileCtrSizesTS<Profile, Streams>::type;
 
 template <typename Profile, int32_t Streams>
-using ApiProfileCtrSizesT = typename detail::ApiProfileCtrSizesTS<Profile, Streams>::Type;
+using ApiProfileCtrSizesT = typename detail::ApiProfileCtrSizesTS<Profile, Streams>::type;
 
 
 #define MMA_DECLARE_ICTRAPI()           \

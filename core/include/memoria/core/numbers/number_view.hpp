@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -117,7 +118,7 @@ public:
 };
 
 template <typename T>
-struct IsWrappingView<NumberView<T, ViewKind::BY_VALUE>>: HasValue<bool, true> {};
+struct IsWrappingView<NumberView<T, ViewKind::BY_VALUE>>: std::integral_constant<bool, true> {};
 
 template <typename T, typename U>
 ByValueNumberPtr<decltype(std::declval<T>() + std::declval<U>())> operator+(
@@ -316,115 +317,6 @@ NumberView<T, ViewKind::BY_REF>& NumberView<T, ViewKind::BY_REF>::operator=(
     return *this;
 }
 
-template <>
-struct ViewToDTMapping<uint8_t>: HasType<UTinyInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<uint8_t>>: HasType<UTinyInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<uint8_t>>>: HasType<UTinyInt> {};
-
-
-
-template <>
-struct ViewToDTMapping<int8_t>: HasType<TinyInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<int8_t>>: HasType<TinyInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<int8_t>>>: HasType<TinyInt> {};
-
-
-
-template <>
-struct ViewToDTMapping<uint16_t>: HasType<USmallInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<uint16_t>>: HasType<UTinyInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<uint16_t>>>: HasType<UTinyInt> {};
-
-
-
-template <>
-struct ViewToDTMapping<int16_t>: HasType<SmallInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<int16_t>>: HasType<SmallInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<int16_t>>>: HasType<SmallInt> {};
-
-
-
-
-template <>
-struct ViewToDTMapping<uint32_t>: HasType<UInteger> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<uint32_t>>: HasType<UInteger> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<uint32_t>>>: HasType<UInteger> {};
-
-
-
-
-template <>
-struct ViewToDTMapping<int32_t>: HasType<Integer> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<int32_t>>: HasType<Integer> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<int32_t>>>: HasType<Integer> {};
-
-
-template <>
-struct ViewToDTMapping<int64_t>: HasType<BigInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<int64_t>>: HasType<BigInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<int64_t>>>: HasType<BigInt> {};
-
-
-
-template <>
-struct ViewToDTMapping<uint64_t>: HasType<UBigInt> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<uint64_t>>: HasType<UBigInt> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<uint64_t>>>: HasType<UBigInt> {};
-
-
-
-
-template <>
-struct ViewToDTMapping<double>: HasType<Double> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<double>>: HasType<Double> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<double>>>: HasType<Double> {};
-
-
-
-template <>
-struct ViewToDTMapping<float>: HasType<Real> {};
-
-template <>
-struct ViewToDTMapping<ByValueNumberView<float>>: HasType<Real> {};
-
-template <>
-struct ViewToDTMapping<Own<ByValueNumberView<float>>>: HasType<Real> {};
 
 
 }

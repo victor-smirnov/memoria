@@ -19,12 +19,14 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/containers/map/map_names.hpp>
 #include <memoria/containers/map/map_tools.hpp>
 #include <memoria/containers/map/map_chunk_impl.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/optional.hpp>
 
@@ -32,20 +34,25 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrRApiName)
+namespace map {
 
-    using Types = typename Base::Types;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) CtrRApiPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
-    using typename Base::CtrSizeT;
-    using typename Base::ShuttleTypes;
 
-    using Key   = typename Types::Key;
-    using Value = typename Types::Value;
+    // Types: the context Ctx
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+
+    using Key = bt::ctr_param<Ctx, "key">;
+    using Value = bt::ctr_param<Ctx, "value">;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
     using ValueView = typename DataTypeTraits<Value>::ViewType;
@@ -53,73 +60,79 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(map::CtrRApiName)
     using MapChunkT = MapChunk<Key, Value, ApiProfile<Profile>>;
     using ChunkSharedPtr = IterSharedPtr<MapChunkT>;
 
-    struct MapChunkTypes: Types {
+    struct MapChunkTypes: bt::ChunkTypes<Ctx> {
       using KeyType = Key;
       using ValueType = Value;
-      using ShuttleTypes = typename Base::ShuttleTypes;
     };
 
     using ChunkImplT = MapChunkImpl<MapChunkTypes>;
 
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
     using KeysPath = IntList<0, 1>;
     using ValuesPath = IntList<0, 2>;
 
-    template <typename ShuttleTypes>
-    using FindShuttle = bt::FindForwardShuttle<ShuttleTypes, KeysPath, ChunkImplT>;
 
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::ContainerTypeName;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using ContainerTypeName = typename Ctx::name;
 
-    void configure_types(
-        const ContainerTypeName& type_name,
+    void configure_types(this MyType& self, const ContainerTypeName& type_name,
         BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data
-    ) {
+        LeafNodeExtData& leaf_node_ext_data) {
 
     }
 
-    virtual ChunkSharedPtr seek_entry(CtrSizeT num) const
+    ChunkSharedPtr seek_entry(this const MyType& self, CtrSizeT num)
     {
-        auto& self = this->self();
         return value_or_throw(self.ctr_seek_entry(num));
     }
 
-    Expected<IterSharedPtr<ChunkImplT>> ctr_seek_entry(CtrSizeT num) const
+    Expected<IterSharedPtr<ChunkImplT>> ctr_seek_entry(this const MyType& self, CtrSizeT num)
     {
-        auto& self = this->self();
-        return self.ctr_descend(
-                    TypeTag<ChunkImplT>{},
-                    TypeTag<bt::SkipForwardShuttle<ShuttleTypes, 0, ChunkImplT>>{},
-                    num
-        );
+        return self.template ctr_ride_root<bt::rides::standard::seek>(std::type_identity<ChunkImplT>{}, static_cast<uint64_t>(num));
     }
 
-    Expected<IterSharedPtr<ChunkImplT>> ctr_map_find(const KeyView& k) const
+    Expected<IterSharedPtr<ChunkImplT>> ctr_map_find(this const MyType& self, const KeyView& k)
     {
-        return self().ctr_descend(
-            TypeTag<ChunkImplT>{},
-            bt::ShuttleTag<FindShuttle>{},
-            k, 0, SearchType::GE
-        );
+        return self.template ctr_ride_root<bt::rides::standard::find_key>(std::type_identity<ChunkImplT>{}, k);
     }
 
 
-    virtual IterSharedPtr<MapChunk<Key, Value, ApiProfileT>> find(const KeyView& key) const
+    IterSharedPtr<MapChunk<Key, Value, ApiProfileT>> find(this const MyType& self, const KeyView& key)
     {
-        return value_or_throw(self().ctr_map_find(key));
+        return value_or_throw(self.ctr_map_find(key));
+    }
+};
+
+} // namespace map
+
+
+}
+
+namespace memoria::map {
+
+// The read functions of ICtrApi<Map<K, V>>.
+template <typename Ctx, typename Base>
+struct ReadApi: Base {
+    using Part      = CtrRApiPart<Ctx>;
+    using KeyView   = typename Part::KeyView;
+    using CtrSizeT  = ApiProfileCtrSizeT<ApiProfile<typename Ctx::profile>>;
+    using ChunkPtr  = IterSharedPtr<MapChunk<typename Part::Key, typename Part::Value, ApiProfile<typename Ctx::profile>>>;
+
+    CtrSizeT size() const override {
+        return this->adapted().bt::FindPart<Ctx>::size();
     }
 
-MEMORIA_V1_CONTAINER_PART_END
+    ChunkPtr find(const KeyView& key) const override {
+        return this->adapted().Part::find(key);
+    }
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(map::CtrRApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_PARAMS
-#undef M_TYPE
+    ChunkPtr seek_entry(CtrSizeT num) const override {
+        return this->adapted().Part::seek_entry(num);
+    }
+};
 
 }

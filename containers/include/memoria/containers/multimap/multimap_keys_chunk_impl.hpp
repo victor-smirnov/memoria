@@ -17,13 +17,12 @@
 #pragma once
 
 #include <memoria/api/multimap/multimap_api.hpp>
-#include <memoria/containers/collection/collection_shuttles.hpp>
 #include <memoria/containers/collection/collection_entry_impl.hpp>
 
-#include <memoria/prototypes/bt/shuttles/bt_skip_shuttle.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 
-#include <memoria/prototypes/bt_fl/btfl_structure_chunk_iter.hpp>
+#include <memoria/prototypes/bt/bt_structure_chunk.hpp>
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/containers/multimap/multimap_values_chunk_impl.hpp>
 
 namespace memoria {
@@ -31,14 +30,14 @@ namespace memoria {
 
 template<typename Types>
 class MultimapKeysChunkImpl:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public MultimapKeysChunk<
             typename Types::KeyType,
             typename Types::ValueType,
             ApiProfile<typename Types::Profile>
         >
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
 
 protected:
     using Profile = typename Types::Profile;
@@ -58,7 +57,7 @@ protected:
     using ChunkPtr = IterSharedPtr<ChunkT>;
     using ValuesChunkPtr = IterSharedPtr<ValuesChunkT>;
 
-    using StructureChunkImplT = BTFLStructureChunkImpl<Types>;
+    using StructureChunkImplT = bt::StructureChunkImpl<Types>;
     using StructureChunkPtr   = IterSharedPtr<StructureChunkImplT>;
 
     using ShuttleTypes = typename Types::ShuttleTypes;
@@ -70,7 +69,7 @@ protected:
     using KeysPath = IntList<Stream, 1>;
     using SymsPath = IntList<Types::StructureStreamIdx, 1>;
 
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
     CtrSizeT size_;
     bool before_start_ {};
@@ -89,14 +88,13 @@ protected:
 public:
 
     virtual DTView<Key> current_key() const {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
             return DTView<Key>(&view_holder_, view_);
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
         }
     }
-
 
 
     virtual CtrSizeT entry_offset() const {
@@ -109,9 +107,8 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.prefix();
+        // The iterator's prefix in its stream: a read, not a ride.
+        return Base::iter_leaf_prefix(Stream);
     }
 
     virtual size_t chunk_size() const {
@@ -119,7 +116,7 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_;
+        return leaf_pos();
     }
 
     virtual DTSpan<Key> keys() const {
@@ -135,20 +132,32 @@ public:
     }
 
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_;
+        return leaf_pos() >= size_;
     }
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
-        //using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        //return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
         return value_or_throw(iter_next(num));
     }
 
     auto iter_next(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return Base::ctr().template ctr_skip_fw<Stream>(this, num);
+    }
+
+    // The next key, where this key's values end: in the leaf, a copy at the
+    // next position; otherwise next(1).
+    Expected<IterSharedPtr<MultimapKeysChunkImpl>> iter_key_end() const
+    {
+        if (!before_start_ && leaf_pos() + 1 < size_)
+        {
+            auto end = Base::ctr().make_block_iterator_state(std::type_identity<MultimapKeysChunkImpl>{});
+            end->prepare_ride(*this);
+            end->finish_ride(static_cast<size_t>(leaf_pos()) + 1, static_cast<size_t>(size_), false);
+            end->iter_prefix_source("iter_key_end");
+            return std::move(end);
+        }
+        return iter_next(1);
     }
 
     virtual ChunkPtr next_chunk() const {
@@ -157,8 +166,7 @@ public:
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImplT>;
-        return value_or_throw(Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num));
+        return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
@@ -177,18 +185,18 @@ public:
 
     void finish_ride(size_t pos, size_t size, bool before_start = false)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
 
-        if (leaf_position_ < size_ && !before_start_) {
-            view_ = keys_struct().access(0, leaf_position_);
+        if (leaf_pos() < size_ && !before_start_) {
+            view_ = keys_struct().access(0, leaf_pos());
         }
     }
 
     virtual void dump(ChunkDumpMode mode, std::ostream& out) const
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -216,8 +224,11 @@ public:
 
     virtual void iter_reset_caches()
     {
-        if (leaf_position_ < size_ && !before_start_) {
-            view_ = keys_struct().access(0, leaf_position_);
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = keys_struct().size();
+        if (leaf_pos() < size_ && !before_start_) {
+            view_ = keys_struct().access(0, leaf_pos());
         }
         else {
             view_ = KeyView{};
@@ -228,7 +239,7 @@ public:
 
     virtual bool is_found(const KeyView& key) const
     {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
             return view_ == key;
         }
 
@@ -236,61 +247,69 @@ public:
     }
 
     virtual ValuesChunkPtr values_chunk() const {
-        return values_chunk(leaf_position_);
+        return values_chunk(leaf_pos());
     }
 
+    // The values of key `idx` of the leaf: where the first one is and how
+    // many there are. When the next key is in the leaf too, both are leaf
+    // reads. Otherwise one ride, key_values, goes from the key to the next
+    // key and counts the values on the way; the first value is then after
+    // the key in its leaf, or before the next key in the ride's final leaf.
+    // Only values that start in a leaf between those two take a second
+    // ride, to the first value.
     virtual ValuesChunkPtr values_chunk(size_t idx) const
     {
-        if (idx < size_ && !before_start_)
-        {
-            auto ss = syms_struct();
-            auto res = ss.select_fw_eq(idx, 0);
-            auto ss_size = ss.size();
-            if (res.idx < ss_size)
-            {
-                StructureChunkPtr ss_chunk = make_ss_chunk_iter(res.idx);
-                StructureChunkPtr ss_next_key = ss_chunk->select_fw(0, 1, SeqOpType::EQ);
-
-                CtrSizeT key_off = ss_chunk->entry_offset();
-                CtrSizeT next_key_off = ss_next_key->entry_offset();
-                CtrSizeT span_size = next_key_off - key_off - 1;
-
-                auto ptr = Base::ctr().make_block_iterator_state(TypeTag<ValuesChunkImplT>{});
-
-                if (res.idx < ss_size - 1)
-                {
-                    CtrSizeT value_off = ss.rank_eq(res.idx + 1, 1);
-                    ptr->configure(Base::path(), value_off, span_size);
-                }
-                else {
-                    StructureChunkPtr ss_next_val = ss_chunk->select_fw(1, 0, SeqOpType::EQ);
-                    ptr->configure(ss_next_val->path(), 0, span_size);
-                }
-
-                return ptr;
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Can't select key's {} position in the structure stream", idx).do_throw();
-            }
-        }
-        else {
+        if (idx >= size_ || before_start_) {
             MEMORIA_MAKE_GENERIC_ERROR("Range check in MuntimapKeysChunk::values_chunk(): {} {}", idx, size_).do_throw();
         }
+
+        auto ss = syms_struct();
+        const size_t ss_size = ss.size();
+        const size_t key_ss = ss.select_fw_eq(idx, 0).idx;
+        if (key_ss >= ss_size) {
+            MEMORIA_MAKE_GENERIC_ERROR("Can't select key's {} position in the structure stream", idx).do_throw();
+        }
+
+        auto ptr = Base::ctr().make_block_iterator_state(std::type_identity<ValuesChunkImplT>{});
+
+        const size_t next_ss = ss.select_fw_eq(idx + 1, 0).idx;
+        if (next_ss < ss_size)
+        {
+            ptr->configure(*this, ss.rank_eq(key_ss + 1, 1), next_ss - key_ss - 1);
+            return ptr;
+        }
+
+        bt::rides::Result r;
+        StructureChunkPtr ss_chunk = make_ss_chunk_iter(key_ss);
+        StructureChunkPtr next_key = value_or_throw(
+            Base::ctr().template ctr_ride_from<bt::rides::standard::key_values>(ss_chunk.get(), key_ss, uint64_t{1}, &r));
+        const CtrSizeT span_size = static_cast<CtrSizeT>(r.acc.also[0]);
+
+        if (key_ss + 1 < ss_size || span_size == 0)
+        {
+            ptr->configure(*this, ss.rank_eq(key_ss + 1, 1), span_size);
+            return ptr;
+        }
+
+        auto final_ss = Base::ctr().leaf_dispatcher().dispatch(next_key->path().leaf(), GetStructFn<SymsPath>{});
+        const CtrSizeT values_before = static_cast<CtrSizeT>(final_ss.rank_eq(r.leaf_pos, 1));
+        if (values_before >= span_size)
+        {
+            ptr->configure(*next_key, values_before - span_size, span_size);
+            return ptr;
+        }
+
+        StructureChunkPtr first_value = ss_chunk->select_fw(1, 0, SeqOpType::EQ);
+        ptr->configure(*first_value, 0, span_size);
+        return ptr;
     }
 
 protected:
 
     StructureChunkPtr make_ss_chunk_iter(CtrSizeT ss_idx) const
     {
-        auto ptr = Base::ctr().make_block_iterator_state(TypeTag<StructureChunkImplT>{});
-        ptr->configure(Base::path(), ss_idx);
-        return ptr;
-    }
-
-    ValuesChunkPtr make_values_chunk_iter(CtrSizeT ss_idx, CtrSizeT span_size) const
-    {
-        auto ptr = Base::ctr().make_block_iterator_state(TypeTag<ValuesChunkImplT>{});
-        ptr->configure(Base::path(), ss_idx, span_size);
+        auto ptr = Base::ctr().make_block_iterator_state(std::type_identity<StructureChunkImplT>{});
+        ptr->configure(*this, ss_idx);
         return ptr;
     }
 
@@ -309,18 +328,6 @@ protected:
     const auto syms_struct() const {
         return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetStructFn<SymsPath>{});
     }
-
-    virtual Position iter_leafrank() const {
-        auto ss = syms_struct();
-
-        auto res = ss.select_fw_eq(leaf_position_, 0);
-        auto value_pos = ss.rank_eq(res.idx, 1);
-
-        return Position::create({leaf_position_, value_pos, res.idx});
-    }
-
-    void iter_finish_update(const Position& pos)
-    {}
 };
 
 }

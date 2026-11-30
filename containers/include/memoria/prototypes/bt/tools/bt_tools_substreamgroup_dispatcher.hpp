@@ -18,9 +18,7 @@
 #pragma once
 
 #include <memoria/core/types.hpp>
-#include <memoria/core/types/list/list_tree.hpp>
-#include <memoria/core/types/algo/select.hpp>
-#include <memoria/prototypes/bt/tools/bt_tools_size_list_builder.hpp>
+#include <memoria/core/meta/list.hpp>
 
 #include <memoria/core/tools/generic_error.hpp>
 
@@ -29,45 +27,9 @@
 namespace memoria {
 namespace bt {
 
-template <typename List, int32_t Offset = 0, int32_t Idx = 0, int32_t Max = ListSize<List>>
-class BuildTopLevelLeafSubsetsH;
-
-template <typename List, int32_t Offset = 0>
-using BuildTopLevelLeafSubsets = typename BuildTopLevelLeafSubsetsH<List, Offset>::Type;
-
-
-
-template <typename List, int32_t Offset, int32_t Idx, int32_t Max>
-class BuildTopLevelLeafSubsetsH {
-    static const int32_t LeafOffsetInf = list_tree::LeafCountInf<List, IntList<Idx>>;
-    static const int32_t LeafOffsetSup = list_tree::LeafCountSup<List, IntList<Idx>>;
-public:
-    using Type = MergeLists<
-            list_tree::MakeValueList<
-                int32_t,
-                LeafOffsetInf + Offset,
-                LeafOffsetSup + Offset
-            >,
-            typename BuildTopLevelLeafSubsetsH<
-                List,
-                Offset,
-                Idx + 1,
-                Max
-            >::Type
-    >;
-};
-
-
-template <typename List, int32_t Offset, int32_t Max>
-class BuildTopLevelLeafSubsetsH<List, Offset, Max, Max> {
-public:
-    using Type = TL<>;
-};
-
-
-
-
-
+// Dispatches a function to groups of packed structs of a node, one group
+// after the other; GroupList is a TypeList of IntLists of flat indexes, as
+// factory::Paths<Layout>::LeafStreamRanges and BranchStreamRanges give.
 template <typename Dispatcher, typename GroupList, int32_t GroupIdx = 0> struct GroupDispatcher;
 
 template <
@@ -126,7 +88,7 @@ struct GroupDispatcher<Dispatcher, TypeList<Group, Tail...>, GroupIdx>
     template <int32_t GroupIdx_, typename Allocator, typename Fn, typename... Args>
     static void dispatchGroup(Allocator* allocator, Fn&& fn, Args&&... args)
     {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
+        using TargetGroup = meta::at<GroupIdx_, TypeList<Group, Tail...>>;
 
         using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
 
@@ -136,7 +98,7 @@ struct GroupDispatcher<Dispatcher, TypeList<Group, Tail...>, GroupIdx>
     template <typename State, int32_t GroupIdx_, typename Allocator, typename Fn, typename... Args>
     static void dispatchGroup(State&& state, Allocator* allocator, Fn&& fn, Args&&... args)
     {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
+        using TargetGroup = meta::at<GroupIdx_, TypeList<Group, Tail...>>;
 
         using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
 
@@ -146,7 +108,7 @@ struct GroupDispatcher<Dispatcher, TypeList<Group, Tail...>, GroupIdx>
     template <int32_t GroupIdx_, typename Fn, typename... Args>
     static void dispatchGroupStatic(Fn&& fn, Args&&... args)
     {
-        using TargetGroup = Select<GroupIdx_, TypeList<Group, Tail...>>;
+        using TargetGroup = meta::at<GroupIdx_, TypeList<Group, Tail...>>;
 
         using SubgroupDispatcher = typename Dispatcher::template SubsetDispatcher<TargetGroup, GroupIdx_>;
 

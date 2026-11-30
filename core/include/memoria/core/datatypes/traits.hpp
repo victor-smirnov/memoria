@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -107,19 +108,19 @@ namespace dtt_ {
     struct DTTHasParametersH1: std::false_type {};
 
     template <typename T>
-    struct DTTHasParametersH1<T, VoidT<typename DataTypeTraits<T>::Parameters>>: std::true_type {};
+    struct DTTHasParametersH1<T, std::void_t<typename DataTypeTraits<T>::Parameters>>: std::true_type {};
 
     template <typename T, bool HasParamsTypedecl = DTTHasParametersH1<T>::value>
-    struct DTTHasParametersH2: std::integral_constant<bool, ListSize<typename DataTypeTraits<T>::Parameters>> {};
+    struct DTTHasParametersH2: std::integral_constant<bool, meta::size<typename DataTypeTraits<T>::Parameters>> {};
 
     template <typename T>
     struct DTTHasParametersH2<T, false>: std::false_type {};
 
     template <typename T, bool HasParamsTypedecl = DTTHasParametersH1<T>::value>
-    struct DTTParametersH: HasType<typename DataTypeTraits<T>::Parameters>{};
+    struct DTTParametersH: std::type_identity<typename DataTypeTraits<T>::Parameters>{};
 
     template <typename T>
-    struct DTTParametersH<T, false>: HasType<TL<>> {};
+    struct DTTParametersH<T, false>: std::type_identity<TL<>> {};
 }
 
 
@@ -127,23 +128,23 @@ template <typename T>
 constexpr bool DTTisParametrized = dtt_::DTTHasParametersH2<T>::value;
 
 template <typename T>
-using DTTParameters = typename dtt_::DTTParametersH<T>::Type;
+using DTTParameters = typename dtt_::DTTParametersH<T>::type;
 
 
 
 namespace dtt_ {
     template <typename TypedimensionsList, typename DataDimenstionsList>
-    struct DTTIsNDFixedSize: HasValue<bool, false> {};
+    struct DTTIsNDFixedSize: std::integral_constant<bool, false> {};
 
     template <typename T>
-    struct DTTIsNDFixedSize<std::tuple<>, std::tuple<const T*>>: HasValue<bool, true> {};
+    struct DTTIsNDFixedSize<std::tuple<>, std::tuple<const T*>>: std::integral_constant<bool, true> {};
 }
 
 template <typename DataType>
 constexpr bool DTTIsNDFixedSize = dtt_::DTTIsNDFixedSize<
     DTTTypeDimensionsTuple<DataType>,
     DTTDataDimensionsTuple<DataType>
->::Value;
+>::value;
 
 
 template <typename T> struct DataTypeTraitsBase {
@@ -169,10 +170,10 @@ struct MinimalDataTypeTraits: DataTypeTraitsBase<DataType>
     using ExtData = EmptyType;
 
     using TypeDimensionsList  = TL<>;
-    using TypeDimensionsTuple = AsTuple<TypeDimensionsList>;
+    using TypeDimensionsTuple = meta::as_tuple<TypeDimensionsList>;
 
     using DataDimensionsList  = TL<const T*>;
-    using DataDimensionsTuple = AsTuple<DataDimensionsList>;
+    using DataDimensionsTuple = meta::as_tuple<DataDimensionsList>;
 };
 
 template <typename T, typename DataType>
@@ -194,10 +195,10 @@ struct FixedSizeDataTypeTraits: DataTypeTraitsBase<DataType>
     using ExtData = EmptyType;
 
     using TypeDimensionsList  = TL<>;
-    using TypeDimensionsTuple = AsTuple<TypeDimensionsList>;
+    using TypeDimensionsTuple = meta::as_tuple<TypeDimensionsList>;
 
     using DataDimensionsList  = TL<const T*>;
-    using DataDimensionsTuple = AsTuple<DataDimensionsList>;
+    using DataDimensionsTuple = meta::as_tuple<DataDimensionsList>;
 
     using DatumSelector = FixedSizeDataTypeTag;
 
