@@ -75,7 +75,7 @@ void expect_keys(const Trace& trace, CtrPtr<MapT>& ctr, int64_t first, size_t n)
     auto ii = ctr->first_entry();
     for (size_t c = 0; c < n; c++) {
         trace.expect(is_valid_chunk(ii), "entry " + std::to_string(c) + " is missing");
-        trace.expect_eq(static_cast<int64_t>(ii->current_key().value_t()), first + static_cast<int64_t>(2 * c),
+        trace.expect_eq(static_cast<int64_t>(ii->current_key()), first + static_cast<int64_t>(2 * c),
                         "key " + std::to_string(c));
         ii = ii->next(1);
     }
@@ -258,6 +258,46 @@ TEST_CASE("model.regress.emptied_root") {
         next = 1000;
         append(ctr, next, 900);
         expect_keys(trace, ctr, 1000, 900);
+    });
+}
+
+// A node is at least as large as the container's smallest, from its schema
+// (ctr_node_size_limits()): a smaller size set for new nodes gives nodes of
+// the smallest size. A store returns a block of the size asked for or
+// larger: an SWMR block is 4 KiB times a power of two. A size above the
+// store's largest block is refused (ctr_check_node_sizes()); a container
+// whose smallest nodes are larger is not created.
+TEST_CASE("model.regress.node_size_limits") {
+    run_seeds("model.regress.node_size_limits", 1, [&](Trace& trace, Rng&) {
+        auto refused = [](auto&& fn) {
+            try {
+                fn();
+            }
+            catch (...) {
+                return true;
+            }
+            return false;
+        };
+
+        Env env(StoreKind::memory, "model.regress.node_size_limits");
+        auto ctr = env.create<MapT>(ctr_id(24), 64);
+        int64_t next = 1000;
+        append(ctr, next, 3000);
+        expect_keys(trace, ctr, 1000, 3000);
+        check_tree(trace, ctr);
+        // The mutation fails the snapshot: the last thing done in it.
+        trace.expect(refused([&]{ ctr->set_new_block_size((1 << 24) + 1); }),
+                     "a node size above the memory store's largest block is set");
+
+        Env swmr(StoreKind::swmr, "model.regress.node_size_limits.swmr");
+        auto sctr = swmr.create<MapT>(ctr_id(25));
+        sctr->set_new_block_size(1024);
+        next = 1000;
+        append(sctr, next, 3000);
+        expect_keys(trace, sctr, 1000, 3000);
+        check_tree(trace, sctr);
+        trace.expect(refused([&]{ sctr->set_new_block_size(1 << 30); }),
+                     "a node size above the SWMR store's largest block is set");
     });
 }
 

@@ -170,7 +170,7 @@ public:
         before_start_ = before_start;
     }
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
         println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {

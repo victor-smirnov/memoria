@@ -29,6 +29,7 @@
 #include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/optional.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_writ_keys.hpp>
 
 #include <vector>
 
@@ -79,10 +80,35 @@ struct MEMORIA_PART(bt::Access::read) CtrRApiPart {
     using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
     using ContainerTypeName = typename Ctx::name;
 
-    void configure_types(this MyType& self, const ContainerTypeName& type_name,
-        BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data) {
+    using WritKeys = bt::WritKeyExtData<Ctx, KeysPath>;
 
+    // A container of Writ keys keeps its declared key type in the keys'
+    // ext data (bt_tools_writ_keys.hpp).
+    Expected<void> configure_types(this MyType& self, const ContainerTypeName& type_name,
+        BranchNodeExtData& branch_node_ext_data,
+        LeafNodeExtData& leaf_node_ext_data)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::configure(type_name.key(), branch_node_ext_data, leaf_node_ext_data);
+        }
+        return {};
+    }
+
+    // The declared key type of a container of Writ keys.
+    Expected<const DatatypeDescr*> ctr_writ_key_type(this const MyType& self) requires std::is_same_v<Key, WritKey> {
+        return WritKeys::key_type(self.leaf_node_ext_data());
+    }
+
+    // A key given to the container: for Writ keys, a key image of the
+    // declared type (INVALID_ARGUMENT otherwise).
+    Expected<void> ctr_check_key(this const MyType& self, const KeyView& key)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::check(self.leaf_node_ext_data(), key);
+        }
+        else {
+            return {};
+        }
     }
 
     ChunkSharedPtr seek_entry(this const MyType& self, CtrSizeT num)
@@ -97,6 +123,7 @@ struct MEMORIA_PART(bt::Access::read) CtrRApiPart {
 
     Expected<IterSharedPtr<ChunkImplT>> ctr_map_find(this const MyType& self, const KeyView& k)
     {
+        LOGOS_TRY_VOID(self.ctr_check_key(k));
         return self.template ctr_ride_root<bt::rides::standard::find_key>(std::type_identity<ChunkImplT>{}, k);
     }
 

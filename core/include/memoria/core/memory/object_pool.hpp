@@ -40,6 +40,7 @@
 #include <type_traits>
 #include <cstddef>
 #include <unordered_map>
+#include <vector>
 #include <typeinfo>
 #include <typeindex>
 
@@ -754,7 +755,10 @@ public:
 
     class RefHolder final: public SharedPtrHolder {
         alignas (T) std::byte object_storage_[sizeof(T)];
-        boost::local_shared_ptr<SimpleObjectPool> pool_;
+        // The pool, alive while its objects are: a shared_ptr, as
+        // shared_from_this() gives it (a local_shared_ptr made of one
+        // allocates its count every time).
+        boost::shared_ptr<SimpleObjectPool> pool_;
 
         template <typename> friend class SharedPtr;
         template <typename> friend class UniquePtr;
@@ -762,7 +766,7 @@ public:
 
     public:
         template <typename... Args>
-        RefHolder(boost::local_shared_ptr<SimpleObjectPool> pool, Args&&... args):
+        RefHolder(boost::shared_ptr<SimpleObjectPool> pool, Args&&... args):
             pool_(std::move(pool))
         {
             new (object_storage_) T(std::forward<Args>(args)...);
@@ -827,13 +831,14 @@ class HeavyObjectPool: public PoolBase, public boost::enable_shared_from_this<He
     class Descriptor final: public SharedPtrHolder {
         T object_;
         Descriptor* next_;
-        boost::local_shared_ptr<HeavyObjectPool> pool_;
+        // As SimpleObjectPool's: a shared_ptr, no allocation a take.
+        boost::shared_ptr<HeavyObjectPool> pool_;
 
         template <typename>
         friend class HeavyObjectPool;
 
     public:
-        Descriptor(boost::local_shared_ptr<HeavyObjectPool> pool):
+        Descriptor(boost::shared_ptr<HeavyObjectPool> pool):
             object_(),
             next_(), pool_(std::move(pool))
         {}
@@ -939,25 +944,49 @@ private:
 template <typename T>
 struct PoolT {};
 
+namespace detail {
+
+// A dense number of a pool type, given on its first use: the slot of its
+// pool in an ObjectPools.
+size_t next_pool_type_id() noexcept;
+
+template <typename PoolType>
+size_t pool_type_id() noexcept {
+    static const size_t id = next_pool_type_id();
+    return id;
+}
+
+}
+
+// The pools of one owner (a snapshot, a thread), a pool per type, by the
+// type's dense number: a pool is found by an index, not by a hash of the
+// type's name (an iterator state is taken from its pool on every chunk).
 class ObjectPools {
-    using PoolMap = std::unordered_map<std::type_index, boost::local_shared_ptr<pool::PoolBase>>;
-    PoolMap pools_;
+    std::vector<boost::local_shared_ptr<pool::PoolBase>> pools_;
+
+    template <typename PoolType>
+    [[gnu::noinline]] PoolType& create(size_t id)
+    {
+        if (id >= pools_.size()) {
+            pools_.resize(id + 1);
+        }
+        auto ptr = boost::make_shared<PoolType>();
+        pools_[id] = ptr;
+        return *ptr;
+    }
+
 public:
     ObjectPools() noexcept {}
     ~ObjectPools() noexcept {}
 
     template <typename PoolType>
-    PoolType& get_instance(const PoolT<PoolType>&) noexcept
+    PoolType& get_instance(const PoolT<PoolType>&)
     {
-        auto i = pools_.find(typeid(PoolType));
-        if (i != pools_.end()) {
-            return *reinterpret_cast<PoolType*>((i->second.get()));
+        const size_t id = detail::pool_type_id<PoolType>();
+        if (id < pools_.size() && pools_[id]) [[likely]] {
+            return *static_cast<PoolType*>(pools_[id].get());
         }
-        else {
-            auto ptr = boost::make_shared<PoolType>();
-            pools_[typeid(PoolType)] = ptr;
-            return *ptr;
-        }
+        return create<PoolType>(id);
     }
 };
 

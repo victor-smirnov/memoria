@@ -48,15 +48,18 @@ public:
     // Whether `pos` is at or after the end of the leaf, in all streams.
     bool ctr_is_at_the_end(this const MyType& self, const TreeNodeConstPtr& leaf, const Position& pos)
     {
-        auto sizes = self.ctr_get_node_sizes(leaf);
+        auto sizes = self.ctr_get_leaf_sizes(leaf);
         return pos.sum() >= sizes.sum();
     }
 
     // The boundaries of the runs of a run-length coded sequence (Sequence's
-    // symbols) around `pos` of the leaf: the start of the run that holds
-    // symbol `pos` (`forward` false), the end of the run that holds symbol
-    // `pos - 1` (`forward` true); `pos` itself where it is a boundary, and
-    // for leaves of other structures.
+    // symbols, a BTFL container's structure stream) around `pos` of the
+    // leaf: the start of the run that holds symbol `pos` (`forward` false),
+    // the end of the run that holds symbol `pos - 1` (`forward` true); `pos`
+    // itself where it is a boundary, and for leaves of other structures. In
+    // a BTFL leaf the runs are the structure stream's, `pos` its position
+    // there, and the boundary's positions in the data streams are the counts
+    // of their symbols before it.
     //
     // A run with a pattern of two symbols or more split inside the pattern
     // is two runs on each side: a part of a full leaf may need more room
@@ -82,9 +85,39 @@ public:
                 }
                 return at;
             }
+            else if constexpr (Ctx::layout::HasStructureStream) {
+                constexpr size_t SS = Ctx::layout::StructureStreamIdx;
+                auto seq = node.template substream<IntList<SS, 1>>();
+                const auto size = static_cast<uint64_t>(seq.size());
+                const auto p = static_cast<uint64_t>(pos[SS]);
+
+                uint64_t b = p;
+                if (!forward && p < size) {
+                    b = p - seq.find_run(p).local_symbol_idx;
+                }
+                else if (forward && p > 0 && p <= size) {
+                    auto loc = seq.find_run(p - 1);
+                    b = p - 1 - loc.local_symbol_idx + loc.run.full_run_length();
+                }
+                return b == p ? pos : ss_position(seq, b);
+            }
             else {
                 return pos;
             }
+        }
+
+        // The positions in every stream at position `ss` of the structure
+        // stream `seq` of a leaf.
+        template <typename Seq>
+        static Position ss_position(const Seq& seq, uint64_t ss)
+        {
+            using P = std::decay_t<decltype(std::declval<Position>()[0])>;
+            Position at{};
+            for (size_t s = 0; s < Ctx::layout::DataStreams; s++) {
+                at[s] = static_cast<P>(seq.rank_eq(ss, s));
+            }
+            at[Ctx::layout::StructureStreamIdx] = static_cast<P>(ss);
+            return at;
         }
     };
 
@@ -110,7 +143,7 @@ public:
         }
 
         const Position end = self.ctr_leaf_run_end(leaf, pos);
-        if (end.sum() < self.ctr_get_node_sizes(leaf).sum()) {
+        if (end.sum() < self.ctr_get_leaf_sizes(leaf).sum()) {
             return end;
         }
         return pos;
@@ -234,6 +267,7 @@ public:
         if (is_success(fn1.status)) {
             CommitInsertFn<Stream> fn2;
             self.leaf_dispatcher().dispatch(leaf, fn2, idx, entry, update_state);
+            pkd_check_consumed(leaf->allocator(), bt::get_allocator_update_state(update_state), "leaf insert");
             return true;
         }
         else {
@@ -242,6 +276,50 @@ public:
     }
 
 
+
+    // The size of the leaves a split makes: the container's nodes' size
+    // (its metadata), at least the smallest leaf it works with.
+    Expected<int32_t> ctr_new_leaf_size(this const MyType& self)
+    {
+        using Metadata = typename Ctx::nodes::Metadata;
+
+        int32_t size = -1;
+        if (self.root().is_set()) {
+            LOGOS_TRY(auto root_block, self.ctr_get_block(self.root()));
+            size = get<const Metadata>(root_block->allocator(), bt::CtrCore<Ctx>::METADATA_IDX)->memory_block_size();
+        }
+
+        return self.ctr_node_size(false, true, size);
+    }
+
+    // Whether `entry` fits into stream `Stream` of an empty leaf of the size
+    // the container's new leaves are (ctr_new_leaf_size()): one that does
+    // not, does not fit anywhere in the tree (leaves do not grow for an
+    // entry). The leaf is laid out in memory of its own, nothing changes:
+    // a container refuses such an entry before a mutation.
+    template <size_t Stream, typename Entry>
+    Expected<bool> ctr_entry_fits_empty_leaf(this const MyType& self, const Entry& entry)
+    {
+        using LeafNode = typename Ctx::nodes::LeafNode;
+        using LeafNodeSO = typename Ctx::nodes::LeafNodeSO;
+
+        LOGOS_TRY(int32_t size, self.ctr_new_leaf_size());
+
+        std::vector<uint64_t> buffer(div_up(static_cast<size_t>(size), sizeof(uint64_t)));
+        LeafNode* node = reinterpret_cast<LeafNode*>(buffer.data());
+        node->header().set_memory_block_size(size);
+        node->set_root(false);
+        node->set_leaf(true);
+
+        LeafNodeSO so(const_cast<MyType*>(&self), node);
+        so.prepare();
+        so.layout();
+
+        auto update_state = so.template make_update_state<IntList<Stream>>();
+        PrepareInsertFn<Stream> fn;
+        fn.treeNode(so, 0, entry, update_state);
+        return is_success(fn.status);
+    }
 
     template <size_t Stream, typename Entry>
     Expected<bool> ctr_try_insert_stream_entry(this MyType& self, TreePathT& path,
@@ -377,6 +455,7 @@ public:
                         entry,
                         update_state
             );
+            pkd_check_consumed(path.leaf()->allocator(), bt::get_allocator_update_state(update_state), "leaf update");
 
             return true;
         }
@@ -434,7 +513,7 @@ Expected<bool> bt::LeafWCommonPart<Ctx>::ctr_try_merge_leaf_nodes(this MyType& s
 
         LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src));
 
-        LOGOS_TRY_VOID(self.ctr_unref_block(src->id()));
+        LOGOS_TRY_VOID(self.ctr_remove_merged_node(src->id()));
 
         self.ctr_check_path(tgt_path, 0);
 

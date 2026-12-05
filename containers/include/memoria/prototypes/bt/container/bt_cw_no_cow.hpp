@@ -61,6 +61,35 @@ struct MEMORIA_PART(bt::Access::write, bt::When::no_cow) NoCoWOpsWPart {
         return self.ctr_remove_node_recursively(block);
     }
 
+    // A node merged into its sibling goes, without its children: the sibling
+    // has them now. (ctr_unref_block() would remove them too.)
+    Expected<void> ctr_remove_merged_node(this MyType& self, const BlockID& block_id) {
+        return self.store().removeBlock(block_id);
+    }
+
+    // A subtree built of new leaves (a batch insertion) that did not fit:
+    // its branch nodes go, the leaves stay for the leaf provider to give
+    // again. (ctr_unref_block() would remove them too.)
+    Expected<void> ctr_remove_built_subtree(this MyType& self, const BlockID& block_id)
+    {
+        LOGOS_TRY(auto node, self.ctr_get_block(block_id));
+        if (node->is_leaf()) {
+            return {};
+        }
+
+        for (const BlockID& id: self.ctr_get_child_ids(node)) {
+            LOGOS_TRY_VOID(self.ctr_remove_built_subtree(id));
+        }
+
+        return self.store().removeBlock(block_id);
+    }
+
+    // The pair of ctr_ref_block(), which takes nothing without CoW: the node
+    // stays. (ctr_unref_block() removes it: the tree's only reference.)
+    Expected<void> ctr_release_block_ref(this MyType& self, const BlockID& block_id) {
+        return {};
+    }
+
     Expected<void> ctr_resize_block(this MyType& self, TreePathT& path, size_t level, int32_t new_size) {
         return path[level].resize(new_size);
     }

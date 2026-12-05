@@ -711,8 +711,14 @@ public:
     {
         check_updates_allowed_legacy();
 
-        if (initial_size == -1) {
-            initial_size = BASIC_BLOCK_SIZE;
+        // Blocks are BASIC_BLOCK_SIZE times a power of two: a smaller or
+        // another size is rounded up (-1: the smallest).
+        {
+            int32_t blocks = 1;
+            while (static_cast<int64_t>(blocks) * BASIC_BLOCK_SIZE < initial_size) {
+                blocks *= 2;
+            }
+            initial_size = static_cast<int32_t>(blocks * BASIC_BLOCK_SIZE);
         }
 
         size_t scale_factor = initial_size / BASIC_BLOCK_SIZE;
@@ -798,7 +804,7 @@ public:
 //        history_ctr_->with_value(snapshot_id, [&](const auto& value) {
 //            using ResultT = std::decay_t<decltype(value)>;
 //            if (value) {
-//                auto vv = value.get().value_t();
+//                auto vv = value.get();
 //                fn(vv);
 //                return ResultT{vv};
 //            }

@@ -113,7 +113,7 @@ public:
     }
 
 
-    DTView<Value> get(this const MyType& self, CtrSizeT pos)
+    DTRef<Value> get(this const MyType& self, CtrSizeT pos)
     {
         auto iter = value_or_throw(self.ctr_seek_entry(pos));
         return iter->current_key();
@@ -145,7 +145,7 @@ struct ReadApi: Base {
         return this->adapted().mvector::CtrApiRPart<Ctx>::read_to(buffer, start, length);
     }
 
-    DTView<DataType> get(CtrSizeT pos) const override {
+    DTRef<DataType> get(CtrSizeT pos) const override {
         return this->adapted().mvector::CtrApiRPart<Ctx>::get(pos);
     }
 

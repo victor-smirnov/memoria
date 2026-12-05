@@ -34,6 +34,7 @@ using Model = rm::MultimapModel<uint64_t, uint64_t>;
 //   up(key, nvals, seed)  upsert(key, nvals values)
 //   rk(key)               remove(key)
 //   ra(from, to)          remove_all(from, to): the keys in [from, to)
+//   rp(from, to)          remove_keys(from, to): the keys number from to to, by position
 //   cyc                   commit and reopen
 class MultimapHarness: public CtrHarness<MultimapT> {
     Model m;
@@ -67,7 +68,7 @@ public:
 
     auto at_fn() {
         return [this](const auto& chunk, size_t pos) -> std::string {
-            uint64_t k = chunk->current_key().value_t();
+            uint64_t k = chunk->current_key();
             return k == m.keys[pos] ? std::string() : "key " + std::to_string(pos) + " is " + std::to_string(k) +
                    ", the model has " + std::to_string(m.keys[pos]);
         };
@@ -80,8 +81,8 @@ public:
                 return "the leaf at " + std::to_string(offset) + " goes past the end";
             }
             for (size_t c = 0; c < chunk->chunk_size(); c++) {
-                if (keys[c].value_t() != m.keys[offset + c]) {
-                    return "key " + std::to_string(offset + c) + " is " + std::to_string(keys[c].value_t()) +
+                if (keys[c] != m.keys[offset + c]) {
+                    return "key " + std::to_string(offset + c) + " is " + std::to_string(keys[c]) +
                            ", the model has " + std::to_string(m.keys[offset + c]) + " (leaf of " +
                            std::to_string(chunk->chunk_size()) + " keys from " + std::to_string(offset) + ")";
                 }
@@ -174,6 +175,9 @@ public:
                     auto [from, to] = drain_range(rng);
                     uint64_t k1 = m.keys[std::min(from, m.size() - 1)];
                     uint64_t k2 = to < m.size() ? m.keys[to] : m.keys.back() + 1;
+                    if (rng.coin(0.3)) {
+                        return Op("rp", {std::min(from, m.size()), std::min(to, m.size())});
+                    }
                     return Op("ra", {k1, k2});
                 }
                 if (r < 90) return Op("rk", {aimed_key(rng)});
@@ -268,6 +272,12 @@ public:
             m.remove_keys(a, z);
             touched = {a ? a - 1 : 0, a};
         }
+        else if (op.kind == "rp") {
+            size_t a = std::min<size_t>(op.arg(0), m.size()), z = std::min<size_t>(std::max(op.arg(0), op.arg(1)), m.size());
+            ctr->remove_keys(a, z);
+            m.remove_keys(a, z);
+            touched = {a ? a - 1 : 0, a};
+        }
         else if (op.kind == "cyc") {
             cycle();
         }
@@ -308,7 +318,7 @@ public:
             trace.expect(span.size() > 0, wc + ": an empty chunk before the end");
             trace.expect(off + span.size() <= win.size, wc + ": the chunk goes past the key's values");
             for (size_t c = 0; c < span.size(); c++) {
-                if (span[c].value_t() != m.values[win.offset + off + c]) {
+                if (span[c] != m.values[win.offset + off + c]) {
                     trace.fail(wc + ": value " + std::to_string(off + c) + " differs");
                 }
             }
@@ -333,7 +343,7 @@ public:
             }
             else {
                 trace.expect_eq(static_cast<size_t>(v1->entry_offset()), d, wd + ": entry_offset");
-                trace.expect_eq(static_cast<uint64_t>(v1->current_value().value_t()), m.values[win.offset + d],
+                trace.expect_eq(static_cast<uint64_t>(v1->current_value()), m.values[win.offset + d],
                                 wd + ": current_value");
 
                 // To the window's start, past it, to the start of v1's chunk.
@@ -350,7 +360,7 @@ public:
                 }
                 else {
                     trace.expect_eq(static_cast<size_t>(v2->entry_offset()), d - bk, we + ": entry_offset");
-                    trace.expect_eq(static_cast<uint64_t>(v2->current_value().value_t()),
+                    trace.expect_eq(static_cast<uint64_t>(v2->current_value()),
                                     m.values[win.offset + d - bk], we + ": current_value");
                 }
             }
@@ -394,7 +404,7 @@ public:
                 std::string wv = w + "->values_chunk(" + std::to_string(idx) + ")";
                 trace.expect_eq(static_cast<size_t>(vv->size()), win.size, wv + "->size()");
                 if (win.size) {
-                    trace.expect_eq(static_cast<uint64_t>(vv->current_value().value_t()), m.values[win.offset],
+                    trace.expect_eq(static_cast<uint64_t>(vv->current_value()), m.values[win.offset],
                                     wv + ": the first value");
                 }
 
@@ -443,6 +453,10 @@ TEST_CASE("model.multimap.cow") {
     multimap_test(StoreKind::cow, "model.multimap.cow", 5003);
 }
 
+TEST_CASE("model.multimap.lmdb") {
+    multimap_test(StoreKind::lmdb, "model.multimap.lmdb", 5004);
+}
+
 // A removal in one leaf that left the root with one child removed the root
 // from the start path, not from the stop path: ctr_remove_entries() then
 // returned the stop path with the old root, and an upsert's insert at the
@@ -465,6 +479,31 @@ TEST_CASE("model.regress.remove_stale_stop_path") {
             "ins(299,2,38614);app(6,59324);ins(303,4,17305);app(39,58204);up(2630,1,5551)"));
         h.cleanup();
     });
+}
+
+// Small nodes (512 bytes) must work: a node size from set_new_block_size()
+// is the leaves' size, at least the smallest nodes of the container's
+// schema (ctr_node_size_limits(): a branch holds MinBranchChildren
+// children, a leaf an entry of each stream).
+// A 512-byte Multimap leaf has no room for a value with its symbol: an
+// upsert's batch appended empty leaves until memory ran out. And an empty
+// 512-byte Multimap branch does not fit its node at all: the layout
+// panicked ("packed allocator is out of space"). Reduced from
+// model.multimap.memory with MEMORIA_MODEL_BLOCK=512, seed 5001.
+TEST_CASE("model.regress.small_nodes_multimap") {
+    for (const char* ops: {
+            "ins(0,7,24038);up(1001,1407,58126)",
+            "app(38,34342);app(21,11694);ins(0,3,3667);up(2313,100,15855);app(7,62445);up(1463,22,33742);"
+            "ins(289,8,16319);app(33,30971)"})
+    {
+        run_seeds("model.regress.small_nodes_multimap", 5001, [&](Trace& trace, Rng&) {
+            Plan plan;
+            MultimapHarness h(trace, StoreKind::memory, "model.regress.small_nodes_multimap", 512);
+            Runner r(trace, h, trace.seed(), plan);
+            r.replay(parse_ops(ops));
+            h.cleanup();
+        });
+    }
 }
 
 }

@@ -87,6 +87,8 @@ consteval std::string registry_error(
         auto t = slot_table(*a);
         add(completeness_error(t.slots, "API profile", name));
         if (!t.errors.empty()) add(cat("API profile '", name, "': ", t.errors));
+        auto rules = api_rules_error(*a);
+        if (!rules.empty()) add(cat("API profile '", name, "': ", rules));
     }
 
     for (const auto* p: profiles) {

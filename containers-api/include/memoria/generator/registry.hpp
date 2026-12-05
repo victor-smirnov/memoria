@@ -42,6 +42,7 @@
 #include <memoria/api/vector/vector_api_factory.hpp>
 
 #include <memoria/core/datatypes/core.hpp>
+#include <memoria/core/datatypes/writ_doc_dt.hpp>
 #include <memoria/core/tools/fixed_array.hpp>
 #include <memoria/core/tools/uid_256.hpp>
 #include <memoria/core/tools/uid_64.hpp>
@@ -125,6 +126,10 @@ inline constexpr info core_instances[] = {
     ^^Multimap<BigInt, UTinyInt>,
     ^^Multimap<UUID, UTinyInt>,
     ^^Multimap<UBigInt, UBigInt>,
+    ^^Map<BigInt, WritDoc>,
+    ^^Map<WritKey, WritDoc>,
+    ^^Set<WritKey>,
+    ^^Multimap<WritKey, UBigInt>,
 };
 
 // One instance: a core instance, or a service container that a profile's

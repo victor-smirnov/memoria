@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -307,7 +308,7 @@ namespace detail {
 template <typename ExtData, typename PkdStruct>
 class PackedDataTypeBufferSO {
     ExtData* ext_data_;
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     using MyType = PackedDataTypeBufferSO;
 
@@ -354,7 +355,7 @@ public:
 
 
     PackedDataTypeBufferSO() : ext_data_(), data_() {}
-    PackedDataTypeBufferSO(ExtData* ext_data, PkdStruct* data) :
+    PackedDataTypeBufferSO(ExtData* ext_data, PkdRef<PkdStruct> data) :
         ext_data_(ext_data), data_(data)
     {}
 
@@ -364,7 +365,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(ExtData* ext_data, PkdStruct* data)  {
+    void setup(ExtData* ext_data, PkdRef<PkdStruct> data)  {
         ext_data_ = ext_data;
         data_ = data;
     }
@@ -373,8 +374,13 @@ public:
         ext_data_ = ext_data;
     }
 
-    void setup(PkdStruct* data)  {
+    void setup(PkdRef<PkdStruct> data)  {
         data_ = data;
+    }
+
+    // The block the buffer is in (its top-level allocator).
+    const void* top_level() const noexcept {
+        return data_.top_level();
     }
 
     ConstIterator begin(size_t column) const
@@ -394,14 +400,14 @@ public:
     }
 
     operator bool() const {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
     const ExtData* ext_data() const  {return ext_data_;}
     ExtData* ext_data()  {return ext_data_;}
 
-    const PkdStruct* data() const  {return data_;}
-    PkdStruct* data()  {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
 
 
@@ -411,7 +417,7 @@ public:
     }
 
     MyType index() const {
-        return MyType(ext_data_, data_->index());
+        return MyType(ext_data_, data_.template child<PkdStruct>(PkdStruct::INDEX));
     }
 
     void reindex() {
@@ -479,6 +485,10 @@ public:
         return size() - 1;
     }
 
+    // Scans of a column of numbers go over its span (span(column)).
+    static constexpr bool ScanBySpan =
+        DataTypeTraits<DataType>::isFixedSize && std::is_arithmetic_v<ViewType>;
+
     // Only for FixedSize buffers
     Span<ViewType> span(size_t column)
     {
@@ -491,7 +501,8 @@ public:
     Span<const ViewType> span(size_t column) const
     {
         auto dim = data_->template dimension<0>(column);
-        const ViewType* data = dim.data();
+        // A view of the column: valid until zones of the block shift.
+        const ViewType* data = dim.data().raw();
         return Span<const ViewType>(data, size());
     }
 
@@ -622,7 +633,7 @@ public:
 
         size_t data_size{};
 
-        for (size_t column = 0; column < 1; column++)
+        for (size_t column = 0; column < Columns; column++)
         {
             for_each_dimension([&](auto dim_idx){
                 data_size += data_->template dimension<dim_idx>(column).compute_dimension_size_for_remove(
@@ -971,7 +982,13 @@ public:
         }
 
         data_->metadata().add_size(size);
-        reindex();
+        // The rows before row_at have not moved: their spans' sums stay.
+        if constexpr (Ordering == DTOrdering::SUM) {
+            reindex_sum(row_at);
+        }
+        else {
+            reindex();
+        }
     }
 
 
@@ -1408,7 +1425,16 @@ private:
         auto pfx = sum_sum(column, start);
         auto tgt = pfx + val;
 
-        return find_gt_fw_sum(column, tgt).sub_prefix(pfx);
+        FindResult res = find_gt_fw_sum(column, tgt);
+        // A zero demand lands on the prefix plateau at `start`, which the
+        // global search may resolve at its left end, before `start` (upstream
+        // defect #27): it is met at `start`, having taken nothing.
+        if (res.local_pos() < start) {
+            return FindResult(start, ViewType{});
+        }
+
+        res.sub_prefix(pfx);
+        return res;
     }
 
     FindResult find_ge_fw_sum(size_t column, size_t start, const ViewType& val) const
@@ -1416,7 +1442,16 @@ private:
         auto pfx = sum_sum(column, start);
         auto tgt = pfx + val;
 
-        return find_ge_fw_sum(column, tgt).sub_prefix(pfx);
+        FindResult res = find_ge_fw_sum(column, tgt);
+        // A zero demand lands on the prefix plateau at `start`, which the
+        // global search may resolve at its left end, before `start` (upstream
+        // defect #27): it is met at `start`, having taken nothing.
+        if (res.local_pos() < start) {
+            return FindResult(start, ViewType{});
+        }
+
+        res.sub_prefix(pfx);
+        return res;
     }
 
     FindResult find_gt_bw_sum(size_t column, const ViewType& val) const
@@ -1431,7 +1466,13 @@ private:
         if (val < total)
         {
             auto tgt = total - val;
-            FindResult res =  find_ge_fw_sum(column, tgt);
+            FindResult res = find_ge_fw_sum(column, tgt);
+            // A zero demand is met by the first row the walk touches, at
+            // `start`; the forward search may answer past it (upstream
+            // defect #27), and sum_sum() would then read past the end.
+            if (res.local_pos() > start) {
+                res.set_local_pos(start);
+            }
 
             auto prefix = sum_sum(column, res.local_pos() + 1);
 
@@ -1457,6 +1498,12 @@ private:
         {
             auto tgt = total - val;
             FindResult res = find_gt_fw_sum(column, tgt);
+            // A zero demand is met by the first row the walk touches, at
+            // `start`; the forward search may answer past it (upstream
+            // defect #27), and sum_sum() would then read past the end.
+            if (res.local_pos() > start) {
+                res.set_local_pos(start);
+            }
 
             auto prefix = sum_sum(column, res.local_pos() + 1);
 
@@ -1472,30 +1519,62 @@ private:
 
 
 
+    // A binary search of the keys in a struct resolved once: the first row
+    // whose key is greater than `val` (Upper) or not less. The rows' views
+    // are made from the dimensions of the struct at its address now.
+    template <bool Upper>
+    size_t bound_resolved(size_t column, const ViewType& val) const
+    {
+        const auto pd = data();
+        auto at = [&](size_t row) {
+            DataDimensionsTuple dims{};
+            for_each_dimension([&](auto idx){
+                pd->template dimension<idx>(column).set(std::get<idx>(dims), row);
+            });
+            return DataTypeTraits<DataType>::make_view(*ext_data_, dims);
+        };
+
+        size_t lo = 0;
+        size_t n = pd->size();
+        while (n > 0) {
+            const size_t half = n / 2;
+            const size_t mid = lo + half;
+            const bool right = Upper ? !(val < at(mid)) : (at(mid) < val);
+            if (right) {
+                lo = mid + 1;
+                n -= half + 1;
+            }
+            else {
+                n = half;
+            }
+        }
+        return lo;
+    }
+
+    // A binary search of the keys. Numbers: over the column's span, resolved
+    // once (an iterator resolves the block's chain of allocators per probe).
     FindResult find_gt_fw_max(size_t column, const ViewType& val) const
     {
-        auto end = this->end(column);
-        auto ii = std::upper_bound(begin(column), end, val);
-
-        if (ii != end)
-        {
-            return ii.pos();
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            const ViewType* ii = std::upper_bound(values.data(), values.data() + values.size(), val);
+            return FindResult(static_cast<size_t>(ii - values.data()));
         }
-
-        return FindResult(data_->size());
+        else {
+            return FindResult(bound_resolved<true>(column, val));
+        }
     }
 
     FindResult find_ge_fw_max(size_t column, const ViewType& val) const
     {
-        auto end = this->end(column);
-        auto ii = std::lower_bound(begin(column), end, val);
-
-        if (ii != end)
-        {
-            return ii.pos();
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            const ViewType* ii = std::lower_bound(values.data(), values.data() + values.size(), val);
+            return FindResult(static_cast<size_t>(ii - values.data()));
         }
-
-        return FindResult(data_->size());
+        else {
+            return FindResult(bound_resolved<false>(column, val));
+        }
     }
 
 
@@ -1510,32 +1589,45 @@ private:
 
             FindResult res = index.find_ge_fw_sum(column, val);
 
-            if (res.local_pos() < index.size()) {
-                idx = res.local_pos() * index_span();
-                prefix = res.prefix();
-            }
-            else {
-                res.set_local_pos(this->size());
-                return res;
-            }
+            // On a miss the index answers its size: the scan resumes at the
+            // first row the index does not cover, not "not found" over rows
+            // never read (upstream defect #26).
+            idx = std::min(res.local_pos() * index_span(), this->size());
+            prefix = res.prefix();
         }
 
-        auto ii = begin(column, idx);
-        auto end = this->end(column);
+        // Numbers: the column is resolved once, the rows are read from it
+        // (an iterator resolves the block's chain of allocators per row).
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            for (; idx < values.size(); idx++)
+            {
+                const ViewType vv = values[idx];
+                if (val <= prefix + vv) {
+                    return FindResult(idx, prefix);
+                }
+                prefix += vv;
+            }
+            return FindResult(values.size(), prefix);
+        }
+        else {
+            auto ii = begin(column, idx);
+            auto end = this->end(column);
 
-        while (ii != end)
-        {
-            ViewType vv = *ii;
-            if (val <= prefix + vv) {
-                return FindResult(idx, prefix);
+            while (ii != end)
+            {
+                ViewType vv = *ii;
+                if (val <= prefix + vv) {
+                    return FindResult(idx, prefix);
+                }
+
+                prefix += vv;
+                ++ii;
+                ++idx;
             }
 
-            prefix += vv;
-            ++ii;
-            ++idx;
+            return FindResult(data_->size(), prefix);
         }
-
-        return FindResult(data_->size(), prefix);
     }
 
 
@@ -1550,52 +1642,72 @@ private:
 
             FindResult res = index.find_gt_fw_sum(column, val);
 
-            if (res.local_pos() < index.size()) {
-                idx = res.local_pos() * index_span();
-                prefix = res.prefix();
-            }
-            else {
-                res.set_local_pos(this->size());
-                return res;
-            }
+            // On a miss the index answers its size: the scan resumes at the
+            // first row the index does not cover, not "not found" over rows
+            // never read (upstream defect #26).
+            idx = std::min(res.local_pos() * index_span(), this->size());
+            prefix = res.prefix();
         }
 
-        auto ii = begin(column, idx);
-        auto end = this->end(column);
+        // Numbers: the column is resolved once, the rows are read from it
+        // (an iterator resolves the block's chain of allocators per row).
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            for (; idx < values.size(); idx++)
+            {
+                const ViewType vv = values[idx];
+                if (val < prefix + vv) {
+                    return FindResult(idx, prefix);
+                }
+                prefix += vv;
+            }
+            return FindResult(values.size(), prefix);
+        }
+        else {
+            auto ii = begin(column, idx);
+            auto end = this->end(column);
 
-        while (ii != end)
-        {
-            ViewType vv = *ii;
-            if (val < prefix + vv) {
-                return FindResult(idx, prefix);
+            while (ii != end)
+            {
+                ViewType vv = *ii;
+                if (val < prefix + vv) {
+                    return FindResult(idx, prefix);
+                }
+
+                prefix += vv;
+                ++ii;
+                ++idx;
             }
 
-            prefix += vv;
-            ++ii;
-            ++idx;
+            return FindResult(data_->size(), prefix);
         }
-
-        return FindResult(data_->size(), prefix);
     }
 
 
 
+    // The sum of rows [0, idx): a prefix, as sum(column, start, end) =
+    // sum(end) - sum(start) needs. It summed [idx, size), a suffix (upstream
+    // defect #24).
     ViewType sum_gen(size_t column, size_t idx) const
     {
         MEMORIA_ASSERT(idx, <=, size());
         MEMORIA_ASSERT(column, <=, Columns);
 
-        auto ii = begin(column, idx);
-        auto end = this->end(column);
-
         ViewType sum{};
 
-        while (ii != end)
-        {
-            ViewType vv = *ii;
-            sum += vv;
-
-            ++ii;
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            for (size_t c = 0; c < idx; c++) {
+                sum += values[c];
+            }
+        }
+        else {
+            auto ii = begin(column);
+            for (size_t c = 0; c < idx; c++, ++ii)
+            {
+                ViewType vv = *ii;
+                sum += vv;
+            }
         }
 
         return sum;
@@ -1615,17 +1727,27 @@ private:
             auto index = this->index();
 
             size_t index_span = this->index_span();
-            size_t span = idx / index_span;
+            // An index covering fewer spans than the rows costs a longer
+            // scan, not a read past its rows.
+            size_t span = std::min(idx / index_span, index.size());
 
             sum = index.sum(column, span);
             base = span * index_span;
         }
 
-        auto ii = begin(column, base);
-        for (; base < idx; base++, ++ii)
-        {
-            ViewType vv = *ii;
-            sum += vv;
+        if constexpr (ScanBySpan) {
+            const Span<const ViewType> values = span(column);
+            for (; base < idx; base++) {
+                sum += values[base];
+            }
+        }
+        else {
+            auto ii = begin(column, base);
+            for (; base < idx; base++, ++ii)
+            {
+                ViewType vv = *ii;
+                sum += vv;
+            }
         }
 
         return sum;
@@ -1693,7 +1815,10 @@ private:
         return {};
     }
 
-    void reindex_sum()
+    // The index of span sums; the rows before `from_row` are as they were at
+    // the last reindex (their spans' sums are kept when the index has as
+    // many spans).
+    void reindex_sum(size_t from_row = 0)
     {
         size_t size = this->size();
         size_t index_span = this->index_span();
@@ -1701,6 +1826,37 @@ private:
         if (size > index_span)
         {
             size_t spans = div_up(size, index_span);
+
+            // An index of as many spans: its sums written in place. An insert
+            // into a branch node (an entry per leaf) reindexed by removing
+            // the index block, allocating it again and inserting every sum:
+            // most of what a node's insert cost (docs/packed-performance.md,
+            // 5.17). The index's own index is rebuilt by its reindex().
+            if (data_->has_index())
+            {
+                MyType index = this->index();
+                if (index.size() == spans)
+                {
+                    for (size_t c = 0; c < Columns; c++)
+                    {
+                        auto dim = index.data_->template dimension<0>(c);
+                        const size_t first_span = from_row / index_span;
+                        size_t base = first_span * index_span;
+                        for (size_t span = first_span; span < spans; span++, base += index_span)
+                        {
+                            const size_t limit = std::min(base + index_span, size);
+                            DTTViewType<DataType> sum{};
+                            for (size_t idx = base; idx < limit; idx++) {
+                                sum = sum + access(c, idx);
+                            }
+                            auto data = DataTypeTraits<DataType>::describe_data(&sum);
+                            dim.copy_from(span, std::get<0>(data));
+                        }
+                    }
+                    index.reindex();
+                    return;
+                }
+            }
 
             using ViewT = DTTViewType<DataType>;
 
@@ -1755,7 +1911,7 @@ private:
     {
         for_each_dimension([&](auto idx){
             auto dimension = data_->template dimension<idx>(column);
-            dimension.copy_to(other.data(), copy_from, count, copy_to, data_lengths[idx]);
+            dimension.copy_to(other.data().raw(), copy_from, count, copy_to, data_lengths[idx]);
         });
     }
 

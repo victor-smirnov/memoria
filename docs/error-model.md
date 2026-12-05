@@ -166,6 +166,17 @@ throws). What reservation means per store:
 A batch (`append`, `insert` of many entries) creates leaves as it goes: the reservation covers a
 path, and running out of space later fails the snapshot.
 
+**A failing producer fails the batch, not the snapshot.** A batch's producer runs while the batch
+is inserted, so what it throws (a value its input buffer refuses, such as a Writ key not of the
+container's key type, or its own error) comes after earlier buffers are in the tree. The batch
+input (`CtrBatchInputProvider`) catches it and ends the input there: the insertion completes with
+what was inserted before, and the tree is consistent. `ctr_insert_batch()` then removes that part
+by positions in stream 0 (`ctr_remove_positions()`: entries, or a BTFL container's keys with their
+values), not by keys, since a batch's keys may be out of order and a search would not find them,
+and rethrows the error past `ctr_mutate()`: the snapshot stays usable, the container as before the
+batch. A Multimap's `upsert()` inserts the new entry after the old one and removes the old one
+after, so a failing producer leaves the old entry.
+
 A failed snapshot is `is_failed()` (`IROStoreWritableSnapshotCtrOps`): updates and commit are
 refused, rollback (`rollback()`, or `drop()` for the memory store) works. SWMR and OLTP use their
 `FAILED` state, the memory store and LMDB a flag.

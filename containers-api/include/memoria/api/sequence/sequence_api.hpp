@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -66,22 +67,18 @@ struct ICtrApi<Sequence<AlphabetSize>, Profile>: public CtrReferenceable<Profile
 
     using CtrInputBuffer = typename ApiTypes::CtrInputBuffer;
 
-    virtual ChunkPtr first_entry() const {
+    ChunkPtr first_entry() const {
         return seek_entry(CtrSizeT{});
     }
 
     virtual ChunkPtr seek_entry(CtrSizeT pos) const = 0;
     virtual CtrSizeT size() const = 0;
 
-    virtual ChunkPtr last_entry() const
+    // The last entry; of an empty container, the chunk after its end.
+    ChunkPtr last_entry() const
     {
         CtrSizeT size = this->size();
-        if (size) {
-            return seek_entry(size - 1);
-        }
-        else {
-            return seek_entry(0);
-        }
+        return seek_entry(size ? size - 1 : 0);
     }
 
     virtual ChunkPtr select(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const = 0;

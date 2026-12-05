@@ -18,12 +18,20 @@
 // so it measures the insert path and the signal together. Each line is the
 // best of `rounds` runs.
 //
-//   packed_bench [rounds] [sum|max|varchar|ssrle|map]
+//   packed_bench [rounds] [sum|max|varchar|ssrle|map|batch]
+//
+// "batch" (docs/packed-performance.md, step P1) is L0's path: inserts of
+// batches from the input buffer (*_io_substream; SSRLE runs) at the end and
+// in the middle, `chunk` elements at a time, until the block is full;
+// removes, split + merge, a full read. The structs are a multimap's: values
+// unordered (UBigInt, Varchar), keys indexed MAX (UBigInt), the structure
+// SSRLE<2> with runs of values geometric with means 1 and 64.
 
 #include <memoria/core/packed/tools/packed_struct_ptrs.hpp>
 #include <memoria/core/packed/datatype_buffer/packed_datatype_buffer.hpp>
 #include <memoria/core/packed/sseq/packed_ssrle_seq.hpp>
 #include <memoria/core/packed/sseq/packed_allocation_map.hpp>
+#include <memoria/api/common/ctr_batch_input.hpp>
 #include <memoria/core/datatypes/datatypes.hpp>
 #include <memoria/core/strings/string.hpp>
 
@@ -54,6 +62,11 @@ void measure(const char* name, Fn&& fn)
         auto t1 = std::chrono::steady_clock::now();
         double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
         best = std::min(best, ns / static_cast<double>(ops));
+    }
+    if (ops == 0) {
+        // Nothing done: a batch larger than the block.
+        std::printf("%-44s %10s\n", name, "n/a");
+        return;
     }
     std::printf("%-44s %10llu ops %10.1f ns/op\n", name, static_cast<unsigned long long>(ops), best);
 }
@@ -336,7 +349,7 @@ void bench_allocation_map()
     so.data()->enlarge(so.data()->capacity() / AMap::ValuesPerBranch * AMap::ValuesPerBranch);
     size_t size = so.size();
 
-    measure_validate("allocation map validate 8K", so.data());
+    measure_validate("allocation map validate 8K", so.data().raw());
 
     measure("allocation map set_bits+clear_bits", [&] {
         std::mt19937_64 rng(13);
@@ -380,6 +393,239 @@ void bench_allocation_map()
     });
 }
 
+
+// ------------------------------------------------------------------ batches
+
+// L0's batch insert: `chunk` elements of the input buffer at a time, at the
+// end or in the middle, until prepare says the block is full.
+template <typename Buf, typename DT>
+void bench_io_fill(const std::string& name, const BatchDTBuffer<DT>& input)
+{
+    for (size_t chunk: {size_t{1}, size_t{16}, size_t{256}}) {
+        for (bool middle: {false, true}) {
+            const auto label = name + " io " + (middle ? "mid" : "end") + " x" + std::to_string(chunk);
+            measure(label.c_str(), [&] {
+                auto holder = Holder<Buf>::make_empty_unique(NODE);
+                auto so = holder->get_so();
+                size_t start = 0;
+                while (start + chunk <= input.size()) {
+                    const size_t at = middle ? so.size() / 2 : so.size();
+                    auto state = so.make_update_state();
+                    if (!is_success(so.prepare_insert_io_substream(at, input, start, chunk, state.first))) {
+                        break;
+                    }
+                    so.commit_insert_io_substream(at, input, start, chunk, state.first);
+                    start += chunk;
+                }
+                return start;
+            });
+        }
+    }
+}
+
+// A full block: filled at the end by chunks of 256, halved when one does
+// not fit.
+template <typename Buf, typename DT>
+std::unique_ptr<Holder<Buf>> full_block(const BatchDTBuffer<DT>& input)
+{
+    auto holder = Holder<Buf>::make_empty_unique(NODE);
+    auto so = holder->get_so();
+    size_t start = 0;
+    size_t chunk = 256;
+    while (start < input.size() && chunk > 0) {
+        const size_t n = std::min<size_t>(chunk, input.size() - start);
+        auto state = so.make_update_state();
+        if (!is_success(so.prepare_insert_io_substream(so.size(), input, start, n, state.first))) {
+            chunk /= 2;
+            continue;
+        }
+        so.commit_insert_io_substream(so.size(), input, start, n, state.first);
+        start += n;
+    }
+    return holder;
+}
+
+template <typename Buf, typename DT>
+void bench_dtbuf_rest(const std::string& name, const BatchDTBuffer<DT>& input)
+{
+    // A full read, element by element: what a scan of a column costs.
+    {
+        auto holder = full_block<Buf>(input);
+        auto so = holder->get_so();
+        const size_t size = so.size();
+        measure((name + " read all").c_str(), [&] {
+            uint64_t s = 0;
+            for (int r = 0; r < 100; r++) {
+                for (size_t c = 0; c < size; c++) {
+                    if constexpr (requires { so.access(0, c).size(); }) {
+                        s += so.access(0, c).size();
+                    }
+                    else {
+                        s += static_cast<uint64_t>(so.access(0, c));
+                    }
+                }
+            }
+            sink = s;
+            return 100 * size;
+        });
+    }
+
+    // Removes of 16 from the middle, until empty.
+    measure((name + " remove mid x16").c_str(), [&] {
+        auto holder = full_block<Buf>(input);
+        auto so = holder->get_so();
+        const size_t size = so.size();
+        while (so.size() > 0) {
+            const size_t n = std::min<size_t>(16, so.size());
+            const size_t at = (so.size() - n) / 2;
+            auto state = so.make_update_state();
+            if (!is_success(so.prepare_remove(at, at + n, state.first))) {
+                std::printf("remove refused\n");
+                std::exit(1);
+            }
+            so.commit_remove(at, at + n, state.first);
+        }
+        return size;
+    });
+
+    // Split at the middle into an empty block, then merge back (the
+    // right part into the left), per element moved.
+    {
+        auto left = full_block<Buf>(input);
+        const size_t size = left->get_so().size();
+        measure((name + " split+merge").c_str(), [&] {
+            const uint64_t n = 2000;
+            for (uint64_t c = 0; c < n; c++) {
+                auto right = Holder<Buf>::make_empty_unique(NODE);
+                auto ls = left->get_so();
+                auto rs = right->get_so();
+                ls.split_to(rs, size / 2);
+                auto state = ls.make_update_state();
+                if (!is_success(rs.prepare_merge_with(ls, state.first))) {
+                    std::printf("merge refused\n");
+                    std::exit(1);
+                }
+                rs.commit_merge_with(ls, state.first);
+            }
+            return n * (size - size / 2);
+        });
+    }
+}
+
+// SSRLE<2>, a multimap's structure: a key (0), then its run of values (1).
+void bench_ssrle_batch(const char* name, double mean)
+{
+    using Seq = PkdSSRLESeqT<2>;
+    using RunT = typename Seq::SymbolsRunT;
+
+    std::mt19937_64 rng(21);
+    std::geometric_distribution<size_t> geo(1.0 / (mean + 1.0));
+    std::vector<RunT> runs;
+    while (runs.size() < 16384) {
+        runs.push_back(RunT{1, 0, 1});
+        const size_t n = geo(rng);
+        if (n > 0) {
+            runs.push_back(RunT{1, 1, n});
+        }
+    }
+
+    for (size_t chunk: {size_t{1}, size_t{16}, size_t{256}}) {
+        for (bool middle: {false, true}) {
+            const auto label = std::string(name) + " io " + (middle ? "mid" : "end") + " x" + std::to_string(chunk);
+            measure(label.c_str(), [&] {
+                auto holder = Holder<Seq>::make_empty_unique(NODE);
+                auto so = holder->get_so();
+                size_t start = 0;
+                while (start + chunk <= runs.size()) {
+                    const size_t at = middle ? so.size() / 2 : so.size();
+                    auto state = so.make_update_state();
+                    Span<const RunT> part(runs.data() + start, chunk);
+                    if (!is_success(so.prepare_insert(at, state.first, part))) {
+                        break;
+                    }
+                    so.commit_insert(at, state.first, part);
+                    start += chunk;
+                }
+                // Per symbol.
+                return static_cast<uint64_t>(so.size());
+            });
+        }
+    }
+
+    auto holder = Holder<Seq>::make_empty_unique(NODE);
+    {
+        auto so = holder->get_so();
+        size_t start = 0;
+        while (start < runs.size()) {
+            const size_t n = std::min<size_t>(256, runs.size() - start);
+            auto state = so.make_update_state();
+            Span<const RunT> part(runs.data() + start, n);
+            if (!is_success(so.prepare_insert(so.size(), state.first, part))) {
+                break;
+            }
+            so.commit_insert(so.size(), state.first, part);
+            start += n;
+        }
+    }
+    auto so = holder->get_so();
+    const size_t size = so.size();
+
+    measure((std::string(name) + " decode all").c_str(), [&] {
+        uint64_t s = 0;
+        for (int r = 0; r < 100; r++) {
+            s += so.iterator().as_vector().size();
+        }
+        sink = s;
+        return 100 * size;
+    });
+
+    measure((std::string(name) + " rank_eq").c_str(), [&] {
+        std::mt19937_64 rng(22);
+        uint64_t s = 0;
+        const uint64_t n = 2'000'000;
+        for (uint64_t c = 0; c < n; c++) {
+            s += static_cast<uint64_t>(so.rank_eq(rng() % size, 0));
+        }
+        sink = s;
+        return n;
+    });
+}
+
+void bench_batch()
+{
+    std::mt19937_64 rng(20);
+
+    BatchDTBuffer<UBigInt> values;
+    for (size_t c = 0; c < 8192; c++) {
+        values.append(rng());
+    }
+    BatchDTBuffer<UBigInt> keys;
+    for (size_t c = 0; c < 8192; c++) {
+        keys.append(uint64_t(c) * 1000 + rng() % 1000);
+    }
+    std::vector<std::string> strings;
+    for (size_t c = 0; c < 8192; c++) {
+        strings.push_back(std::string(8 + rng() % 40, char('a' + c % 26)));
+    }
+    BatchDTBuffer<Varchar> vstrings;
+    for (const auto& str: strings) {
+        vstrings.append(U8StringView(str));
+    }
+
+    using UValues = PackedDataTypeBufferT<UBigInt, false, 1, DTOrdering::UNORDERED>;
+    using UKeys = PackedDataTypeBufferT<UBigInt, true, 1, DTOrdering::MAX>;
+    using VValues = PackedDataTypeBufferT<Varchar, false, 1, DTOrdering::UNORDERED>;
+
+    bench_io_fill<UValues>("dtbuf<UBigInt,unord>", values);
+    bench_dtbuf_rest<UValues>("dtbuf<UBigInt,unord>", values);
+    bench_io_fill<UKeys>("dtbuf<UBigInt,MAX>", keys);
+    bench_dtbuf_rest<UKeys>("dtbuf<UBigInt,MAX>", keys);
+    bench_io_fill<VValues>("dtbuf<Varchar,unord>", vstrings);
+    bench_dtbuf_rest<VValues>("dtbuf<Varchar,unord>", vstrings);
+
+    bench_ssrle_batch("ssrle<2> geo1", 1.0);
+    bench_ssrle_batch("ssrle<2> geo64", 64.0);
+}
 }
 
 int main(int argc, char** argv)
@@ -399,4 +645,5 @@ int main(int argc, char** argv)
     run("varchar", bench_varchar);
     run("ssrle", bench_ssrle);
     run("map", bench_allocation_map);
+    run("batch", bench_batch);
 }

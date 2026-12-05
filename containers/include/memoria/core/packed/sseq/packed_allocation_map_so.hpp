@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
@@ -28,7 +29,7 @@ namespace memoria {
 template <typename ExtData, typename PkdStruct>
 class PackedAllocationMapSO {
     ExtData* ext_data_;
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     using MyType = PackedAllocationMapSO;
 
@@ -40,7 +41,7 @@ public:
     using UpdateState = PkdStructUpdate<MyType>;
 
     PackedAllocationMapSO() noexcept: ext_data_(), data_() {}
-    PackedAllocationMapSO(ExtData* ext_data, PkdStruct* data) noexcept:
+    PackedAllocationMapSO(ExtData* ext_data, PkdRef<PkdStruct> data) noexcept:
         ext_data_(ext_data), data_(data)
     {}
 
@@ -49,7 +50,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(ExtData* ext_data, PkdStruct* data) noexcept {
+    void setup(ExtData* ext_data, PkdRef<PkdStruct> data) noexcept {
         ext_data_ = ext_data;
         data_ = data;
     }
@@ -58,20 +59,20 @@ public:
         ext_data_ = ext_data;
     }
 
-    void setup(PkdStruct* data) noexcept {
+    void setup(PkdRef<PkdStruct> data) noexcept {
         data_ = data;
     }
 
 
     operator bool() const noexcept {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
     const ExtData* ext_data() const noexcept {return ext_data_;}
     ExtData* ext_data() noexcept {return ext_data_;}
 
-    const PkdStruct* data() const noexcept {return data_;}
-    PkdStruct* data() noexcept {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     void set_bits(size_t level, size_t idx, size_t size)
     {

@@ -106,6 +106,28 @@ consteval std::span<const Term> rules(std::initializer_list<Term> list)
 // What a container's user sees: the identifier and size types. The ID
 // factories are not slots; make_random_ctr_id() and the others (query.hpp)
 // derive them from the ID types.
+// What an API profile tells the containers' generic layer about its
+// clients (docs/ctr-api-design.md, section 4), as rules:
+//
+//   bindings:    rule::apply(^^bind, {rule::fixed(^^T), rule::fixed(^^DT)}):
+//                the API takes a value of the C++ type T as a value of the
+//                datatype DT, where the conversion (DTConvert<DT, T>,
+//                api/common/dt_input.hpp) loses nothing. T may be a family:
+//                any_integer (the integer types but bool, char and the
+//                charN_t, wchar_t), any_floating, any_string (the types that convert
+//                to std::string_view). A view, a ref and a value of DT, and
+//                a type other than a number that converts to the view, need
+//                no binding.
+//   value_types: rule::apply(^^value_type, {rule::fixed(^^DT), rule::fixed(^^V)}):
+//                the owned value of DT the API returns is V, not DTValue<DT>.
+//   batch_entries: entries a batch source puts in one batch.
+template <typename T, typename DT> struct bind;
+template <typename DT, typename V> struct value_type;
+
+struct any_integer;
+struct any_floating;
+struct any_string;
+
 struct ApiProfileDesc {
     std::string_view name{};        // the C++ name of the tag: "CoreApiProfile"
     std::uint64_t type_hash{};      // TypeHash of the tag, stored on disk
@@ -113,6 +135,9 @@ struct ApiProfileDesc {
     info snapshot_id{};             // snapshot (version) identifier
     info ctr_id{};                  // container identifier
     info ctr_size{};                // container size and position type
+    std::span<const Term> bindings{};       // C++ types taken as values of datatypes
+    std::span<const Term> value_types{};    // owned values returned, where not DTValue<DT>
+    std::uint64_t batch_entries{};  // entries a batch source puts in one batch
 };
 
 // The store interface the containers call and the block pointers it hands out.
@@ -409,6 +434,50 @@ consteval ProfileDesc derive(ProfileDesc d)
         d.store.block_ptr = d.cow ? ^^CowSharedBlockPtr : ^^NoCowSharedBlockPtr;
     }
     return d;
+}
+
+// What is wrong with the shape of an API profile's bindings and value
+// types: empty, or the first problem. Each rule is the template applied to
+// two named types; a binding is not repeated, a datatype has one value
+// type. That the datatypes are datatypes, bindings.hpp checks where the
+// datatypes are known.
+consteval std::string api_rules_error(const ApiProfileDesc& desc)
+{
+    auto two_types = [](const Term& r, info tmpl) {
+        return r.kind == TermKind::apply && r.value == tmpl && r.n_args == 2 &&
+               r.args[0].kind == TermKind::fixed && std::meta::is_type(r.args[0].value) &&
+               r.args[1].kind == TermKind::fixed && std::meta::is_type(r.args[1].value);
+    };
+    auto same = [](info a, info b) { return std::meta::dealias(a) == std::meta::dealias(b); };
+    auto name = [](info t) { return std::string(std::meta::display_string_of(t)); };
+
+    for (std::size_t c = 0; c < desc.bindings.size(); c++) {
+        const Term& r = desc.bindings[c];
+        if (!two_types(r, ^^bind)) {
+            return cat("binding ", detail::number_text(c), " is not bind<T, DT> of two types");
+        }
+        for (std::size_t d = 0; d < c; d++) {
+            const Term& o = desc.bindings[d];
+            if (same(o.args[0].value, r.args[0].value) && same(o.args[1].value, r.args[1].value)) {
+                return cat("binding ", detail::number_text(c), " repeats binding ", detail::number_text(d),
+                           ": ", name(r.args[0].value), " to ", name(r.args[1].value));
+            }
+        }
+    }
+
+    for (std::size_t c = 0; c < desc.value_types.size(); c++) {
+        const Term& r = desc.value_types[c];
+        if (!two_types(r, ^^value_type)) {
+            return cat("value type ", detail::number_text(c), " is not value_type<DT, V> of two types");
+        }
+        for (std::size_t d = 0; d < c; d++) {
+            if (same(desc.value_types[d].args[0].value, r.args[0].value)) {
+                return cat("value types ", detail::number_text(d), " and ", detail::number_text(c),
+                           " are both of ", name(r.args[0].value));
+            }
+        }
+    }
+    return std::string();
 }
 
 }

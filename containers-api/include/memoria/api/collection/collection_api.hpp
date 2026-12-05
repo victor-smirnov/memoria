@@ -21,6 +21,7 @@
 #include <memoria/api/collection/collection_api_factory.hpp>
 
 #include <memoria/api/common/ctr_batch_input.hpp>
+#include <memoria/api/common/frame.hpp>
 
 #include <memory>
 
@@ -37,35 +38,36 @@ struct CollectionChunk: ChunkIteratorBase<CollectionChunk<Key, Profile>, Profile
 
     using KeyView = DTTViewType<Key>;
 
-    virtual DTView<Key> current_key() const = 0;
-    virtual DTSpan<Key> keys() const = 0;
+    virtual DTRef<Key> current_key() const = 0;
+    virtual DTColumnT<Key> keys() const = 0;
 
+    // The chunk's leaf as a frame of its container's schema (frame_spec,
+    // api/common/frame.hpp; docs/ctr-api-design.md, section 11).
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const = 0;
 
-    virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const = 0;
 
 
     virtual bool is_found(const KeyView& key) const = 0;
 
+    // fn(key) for the entry of the chunk and the ones after it, to the end
+    // of the container.
     template <typename Fn>
-    void for_each_remaining(Fn&& fn)
+    void for_each_remaining(Fn&& fn) const
     {
-        auto span = keys();
+        if (this->is_after_end()) {
+            return;
+        }
 
+        auto span = this->keys();
         for (size_t c = this->entry_offset_in_chunk(); c < this->chunk_size(); c++) {
             fn(span[c]);
         }
 
-        if (!this->is_after_end()) {
-            ChunkPtr next;
-            do {
-                next = this->next_chunk();
-
-                auto span = next->keys();
-                for (size_t c = next->entry_offset_in_chunk(); c < next->chunk_size(); c++) {
-                    fn(span[c]);
-                }
+        for (auto next = this->next_chunk(); is_valid_chunk(next); next = next->next_chunk()) {
+            auto span = next->keys();
+            for (size_t c = 0; c < next->chunk_size(); c++) {
+                fn(span[c]);
             }
-            while (!this->is_after_end(next));
         }
     }
 };
@@ -84,18 +86,14 @@ struct ICtrApi<Collection<Key>, Profile>: public CtrReferenceable<Profile> {
     using DataTypeT     = Key;
     using CtrSizeT      = ApiProfileCtrSizeT<Profile>;
 
-    virtual ChunkSharedPtr first_entry() const {
+    ChunkSharedPtr first_entry() const {
         return seek_entry(0);
     }
 
-    virtual ChunkSharedPtr last_entry() const {
+    // The last entry; of an empty container, the chunk after its end.
+    ChunkSharedPtr last_entry() const {
         CtrSizeT size = this->size();
-        if (size) {
-            return seek_entry(size - 1);
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Container is empty").do_throw();
-        }
+        return seek_entry(size ? size - 1 : 0);
     }
 
     virtual ChunkSharedPtr seek_entry(CtrSizeT num) const = 0;

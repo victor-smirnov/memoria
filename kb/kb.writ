@@ -1,0 +1,10 @@
+// The solutions knowledge base's configuration (docs/solutions-kb-design.md).
+{
+  // Where anchors (kb-anchor comments) and references to entries are looked for.
+  scan: ["app_init", "benchmarks", "containers", "containers-api", "core", "docs", "dsl-engine",
+         "examples", "introspect", "kb/examples", "mbt", "runtimes", "stores", "stores-api", "tests", "tools"],
+  // The kb tool's own fixtures hold anchors of their trees, not of this one.
+  exclude: ["tools/kb/tests/fixtures"],
+  // The files of kb/ that are not entries.
+  pages: ["choosing.md"]
+}

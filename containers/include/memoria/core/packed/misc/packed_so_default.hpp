@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -37,7 +38,7 @@ namespace memoria {
 template <typename PkdStruct>
 class PackedDefaultSO {
 
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     using MyType = PackedDefaultSO;
 
@@ -47,7 +48,7 @@ public:
         data_()
     {}
 
-    PackedDefaultSO(PkdStruct* data):
+    PackedDefaultSO(PkdRef<PkdStruct> data):
         data_(data)
     {}
 
@@ -55,7 +56,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(PkdStruct* data)
+    void setup(PkdRef<PkdStruct> data)
     {
         data_ = data;
     }

@@ -87,7 +87,11 @@ using CoreInstances = TypeList<
     Map<UID256, UID64>,
     Multimap<BigInt, UTinyInt>,
     Multimap<UUID, UTinyInt>,
-    Multimap<UBigInt, UBigInt>
+    Multimap<UBigInt, UBigInt>,
+    Map<BigInt, WritDoc>,
+    Map<WritKey, WritDoc>,
+    Set<WritKey>,
+    Multimap<WritKey, UBigInt>
 >;
 
 using SnapshotMetadataMap = Map<UID256, SnapshotMetadataDT<DataTypeFromProfile<ApiProfile<CowProfile>>>>;

@@ -18,13 +18,23 @@
 
 #include <memoria/api/common/ctr_api_btss.hpp>
 #include <memoria/api/collection/collection_api.hpp>
+#include <memoria/core/datatypes/dt_values.hpp>
+#include <memoria/api/common/dt_input.hpp>
+#include <memoria/api/common/ctr_ranges.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 
 #include <memoria/api/map/map_api_factory.hpp>
+#include <memoria/api/common/frame.hpp>
 
 namespace memoria {
+
+// A map's frames: a stream of entries, a key and a value each.
+template <typename Key, typename Value>
+constexpr FrameSpec frame_spec<Map<Key, Value>> = FrameSpecBuilder()
+    .stream("entries").substream("key", ^^Key).substream("value", ^^Value)
+    .build();
 
 template <typename Key, typename Value, typename Profile>
 struct MapChunk: ChunkIteratorBase<MapChunk<Key, Value, Profile>, Profile> {
@@ -36,39 +46,39 @@ struct MapChunk: ChunkIteratorBase<MapChunk<Key, Value, Profile>, Profile> {
     using KeyView   = DTTViewType<Key>;
     using ValueView = DTTViewType<Value>;
 
-    virtual DTView<Key> current_key() const = 0;
-    virtual DTView<Value> current_value() const = 0;
+    virtual DTRef<Key> current_key() const = 0;
+    virtual DTRef<Value> current_value() const = 0;
 
-    virtual DTSpan<Key> keys() const = 0;
-    virtual DTSpan<Value> values() const = 0;
+    virtual DTColumnT<Key> keys() const = 0;
+    virtual DTColumnT<Value> values() const = 0;
 
-    virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const = 0;
+    // The chunk's leaf as a frame of its container's schema (frame_spec,
+    // api/common/frame.hpp; docs/ctr-api-design.md, section 11).
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const = 0;
 
     virtual bool is_found(const KeyView& key) const = 0;
 
+    // fn(key, value) for the entry of the chunk and the ones after it, to
+    // the end of the container.
     template <typename Fn>
-    void for_each_remaining(Fn&& fn)
+    void for_each_remaining(Fn&& fn) const
     {
-        auto keys_span   = this->keys();
-        auto values_span = values();
+        if (this->is_after_end()) {
+            return;
+        }
 
+        auto keys_span   = this->keys();
+        auto values_span = this->values();
         for (size_t c = this->entry_offset_in_chunk(); c < this->chunk_size(); c++) {
             fn(keys_span[c], values_span[c]);
         }
 
-        if (!this->is_after_end()) {
-            ChunkPtr next;
-            do {
-                next = this->next_chunk();
-
-                auto keys_span = next->keys();
-                auto values_span = next->values();
-
-                for (size_t c = next->entry_offset_in_chunk(); c < next->chunk_size(); c++) {
-                    fn(keys_span[c], values_span[c]);
-                }
+        for (auto next = this->next_chunk(); is_valid_chunk(next); next = next->next_chunk()) {
+            auto keys_span = next->keys();
+            auto values_span = next->values();
+            for (size_t c = 0; c < next->chunk_size(); c++) {
+                fn(keys_span[c], values_span[c]);
             }
-            while (!this->is_after_end(next));
         }
     }
 };
@@ -97,6 +107,7 @@ struct ICtrApi<Map<Key, Value>, Profile>: public CtrReferenceable<Profile> {
     virtual bool upsert_key(const KeyView& key, const ValueView& value) MEMORIA_READ_ONLY_API
     virtual bool remove_key(const KeyView& key) MEMORIA_READ_ONLY_API
 
+    // kb-anchor: ctr.map.find
     virtual ChunkIteratorPtr find(const KeyView& key) const = 0;
     virtual ChunkIteratorPtr append(CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
 
@@ -105,57 +116,113 @@ struct ICtrApi<Map<Key, Value>, Profile>: public CtrReferenceable<Profile> {
 
     virtual ChunkIteratorPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
 
-    virtual ChunkIteratorPtr first_entry() const {
+    ChunkIteratorPtr first_entry() const {
         return seek_entry(0);
     }
 
     virtual ChunkIteratorPtr seek_entry(CtrSizeT num) const = 0;
 
-    virtual ChunkIteratorPtr last_enry() const
+    // The last entry; of an empty container, the chunk after its end.
+    ChunkIteratorPtr last_entry() const
     {
         CtrSizeT size = this->size();
-        if (size) {
-            return seek_entry(size - 1);
-        }
-        else {
-            return seek_entry(0);
+        return seek_entry(size ? size - 1 : 0);
+    }
+
+    // The owned value the API returns: DTValue<Value>, or the API
+    // profile's (profiles/bindings.hpp).
+    using OwnedValue = profiles::ApiValueT<Profile, Value>;
+
+    // The value of the entry removed or replaced, owned: the leaf that held
+    // it is changed.
+    virtual Optional<OwnedValue> remove_and_return(const KeyView& key) MEMORIA_READ_ONLY_API
+    virtual Optional<OwnedValue> replace_and_return(const KeyView& key, const ValueView& value) MEMORIA_READ_ONLY_API
+
+    using ValueFn = std::function<Optional<DTRef<Value>> (Optional<DTRef<Value>>)>;
+
+    virtual void with_value(KeyView key, ValueFn value_fn) MEMORIA_READ_ONLY_API
+
+    // The keys and values of the virtual functions above, as the API
+    // profile takes them (ValueFor, api/common/dt_input.hpp): std::string
+    // for Varchar, an int for BigInt. A type it does not take is an error
+    // here, not a conversion the virtual's parameter would make (a
+    // uint64_t to a BigInt key, a double to an integer).
+
+    template <typename K, typename V>
+        requires ValueFor<K, Key, Profile> && ValueFor<V, Value, Profile>
+    bool upsert_key(const K& key, const V& value) {
+        return upsert_key(dt_input<Key, Profile>(key), dt_input<Value, Profile>(value));
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    bool remove_key(const K& key) {
+        return remove_key(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    ChunkIteratorPtr find(const K& key) const {
+        return find(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    Optional<OwnedValue> remove_and_return(const K& key) {
+        return remove_and_return(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K, typename V>
+        requires ValueFor<K, Key, Profile> && ValueFor<V, Value, Profile>
+    Optional<OwnedValue> replace_and_return(const K& key, const V& value) {
+        return replace_and_return(dt_input<Key, Profile>(key), dt_input<Value, Profile>(value));
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    void with_value(const K& key, ValueFn value_fn) {
+        with_value(dt_input<Key, Profile>(key), std::move(value_fn));
+    }
+
+    template <typename K, typename V>
+        requires (!(ValueFor<K, Key, Profile> && ValueFor<V, Value, Profile>))
+    bool upsert_key(const K&, const V&) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    bool remove_key(const K&) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    ChunkIteratorPtr find(const K&) const = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    Optional<OwnedValue> remove_and_return(const K&) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K, typename V>
+        requires (!(ValueFor<K, Key, Profile> && ValueFor<V, Value, Profile>))
+    Optional<OwnedValue> replace_and_return(const K&, const V&) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    void with_value(const K&, ValueFn) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    // fn(key, value) for every entry; fn(keys, values) for every chunk's
+    // spans. Derived (api/common/ctr_ranges.hpp: ctr::entries, ctr::chunks).
+    template <typename Fn>
+    void for_each(Fn&& fn) const
+    {
+        for (auto [k, v]: ctr::entries(*this)) {
+            fn(k, v);
         }
     }
 
-    virtual Optional<DTView<Value>> remove_and_return(const KeyView& key) MEMORIA_READ_ONLY_API
-    virtual Optional<DTView<Value>> replace_and_return(const KeyView& key, const ValueView& value) MEMORIA_READ_ONLY_API
-
-    virtual void with_value(
-            KeyView key,
-            std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn
-    ) MEMORIA_READ_ONLY_API
-
     template <typename Fn>
-    void for_each(Fn&& fn)
+    void for_each_chunk(Fn&& fn) const
     {
-        auto ss = this->first_entry();
-        while (is_valid_chunk(ss))
-        {
-            auto keys = ss->keys();
-            auto values = ss->values();
-
-            for (size_t c = 0; c < keys.size(); c++)
-            {
-                fn(keys[c], values[c]);
-            }
-
-            ss = ss->next_chunk();
-        }
-    }
-
-    template <typename Fn>
-    void for_each_chunk(Fn&& fn)
-    {
-        auto ss = this->first_entry();
-        while (is_valid_chunk(ss))
-        {
-            fn(ss->keys(), ss->values());
-            ss = ss->next_chunk();
+        for (auto [keys, values]: ctr::chunks(*this)) {
+            fn(keys, values);
         }
     }
 

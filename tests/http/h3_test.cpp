@@ -955,19 +955,28 @@ HTTP_TEST(h3_initial_flood)
     reactor::SocketAddress to(LOCALHOST, server->h3_port());
     RawUdp raw;
     constexpr uint64_t FLIGHTS = 200;
+    // The flights go in batches, each sent once the server has taken the
+    // ones before: 400 datagrams at once overflow a socket's default receive
+    // buffer (net.core.rmem_default, 208 KiB on many hosts), and the kernel
+    // drops the rest. A batch of 16 flights is 32 datagrams, about 75 KiB
+    // with the kernel's per-datagram overhead.
+    constexpr uint64_t BATCH = 16;
     auto flood_start = std::chrono::steady_clock::now();
     uint64_t sent = 0, per_flight = 0;
-    for (uint64_t i = 0; i < FLIGHTS; i++) {
+    bool taken = true;
+    for (uint64_t i = 0; i < FLIGHTS && taken; i++) {
         auto flight = client_flight(raw.socket.local_address(), to);
         per_flight = flight.size();
         sent += flight.size();
         raw.send(flight, to);
+        // The server takes the packets between other fibers, and on a loaded
+        // machine it may not get through them in any fixed time: wait for
+        // all of them before the next batch, and before counting.
+        if ((i + 1) % BATCH == 0 || i + 1 == FLIGHTS) {
+            taken = wait_until([&] { return server->stats().h3_packets_received >= sent; }, 30s);
+        }
     }
-    // The server takes the packets in batches between other fibers, and on a
-    // loaded machine it may not get through 400 of them in any fixed time:
-    // wait for all of them, then count.
-    CHECK(wait_until([&] { return server->stats().h3_packets_received >= sent; }, 30s),
-          fmt::format("the server took the {} packets", sent));
+    CHECK(taken, fmt::format("the server took the {} packets", sent));
     ServerStats st = server->stats();
     CHECK(st.h3_max_handshakes <= 8, fmt::format("at most 8 handshakes held state: {}", st.h3_max_handshakes));
     // A flight that began a handshake sends the rest of its packets to that

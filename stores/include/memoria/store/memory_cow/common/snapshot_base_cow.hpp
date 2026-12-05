@@ -387,7 +387,7 @@ public:
         std::vector<CtrID> names;
 
         root_map_->for_each([&](auto ctr_name, auto root_id){
-          names.push_back(ctr_name.value_t());
+          names.push_back(ctr_name);
         });
 
         return std::move(names);
@@ -739,7 +739,7 @@ public:
             roots.push_back({root_map_id, U8String{}, U8String("directory")});
         }
         root_map_->for_each([&](auto ctr_name, auto root_id){
-            CtrID id = ctr_name.value_t();
+            CtrID id = ctr_name;
             roots.push_back({root_id, id.to_u8(), U8String{}});
         });
 

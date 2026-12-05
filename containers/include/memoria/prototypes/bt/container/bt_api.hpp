@@ -67,7 +67,7 @@ struct ReadApi: Base {
         return adapted().BasePart<Ctx>::for_each_ctr_reference(consumer);
     }
 
-    void check(const CheckResultConsumerFn& fn) override {
+    void check(const CheckResultConsumerFn& fn) const override {
         return adapted().ChecksPart<Ctx>::check(fn);
     }
 

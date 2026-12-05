@@ -251,6 +251,78 @@ CowProfile Multimap<UBigInt, UBigInt>
   leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 5: PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >, sizeof 24
 
+CowProfile Map<BigInt, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<long> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+CowProfile Map<WritKey, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+CowProfile Set<WritKey>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+
+CowProfile Multimap<WritKey, UBigInt>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedEmptyStruct<UBigInt, (PkdSearchType)1> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 3: PackedEmptyStruct<UBigInt, (PkdSearchType)1>, sizeof 4
+  branch struct 4: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 5: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 3: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >, sizeof 24
+  leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 5: PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >, sizeof 24
+
 CowProfile AllocationMap
   BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 9ul, (DTOrdering)0> > > >
   LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PkdAllocationMap<PkdAllocationMapTypes> > > >
@@ -582,6 +654,78 @@ CowLiteProfile Multimap<UBigInt, UBigInt>
   leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 5: PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >, sizeof 24
 
+CowLiteProfile Map<BigInt, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<long> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 104, node base 152, metadata 48
+  branch[0] sizeof 152
+  leaf  [0] sizeof 152
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+CowLiteProfile Map<WritKey, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 104, node base 152, metadata 48
+  branch[0] sizeof 152
+  leaf  [0] sizeof 152
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+CowLiteProfile Set<WritKey>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
+  sizeof block header 104, node base 152, metadata 48
+  branch[0] sizeof 152
+  leaf  [0] sizeof 152
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+
+CowLiteProfile Multimap<WritKey, UBigInt>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedEmptyStruct<UBigInt, (PkdSearchType)1> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
+  sizeof block header 104, node base 152, metadata 48
+  branch[0] sizeof 152
+  leaf  [0] sizeof 152
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 3: PackedEmptyStruct<UBigInt, (PkdSearchType)1>, sizeof 4
+  branch struct 4: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 5: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 3: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >, sizeof 24
+  leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 5: PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >, sizeof 24
+
 CowLiteProfile AllocationMap
   BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 9ul, (DTOrdering)0> > > >
   LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PkdAllocationMap<PkdAllocationMapTypes> > > >
@@ -908,6 +1052,78 @@ NoCowProfile Multimap<UBigInt, UBigInt>
   branch struct 5: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 3: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >, sizeof 24
+  leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 5: PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >, sizeof 24
+
+NoCowProfile Map<BigInt, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<long> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+NoCowProfile Map<WritKey, WritDoc>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<WritDoc, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<WritDocView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >, sizeof 24
+
+NoCowProfile Set<WritKey>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+
+NoCowProfile Multimap<WritKey, UBigInt>
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedEmptyStruct<UBigInt, (PkdSearchType)1> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> > > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> > > >, TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<WritKeyView> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<unsigned long> > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
+  sizeof block header 152, node base 224, metadata 48
+  branch[0] sizeof 224
+  leaf  [0] sizeof 224
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 3: PackedEmptyStruct<UBigInt, (PkdSearchType)1>, sizeof 4
+  branch struct 4: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 5: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 2: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 3: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >, sizeof 24
   leaf struct 4: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8

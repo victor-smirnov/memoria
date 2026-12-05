@@ -1060,5 +1060,7 @@ TEST_CASE("model.rides.map.cow") { map_rides(StoreKind::cow, "model.rides.map.co
 TEST_CASE("model.rides.sequence.cow") { sequence_rides(StoreKind::cow, "model.rides.sequence.cow", 7013); }
 TEST_CASE("model.rides.alcmap.cow") { alcmap_rides(StoreKind::cow, "model.rides.alcmap.cow", 7023); }
 TEST_CASE("model.rides.multimap.cow") { multimap_rides(StoreKind::cow, "model.rides.multimap.cow", 7033); }
+TEST_CASE("model.rides.map.lmdb") { map_rides(StoreKind::lmdb, "model.rides.map.lmdb", 7004); }
+TEST_CASE("model.rides.multimap.lmdb") { multimap_rides(StoreKind::lmdb, "model.rides.multimap.lmdb", 7034); }
 
 }

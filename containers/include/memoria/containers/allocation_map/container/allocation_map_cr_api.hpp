@@ -626,7 +626,7 @@ struct ReadApi: Base {
         return this->adapted().alcmap::CtrRApiPart<Ctx>::compare_with(other, consumer);
     }
 
-    void dump(ChunkDumpMode mode, std::ostream& out) const override {
+    void describe(ChunkDumpMode mode, std::ostream& out) const override {
         return this->adapted().alcmap::CtrRApiPart<Ctx>::dump(mode, out);
     }
 };

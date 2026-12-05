@@ -289,7 +289,13 @@ TEST_CASE("packed validation: PkdSSRLESeq", "[packed][validation]") {
         Copy copy(top(small));
         auto* seq = copy.get<Seq<4>>();
         auto units = seq->symbols_block();
-        size_t last = seq->code_units() - 1;
+        // The last run's first unit: runs are 1-4 units, the size in the
+        // low two bits of the first.
+        size_t last = 0;
+        for (size_t u = 0; u < seq->code_units(); u += (units[u] & 0x3) + 1) {
+            last = u;
+        }
+        REQUIRE((units[last] & 0x3) < 3);
         units[last] |= 0x3;   // the size bits: four units, past the end
         CHECK_CORRUPT(validate_slot0<Seq<4>>(copy.alloc()), "past the end");
     }

@@ -61,24 +61,21 @@ add_executable(cross_cpu_bench)
 target_link_libraries(cross_cpu_bench PRIVATE ReactorLib)
 target_sources(cross_cpu_bench PRIVATE cross_cpu_bench.cpp)
 
-# Cross-CPU queues (docs/reactor-queues.md). Header-only: the reactor's old
-# inbox type (mpmc_queue.hpp, kept here since the reactor no longer uses it)
-# and self-contained prototypes. queues_bench_ndebug is the same source with
-# NDEBUG, where the inbox is AtomicQueue instead of AtomicQueue2.
-add_executable(queues_bench)
-target_include_directories(queues_bench PRIVATE ${CMAKE_SOURCE_DIR}/runtimes/reactor/include)
-target_link_libraries(queues_bench PRIVATE Threads::Threads)
-target_sources(queues_bench PRIVATE queues_bench.cpp)
-
-add_executable(queues_bench_ndebug)
-target_include_directories(queues_bench_ndebug PRIVATE ${CMAKE_SOURCE_DIR}/runtimes/reactor/include)
-target_link_libraries(queues_bench_ndebug PRIVATE Threads::Threads)
-target_compile_definitions(queues_bench_ndebug PRIVATE NDEBUG)
-target_sources(queues_bench_ndebug PRIVATE queues_bench.cpp)
-
 # A worker pool on reactors (docs/reactor-queues.md, kind 3): shared queues
 # through the reactor's API. -DPOOL_BENCH_MESSAGE_QUEUE builds the same source
 # against the MessageQueue that step 5 replaced (dev before step 5).
 add_executable(pool_bench)
 target_link_libraries(pool_bench PRIVATE ReactorLib)
 target_sources(pool_bench PRIVATE pool_bench.cpp)
+
+# Frames against chunks (docs/ctr-api-design.md, section 11, step F4).
+add_executable(frames_bench)
+target_link_libraries(frames_bench PRIVATE AppInit Stores Containers)
+target_sources(frames_bench PRIVATE frames_bench.cpp)
+set_target_properties(frames_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
+# The write side of frames (docs/ctr-api-design.md, section 11, step F5).
+add_executable(frames_write_bench)
+target_link_libraries(frames_write_bench PRIVATE AppInit Stores Containers)
+target_sources(frames_write_bench PRIVATE frames_write_bench.cpp)
+set_target_properties(frames_write_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")

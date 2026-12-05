@@ -5,6 +5,7 @@ The query engine is SQLite: every relation is a read-only virtual table of the s
 `WITH RECURSIVE` walks hierarchies. Stores are opened for inspection, so nothing writes to their
 files. `--demo` adds synthetic relations, for trying the tool without a store.
 
+<!-- kb-anchor: tools.datascope.command_line -->
 ## Command line
 
 ```
@@ -43,6 +44,7 @@ The shell reads statements ending with `;` (they may span lines) and these comma
 `SCAN c VIRTUAL TABLE INDEX 1:0:store_id=,2:parent_id=` is pattern 1, `store_id` and `parent_id`
 bound.
 
+<!-- kb-anchor: tools.datascope.store_relations -->
 ## Store relations
 
 | Relation | Access patterns (beside `{}`, a scan of every open store) |

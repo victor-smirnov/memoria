@@ -106,13 +106,21 @@ struct MEMORIA_PART(bt::Access::read) ReadCallsWritePart {
 template <typename Ctx>
 struct UnannotatedPart {};
 
-// A part with a member named as a virtual function of the interface that
-// the adaptors do not forward.
-template <typename Ctx>
-struct MEMORIA_PART(bt::Access::read) UnforwardedPart {
-    using MyType = bt::ReadCtr<Ctx>;
-    auto first_entry(this const MyType& self) {
-        return self.seek_entry(0);
+// A read adaptor of Map that forwards size() and find(), not seek_entry():
+// the read part defines it, and no adaptor overrides it.
+template <typename Ctx, typename Base>
+struct UnforwardingReadApi: Base {
+    using Part      = map::CtrRApiPart<Ctx>;
+    using KeyView   = typename Part::KeyView;
+    using CtrSizeT  = ApiProfileCtrSizeT<ApiProfile<typename Ctx::profile>>;
+    using ChunkPtr  = IterSharedPtr<MapChunk<typename Part::Key, typename Part::Value, ApiProfile<typename Ctx::profile>>>;
+
+    CtrSizeT size() const override {
+        return this->adapted().bt::template FindPart<Ctx>::size();
+    }
+
+    ChunkPtr find(const KeyView& key) const override {
+        return this->adapted().Part::find(key);
     }
 };
 
@@ -144,13 +152,17 @@ inline constexpr ContainerSpec ctr_spec<Map<UBigInt, UBigInt>> = SpecBuilder(^^M
 #elif FACTORY_ERROR == 9
     .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart, ^^UnannotatedPart})
 #elif FACTORY_ERROR == 10
-    .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart, ^^UnforwardedPart})
+    .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart})
 #elif FACTORY_ERROR == 11
     .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart, ^^CrossOverridePart})
 #else
     .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart})
 #endif
+#if FACTORY_ERROR == 10
+    .api(^^UnforwardingReadApi, ^^map::WriteApi)
+#else
     .api(^^map::ReadApi, ^^map::WriteApi)
+#endif
     .build();
 
 }

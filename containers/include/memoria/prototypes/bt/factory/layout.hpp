@@ -79,7 +79,7 @@ consteval ContainerSpec with_structure_stream(const ContainerSpec& spec)
 
     info symbols = std::meta::substitute(^^PkdSSRLESeqT, {
         std::meta::reflect_constant(static_cast<size_t>(data)),
-        std::meta::reflect_constant(static_cast<size_t>(256)),
+        std::meta::reflect_constant(static_cast<size_t>(spec.structure_index_block)),
         std::meta::reflect_constant(true)
     });
     subs.push_back(SubstreamSpec{data, 0, ^^StreamSize});
@@ -250,6 +250,8 @@ struct LayoutOf {
     static constexpr const ContainerSpec& spec = ctr_spec<Name>;
     static constexpr bool described = has_spec(spec);
     static_assert(described, no_spec_error(^^Name));
+    static_assert(!described || is_structure_index_block(spec.structure_index_block),
+                  "the structure index block (structure_index_block()) must be a power of two, 64 bytes or more");
 
     // The spec with the structure stream of the free layout, when it has one.
     static constexpr ContainerSpec full_spec = described ? with_structure_stream(spec) : ContainerSpec{};

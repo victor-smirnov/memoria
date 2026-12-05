@@ -548,6 +548,160 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for CowProfile
   read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
   write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
 
+memoria::Map<memoria::BigInt, memoria::WritDoc> for CowProfile
+  spec: 1 data stream; parameters key = memoria::BigInt, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::BigInt x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs fixed, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::bt::BranchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Map<memoria::WritKey, memoria::WritDoc> for CowProfile
+  spec: 1 data stream; parameters key = memoria::WritKey, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Set<memoria::WritKey> for CowProfile
+  spec: 1 data stream; parameters key = memoria::WritKey
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::collection::CtrApiRPart (read, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrRApiPart (read, from memoria::Set<memoria::WritKey>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::collection::CtrApiWPart (write, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrWApiPart (write, from memoria::Set<memoria::WritKey>)
+  read adaptors: memoria::set::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::set::WriteApi over memoria::bt::WriteApi
+
+memoria::Multimap<memoria::WritKey, memoria::UBigInt> for CowProfile
+  spec: 2 data streams and the structure stream; parameters key = memoria::WritKey, value = memoria::UBigInt
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 1: data, 2 groups, 2 leaf structs
+    stream 2: structure, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeOptBuffer<memoria::PackedDataTypeOptBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 1 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 2 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 1 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UBigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 3 MAX memoria::UBigInt x0: memoria::PackedEmptyStruct<memoria::UBigInt, memoria::PkdSearchType::MAX>
+    stream 2 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 4 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::multimap::CtrRApiPart (read, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::multimap::CtrWApiPart (write, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
+  read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
+
 memoria::AllocationMap for CowProfile
   spec: 1 data stream
   layout:
@@ -1282,6 +1436,160 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for CowLiteProfile
   read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
   write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
 
+memoria::Map<memoria::BigInt, memoria::WritDoc> for CowLiteProfile
+  spec: 1 data stream; parameters key = memoria::BigInt, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::BigInt x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs fixed, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 152
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 152
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::bt::BranchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Map<memoria::WritKey, memoria::WritDoc> for CowLiteProfile
+  spec: 1 data stream; parameters key = memoria::WritKey, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 152
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 152
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Set<memoria::WritKey> for CowLiteProfile
+  spec: 1 data stream; parameters key = memoria::WritKey
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 152
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 152
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::collection::CtrApiRPart (read, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrRApiPart (read, from memoria::Set<memoria::WritKey>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::collection::CtrApiWPart (write, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrWApiPart (write, from memoria::Set<memoria::WritKey>)
+  read adaptors: memoria::set::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::set::WriteApi over memoria::bt::WriteApi
+
+memoria::Multimap<memoria::WritKey, memoria::UBigInt> for CowLiteProfile
+  spec: 2 data streams and the structure stream; parameters key = memoria::WritKey, value = memoria::UBigInt
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 1: data, 2 groups, 2 leaf structs
+    stream 2: structure, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeOptBuffer<memoria::PackedDataTypeOptBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 1 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 2 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 1 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UBigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 3 MAX memoria::UBigInt x0: memoria::PackedEmptyStruct<memoria::UBigInt, memoria::PkdSearchType::MAX>
+    stream 2 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 4 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 152
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 152
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::multimap::CtrRApiPart (read, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::multimap::CtrWApiPart (write, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
+  read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
+
 memoria::AllocationMap for CowLiteProfile
   spec: 1 data stream
   layout:
@@ -1999,6 +2307,156 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for NoCowProfile
     memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
     memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
     memoria::multimap::CtrWApiPart (write, from memoria::Multimap<memoria::UBigInt, memoria::UBigInt>)
+  read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
+
+memoria::Map<memoria::BigInt, memoria::WritDoc> for NoCowProfile
+  spec: 1 data stream; parameters key = memoria::BigInt, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::BigInt x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs fixed, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::NoCoWOpsWPart (write, from bt; selected because the profile is not copy-on-write)
+    memoria::bt::InsertBatchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::bt::BranchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::BigInt, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Map<memoria::WritKey, memoria::WritDoc> for NoCowProfile
+  spec: 1 data stream; parameters key = memoria::WritKey, value = memoria::WritDoc
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::NoCoWOpsWPart (write, from bt; selected because the profile is not copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::WritKey, memoria::WritDoc>)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
+memoria::Set<memoria::WritKey> for NoCowProfile
+  spec: 1 data stream; parameters key = memoria::WritKey
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::collection::CtrApiRPart (read, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrRApiPart (read, from memoria::Set<memoria::WritKey>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::NoCoWOpsWPart (write, from bt; selected because the profile is not copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::collection::CtrApiWPart (write, from memoria::Set<memoria::WritKey>)
+    memoria::set::CtrWApiPart (write, from memoria::Set<memoria::WritKey>)
+  read adaptors: memoria::set::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::set::WriteApi over memoria::bt::WriteApi
+
+memoria::Multimap<memoria::WritKey, memoria::UBigInt> for NoCowProfile
+  spec: 2 data streams and the structure stream; parameters key = memoria::WritKey, value = memoria::UBigInt
+  layout:
+    stream 0: data, 2 groups, 2 leaf structs
+    stream 1: data, 2 groups, 2 leaf structs
+    stream 2: structure, 2 groups, 2 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeOptBuffer<memoria::PackedDataTypeOptBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
+    stream 1 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 2 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 1 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UBigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 3 MAX memoria::UBigInt x0: memoria::PackedEmptyStruct<memoria::UBigInt, memoria::PkdSearchType::MAX>
+    stream 2 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 4 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
+    branch structs variable, leaf structs variable
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::multimap::CtrRApiPart (read, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::NoCoWOpsWPart (write, from bt; selected because the profile is not copy-on-write)
+    memoria::bt::InsertBatchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::bt::BranchVariablePart (write, from bt; selected because a branch struct has a variable size)
+    memoria::multimap::CtrWApiPart (write, from memoria::Multimap<memoria::WritKey, memoria::UBigInt>)
   read adaptors: memoria::multimap::ReadApi over memoria::bt::ReadApi
   write adaptors: memoria::multimap::WriteApi over memoria::bt::WriteApi
 

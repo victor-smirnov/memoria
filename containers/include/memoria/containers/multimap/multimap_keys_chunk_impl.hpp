@@ -65,6 +65,8 @@ protected:
 
     static constexpr size_t Stream = 0;
     static constexpr size_t Column = 0;
+    static constexpr size_t ValuesStream = 1;
+    static constexpr size_t StructureStream = Types::StructureStreamIdx;
 
     using KeysPath = IntList<Stream, 1>;
     using SymsPath = IntList<Types::StructureStreamIdx, 1>;
@@ -74,22 +76,46 @@ protected:
     CtrSizeT size_;
     bool before_start_ {};
 
-    mutable detail::SpanHolder<Key> span_holder_;
 
     KeyView view_;
 
     mutable LWMemHolder view_holder_;
+    mutable PkdStamp views_stamp_;
 
 protected:
     virtual void configure_refholder(SharedPtrHolder* owner) {
         view_holder_.set_owner(owner);
     }
 
+    // The holder of the views handed out: they point into the leaf, which
+    // they borrow while any of them is alive (packed_checks.hpp).
+    LWMemHolder* views_holder() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            view_holder_.set_view_block(keys_struct().top_level(), pkd_checks::borrow_view_block);
+        }
+        return &view_holder_;
+    }
+
+    // The cached views of the leaf were taken now; a use of them after zones
+    // of the leaf shift panics (packed_checks.hpp).
+    void stamp_views() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            views_stamp_ = PkdStamp(keys_struct().top_level());
+        }
+    }
+
+    void check_views() const {
+        views_stamp_.check("an iterator's cached view of its leaf");
+    }
+
 public:
 
-    virtual DTView<Key> current_key() const {
+    virtual DTRef<Key> current_key() const {
         if (leaf_pos() < size_ && !before_start_) {
-            return DTView<Key>(&view_holder_, view_);
+            check_views();
+            return make_dt_ref<Key>(views_holder(), view_);
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
@@ -119,16 +145,33 @@ public:
         return leaf_pos();
     }
 
-    virtual DTSpan<Key> keys() const {
-        if (!span_holder_.set_up) {
-            span_holder_.populate(keys_struct(), Column, &view_holder_);
-        }
-
-        return span_holder_.span(&view_holder_);
+    // The leaf's keys in their packed layout, nothing copied (nothing kept:
+    // read from the leaf as it is).
+    virtual DTColumnT<Key> keys() const {
+        return bt::frame_detail::leaf_column(keys_struct(), Column, views_holder());
     }
 
     virtual bool is_before_start() const {
         return before_start_;
+    }
+
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const
+    {
+        bt::export_frame<typename Types::ContainerTypeName, Types::DataStreams, Types::StructureStreamIdx>(
+            static_cast<const Base&>(*this), request, abi);
+        abi.holder = views_holder();
+
+        // The values after the leaf of its last key: of the key's run (one
+        // ride, values_chunk()), what is not in the leaf.
+        if (request.tail(1) && size_ > 0)
+        {
+            const size_t last = static_cast<size_t>(size_) - 1;
+            const uint64_t run = static_cast<uint64_t>(values_chunk(last)->size());
+            auto ss = syms_struct();
+            const size_t key_ss = ss.select_fw_eq(last, 0).idx;
+            const uint64_t in_leaf = static_cast<uint64_t>(ss.rank_eq(ss.size(), 1) - ss.rank_eq(key_ss + 1, 1));
+            abi.streams[1].tail = run - in_leaf;
+        }
     }
 
     virtual bool is_after_end() const {
@@ -164,6 +207,10 @@ public:
         return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
+    virtual ChunkPtr next_chunk_with_entries() const {
+        return value_or_throw(Base::ctr().template ctr_next_leaf_in<Stream>(this));
+    }
+
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
         return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
@@ -173,14 +220,9 @@ public:
         return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
-    virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const {
-        return ChunkPtr{};
-    }
-
     void reset_state() noexcept
     {
         Base::reset_state();
-        span_holder_.reset_state();
     }
 
     void finish_ride(size_t pos, size_t size, bool before_start = false)
@@ -191,10 +233,11 @@ public:
 
         if (leaf_pos() < size_ && !before_start_) {
             view_ = keys_struct().access(0, leaf_pos());
+            stamp_views();
         }
     }
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
         println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
@@ -229,17 +272,18 @@ public:
         size_ = keys_struct().size();
         if (leaf_pos() < size_ && !before_start_) {
             view_ = keys_struct().access(0, leaf_pos());
+            stamp_views();
         }
         else {
             view_ = KeyView{};
         }
 
-        span_holder_.reset_state();
     }
 
     virtual bool is_found(const KeyView& key) const
     {
         if (leaf_pos() < size_ && !before_start_) {
+            check_views();
             return view_ == key;
         }
 
@@ -265,17 +309,29 @@ public:
 
         auto ss = syms_struct();
         const size_t ss_size = ss.size();
-        const size_t key_ss = ss.select_fw_eq(idx, 0).idx;
+        // The key and the next one by one search.
+        const auto [key_sel, next_sel] = ss.select_fw_eq_pair(idx, 0);
+        const size_t key_ss = key_sel.idx;
         if (key_ss >= ss_size) {
             MEMORIA_MAKE_GENERIC_ERROR("Can't select key's {} position in the structure stream", idx).do_throw();
         }
 
         auto ptr = Base::ctr().make_block_iterator_state(std::type_identity<ValuesChunkImplT>{});
 
-        const size_t next_ss = ss.select_fw_eq(idx + 1, 0).idx;
+        // The place after the key: idx + 1 keys and key_ss - idx values
+        // before it (the structure stream's symbols: 0 keys, 1 values). The
+        // key's values start there when they start in this leaf, so the
+        // values chunk takes the positions as they are, with no select and
+        // rank of the leaf's sequence.
+        Position after_key{};
+        after_key[Stream] = static_cast<CtrSizeT>(idx + 1);
+        after_key[ValuesStream] = static_cast<CtrSizeT>(key_ss - idx);
+        after_key[StructureStream] = static_cast<CtrSizeT>(key_ss + 1);
+
+        const size_t next_ss = next_sel.idx;
         if (next_ss < ss_size)
         {
-            ptr->configure(*this, ss.rank_eq(key_ss + 1, 1), next_ss - key_ss - 1);
+            ptr->configure(*this, after_key[ValuesStream], static_cast<CtrSizeT>(next_ss - key_ss - 1), after_key);
             return ptr;
         }
 
@@ -287,7 +343,7 @@ public:
 
         if (key_ss + 1 < ss_size || span_size == 0)
         {
-            ptr->configure(*this, ss.rank_eq(key_ss + 1, 1), span_size);
+            ptr->configure(*this, after_key[ValuesStream], span_size, after_key);
             return ptr;
         }
 
@@ -295,7 +351,12 @@ public:
         const CtrSizeT values_before = static_cast<CtrSizeT>(final_ss.rank_eq(r.leaf_pos, 1));
         if (values_before >= span_size)
         {
-            ptr->configure(*next_key, values_before - span_size, span_size);
+            // The values are right before the next key, at r.leaf_pos.
+            Position first{};
+            first[Stream] = static_cast<CtrSizeT>(r.leaf_pos) - values_before;
+            first[ValuesStream] = values_before - span_size;
+            first[StructureStream] = static_cast<CtrSizeT>(r.leaf_pos) - span_size;
+            ptr->configure(*next_key, first[ValuesStream], span_size, first);
             return ptr;
         }
 

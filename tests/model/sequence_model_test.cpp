@@ -456,4 +456,46 @@ TEST_CASE("model.regress.ssrle_split") {
     });
 }
 
+// A removal that ends right after the first symbol of a run: the end of
+// the run that holds that symbol (ctr_leaf_run_end()) was the run's start,
+// as locate_run() put a run's first symbol at the end of the run before.
+// The leaf of the runs the range touches was split before its end, and
+// the removal went past it (ASSERT "end <= meta->size()" in
+// PackedSSRLESeqSO::prepare_remove()). Found by
+// model.sequence.pattern_removals (seed 31003, scale 3).
+TEST_CASE("model.regress.ssrle_run_end") {
+    run_seeds("model.regress.ssrle_run_end", 31003, [&](Trace& trace, Rng&) {
+        Plan plan;
+        SequenceHarness h(trace, StoreKind::memory, "model.regress.ssrle_run_end", 2048);
+        Runner r(trace, h, trace.seed(), plan);
+        r.replay(parse_ops(
+            "ins(0,1000000,41532,0);rm(176552,176554);rm(0,71);rm(0,148);rm(73639,74233);"
+            "rm(67349,67352);rm(8807,8810);rm(62312,62316);rm(52756,52759);rm(183882,183884);"
+            "rm(131069,131070);rm(9331,10073);rm(173396,173397);rm(212228,212229);rm(187041,187045);"
+            "rm(92821,92822);rm(103422,103426);rm(46126,46127);rm(182939,183722);rm(29886,32561);"
+            "rm(21986,21987);rm(57609,57613);rm(0,49);rm(73307,73311);rm(173232,173236);"
+            "rm(69467,69468);ins(41805,695,9008,0);rm(200035,200038);rm(88808,88811);rm(130083,130084);"
+            "rm(0,39);ins(158521,204,39854,0);rm(71808,71809);rm(35166,35168);rm(99291,99292);rm(0,92);"
+            "rm(178030,178032);rm(212724,212725)"));
+        h.cleanup();
+    });
+}
+
+// Small nodes (512 bytes) must work: a node size from set_new_block_size()
+// is the leaves' size, at least the smallest nodes of the container's
+// schema (ctr_node_size_limits(): a branch holds MinBranchChildren
+// children, a leaf an entry of each stream).
+// A 512-byte Sequence branch has no room for a child: a batch insertion
+// built empty branches level over level until the stack overflowed
+// (SIGSEGV).
+TEST_CASE("model.regress.small_nodes_sequence") {
+    run_seeds("model.regress.small_nodes_sequence", 4001, [&](Trace& trace, Rng&) {
+        Plan plan;
+        SequenceHarness h(trace, StoreKind::memory, "model.regress.small_nodes_sequence", 512);
+        Runner r(trace, h, trace.seed(), plan);
+        r.replay(parse_ops("ins(0,400000,6321,1)"));
+        h.cleanup();
+    });
+}
+
 }

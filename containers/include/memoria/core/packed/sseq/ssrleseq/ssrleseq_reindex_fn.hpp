@@ -80,91 +80,99 @@ public:
             RunTraits::write_segments_to(syms_span, seq.data()->symbols_block(), 0);
         }
 
-        if (symbols_block_size_atoms > AtomsPerBlock)
+        return rebuild_index(seq);
+    }
+
+    // The indexes from the code units, whose number in the metadata is right.
+    // The code units before `from_unit` are as they were when the index was
+    // built last: the rows of the blocks before the one holding `from_unit`
+    // are kept, the blocks from it on are decoded. (Runs do not cross a
+    // block's boundary: a block starts with a run.)
+    void rebuild_index(Seq& seq, size_t from_unit = 0) noexcept
+    {
+        const size_t code_units = seq.data()->metadata()->code_units();
+
+        if (code_units > AtomsPerBlock)
         {
-            using SumDTView = DTTViewType<SumDataType>;
             using SizeDTView = DTTViewType<SizeDataType>;
+            using Sums = typename SumIndexSO::Values;
 
-            std::vector<
-                    IterSharedPtr<std::vector<SumDTView>>
-            > sums_bufs(AlphabetSize);
+            const size_t blocks = div_up(code_units, AtomsPerBlock);
 
-            for (size_t c = 0; c < AlphabetSize; c++) {
-                sums_bufs[c] = TL_allocate_shared<std::vector<SizeDTView>>();
+            std::vector<SizeDTView> sizes;
+            std::vector<Sums> sums;
+            sizes.reserve(blocks);
+            sums.reserve(blocks);
+
+            size_t kept = 0;
+            if (from_unit >= AtomsPerBlock && seq.data()->has_index())
+            {
+                auto size_index = seq.size_index();
+                auto sum_index  = seq.sum_index();
+
+                kept = std::min(from_unit / AtomsPerBlock, size_index.size());
+                for (size_t b = 0; b < kept; b++) {
+                    sizes.push_back(size_index.access(0, b));
+                    sums.push_back(sum_index.access(b));
+                }
             }
 
+            SeqSizeT block_size{};
+            Sums block_sums(SeqSizeT{});
+            size_t block_runs{};
+            size_t next_block_start_idx = (kept + 1) * AtomsPerBlock;
 
-            IterSharedPtr<std::vector<SizeDTView>> sizes_buf = TL_allocate_shared<std::vector<SizeDTView>>();
+            auto push_block = [&]() {
+                sizes.push_back(block_size);
+                sums.push_back(block_sums);
 
-            SeqSizeT symbols_total_{};
-            typename SumIndexSO::Values sums(SeqSizeT{});
-
-            size_t next_block_start_idx = AtomsPerBlock;
-
-            size_t cnt{};
-            size_t block_cnt{};
-
-            auto push_indexes = [&]() {
-                cnt++;
-                for (size_t c = 0; c < AlphabetSize; c++) {
-                    sums_bufs[c]->push_back(sums[c]);
-                }
-                sizes_buf->push_back(symbols_total_);
-
-
-                symbols_total_ = SeqSizeT{};
-                sums = typename SumIndexSO::Values(SeqSizeT{});
-
+                block_size = SeqSizeT{};
+                block_sums = Sums(SeqSizeT{});
+                block_runs = 0;
                 next_block_start_idx += AtomsPerBlock;
-                block_cnt = 0;
             };
 
-            for (auto ii = seq.iterator(); !ii.is_eos();)
+            for (auto ii = seq.iterator(kept * AtomsPerBlock); !ii.is_eos();)
             {
                 auto run = ii.get();
 
                 if (run)
                 {
-                    symbols_total_ += run.full_run_length();
+                    block_size += run.full_run_length();
 
-                    for (size_t s = 0; s < run.pattern_length(); s++)
-                    {
-                        auto sym = run.symbol(s);
-                        sums[sym] += run.run_length();
+                    for (size_t s = 0; s < run.pattern_length(); s++) {
+                        block_sums[run.symbol(s)] += run.run_length();
                     }
 
-                    block_cnt++;
-
+                    block_runs++;
                     ii.next();
                 }
-                else if (run.is_padding())
-                {
+                else if (run.is_padding()) {
                     ii.next(run.run_length());
                 }
                 else {
-                    push_indexes();
+                    push_block();
                     break;
                 }
 
                 if (ii.idx() == next_block_start_idx) {
-                    push_indexes();
+                    push_block();
                 }
             }
 
-            if (block_cnt) {
-                push_indexes();
+            if (block_runs) {
+                push_block();
             }
 
-            seq.data()->createIndex(sizes_buf->size());
+            seq.data()->createIndex(sizes.size());
 
-            seq.size_index().insert_from_fn(0, sizes_buf->size(), [&](size_t, size_t row){
-                return sizes_buf->operator[](row);
+            seq.size_index().insert_from_fn(0, sizes.size(), [&](size_t, size_t row){
+                return sizes[row];
             });
-
             seq.size_index().reindex();
 
-            seq.sum_index().insert_from_fn(0, sizes_buf->size(), [&](size_t column, size_t row){
-                return sums_bufs[column]->operator[](row);
+            seq.sum_index().insert_from_fn(0, sums.size(), [&](size_t column, size_t row){
+                return sums[row][column];
             });
             return seq.sum_index().reindex();
         }
@@ -179,7 +187,7 @@ public:
 
         auto symbols_block_size = ii.span().size();
 
-        if (false && symbols_block_size > AtomsPerBlock)
+        if (symbols_block_size > AtomsPerBlock)
         {
             auto size_index = seq.size_index();
             LOGOS_TRY_VOID(size_index.check());

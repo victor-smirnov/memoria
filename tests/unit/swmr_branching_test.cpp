@@ -577,6 +577,7 @@ TEST_CASE("SWMR begin(branch) continues an existing branch and starts a new one 
 // the store is then opened for inspection, recovered by a writable open,
 // committed to again, and inspected after a clean close. With last_cp the
 // script's last commit makes that kind of consistency point instead of none.
+// kb-anchor: tests.swmr.killed_writer
 void check_killed_writer(const SWMRKind& kind, bool branches, std::optional<ConsistencyPoint> last_cp = {})
 {
     TempDir dir;

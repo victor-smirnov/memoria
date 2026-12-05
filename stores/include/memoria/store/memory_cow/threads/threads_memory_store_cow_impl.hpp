@@ -641,6 +641,7 @@ public:
         return this->store(file_name.data(), wait_duration);
     }
 
+    // kb-anchor: store.memory_cow.save_file
     virtual void store(const char* file, int64_t wait_duration)
     {
         std::lock(mutex_, store_mutex_);

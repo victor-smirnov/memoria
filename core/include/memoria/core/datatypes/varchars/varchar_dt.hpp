@@ -21,7 +21,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/strings/u8_string.hpp>
-#include <memoria/core/strings/u8_string_view.hpp>
+#include <memoria/core/strings/u8_string.hpp>
 #include <memoria/core/datatypes/core.hpp>
 #include <memoria/core/datatypes/traits.hpp>
 
@@ -43,22 +43,13 @@ struct DataTypeTraits<Varchar>: DataTypeTraitsBase<Varchar>
     using ConstViewType = VarcharView;
     using AtomType      = std::remove_const_t<typename VarcharView::value_type>;
 
-    using View2Type     = Own<U8StringOView, OwningKind::HOLDING>;
-
+    // The value a container hands out owned (dt_values.hpp).
+    using ValueType     = std::string;
 
     using DatumStorage  = VarcharStorage;
 
-    using SharedPtrT = Own<ViewType>;
-    using ConstSharedPtrT = DTConstSharedPtr<ViewType>;
-
-    using SpanT      = DTViewSpan<ViewType, SharedPtrT>;
-    using ConstSpanT = DTConstViewSpan<ViewType, ConstSharedPtrT>;
-
-    using SpanStorageT = U8StringView;
-    using OSpanT       = OSpan<View2Type, SpanStorageT>;
 
     static constexpr bool isDataType          = true;
-    static constexpr bool HasTypeConstructors = false;
 
     using DataSpan = Span<const AtomType>;
     using SpanList = TL<DataSpan>;

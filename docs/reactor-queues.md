@@ -696,15 +696,12 @@ What the numbers say:
 
 ## What still uses atomic_queue
 
-The reactor does not, since step 5. `MessageQueue` (`message_queue.hpp`),
-`Reactor::run(MessageQueue&)`, `run_async(MessageQueue&)`, `send_message(MessageQueue&)`,
-`add_queue_to()`, `register_queue()`, `unregister_queue()` and `tasks_queues_` are gone, and
-`mpmc_queue.hpp` (MPMCQueue over `atomic_queue::AtomicQueue` or `AtomicQueue2`) moved to
-`benchmarks/`. What still uses it:
-
-- `benchmarks/queues_bench.cpp`: the prototypes a and a+ovf, and MPMCQueue in the pool cases.
-- `sandbox/queue_bench_atomic.cpp` (atomic_queue directly; the sandbox is not built by default).
-  `sandbox/send_msg_bench.cpp` now uses a shared queue.
+Nothing. The reactor stopped using it in step 5 (`MessageQueue`, `Reactor::run(MessageQueue&)`,
+`run_async(MessageQueue&)`, `send_message(MessageQueue&)`, `add_queue_to()`, `register_queue()`,
+`unregister_queue()` and `tasks_queues_` are gone). `benchmarks/queues_bench.cpp` with
+`benchmarks/mpmc_queue.hpp` (MPMCQueue over `atomic_queue::AtomicQueue`), and
+`sandbox/queue_bench_atomic.cpp`, were removed on 2026-12-01: the library is not in the build's
+dependencies, and they no longer built. Their results stay in this document.
 
 
 ## Order of work

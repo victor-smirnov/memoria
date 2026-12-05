@@ -19,8 +19,10 @@
 #include <memoria/core/datatypes/traits.hpp>
 
 #include <memoria/core/reflection/typehash.hpp>
+#include <memoria/core/reflection/type_signature.hpp>
 #include <memoria/api/common/ctr_api_btss.hpp>
 #include <memoria/api/common/ctr_input_btss.hpp>
+#include <memoria/api/common/writ_key_input.hpp>
 
 namespace memoria {
 
@@ -41,6 +43,19 @@ struct ICtrApiTypes<Set<Key>, Profile> {
     using CtrInputBuffer = BatchDTBuffer<Key>;
 };
 
+// A Set of Writ keys is declared with its key type:
+// memoria::Set<memoria::WritKey(20ull)>.
+template <>
+struct TypeDeclText<Set<WritKey>> {
+    static U8String text(const Set<WritKey>& set) {
+        return format_u8("memoria::Set<{}>", writ_key_declaration(set.key()));
+    }
+
+    static Set<WritKey> make(const TypeSignature& signature) {
+        return Set<WritKey>(value_or_throw(writ_key_of_declaration(signature.declaration(), 0)));
+    }
+};
+
 
 template <typename Key>
 struct TypeHash<Set<Key>>: UInt64Value<
@@ -53,9 +68,7 @@ struct DataTypeTraits<Set<Key>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<Key>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

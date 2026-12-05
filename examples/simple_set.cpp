@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,7 +36,7 @@ int main(void) {
     // Now let's create a container, it will be a set of short strings.
     // First, we need to define a datatype for container:
     using DataType = Set<Varchar>;
-    // See Hermes docs for more information about datatypes.
+    // The datatypes are in memoria/core/datatypes/catalog.hpp.
 
     // Now lets create a new set container in our snapshot
     auto set_ctr = create<DataType>(snapshot, DataType{});

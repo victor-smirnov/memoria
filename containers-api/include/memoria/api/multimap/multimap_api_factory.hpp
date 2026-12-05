@@ -18,9 +18,11 @@
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/reflection/typehash.hpp>
+#include <memoria/core/reflection/type_signature.hpp>
 
 #include <memoria/api/common/ctr_api_btfl.hpp>
 #include <memoria/api/common/ctr_input_btfl.hpp>
+#include <memoria/api/common/writ_key_input.hpp>
 
 namespace memoria {
 
@@ -75,6 +77,19 @@ struct ICtrApiTypes<Multimap<Key, Value>, Profile> {
     using CtrInputBuffer = MultimapInputBuffer<Key, Value>;
 };
 
+// A Multimap of Writ keys is declared with its key type:
+// memoria::Multimap<memoria::WritKey(20ull), V>.
+template <typename Value>
+struct TypeDeclText<Multimap<WritKey, Value>> {
+    static U8String text(const Multimap<WritKey, Value>& map) {
+        return format_u8("memoria::Multimap<{}, {}>", writ_key_declaration(map.key()), TypeNameFactory<Value>::name());
+    }
+
+    static Multimap<WritKey, Value> make(const TypeSignature& signature) {
+        return Multimap<WritKey, Value>(value_or_throw(writ_key_of_declaration(signature.declaration(), 0)), Value());
+    }
+};
+
 template <typename Key, typename Value>
 struct TypeHash<Multimap<Key, Value>>: UInt64Value<
     HashHelper<1102, TypeHashV<Key>, TypeHashV<Value>>
@@ -86,9 +101,7 @@ struct DataTypeTraits<Multimap<Key, Value>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<Key, Value>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

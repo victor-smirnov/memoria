@@ -69,14 +69,29 @@ public:
     }
 
 
+    // The root node: the one the container keeps (CtrCore::root_node_) while
+    // it is the root, or the store's. Checked either way (a root, of this
+    // container): a block can change in place under a kept handle.
     Expected<TreeNodeConstPtr> ctr_get_root_node(this const MyType& self)
     {
-        LOGOS_TRY(auto root, self.ctr_get_block(self.root()));
+        const bool kept = self.root_node_.isSet() && self.root_node_->id() == self.root();
+        TreeNodeConstPtr root;
+        if (kept) [[likely]] {
+            root = self.root_node_;
+        }
+        else {
+            LOGOS_TRY(auto block, self.ctr_get_block(self.root()));
+            root = std::move(block);
+        }
         if (MMA_UNLIKELY(root.isSet() && (!root->is_root() || root->header().ctr_type_hash() != self.hash()))) {
+            self.root_node_ = {};
             return make_error(ErrorCode::CORRUPT_DATA,
                 "The root node {} of container {} is not its root: root {}, container type {}",
                 root->id(), self.name(), root->is_root(), root->header().ctr_type_hash()
             );
+        }
+        if (!kept && self.store_holder_) {
+            self.root_node_ = root;
         }
         return root;
     }
@@ -160,11 +175,6 @@ public:
             return node.sizes(std::forward<decltype(args)>(args)...);
         }
     };
-    Position ctr_get_node_sizes(this const MyType& self, const TreeNodeConstPtr& node)
-    {
-        return self.node_dispatcher().dispatch(node, GetSizesFn());
-    }
-
     Position ctr_get_leaf_sizes(this const MyType& self, const TreeNodeConstPtr& node)
     {
         return self.leaf_dispatcher().dispatch(node, GetSizesFn());
@@ -190,6 +200,69 @@ public:
         return self.branch_dispatcher().dispatch(node, FindChildIdx(), child_id);
     }
 
+    // A branch's column of the sizes of stream S's subtrees: where the
+    // uptree prefixes read them (BlockIterState::BranchPrefixFn).
+    template <size_t S>
+    struct StreamSizes {
+        using Paths = typename Ctx::layout::Paths;
+        using LeafPath = IntList<static_cast<int32_t>(S), 0>;
+        using BranchPath = typename Paths::template BranchPathOfLeaf<LeafPath>;
+        static constexpr size_t column = static_cast<size_t>(Paths::template leaf_offset<LeafPath>);
+    };
+
+    template <size_t S>
+    struct FirstChildWithEntriesFn {
+        size_t treeNode(const auto& node, size_t from) const
+        {
+            using SS = StreamSizes<S>;
+            const size_t size = node.size();
+            if (from >= size) {
+                return size;
+            }
+            const auto sizes = node.template substream<typename SS::BranchPath>();
+            for (size_t c = from; c < size; c++) {
+                if (sizes.access(SS::column, c) != 0) {
+                    return c;
+                }
+            }
+            return size;
+        }
+    };
+
+    // The first child of a branch, from `from`, whose subtree has entries of
+    // stream S; the branch's size when none has.
+    template <size_t S>
+    size_t ctr_first_child_with_entries(this const MyType& self, const TreeNodeConstPtr& node, size_t from)
+    {
+        return self.branch_dispatcher().dispatch(node, FirstChildWithEntriesFn<S>(), from);
+    }
+
+    struct ChildrenSizesFn {
+        template <size_t S>
+        static CtrSizeT prefix(const auto& node, size_t end)
+        {
+            using SS = StreamSizes<S>;
+            return end ? static_cast<CtrSizeT>(node.template substream<typename SS::BranchPath>().sum(SS::column, end))
+                       : CtrSizeT{};
+        }
+
+        void treeNode(const auto& node, size_t from, size_t to, Position& out) const
+        {
+            [&]<size_t... S>(std::index_sequence<S...>) {
+                ((out[S] += prefix<S>(node, to) - prefix<S>(node, from)), ...);
+            }(std::make_index_sequence<static_cast<size_t>(Ctx::layout::table.streams)>{});
+        }
+    };
+
+    // Adds the sizes of the children [from, to) of a branch, in every
+    // stream, to `out`.
+    void ctr_add_children_sizes(this const MyType& self, const TreeNodeConstPtr& node, size_t from, size_t to, Position& out)
+    {
+        if (from < to) {
+            self.branch_dispatcher().dispatch(node, ChildrenSizesFn(), from, to, out);
+        }
+    }
+
     // The index of a child in its parent. The path was built by descending
     // from the parent, so a child that is not there is a broken invariant of
     // the path (or a path used after the tree changed), not bad data.
@@ -199,6 +272,31 @@ public:
         if (MMA_UNLIKELY(idx == std::numeric_limits<size_t>::max())) {
             panic("Child {} is not found in its parent node {}", child_id, node->id());
         }
+        return idx;
+    }
+
+    // The index of the path's node at `level` in its parent, from the
+    // path's hint where it is right (TreePath::child_idx_hint): a walk to
+    // the next leaf searched the parent's children for it at every step,
+    // 0.12 M instructions of a clone of 100000 values
+    // (docs/packed-performance.md, 5.23).
+    size_t ctr_get_child_idx_in_path(this const MyType& self, const TreePathT& path, size_t level)
+    {
+        const auto& parent = path[level + 1];
+        auto idx = self.branch_dispatcher().dispatch(parent, FindChildIdx(), path[level]->id(), size_t{path.child_idx_hint(level)});
+        if (MMA_UNLIKELY(idx == std::numeric_limits<size_t>::max())) {
+            panic("Child {} is not found in its parent node {}", path[level]->id(), parent->id());
+        }
+#ifndef NDEBUG
+        // The hint is taken only where the parent holds the child, and a
+        // child is in its parent once: the index is the search's. Inserts
+        // and removals rewrite a path's nodes and leave its hints stale;
+        // this checks that a stale hint is never taken.
+        const size_t searched = self.ctr_find_child_idx(parent, path[level]->id());
+        if (MMA_UNLIKELY(searched != idx)) {
+            panic("A path's hint gave child {} of node {} at {}, the search at {}", path[level]->id(), parent->id(), idx, searched);
+        }
+#endif
         return idx;
     }
 
@@ -395,15 +493,6 @@ public:
     }
 
 
-    template <size_t Stream>
-    struct GetLeafNodeStreamSize {
-        template <typename CtrT, typename T, typename... Args>
-        auto treeNode(const LeafNodeSO<CtrT, T>& node, Args&&... args) const
-        {
-            return node.template streamSize<Stream>();
-        }
-    };
-
     struct GetLeafNodeStreamSizes {
         template <typename CtrT, typename T, typename... Args>
         Position treeNode(const LeafNodeSO<CtrT, T>& node, Args&&... args) const
@@ -420,12 +509,6 @@ public:
     }
 
 public:
-
-    template <size_t StreamIdx>
-    size_t ctr_get_leaf_stream_size(this const MyType& self, const TreeNodeConstPtr& node)
-    {
-        return self.leaf_dispatcher().dispatch(node, GetLeafNodeStreamSize<StreamIdx>());
-    }
 
     Position ctr_get_leaf_stream_sizes(this const MyType& self, const TreeNodeConstPtr& node)
     {

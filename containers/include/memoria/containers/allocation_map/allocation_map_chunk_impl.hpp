@@ -197,7 +197,7 @@ public:
         before_start_ = before_start;
     }
 
-    virtual void dump(ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
         println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
@@ -309,8 +309,10 @@ public:
         return size_;
     }
 
+    // The leaf's bitmap, to read while the chunk is not moved and its leaf not
+    // updated.
     virtual const PkdAllocationMap<PkdAllocationMapTypes>* bitmap() const {
-        return seq_struct().data();
+        return seq_struct().data().raw();
     }
 
 

@@ -28,6 +28,7 @@
 #include <memoria/core/tools/static_array.hpp>
 
 #include <memoria/api/multimap/multimap_api.hpp>
+#include <memoria/api/common/ordered_batch.hpp>
 
 #include <memoria/containers/multimap/multimap_keys_chunk_impl.hpp>
 #include <memoria/containers/multimap/multimap_values_chunk_impl.hpp>
@@ -83,8 +84,23 @@ public:
 
 
 
+    // The keys around key number `pos`, owned: the bounds of a batch there
+    // (api/common/ordered_batch.hpp).
+    KeyBounds<Key> ctr_key_bounds(this const MyType& self, CtrSizeT pos)
+    {
+        KeyBounds<Key> bounds;
+        if (pos > 0) {
+            bounds.lower = DTValue<Key>(dt_view<Key>(self.seek_key(pos - 1)->current_key()));
+        }
+        if (pos < self.size()) {
+            bounds.upper = DTValue<Key>(dt_view<Key>(self.seek_key(pos)->current_key()));
+        }
+        return bounds;
+    }
+
     void append_entries(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()));
         return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(self.size()));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
@@ -95,6 +111,7 @@ public:
 
     void prepend_entries(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0));
         return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(CtrSizeT{}));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
@@ -106,8 +123,13 @@ public:
 
 
 
+    // A key is checked before the mutation: a refused key leaves the
+    // snapshot usable.
     void insert_entries(this MyType& self, KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        value_or_throw(self.ctr_check_key(before));
+        producer = ordered_batches<Key>(std::move(producer),
+                                        self.ctr_key_bounds(self.find_key(before)->entry_offset()));
         return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto ii, self.ctr_map_find(before));
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), producer));
@@ -118,16 +140,20 @@ public:
 
     bool upsert(this MyType& self, KeyView key, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        value_or_throw(self.ctr_check_key(key));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(key));
 
             if (ii->is_found(key))
             {
+                // The new entry first, after the old one, then the old one
+                // removed by its position, which the insertion does not
+                // move: a producer that fails leaves the old entry
+                // (ctr_insert_batch()).
+                const auto old = static_cast<uint64_t>(ii->iter_global_position(0));
                 LOGOS_TRY(auto jj, ii->iter_key_end());
-                // The removal returns the key's place: the new entry goes
-                // there, no search again.
-                LOGOS_TRY(auto kk, self.ctr_remove_range(std::move(ii), std::move(jj)));
-                LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(kk), producer));
+                LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(jj), producer));
+                LOGOS_TRY_VOID(self.ctr_remove_positions(old, 1));
                 return true;
             }
 
@@ -142,6 +168,7 @@ public:
 
     bool remove(this MyType& self, const KeyView& key)
     {
+        value_or_throw(self.ctr_check_key(key));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(key));
             if (ii->is_found(key))
@@ -158,6 +185,8 @@ public:
 
     bool remove_all(this MyType& self, const KeyView& from, const KeyView& to)
     {
+        value_or_throw(self.ctr_check_key(from));
+        value_or_throw(self.ctr_check_key(to));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
@@ -170,6 +199,7 @@ public:
 
     bool remove_from(this MyType& self, const KeyView& from)
     {
+        value_or_throw(self.ctr_check_key(from));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_seek_key(self.size()));
@@ -180,8 +210,23 @@ public:
     }
 
 
+    // The keys [from, to) by position, with their values.
+    void remove_keys(this MyType& self, CtrSizeT from, CtrSizeT to)
+    {
+        // Before the mutation: a refused range leaves the snapshot usable.
+        const CtrSizeT size = self.size();
+        if (from > to || to > size) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Multimap::remove_keys: [{}, {}) is not a range of keys of [0, {})", from, to, size).error());
+        }
+        return self.ctr_mutate([&]() -> Expected<void> {
+            return self.ctr_remove_positions(static_cast<uint64_t>(from), static_cast<uint64_t>(to - from));
+        }, 2);
+    }
+
     bool remove_before(this MyType& self, const KeyView& to)
     {
+        value_or_throw(self.ctr_check_key(to));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(0));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
@@ -225,6 +270,10 @@ struct WriteApi: Base {
 
     bool remove_before(const KeyView& up_to) override {
         return this->adapted().multimap::CtrWApiPart<Ctx>::remove_before(up_to);
+    }
+
+    void remove_keys(CtrSizeT from, CtrSizeT to) override {
+        return this->adapted().multimap::CtrWApiPart<Ctx>::remove_keys(from, to);
     }
 
     bool upsert(KeyView key, CtrBatchInputFn<CtrInputBuffer> producer) override {

@@ -32,10 +32,17 @@
 //   13  two profiles with one name              a registry with CowProfile twice
 //   14  a service-container rule with a         a registry with a profile whose rule
 //       misspelled slot                         reads block_idd
+//   15  a binding repeated                      a registry with an API profile that
+//                                               binds int to BigInt twice
+//   16  a value the API profile does not take   Map<BigInt, BigInt>::upsert_key(uint64_t, ...)
 
 // Only the descriptions and the queries: they need the templates they name
-// declared, not defined (memoria/profiles/forward.hpp).
+// declared, not defined (memoria/profiles/forward.hpp). Error 16 is of the
+// containers' API.
 #include <memoria/profiles/query.hpp>
+#if PROFILE_ERROR == 16
+#include <memoria/api/map/map_api.hpp>
+#endif
 
 #include <cstdio>
 
@@ -153,6 +160,26 @@ inline constexpr ProfileDesc broken = derive({
 });
 inline constexpr std::array<const ProfileDesc*, 1> broken_registry{&broken};
 static_assert(registry_message(api_registry, broken_registry).empty(), registry_message(api_registry, broken_registry));
+#elif PROFILE_ERROR == 15
+inline constexpr ApiProfileDesc repeated {
+    .name        = "Repeated",
+    .type_hash   = 2,
+    .tag         = ^^NotAProfile,
+    .snapshot_id = ^^UID256,
+    .ctr_id      = ^^UID256,
+    .ctr_size    = ^^::uint64_t,
+    .bindings    = rule::rules({
+        rule::apply(^^bind, {rule::fixed(^^int), rule::fixed(^^BigInt)}),
+        rule::apply(^^bind, {rule::fixed(^^int), rule::fixed(^^BigInt)}),
+    }),
+    .batch_entries = 1,
+};
+inline constexpr std::array<const ApiProfileDesc*, 2> apis{&defs::core_api, &repeated};
+static_assert(registry_message(apis, registry).empty(), registry_message(apis, registry));
+#elif PROFILE_ERROR == 16
+void upsert(ICtrApi<Map<BigInt, BigInt>, CoreApiProfile>& map) {
+    map.upsert_key(uint64_t{1}, int64_t{2});
+}
 #endif
 
 }

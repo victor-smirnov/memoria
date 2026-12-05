@@ -31,12 +31,14 @@ public:
 
 // Connects to an HRPC server over TCP. ErrorCode::PARSE_ERROR for a host that
 // is not an IPv4 address, ErrorCode::IO when the connection fails.
+// kb-anchor: runtime.hrpc.open_tcp_session
 [[nodiscard]] Expected<PoolSharedPtr<st::Session>> open_tcp_session(
     const TCPClientSocketConfig& cfg,
     const PoolSharedPtr<st::EndpointRepository>& endpoints
 );
 
 // A server bound to the configured host and port; listen() starts it.
+// kb-anchor: runtime.hrpc.make_tcp_server
 [[nodiscard]] Expected<PoolSharedPtr<TCPServer>> make_tcp_server(
     const TCPServerSocketConfig& cfg,
     const PoolSharedPtr<st::EndpointRepository>& endpoints

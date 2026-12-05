@@ -53,11 +53,28 @@ public:
         CtrSizeT subtree_size() const {return subtree_size_;}
     };
 
-    struct InsertChildFn {
+    struct InsertChildrenFn {
         auto treeNode(auto&& node, auto&&... args) const {
-            return node.insert(std::forward<decltype(args)>(args)...);
+            return node.insert_entries(std::forward<decltype(args)>(args)...);
         }
     };
+
+    // A child made and not yet in the node, with the provider's place
+    // before it.
+    struct PendingChild {
+        Checkpoint checkpoint;
+        TreeNodePtr child;
+        BranchNodeEntry keys;
+    };
+
+    // Children go into the node in groups (BranchNodeSO::insert_entries():
+    // each stream grows once a group). A group is as large as the node's free
+    // space at the bytes per child so far (from its first child alone), a
+    // little less; one that does not fit is halved, and the node is full when
+    // one child does not fit. Only leaves go in groups: they are made before
+    // (the provider's list), and one that does not fit costs nothing. A
+    // subtree is built when it goes in, one by one
+    // (docs/packed-performance.md 5.18).
     Expected<InsertBatchResult> ctr_insert_subtree(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
@@ -67,39 +84,88 @@ public:
     {
 
         TreeNodeConstPtr node = path[level];
+        // The node gets new children: without CoW it is changed in place, and
+        // the store must know it (an LMDB writer writes only the blocks
+        // marked updated).
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
         CtrSizeT provider_size0 = provider.size();
         TreeNodePtr last_child{};
 
+        const bool groups = level == 1;
+        const size_t free0 = node->allocator()->free_space();
+
+        std::vector<PendingChild> pending;
         size_t c = 0;
-        while(provider.size() > 0)
+        bool full = false;
+        while (!full)
         {
-            auto checkpoint = provider.checkpoint();
-
-            LOGOS_TRY(auto child, child_fn());
-            if (MMA_UNLIKELY(!child.isSet())) {
-                panic("Subtree is null");
+            size_t group = 1;
+            if (groups && c > 0) {
+                const size_t used = free0 - node->allocator()->free_space();
+                const size_t free = node->allocator()->free_space();
+                group = used > 0 ? std::max<size_t>(1, free * c * 95 / (used * 100)) : c;
             }
 
-            auto sums = self.ctr_get_node_max_keys(child.as_immutable());
-            PkdUpdateStatus ins_res = self.branch_dispatcher().dispatch(node.as_mutable(), InsertChildFn(), idx + c, sums, child->id());
-            if (is_success(ins_res)) {
-                c += 1;
-                last_child = child;
-
-                if (child->is_leaf()) {
-                    LOGOS_TRY_VOID(self.ctr_ref_block(child));
+            while (pending.size() < group && provider.size() > 0)
+            {
+                auto checkpoint = provider.checkpoint();
+                LOGOS_TRY(auto child, child_fn());
+                if (MMA_UNLIKELY(!child.isSet())) {
+                    panic("Subtree is null");
                 }
+                auto keys = self.ctr_get_node_max_keys(child.as_immutable());
+                pending.push_back(PendingChild{std::move(checkpoint), std::move(child), std::move(keys)});
             }
-            else {
-                provider.rollback(checkpoint);
-                if (!child->is_leaf()) {
-                    LOGOS_TRY_VOID(self.ctr_remove_subtree(child->id()));
-                }
-                idx += c;
+
+            if (pending.empty()) {
                 break;
             }
+
+            size_t n = pending.size();
+            while (true)
+            {
+                PkdUpdateStatus status = self.branch_dispatcher().dispatch(node.as_mutable(), InsertChildrenFn(), idx + c, n,
+                    [&](size_t i) -> const BranchNodeEntry& { return pending[i].keys; },
+                    [&](size_t i) { return pending[i].child->id(); }
+                );
+                if (is_success(status)) {
+                    break;
+                }
+                if (n == 1) {
+                    n = 0;
+                    full = true;
+                    break;
+                }
+                n /= 2;
+            }
+
+            for (size_t i = 0; i < n; i++) {
+                if (pending[i].child->is_leaf()) {
+                    LOGOS_TRY_VOID(self.ctr_ref_block(pending[i].child));
+                }
+            }
+            if (n > 0) {
+                last_child = pending[n - 1].child;
+                c += n;
+                pending.erase(pending.begin(), pending.begin() + n);
+            }
         }
+
+        // The children that did not fit: the provider gives them again.
+        if (!pending.empty()) {
+            provider.rollback(pending.front().checkpoint);
+            for (auto& p: pending) {
+                if (!p.child->is_leaf()) {
+                    LOGOS_TRY_VOID(self.ctr_remove_subtree(p.child->id()));
+                }
+            }
+        }
+
+        // The index after the inserted children, whether the node took them
+        // all or filled up (as the fixed-size variant's): the callers go on
+        // or end there.
+        idx += c;
 
         if (last_child) {
             LOGOS_TRY_VOID(self.complete_tree_path(path, last_child.as_immutable()));

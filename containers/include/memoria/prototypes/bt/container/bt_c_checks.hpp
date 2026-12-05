@@ -22,8 +22,19 @@
 #include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <memoria/prototypes/bt/bt_names.hpp>
+#include <memoria/prototypes/bt/nodes/branch_node_so.hpp>
 
 namespace memoria {
+
+namespace bt {
+
+template <typename T>
+inline constexpr bool is_branch_node_so = false;
+
+template <typename CtrT, typename NodeType>
+inline constexpr bool is_branch_node_so<BranchNodeSO<CtrT, NodeType>> = true;
+
+}
 
 namespace bt {
 
@@ -40,7 +51,7 @@ struct MEMORIA_PART(bt::Access::read) ChecksPart {
 
     // The container API (TEMPORARY boundary): I/O errors end the check with
     // an exception, corrupt nodes are findings.
-    void check(this MyType& self, const CheckResultConsumerFn& fn) {
+    void check(this const MyType& self, const CheckResultConsumerFn& fn) {
         value_or_throw(self.ctr_check_tree(fn));
     }
 
@@ -54,11 +65,13 @@ struct MEMORIA_PART(bt::Access::read) ChecksPart {
     // With asserts on: `path` against the tree. Its root is the container's
     // root, the path is as high as the tree, and each node is the child its
     // parent in the path names, the node the store gives for it. A panic
-    // naming `where` otherwise. Nothing without asserts.
-    void ctr_check_path_in_tree(this const MyType& self, const TreePathT& path, const char* where)
+    // naming `where` otherwise. Nothing without asserts. A failed read of a
+    // node is the store's error, returned: the operation that checks fails
+    // with it as with any read of its own (a mutation fails the snapshot).
+    Expected<void> ctr_check_path_in_tree(this const MyType& self, const TreePathT& path, const char* where)
     {
 #ifndef NDEBUG
-        auto root = value_or_throw(self.ctr_get_root_node());
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
         if (MMA_UNLIKELY(path.size() != root->level() + 1)) {
             panic("{}: the path has {} levels, the tree {}", where, path.size(), root->level() + 1);
         }
@@ -72,7 +85,7 @@ struct MEMORIA_PART(bt::Access::read) ChecksPart {
                 panic("{}: node {} at level {} is not a child of the path's node {}",
                       where, path[ll]->id(), ll, path[ll + 1]->id());
             }
-            auto child = value_or_throw(self.ctr_get_node_child(path[ll + 1], idx));
+            LOGOS_TRY(auto child, self.ctr_get_node_child(path[ll + 1], idx));
             if (MMA_UNLIKELY(child != path[ll])) {
                 panic("{}: the path holds another copy of node {} at level {}", where, path[ll]->id(), ll);
             }
@@ -80,6 +93,7 @@ struct MEMORIA_PART(bt::Access::read) ChecksPart {
 #else
         (void)self; (void)path; (void)where;
 #endif
+        return {};
     }
 
     // Two paths the update code expects to share their upper part. They are
@@ -118,6 +132,19 @@ public:
             return node.validate(std::forward<decltype(args)>(args)...);
         }
     };
+
+    struct IsBranchTypeFn {
+        template <typename NodeSO>
+        bool treeNode(NodeSO&&) const {
+            return bt::is_branch_node_so<std::remove_cvref_t<NodeSO>>;
+        }
+    };
+
+    // Whether the node's block type is a branch, whatever its header says:
+    // the children of a branch are readable even when its header is not.
+    bool ctr_is_branch_type(this const MyType& self, const TreeNodeConstPtr& node) {
+        return self.node_dispatcher().dispatch(node, IsBranchTypeFn());
+    }
 
     // Load-time validation of a node (LeafNodeSO/BranchNodeSO::validate()).
     Expected<void> ctr_validate_node(this const MyType& self, const TreeNodeConstPtr& node)
@@ -256,19 +283,13 @@ Expected<void> bt::ChecksPart<Ctx>::ctr_check_tree_structure(this const MyType& 
 
     if (!node->is_root() && valid && parent_valid)
     {
+        // A branch with no children fails validation ("no children").
         self.tree_dispatcher().dispatchTree(parent, node, CheckTypedNodeContentFn(self), parent_idx, fn);
-
-        if (!node->is_leaf())
-        {
-            auto children = self.ctr_get_node_size(node, 0);
-            if (children == 0 && !node->is_root())
-            {
-                fn(CheckSeverity::ERROR, format_u8("children == 0 for non-root node, node = {}", self.ctr_describe_node(node)));
-            }
-        }
     }
 
-    if (!node->is_leaf())
+    // A corrupt node's children are walked when its block is a branch: a
+    // block of a leaf with a header that says branch has none to read.
+    if (!node->is_leaf() && (valid || self.ctr_is_branch_type(node)))
     {
         auto children = self.ctr_get_node_size(node, 0);
 
@@ -297,12 +318,7 @@ Expected<void> bt::ChecksPart<Ctx>::ctr_check_tree_structure(this const MyType& 
             LOGOS_TRY_VOID(self.ctr_check_tree_structure(node, c, level - 1, child, fn, valid));
         }
     }
-    else {
-        if (node->level() != 0)
-        {
-            fn(CheckSeverity::ERROR, format_u8("Node {} marked as leaf, but it's level is not zero: ", node->id(), node->level()));
-        }
-    }
+    // A leaf above level 0 fails validation, or its parent's read of it.
 
     return {};
 }

@@ -15,7 +15,7 @@
 // A worker pool on reactors (docs/reactor-queues.md, kind 3), through the
 // reactor's public API: P producer reactors submit fire-and-forget tasks to
 // one shared queue, K consumer reactors subscribed to it run them. Reactors
-// are pinned one per core, as queues_bench and cross_cpu_bench do; the
+// are pinned one per core, as cross_cpu_bench does; the
 // producers are reactors 0 .. P-1 (reactor 0's driver fiber sleeps
 // meanwhile), the consumers the next K.
 //

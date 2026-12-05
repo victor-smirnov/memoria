@@ -170,11 +170,15 @@ struct MEMORIA_PART(bt::Access::read) BasePart {
         return root->root_metadata();
     }
 
+    // The size new nodes are made (set_new_block_size()); the store's
+    // default when none is set. A container's smallest nodes may be larger
+    // (ctr_node_size()).
     int32_t get_new_block_size(this const MyType& self)
     {
         auto root_block = value_or_throw(self.ctr_get_root_node());
         const Metadata* meta = get<const Metadata>(root_block->allocator(), MyType::METADATA_IDX);
-        return meta->memory_block_size();
+        int32_t size = meta->memory_block_size();
+        return size > 0 ? size : self.store().default_block_size();
     }
 
     static CtrBlockDescription<ApiProfileT> describe_block(const BlockID& node_id, ROAllocator* alloc)

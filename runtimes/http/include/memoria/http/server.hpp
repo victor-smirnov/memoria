@@ -169,6 +169,7 @@ struct RouteOptions {
 
 // Exact path and method. HEAD finds a GET route if it has none of its own;
 // a path with other methods only gets 405 with Allow, an unknown path 404.
+// kb-anchor: runtime.http.routes
 class Routes {
 public:
     struct Route {
@@ -396,6 +397,7 @@ struct SessionConfig {
     std::chrono::milliseconds keepalive_timeout{10'000};
 };
 
+// kb-anchor: runtime.http.server_config
 struct ServerConfig {
     reactor::IPAddress address{127, 0, 0, 1};
     uint16_t port{0};                   // 0: a free port (Server::port())
@@ -492,6 +494,7 @@ struct ServerStats {
 // One server on the calling reactor CPU: a listening socket, an acceptor
 // fiber, a timer fiber for the deadlines, the connections' fibers. Everything
 // it owns lives on this CPU; call its functions there.
+// kb-anchor: runtime.http.server
 class Server {
 public:
     struct Impl;

@@ -533,7 +533,11 @@ struct ICtrApi<AllocationMap, Profile>: public CtrReferenceable<Profile> {
             const std::function<bool (AllocationMapCompareHelper<Profile>&)>& consumer
     ) const = 0;
 
-    virtual void dump(ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) const = 0;
+    virtual void describe(ChunkDumpMode mode, std::ostream& out) const = 0;
+
+    void dump(ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) const {
+        describe(mode, out);
+    }
 
     MMA_DECLARE_ICTRAPI();
 };

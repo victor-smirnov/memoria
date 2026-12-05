@@ -15,6 +15,7 @@
 // ADR 0062 R11g: Uid256 and Uid64 as Writ user datatypes (writ_datatypes.hpp).
 
 #include <memoria/core/tools/writ_datatypes.hpp>
+#include <memoria/core/datatypes/catalog.hpp>
 #include <memoria/core/error.hpp>
 
 #include <logos/writ/type_tag.hpp>
@@ -28,6 +29,7 @@ namespace {
 
 static_assert(sizeof(UID256) == 32 && std::is_trivially_copyable_v<UID256>);
 static_assert(sizeof(UID64) == 8 && std::is_trivially_copyable_v<UID64>);
+static_assert(sizeof(UUID) == 16 && std::is_trivially_copyable_v<UUID>);
 
 template <typename UID>
 UID load(const uint8_t* v) { UID u; std::memcpy(&u, v, sizeof(UID)); return u; }
@@ -38,6 +40,28 @@ void uid_text(const uint8_t* v, std::string& out) { out += load<UID>(v).to_u8().
 template <typename UID>
 int uid_compare(const uint8_t* a, const uint8_t* b) {
     UID x = load<UID>(a), y = load<UID>(b);
+    return x < y ? -1 : (y < x ? 1 : 0);
+}
+
+// A UID256 read from a document: a type it has (its text panics for
+// another), and an empty one (TYPE0) all zero.
+const char* uid256_check(const uint8_t* v)
+{
+    UID256 uid = load<UID256>(v);
+    if (uid.type() > UID256::Type::TYPE3) {
+        return "a UID256 of an unknown type";
+    }
+    if (uid.type() == UID256::Type::TYPE0 && uid != UID256{}) {
+        return "an empty UID256 (TYPE0) with bits set";
+    }
+    return nullptr;
+}
+
+// The temporal types: an int64 (Time widened), ordered as integers.
+void int64_text(const uint8_t* v, std::string& out) { out += std::to_string(load<int64_t>(v)); }
+
+int int64_compare(const uint8_t* a, const uint8_t* b) {
+    int64_t x = load<int64_t>(a), y = load<int64_t>(b);
     return x < y ? -1 : (y < x ? 1 : 0);
 }
 
@@ -62,14 +86,26 @@ void register_writ_datatypes() {
     using logos::writ::find_user_datatype;
     const UserDatatype types[] = {
         {.code = WRIT_UID256_CODE, .name = "memoria::Uid256", .size = 32,
-         .to_text = uid_text<UID256>, .compare = uid_compare<UID256>},
+         .to_text = uid_text<UID256>, .check = uid256_check, .compare = uid_compare<UID256>},
         {.code = WRIT_UID64_CODE, .name = "memoria::Uid64", .size = 8,
          .to_text = uid_text<UID64>, .compare = uid_compare<UID64>},
+        {.code = WritUserCode<UUID>, .name = "memoria::UUID", .size = 16,
+         .to_text = uid_text<UUID>, .compare = uid_compare<UUID>},
+        {.code = WritUserCode<Timestamp>, .name = "memoria::Timestamp", .size = 8,
+         .to_text = int64_text, .compare = int64_compare},
+        {.code = WritUserCode<TimestampWithTZ>, .name = "memoria::TimestampWithTZ", .size = 8,
+         .to_text = int64_text, .compare = int64_compare},
+        {.code = WritUserCode<Date>, .name = "memoria::Date", .size = 8,
+         .to_text = int64_text, .compare = int64_compare},
+        {.code = WritUserCode<Time>, .name = "memoria::Time", .size = 8,
+         .to_text = int64_text, .compare = int64_compare},
+        {.code = WritUserCode<TimeWithTZ>, .name = "memoria::TimeWithTZ", .size = 8,
+         .to_text = int64_text, .compare = int64_compare},
     };
     for (const UserDatatype& dt: types) {
         if (find_user_datatype(dt.code)) continue;
         auto r = logos::writ::register_user_datatype(dt);
-        // Two fixed types at init: a refusal is a programming error.
+        // Fixed types at init: a refusal is a programming error.
         if (!r) panic("can't register Writ datatype {}: {}", dt.name, r.error());
     }
 }

@@ -95,6 +95,15 @@ protected:
 
     static constexpr int32_t BASIC_BLOCK_SIZE            = Store::BASIC_BLOCK_SIZE;
     static constexpr int32_t SUPERBLOCK_SIZE             = BASIC_BLOCK_SIZE;
+
+    int32_t default_block_size() const noexcept override {
+        return BASIC_BLOCK_SIZE;
+    }
+
+    // The allocation map's top level is the largest block.
+    int32_t max_block_size() const noexcept override {
+        return BASIC_BLOCK_SIZE << (ICtrApi<AllocationMap, ApiProfileT>::LEVELS - 1);
+    }
     static constexpr size_t  HEADER_SIZE                 = Store::HEADER_SIZE;
 
 
@@ -422,7 +431,7 @@ public:
           auto ctr_intf = ProfileMetadata<Profile>::local()
                   ->get_container_operations(block->ctr_type_hash());
 
-          enter(CtrID(ctr_name.value_t()));
+          enter(CtrID(ctr_name));
           ctr_intf->check(ctr_name, this->self_ptr(), consumer);
         });
     }
@@ -528,7 +537,7 @@ public:
         std::vector<CtrID> names;
 
         directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-          names.push_back(ctr_name.value_t());
+          names.push_back(ctr_name);
         });
         return std::move(names);
     }

@@ -23,8 +23,10 @@ whole node or two. Multimap keys come from the boundaries of the keys, the value
 structure stream; the allocation map's units sit at leaf boundaries, and its extents cross them.
 Batch sizes follow the leaf size, so that inserts split and removals merge and empty leaves.
 
-The containers' tests run in three stores: `.memory` (the memory store, CowProfile), `.swmr` (the
-CowLite SWMR store) and `.cow` (the Cow SWMR store, CowProfile, blocks counted by references).
+The containers' tests run in four stores: `.memory` (the memory store, CowProfile), `.swmr` (the
+CowLite SWMR store), `.cow` (the Cow SWMR store, CowProfile, blocks counted by references) and
+`.lmdb` (the LMDB store, NoCowProfile: nodes changed in place). The LMDB store's profile has no
+Sequence and no AllocationMap, so those two run in the other three.
 
 ## Checks
 
@@ -60,6 +62,11 @@ fails only for what the writer has begun to remove. `MEMORIA_STORE_CHECK_EVERY` 
 the branches' heads: the store has one writable snapshot open at a time, and `begin()` waits for
 the other writer's commit or rollback (a second `begin()` in the writer's own thread throws). The
 heads must have what each writer committed last, also after a reopen, and the store checks clean.
+`lmdb_store_model_test.cpp` (`model.store.lmdb`) checks the LMDB store the same way, with the
+changes of `store_model_support.hpp` (shared with the SWMR model): one head, the last commit, and
+the snapshots readers hold; writers commit or roll back; the store is closed and opened again,
+copied while open (a crash), copied by `copy_to()` with and without compaction, switched between
+synchronous and asynchronous commits; reader threads read the head while the writer commits.
 
 ## A failure
 
@@ -104,6 +111,50 @@ A longer run for the occasional search:
 MEMORIA_MODEL_SCALE=10 MEMORIA_MODEL_RUNS=20 MEMORIA_MODEL_SEED=$RANDOM \
     build/dev/tests/model/memoria_model_tests "model.map.*"
 ```
+
+## Writ documents
+
+`model.writ.multimap.{memory,swmr,cow,lmdb}`: Writ documents in `Multimap<UBigInt, UBigInt>`
+(`memoria/api/multimap/multimap_writ.hpp`): a key's values are a document's image, the single
+chunk `compactify()` makes, as 64-bit words (an image is whole words). Documents are made from a
+seed and a size, from a few bytes to 1.5 MB (maps by name and tiny, arrays, strings, integers
+inline and boxed, floats, UID256 and UID64 as Writ user datatypes, nested); the model holds their
+images. Every read is checked against the model's image byte for byte, and one in ten as text
+(`stringify`). `writ_find()` reads an image in one leaf in place (`over_bytes()`, the document
+holds the leaf) and copies one over more leaves; it says which (`WritRead`). Words are 8-aligned
+in a leaf, so a document in one leaf is never copied: the test fails if it is.
+`model.writ.multimap_bytes.memory`: the same with bytes (`Multimap<BigInt, UTinyInt>`), where an
+image in one leaf may start out of alignment (after a value that ends inside a word, or where a
+leaf was split) and is then copied. An image from a store is checked before it is loaded
+(`writ_check_image()`): Memoria's user datatypes are checked too, and a UID256 of a type it does
+not have, whose text panicked, is refused. `model.writ.images`: images cut short, not whole words,
+with words changed, with such a UID, are refused.
+
+In the memory store with 2 KiB nodes about 63% of the word documents are read in place (the
+rest are over more leaves), and about half of the byte ones.
+
+`model.writ.map.{memory,swmr,cow,lmdb}`: documents as values of a Map (BTSS), `Map<BigInt,
+WritDoc>` (`memoria/api/map/map_writ.hpp`). `WritDoc` is a variable-size datatype of 64-bit words
+(`writ_doc_dt.hpp`): a value is in one leaf, 8-aligned, and is always read in place (the test
+fails if one is copied). A document larger than a leaf is refused before the mutation
+(`ctr_check_map_entry()`: the entry is tried on an empty leaf laid out in memory of its own), an
+INVALID_ARGUMENT error, and the snapshot stays usable: the test puts documents up to 16 leaves,
+expects those over a leaf refused and those of a quarter of a leaf at most taken, and goes on.
+Leaves do not grow for a large value (deferred). A large entry that fits an empty leaf but not
+next to the entries around it gets room in steps (`ctr_make_room_for_entry()`): the leaf in a
+half, then split at the entry, then an empty leaf for it alone; a root leaf of one entry, which
+has less room (the metadata), becomes an ordinary leaf first.
+`model.regress.writ_map_resize`: a word value replaced by one of another size was resized by its
+words, not bytes, cutting the leaf's data short. `model.regress.writ_map_large_entries`: a half
+of a one-entry leaf left an empty leaf in the tree, and a first large entry did not fit the root
+leaf.
+
+`model.writ.keys.{memory,swmr,cow}`: the same documents under Writ keys, `Map<WritKey, WritDoc>`
+(`writ_key_dt.hpp`), declared with a key type: BigInt, Varchar (the model's key zero-padded) and
+Double (the key plus a half), so that the keys' Writ order is the model's. A key is the image of
+a document of one value, converted to the key type when it is made (`writ_key_image()`).
+`model.writ.keys.multimap.{memory,swmr}`: the same under `Multimap<WritKey, UBigInt>` (BTFL),
+documents of any size.
 
 ## Timings
 
@@ -261,17 +312,62 @@ With the raw store in the model (`model.store.swmr.raw`):
   The other SWMR stores had the check commented out long ago.
   `model.regress.swmr_raw_reopen_after_transient_commit`.
 
+The LMDB store model (`model.store.lmdb`) and the containers' tests in the LMDB store found these
+(NoCowProfile had run in no test before); `model.store.lmdb.regressions.*`:
+
+- `rollback()` threw "not yet implemented". The writer changed the store's superblock (the
+  directory's root, the block id counter) in place, so an abort, also of a snapshot dropped
+  without a commit, left it pointing at what the abort threw away. The writer has its own copy of
+  the superblock now, which goes to the store's at the commit. `rollback_keeps_the_superblock`.
+- A new store had no containers' directory before the first commit that made one: a snapshot
+  opened before it crashed (SIGSEGV in `container_names()`). `new_store_has_a_directory`.
+- A batch insertion gave a branch node new children without `ctr_update_block_guard()`. With CoW
+  the node is a clone already; NoCow changes it in place, and the LMDB writer writes only the
+  blocks marked updated: when nothing else marked the node, the commit lost the new leaves.
+  `batch_insertion_updates_the_branch_node`.
+- NoCow's `ctr_unref_block()` removes the node with its subtree, and three callers wanted less:
+  the list of new leaves dropping its references after the insertion (it removed the leaves now in
+  the tree), a merge removing the node merged into its sibling (it removed the children the
+  sibling has now), and a batch insertion removing a subtree it built that did not fit (it removed
+  the leaves the provider gives again). "Block ... is not found in the data_db", SIGSEGV. They
+  have their own operations now: `ctr_release_block_ref()`, `ctr_remove_merged_node()`,
+  `ctr_remove_built_subtree()`.
+- The LMDB writer's release of a block removed while in use freed the entry and left it in the
+  cache's map (SIGSEGV), and did not remove its record from the database. The 2Q cache put an
+  entry evicted from A1_In into A1_Out with its queue type still A1_In; an entry released back to
+  Am was not put back in the queue, and Am's eviction read the evicted entry through an erased
+  iterator.
+
 `clone_ctr()` is not implemented for the containers ("Clone operation is not supported for this
 container", `bt/factory/assembly.hpp`); the model does not clone.
 
-Found and not fixed (reported; the tests use node sizes above them):
+Small nodes (`MEMORIA_MODEL_BLOCK=512`) broke four containers, each a different way: a 512-byte
+Map branch held one or two children, and a split of a branch of one child made an empty node
+("Can't insert node ... into the right path"); a Sequence branch had room for no child, and a batch
+insertion built empty branches level over level until the stack overflowed; an empty Multimap
+branch did not fit its node at all ("packed allocator is out of space"), and a Multimap leaf had
+room for no value, so a batch appended empty leaves until memory ran out; an AllocationMap leaf had
+room for no branch of bits, and `expand()` did the same. A container now has the smallest nodes
+it works with, from its schema (`ctr_node_size_limits()`): an empty node laid out in memory of its
+own gives the space the header, the allocator and the metadata take, and a branch has room for four
+children above it, a leaf for an entry of each stream (`ctr_leaf_entry_space()`; AllocationMap: a
+branch of bits), a root for either and the metadata. Powers of two; 1 KiB branches, 512-byte or
+1 KiB leaves, 2 KiB roots for the containers here. A node is never smaller
+(`ctr_node_size()`), whatever `set_new_block_size()` says; a size above the store's largest block
+(`IStoreBase::max_block_size()`) is refused, and a container whose smallest nodes do not fit it is
+not created. A store returns a block of the size asked for or larger (SWMR, OLTP: 4 KiB times a
+power of two). A batch whose new leaf takes no entry is an error now, not a loop.
+`model.regress.small_nodes_map`, `_sequence`, `_multimap`, `_alcmap`, `node_size_limits`; every
+model test passes with 512-byte and 1 KiB nodes.
 
-- With 512 B nodes in the memory store a Map branch holds one or two children. A split of a
-  branch of one child makes an empty node, and the insert after it panics ("Can't insert node
-  ... into the right path"). The tests use 1 KiB.
-- `AllocationMap::expand()` with 512 B nodes never ends (memory grows without bound). The tests
-  use 1 KiB and 2 KiB.
+A removal that ended right after the first symbol of a run of a Sequence leaf full of patterns
+split the leaf before the range's end and removed past it (ASSERT `end <= meta->size()`):
+`locate_run()` put a run's first symbol at the end of the run before, and the end of the run that
+holds it was its start. `model.regress.ssrle_run_end`, found by `model.sequence.pattern_removals`
+(seed 31003, scale 3).
+
+Not bugs, but worth knowing:
+
 - Since the root keeps its size, the root of a memory-store container is the store's 8 KiB node
   above 1 KiB nodes, and its fanout makes a fourth level expensive; only Multimap reaches it.
   Removals one by one can leave the root with one empty leaf (height 2), which is valid.
-- `Sequence` with 1 KiB nodes overflows a branch (known before); its tests keep 2 KiB nodes.

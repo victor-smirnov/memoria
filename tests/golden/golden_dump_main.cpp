@@ -74,7 +74,6 @@ std::string constants()
     constant<BigInt>(out, "BigInt");
     constant<UBigInt>(out, "UBigInt");
     constant<Varchar>(out, "Varchar");
-    constant<Varbinary>(out, "Varbinary");
     constant<Real>(out, "Real");
     constant<Double>(out, "Double");
     constant<Timestamp>(out, "Timestamp");
@@ -83,10 +82,8 @@ std::string constants()
     constant<Time>(out, "Time");
     constant<TimeWithTZ>(out, "TimeWithTZ");
     constant<Boolean>(out, "Boolean");
-    constant<BigDecimal>(out, "BigDecimal");
     constant<Decimal>(out, "Decimal");
     constant<Uid256>(out, "Uid256");
-    constant<Uid128>(out, "Uid128");
     constant<Uid64>(out, "Uid64");
 
     constant<UUID>(out, "UUID");

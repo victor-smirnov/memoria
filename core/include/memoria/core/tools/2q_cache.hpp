@@ -163,6 +163,7 @@ public:
 
                 a1_in_queue_.erase(ii);
 
+                evicting->queue_type = QueueType::A1_Out;
                 a1_out_queue_.push_back(*evicting);
 
                 eviction_fn_(true, evicting);
@@ -186,10 +187,13 @@ public:
         else {
             while (am_queue_.size() > am_capacity_) {
                 auto ii = am_queue_.begin();
+                EntryT* evicting = &*ii;
                 am_queue_.erase(ii);
-                map_.erase((*ii).id());
-                eviction_fn_(false, &*ii);
+                map_.erase(evicting->id());
+                eviction_fn_(false, evicting);
             }
+
+            am_queue_.push_back(*entry);
         }
     }
 

@@ -22,14 +22,15 @@
 //
 // The store: an SWMR (Cow) file with a Multimap<BigInt, UTinyInt> and a
 // Set<Varchar>, one snapshot. The test copies it and, in the copy, drops the last
-// key of the Multimap's root, a branch node with 10 children: the key buffer
+// key of the Multimap's root, a branch node with N children (10 when it was
+// written; it depends on how much a leaf holds): the key buffer
 // (PackedDataTypeOptBuffer) gets its bitmap and its array one entry shorter.
-// The buffer's check() passes, but the bitmap's runs still hold all ten
+// The buffer's check() passes, but the bitmap's runs still hold all N
 // symbols. Without validation the tree check read the key of the last child
 // and failed "ASSERT FAILURE: pos < size" in PkdSSRLESeqSO::do_access(), the
 // assertion of the Multimap failure that f65b27397 fixed; before the scope
 // existed this terminated datascope. Validation now reports the bitmap:
-// "PkdSSRLESeq: the runs hold 10 symbols, the size is 9".
+// "PkdSSRLESeq: the runs hold N symbols, the size is N - 1".
 
 #include <memoria/introspect/sqlite.hpp>
 #include <memoria/introspect/store/relations.hpp>
@@ -160,7 +161,8 @@ Target find_target(const fs::path& path) {
 // Lowers by `delta`, in the file, the size of the key buffer's bitmap: the first
 // field of the Metadata (element 0) of the PkdSSRLESeq that is element 0
 // (BITMAP) of the PackedDataTypeOptBuffer's allocator.
-void corrupt(const fs::path& path, const Target& t, std::uint64_t delta) {
+// Returns the bitmap's size before (the root's children).
+std::uint64_t corrupt(const fs::path& path, const Target& t, std::uint64_t delta) {
     std::vector<std::uint8_t> block(static_cast<std::size_t>(t.block_size));
     {
         std::ifstream in(path, std::ios::binary);
@@ -172,6 +174,7 @@ void corrupt(const fs::path& path, const Target& t, std::uint64_t delta) {
     auto* bitmap = buffer->template get<PackedAllocator>(0);
     auto* size = bitmap->template get<std::uint64_t>(0);
     REQUIRE(*size > delta);
+    const std::uint64_t children = *size;
     *size -= delta;
     auto* array = buffer->template get<PackedAllocator>(1);
     auto* array_size = array->template get<std::uint32_t>(0);
@@ -181,6 +184,7 @@ void corrupt(const fs::path& path, const Target& t, std::uint64_t delta) {
     out.seekp(t.file_pos);
     out.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
     REQUIRE(out.good());
+    return children;
 }
 
 }
@@ -193,12 +197,19 @@ struct Stores {
     fs::path clean = dir / "clean.mma";
     fs::path corrupt = dir / "corrupt.mma";
     Target target;
+    std::uint64_t children{};
 
     Stores() {
         build_store(clean);
         target = find_target(clean);
         fs::copy_file(clean, corrupt);
-        ::corrupt(corrupt, target, 1);
+        children = ::corrupt(corrupt, target, 1);
+    }
+
+    // The validation's message for the shortened bitmap.
+    std::string finding() const {
+        return "PkdSSRLESeq: the runs hold " + std::to_string(children) + " symbols, the size is " +
+               std::to_string(children - 1);
     }
 };
 
@@ -231,7 +242,7 @@ TEST_CASE("checks over a corrupt node reports the validation failure and goes on
         INFO(msg);
         CHECK(contains(msg, "is corrupt"));
         CHECK(contains(msg, "PackedDataTypeOptBuffer: the bitmap"));
-        CHECK(contains(msg, "PkdSSRLESeq: the runs hold 10 symbols, the size is 9"));
+        CHECK(contains(msg, s.finding()));
     }
     // The mode is back to terminating outside the relations.
     CHECK(!assertions_throw());
@@ -267,7 +278,7 @@ TEST_CASE("node relations read the corrupt node", "[corrupt]") {
     REQUIRE(node.size() == 1);
     CHECK(*node[0][0].as_integer() == 1);
     CHECK(node[0][2].is_null());
-    CHECK(contains(str(node[0][3]), "PkdSSRLESeq: the runs hold 10 symbols, the size is 9"));
+    CHECK(contains(str(node[0][3]), s.finding()));
 
     // The slot of the key buffer carries the same finding; the other slots pass.
     auto slots = env.sql("SELECT struct_type, validation FROM packed_structs WHERE store_id = 'c' AND snapshot_id = " + snp +
@@ -278,7 +289,7 @@ TEST_CASE("node relations read the corrupt node", "[corrupt]") {
         if (!row[1].is_null()) {
             invalid++;
             CHECK(contains(str(row[0]), "PackedDataTypeOptBuffer"));
-            CHECK(contains(str(row[1]), "PkdSSRLESeq: the runs hold 10 symbols"));
+            CHECK(contains(str(row[1]), s.finding()));
         }
     }
     CHECK(invalid == 1);
@@ -301,10 +312,10 @@ TEST_CASE("node relations read the corrupt node", "[corrupt]") {
     CHECK(*fields[0][0].as_integer() > 0);
     CHECK(*fields[0][1].as_integer() == 0);
 
-    // All ten children are listed and read.
+    // All the children are listed and read.
     auto children = env.sql("SELECT count(*), count(error) FROM nodes WHERE store_id = 'c' AND snapshot_id = " + snp +
                             " AND parent_block_id = " + blk);
-    CHECK(*children[0][0].as_integer() == 10);
+    CHECK(*children[0][0].as_integer() == static_cast<std::int64_t>(s.children));
     CHECK(*children[0][1].as_integer() == 0);
 }
 
@@ -326,7 +337,7 @@ TEST_CASE("the MCP server answers after a check found a corrupt node", "[corrupt
     INFO(check);
     CHECK(contains(check, R"("id":2)"));
     CHECK(contains(check, R"("isError":false)"));
-    CHECK(contains(check, "PkdSSRLESeq: the runs hold 10 symbols, the size is 9"));
+    CHECK(contains(check, s.finding()));
     CHECK(contains(check, R"(\"count\":1)"));
 
     auto ping = server.handle(R"({"jsonrpc":"2.0","id":3,"method":"ping"})");

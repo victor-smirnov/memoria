@@ -1,0 +1,1 @@
+{ scan: ["src", "docs"], exclude: [], pages: [] }

@@ -29,6 +29,7 @@
 #include <memoria/containers/collection/collection_cw_api.hpp>
 
 #include <memoria/api/set/set_api.hpp>
+#include <memoria/api/common/ordered_batch.hpp>
 
 #include <memoria/containers/collection/collection_entry_impl.hpp>
 
@@ -91,8 +92,24 @@ public:
     using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
     using ContainerTypeName = typename Ctx::name;
 
+    // The keys around position `pos`, owned: the bounds of a batch there
+    // (api/common/ordered_batch.hpp).
+    KeyBounds<Key> ctr_key_bounds(this const MyType& self, CtrSizeT pos)
+    {
+        KeyBounds<Key> bounds;
+        const auto size = self.size();
+        if (pos > 0) {
+            bounds.lower = DTValue<Key>(dt_view<Key>(self.seek_entry(pos - 1)->current_key()));
+        }
+        if (pos < size) {
+            bounds.upper = DTValue<Key>(dt_view<Key>(self.seek_entry(pos)->current_key()));
+        }
+        return bounds;
+    }
+
     ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()));
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
@@ -104,6 +121,7 @@ public:
 
     ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0));
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
@@ -113,6 +131,10 @@ public:
 
     ChunkSharedPtr insert(this MyType& self, const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        // Before the mutation: a refused key leaves the snapshot usable.
+        value_or_throw(self.ctr_check_key(before));
+        producer = ordered_batches<Key>(std::move(producer),
+                                        self.ctr_key_bounds(self.find(before)->entry_offset()));
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_set_find(before));
@@ -132,6 +154,7 @@ public:
      */
     bool upsert(this MyType& self, const KeyView& k)
     {
+        value_or_throw(self.ctr_check_key(k));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto iter, self.ctr_set_find(k));
 
@@ -154,6 +177,7 @@ public:
      */
     bool remove(this MyType& self, const KeyView& key)
     {
+        value_or_throw(self.ctr_check_key(key));
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto iter, self.ctr_set_find(key));
 

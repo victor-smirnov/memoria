@@ -62,7 +62,7 @@
 //
 // No side ever waits for the other. A consumer claims only filled cells, so it
 // never spins on a cell a producer claimed and has not written yet (the
-// prototype in benchmarks/queues_bench.cpp did); it takes the filled cells
+// prototype in the removed benchmarks/queues_bench.cpp did); it takes the filled cells
 // before it, or nothing. A producer that stops between its CAS and its
 // writes holds up the consumers of the positions after it until it writes:
 // the ring is not lock-free in that window, as Vyukov's queue is not.

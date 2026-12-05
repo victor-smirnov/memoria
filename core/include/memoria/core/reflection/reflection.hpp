@@ -37,6 +37,26 @@ Expected<U8String> normalize_type_declaration(U8StringView type_decl);
 Expected<UID256> compute_full_type_hash(U8StringView type_decl);
 UID256 compute_full_type_hash_normalized(U8StringView normalized);
 
+// The declaration's text with its constructor arguments (to_string): what a
+// container type with runtime parameters is made from.
+Expected<U8String> type_declaration_text(U8StringView type_decl);
+
+// A container type's declaration from an instance of it, and the instance
+// from the declaration: the C++ type's name, and a default instance. A type
+// with runtime parameters (the key type of Map<WritKey, V>) spells them as
+// constructor arguments, which the canonical name drops: its factory is
+// found by the name, its instance made from the declaration.
+template <typename T>
+struct TypeDeclText {
+    static U8String text(const T&) {
+        return TypeNameFactory<T>::name();
+    }
+
+    static T make(const TypeSignature&) {
+        return T{};
+    }
+};
+
 // Registers Uid256 and Uid64 as Writ user datatypes (tools/writ_datatypes.hpp).
 void register_writ_datatypes();
 
@@ -64,8 +84,8 @@ public:
         return TypeNameFactory<T>::name();
     }
 
-    Any create_cxx_instance(const TypeSignature&) override {
-        return Any(T{});
+    Any create_cxx_instance(const TypeSignature& signature) override {
+        return Any(TypeDeclText<T>::make(signature));
     }
 };
 

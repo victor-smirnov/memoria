@@ -95,6 +95,39 @@ public:
         }
     }
 
+    // The next leaf with entries of stream S: leaves of none after this one
+    // (a multimap's leaves of values only, under S = 0) are passed by the
+    // sizes in their parents, not visited (ctr_get_next_node_in). Not a ride:
+    // the path moves as ctr_next_leaf's does, and the prefixes are carried,
+    // the passed subtrees' sizes added. Null when no leaf after this one has
+    // entries of S.
+    template <size_t S, typename StateTypeT>
+    Expected<IterSharedPtr<StateTypeT>> ctr_next_leaf_in(this const MyType& self, const StateTypeT* current)
+    {
+        IterSharedPtr<StateTypeT> state = self.make_block_iterator_state(std::type_identity<StateTypeT>{});
+        state->prepare_ride(*current);
+        auto tmp = current->prepare_next_leaf();
+        Position skipped{};
+        LOGOS_TRY(auto has_next, self.template ctr_get_next_node_in<S>(state->path(), 0, skipped));
+        if (!has_next) {
+            return IterSharedPtr<StateTypeT>{};
+        }
+        if (current->iter_prefix_valid()) {
+            Position p = current->iter_leaf_prefix();
+            const Position sizes = self.ctr_leaf_sizes(current->path().leaf());
+            for (size_t s = 0; s < static_cast<size_t>(Ctx::layout::table.streams); s++) {
+                p[s] += sizes[s] + skipped[s];
+            }
+            state->iter_set_leaf_prefix(p);
+        }
+        else {
+            state->iter_invalidate_prefix();
+        }
+        state->on_next_leaf(tmp);
+        state->iter_prefix_source("ctr_next_leaf_in");
+        return std::move(state);
+    }
+
     template <typename StateTypeT>
     Expected<IterSharedPtr<StateTypeT>> ctr_prev_leaf(this const MyType& self, const StateTypeT* current)
     {
@@ -253,23 +286,30 @@ public:
     {
         static_assert(rides::ride_of(RD).start == rides::Start::root, "ctr_ride_root: a ride from the root");
 
-        const TreePathT empty{};
-        LOGOS_TRY(auto r, rides::run_at<RD>(self, empty, 0, target));
+        // The ride builds its path in the state's (a pooled state keeps its
+        // path's storage).
+        IterSharedPtr<StateTypeT> state = self.make_block_iterator_state(state_tag);
+        static const TreePathT empty{};   // a ride from the root starts from no path
+        // The result read in place, [[indeterminate]]: C++26 would zero the
+        // ride indexes it holds before the call writes them (and LOGOS_TRY
+        // would copy it, zeroed again).
+        auto ride [[indeterminate]] = rides::run_into<RD>(self, empty, 0, target, state->path());
+        if (!ride) [[unlikely]] {
+            return std::unexpected(std::move(ride.error()));
+        }
+        auto& r = *ride;
         if (result) {
             *result = r.result;
         }
 
-        IterSharedPtr<StateTypeT> state = self.make_block_iterator_state(state_tag);
-        state->path() = std::move(r.path);
-
-        const TreePathT& path = state->path();
-        Position prefix{};
-        for (size_t l = 1; l < path.size(); l++) {
+        // The prefixes stay pending (the children the ride chose): a point
+        // read does not read them, a read or a change of the path sums them.
+#ifndef NDEBUG
+        for (size_t l = 1; l < state->path().size(); l++) {
             MEMORIA_ASSERT(r.indexes.has_chosen(l), ==, true);
-            self.branch_dispatcher().dispatch(path[l], typename bt::BlockIterState<Ctx>::BranchPrefixFn{},
-                                              r.indexes.chosen[l], prefix);
         }
-        state->iter_set_leaf_prefix(prefix);
+#endif
+        state->iter_set_prefix_pending(r.indexes.chosen);
         state->finish_ride(r.result.leaf_pos, r.result.leaf_size, r.result.before_start);
         state->iter_prefix_source(rides::ride_of(RD).name);
         return std::move(state);
@@ -284,7 +324,11 @@ public:
         static_assert(rides::ride_of(RD).start == rides::Start::forward || rides::ride_of(RD).start == rides::Start::backward,
                       "ctr_ride_from: a ride from a position");
 
-        LOGOS_TRY(auto r, rides::run_at<RD>(self, current->path(), start_pos, target));
+        auto ride [[indeterminate]] = rides::run_at<RD>(self, current->path(), start_pos, target);   // as in ctr_ride_root()
+        if (!ride) [[unlikely]] {
+            return std::unexpected(std::move(ride.error()));
+        }
+        auto& r = *ride;
         if (result) {
             *result = r.result;
         }
@@ -354,7 +398,11 @@ public:
                                             const Target& target = Target{})
     {
         static_assert(rides::ride_of(RD).start == rides::Start::uptree, "ctr_ride_uptree: an uptree ride");
-        LOGOS_TRY(auto r, rides::run_at<RD>(self, path, pos, target));
+        auto ride [[indeterminate]] = rides::run_at<RD>(self, path, pos, target);   // as in ctr_ride_root()
+        if (!ride) [[unlikely]] {
+            return std::unexpected(std::move(ride.error()));
+        }
+        auto& r = *ride;
         return r.result;
     }
 

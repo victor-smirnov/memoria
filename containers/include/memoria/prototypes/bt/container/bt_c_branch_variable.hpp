@@ -158,27 +158,13 @@ Expected<void> bt::BranchVariablePart<Ctx>::ctr_update_path(this MyType& self, T
 
     auto parent_idx = self.ctr_get_parent_idx(path, level);
 
-    LOGOS_TRY(auto using_next_node, self.ctr_update_branch_nodes(path, level + 1, parent_idx, entry));
+    LOGOS_TRY(bool in_next_half, self.ctr_update_branch_nodes(path, level + 1, parent_idx, entry));
+    (void)in_next_half;
 
-    // Locating current child ID in the parent path[level+1].
-    auto child_idx = self.ctr_find_child_idx(path[level + 1], path[level]->id());
-    if (child_idx == std::numeric_limits<size_t>::max())
-    {
-        // If no child is found in the parent, then we are looking eigher in the right,
-        // or in the left parent's siblings.
-        if (using_next_node)
-        {
-            LOGOS_TRY_VOID(self.ctr_expect_prev_node(path, level + 1));
-        }
-        else {
-            LOGOS_TRY_VOID(self.ctr_expect_next_node(path, level + 1));
-        }
-
-        // The child is in one of the two parents.
-        auto child_idx2 = self.ctr_find_child_idx(path[level + 1], path[level]->id());
-        if (MMA_UNLIKELY(child_idx2 == std::numeric_limits<size_t>::max())) {
-            panic("ctr_update_path(): node {} is not found in its parent", path[level]->id());
-        }
+    // A split of the parent leaves path[level + 1] at the half that holds
+    // the child (ctr_update_branch_nodes()).
+    if (MMA_UNLIKELY(self.ctr_find_child_idx(path[level + 1], path[level]->id()) == std::numeric_limits<size_t>::max())) {
+        panic("ctr_update_path(): node {} is not found in its parent", path[level]->id());
     }
 
     return {};

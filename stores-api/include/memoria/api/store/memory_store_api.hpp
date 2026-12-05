@@ -62,6 +62,7 @@ public:
 
     virtual SnapshotPtr master() = 0;
     virtual SnapshotPtr find(const SnapshotID& snapshot_id) = 0;
+    // kb-anchor: store.memory.find_branch
     virtual SnapshotPtr find_branch(U8StringRef name) = 0;
 
     virtual void set_master(const SnapshotID& txn_id) = 0;
@@ -140,6 +141,7 @@ public:
     virtual U8String snapshot_metadata() const = 0;
     virtual void set_snapshot_metadata(U8StringRef metadata) = 0;
     virtual void lock_data_for_import() = 0;
+    // kb-anchor: store.memory.branch
     virtual SnapshotPtr branch() = 0;
     virtual bool has_parent() const = 0;
     virtual SnapshotPtr parent() = 0;
@@ -240,7 +242,9 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
     }
 }
 
+// kb-anchor: store.memory.create
 SharedPtr<IMemoryStore<CoreApiProfile>> create_memory_store();
+// kb-anchor: store.memory.load
 SharedPtr<IMemoryStore<CoreApiProfile>> load_memory_store(U8String path);
 SharedPtr<IMemoryStore<CoreApiProfile>> load_memory_store(InputStreamHandler* input_stream);
 bool is_memory_store(U8String path);

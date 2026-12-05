@@ -89,6 +89,7 @@ struct PeerIdentity {
 // code and its one-line chain.
 using RequestHandlerFn = std::function<Expected<Response> (PoolSharedPtr<Context>)>;
 
+// kb-anchor: runtime.hrpc.endpoints
 class EndpointRepository {
 public:
     virtual void add_handler(const EndpointID& endpoint_id, RequestHandlerFn handler) = 0;

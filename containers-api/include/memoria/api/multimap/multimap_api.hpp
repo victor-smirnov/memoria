@@ -17,13 +17,22 @@
 #pragma once
 
 #include <memoria/api/common/ctr_api_btfl.hpp>
+#include <memoria/api/common/dt_input.hpp>
 #include <memoria/core/tools/span.hpp>
 #include <memoria/api/multimap/multimap_api_factory.hpp>
+#include <memoria/api/common/frame.hpp>
 
 #include <memory>
 #include <tuple>
 
 namespace memoria {
+
+// A multimap's frames: keys, and values in runs of keys.
+template <typename Key, typename Value>
+constexpr FrameSpec frame_spec<Multimap<Key, Value>> = FrameSpecBuilder()
+    .stream("keys").substream("key", ^^Key)
+    .stream("values").runs_of("keys").substream("value", ^^Value)
+    .build();
 
 template <typename Key, typename Value, typename Profile>
 struct MultimapValuesChunk;
@@ -39,8 +48,8 @@ struct MultimapKeysChunk: ChunkIteratorBase<MultimapKeysChunk<Key, Value, Profil
     using KeyView = DTTViewType<Key>;
     using ValuesChunkPtr = IterSharedPtr<MultimapValuesChunk<Key, Value, Profile>>;
 
-    virtual DTView<Key> current_key() const = 0;
-    virtual DTSpan<Key> keys() const = 0;
+    virtual DTRef<Key> current_key() const = 0;
+    virtual DTColumnT<Key> keys() const = 0;
 
     //virtual ChunkPtr read_to(BatchDTBuffer<Key>& buffer, CtrSizeT num) const = 0;
 
@@ -48,6 +57,11 @@ struct MultimapKeysChunk: ChunkIteratorBase<MultimapKeysChunk<Key, Value, Profil
 
     virtual ValuesChunkPtr values_chunk() const = 0;
     virtual ValuesChunkPtr values_chunk(size_t idx) const = 0;
+
+    // The chunk's leaf as a frame of its container's schema (frame_spec,
+    // api/common/frame.hpp; docs/ctr-api-design.md, section 11); the tail
+    // of "values" is the run of the leaf's last key after the leaf.
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const = 0;
 };
 
 
@@ -64,9 +78,9 @@ struct MultimapValuesChunk: ChunkIteratorBase<MultimapValuesChunk<Key, Value, Pr
 
     virtual ~MultimapValuesChunk() noexcept = default;
 
-    virtual DTView<Value> current_value() const = 0;
+    virtual DTRef<Value> current_value() const = 0;
 
-    virtual DTSpan<Value> values() const = 0;
+    virtual DTColumnT<Value> values() const = 0;
 
     //virtual ChunkPtr read_to(BatchDTBuffer<Value>& buffer, CtrSizeT num) const = 0;
 
@@ -114,6 +128,12 @@ public:
     virtual bool remove_all(const KeyView& from, const KeyView& to) MEMORIA_READ_ONLY_API //[from, to)
     virtual bool remove_from(const KeyView& from) MEMORIA_READ_ONLY_API //[from, end)
     virtual bool remove_before(const KeyView& up_to) MEMORIA_READ_ONLY_API //[begin, up_to)
+
+    // The keys [from, to) by position (seek_key()), with their values: no
+    // search, so it works whatever the order of the keys (a batch may
+    // insert keys out of order). INVALID_ARGUMENT unless
+    // from <= to <= size(), before anything changes.
+    virtual void remove_keys(CtrSizeT from, CtrSizeT to) MEMORIA_READ_ONLY_API
 
     virtual CtrSizeT size() const = 0;
 
@@ -180,6 +200,44 @@ public:
     }
 
     virtual void insert_entries(KeyView before, CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
+
+    // The names L3's concepts take (Chunked, Searchable, Removable;
+    // docs/ctr-api-design.md, section 5, "Multimap: groups"), over the
+    // functions above: the keys are the entries, each with its run of values.
+
+    KeysChunkPtrT seek_entry(CtrSizeT pos) const {
+        return seek_key(pos);
+    }
+
+    KeysChunkPtrT find(const KeyView& key) const {
+        return find_key(key);
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    KeysChunkPtrT find(const K& key) const {
+        return find_key(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    KeysChunkPtrT find(const K&) const = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    void remove(CtrSizeT from, CtrSizeT to) {
+        remove_keys(from, to);
+    }
+
+    void append(CtrBatchInputFn<CtrInputBuffer> producer) {
+        append_entries(std::move(producer));
+    }
+
+    void prepend(CtrBatchInputFn<CtrInputBuffer> producer) {
+        prepend_entries(std::move(producer));
+    }
+
+    void insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer) {
+        insert_entries(before, std::move(producer));
+    }
 
     MMA_DECLARE_ICTRAPI();
 };

@@ -32,6 +32,7 @@
 #include <memoria/api/set/set_api.hpp>
 
 #include <memoria/containers/collection/collection_entry_impl.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_writ_keys.hpp>
 
 #include <vector>
 
@@ -94,14 +95,55 @@ public:
     using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
     using ContainerTypeName = typename Ctx::name;
 
-    void configure_types(this MyType& self, const ContainerTypeName& type_name,
-        BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data) {
+    using WritKeys = bt::WritKeyExtData<Ctx, EntriesPath>;
 
+    // A container of Writ keys keeps its declared key type in the keys'
+    // ext data (bt_tools_writ_keys.hpp).
+    Expected<void> configure_types(this MyType& self, const ContainerTypeName& type_name,
+        BranchNodeExtData& branch_node_ext_data,
+        LeafNodeExtData& leaf_node_ext_data)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::configure(type_name.key(), branch_node_ext_data, leaf_node_ext_data);
+        }
+        return {};
+    }
+
+    // The declared key type of a container of Writ keys.
+    Expected<const DatatypeDescr*> ctr_writ_key_type(this const MyType& self) requires std::is_same_v<Key, WritKey> {
+        return WritKeys::key_type(self.leaf_node_ext_data());
+    }
+
+    // A key given to the container: for Writ keys, a key image of the
+    // declared type (INVALID_ARGUMENT otherwise).
+    Expected<void> ctr_check_key(this const MyType& self, const KeyView& key)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::check(self.leaf_node_ext_data(), key);
+        }
+        else {
+            return {};
+        }
+    }
+
+    // A batch of Writ keys is converted to the declared key type as the
+    // producer appends to it (writ_key_input.hpp); read_to() fills one too.
+    Expected<void> ctr_prepare_batch_input(this const MyType& self, CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return WritKeys::prepare_batch(self.leaf_node_ext_data(), input);
+    }
+
+    // A filled batch of Writ keys: of the declared key type.
+    Expected<void> ctr_check_batch_input(this const MyType& self, const CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return WritKeys::check_batch(self.leaf_node_ext_data(), input);
     }
 
     Expected<IterSharedPtr<CollectionChunkImplT>> ctr_set_find(this const MyType& self, const KeyView& k)
     {
+        LOGOS_TRY_VOID(self.ctr_check_key(k));
         return self.template ctr_ride_root<bt::rides::standard::find_key>(std::type_identity<CollectionChunkImplT>{}, k);
     }
 
@@ -113,14 +155,6 @@ public:
 
 
 
-    /**
-     * Returns true if the set contains the element
-     */
-    bool contains(this MyType& self, const KeyView& k)
-    {
-        auto iter = value_or_throw(self.ctr_set_find(k));
-        return iter->is_found(k);
-    }
 
 
     void read_to(this const MyType& self, CtrInputBuffer& buffer, CtrSizeT start, CtrSizeT length)
@@ -129,6 +163,9 @@ public:
         // leaf is read from `start`'s position, the next ones from 0.
         if (length <= 0) {
             return;
+        }
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            value_or_throw(self.ctr_prepare_batch_input(buffer));
         }
         auto ii = value_or_throw(self.ctr_seek_entry(start));
         CtrSizeT cnt{};
@@ -164,10 +201,6 @@ struct ReadApi: Base {
 
     ChunkPtr find(const KeyView& key) const override {
         return this->adapted().set::CtrRApiPart<Ctx>::find(key);
-    }
-
-    bool contains(const KeyView& key) override {
-        return this->adapted().set::CtrRApiPart<Ctx>::contains(key);
     }
 
     void read_to(CtrInputBuffer& buffer, CtrSizeT start, CtrSizeT length) const override {

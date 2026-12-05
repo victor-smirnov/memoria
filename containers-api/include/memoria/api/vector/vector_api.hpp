@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,6 +32,12 @@
 #include <vector>
 
 namespace memoria {
+
+// A vector's frames: a stream of values.
+template <typename DataType>
+constexpr FrameSpec frame_spec<Vector<DataType>> = FrameSpecBuilder()
+    .stream("entries").substream("value", ^^DataType)
+    .build();
     
 template <typename DataType, typename Profile>
 struct ICtrApi<Vector<DataType>, Profile>: public ICtrApi<Collection<DataType>, Profile> {
@@ -49,7 +56,7 @@ struct ICtrApi<Vector<DataType>, Profile>: public ICtrApi<Collection<DataType>, 
     virtual void read_to(CtrInputBuffer& buffer, CtrSizeT start, CtrSizeT length) const = 0;
     virtual ChunkIteratorPtr insert(CtrSizeT at, CtrInputBuffer& buffer) MEMORIA_READ_ONLY_API
 
-    virtual DTView<DataType> get(CtrSizeT pos) const = 0;
+    virtual DTRef<DataType> get(CtrSizeT pos) const = 0;
     virtual void set(CtrSizeT pos, const ViewType& view) MEMORIA_READ_ONLY_API
 
     virtual ChunkIteratorPtr prepend(CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API

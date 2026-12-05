@@ -74,10 +74,12 @@ struct MEMORIA_PART(bt::Access::write) InsertBatchCommonPart {
         CtrSizeT subtree_size() const {return subtree_size_;}
     };
 
-    // The subtree under node_id goes with the node (its block is unreferenced).
+    // A subtree built of a leaf provider's leaves that did not fit in the
+    // node: its branch nodes go, its leaves stay for the provider, rolled
+    // back, to give again.
     Expected<void> ctr_remove_subtree(this MyType& self, const BlockID& node_id)
     {
-        return self.ctr_unref_block(node_id);
+        return self.ctr_remove_built_subtree(node_id);
     }
 
 
@@ -188,14 +190,17 @@ struct MEMORIA_PART(bt::Access::write) InsertBatchCommonPart {
         TreeNodePtr& head() {return head_;}
         TreeNodePtr& tail() {return tail_;}
 
-        // Drops the references the list holds on its nodes.
+        // Drops the references the list holds on its nodes (ctr_ref_block()
+        // in ctr_create_leaf_data_list()). Without CoW there are none, and
+        // the nodes, in the tree now, stay: ctr_unref_block() would remove
+        // them.
         Expected<void> do_finish()
         {
             TreeNodePtr node = head_;
             while (node)
             {
                 auto next_id = node->next_leaf_id();
-                LOGOS_TRY_VOID(ctr_.ctr_unref_block(node->id()));
+                LOGOS_TRY_VOID(ctr_.ctr_release_block_ref(node->id()));
 
                 if (next_id.is_set()) {
                     LOGOS_TRY(auto next, ctr_.store().getBlock(next_id));
@@ -269,6 +274,10 @@ struct MEMORIA_PART(bt::Access::write) InsertBatchCommonPart {
         while (provider.hasData())
         {
             if (self.ctr_is_at_the_end(path.leaf(), last_pos)) {
+                // The rest starts where this leaf's part ends: with no new
+                // leaves (the producer's last call added nothing), that is
+                // the end of the insertion.
+                pos = last_pos;
                 return self.ctr_insert_data_rest(path, pos, provider);
             }
 
@@ -312,14 +321,29 @@ struct MEMORIA_PART(bt::Access::write) InsertBatchCommonPart {
             LOGOS_TRY(auto node, self.ctr_create_node(0, false, true, block_size));
             LOGOS_TRY_VOID(self.ctr_ref_block(node));
 
+            LOGOS_TRY_VOID(self.ctr_insert_data_into_leaf(node.as_immutable(), Position(), provider));
+
+            if (MMA_UNLIKELY(self.ctr_leaf_sizes(node.as_immutable()).sum() == 0))
+            {
+                // A new leaf of the container's smallest size or larger
+                // (ctr_node_size()) takes an entry; one that does not fit
+                // an empty leaf is an error, not a loop of empty leaves.
+                int32_t node_size = node->header().memory_block_size();
+                BlockID node_id = node->id();
+                node = TreeNodePtr{};
+                // The list's reference (ctr_ref_block() above) is its only
+                // one.
+                LOGOS_TRY_VOID(self.ctr_unref_block(node_id));
+                return make_error(ErrorCode::INVALID_ARGUMENT,
+                    "An entry does not fit an empty leaf of {} bytes", node_size);
+            }
+
             if (head.isSet()){
                 current->next_leaf_id() = node->id();
             }
             else {
                 head = node;
             }
-
-            LOGOS_TRY_VOID(self.ctr_insert_data_into_leaf(node.as_immutable(), Position(), provider));
 
             current = node;
             total++;

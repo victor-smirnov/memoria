@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/packed/sseq/ssrleseq/ssrleseq_reindex_fn.hpp>
@@ -32,7 +33,7 @@ namespace memoria {
 template <typename ExtData, typename PkdStruct>
 class PackedSSRLESeqSO {
     ExtData* ext_data_;
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
     std::tuple<> index_ext_data_;
 
     using MyType = PackedSSRLESeqSO;
@@ -84,7 +85,7 @@ public:
 
 
     PackedSSRLESeqSO() : ext_data_(), data_() {}
-    PackedSSRLESeqSO(ExtData* ext_data, PkdStruct* data) :
+    PackedSSRLESeqSO(ExtData* ext_data, PkdRef<PkdStruct> data) :
         ext_data_(ext_data), data_(data)
     {}
 
@@ -93,7 +94,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(ExtData* ext_data, PkdStruct* data)  {
+    void setup(ExtData* ext_data, PkdRef<PkdStruct> data)  {
         ext_data_ = ext_data;
         data_ = data;
     }
@@ -102,36 +103,36 @@ public:
         ext_data_ = ext_data;
     }
 
-    void setup(PkdStruct* data)  {
+    void setup(PkdRef<PkdStruct> data)  {
         data_ = data;
     }
 
     SumIndexSO sum_index() {
-        return SumIndexSO{&index_ext_data_, data_->sum_index()};
+        return SumIndexSO{&index_ext_data_, data_.template child<SumIndexT>(PkdStruct::SUM_INDEX)};
     }
 
     SumIndexSO sum_index() const {
-        return SumIndexSO{const_cast<ExtData*>(&index_ext_data_), const_cast<SumIndexT*>(data_->sum_index())};
+        return SumIndexSO{const_cast<ExtData*>(&index_ext_data_), data_.template child<SumIndexT>(PkdStruct::SUM_INDEX)};
     }
 
     SizeIndexSO size_index() {
-        return SizeIndexSO{ &index_ext_data_, data_->size_index()};
+        return SizeIndexSO{&index_ext_data_, data_.template child<SizeIndexT>(PkdStruct::SIZE_INDEX)};
     }
 
     SizeIndexSO size_index() const {
-        return SizeIndexSO{const_cast<ExtData*>(&index_ext_data_), const_cast<SizeIndexT*>(data_->size_index())};
+        return SizeIndexSO{const_cast<ExtData*>(&index_ext_data_), data_.template child<SizeIndexT>(PkdStruct::SIZE_INDEX)};
     }
 
 
     operator bool() const  {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
     const ExtData* ext_data() const  {return ext_data_;}
     ExtData* ext_data()  {return ext_data_;}
 
-    const PkdStruct* data() const  {return data_;}
-    PkdStruct* data()  {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     size_t size() const  {
         return (size_t)data_->size();
@@ -297,6 +298,20 @@ public:
         return rank_eq(size, symbol);
     }
 
+    // The ranks of all the symbols over the whole sequence, in one pass:
+    // a leaf's entry asks them all (leaf_max_entry), and sum(symbol) scans
+    // a sequence without an index once for every symbol
+    // (docs/packed-performance.md, 5.19).
+    template <typename T>
+    void sums(Span<T> out) const
+    {
+        MEMORIA_ASSERT(out.size(), ==, AlphabetSize);
+        for (T& vv: out) {
+            vv = T{};
+        }
+        ranks(size(), out);
+    }
+
     SeqSizeT rank_neq(SymbolT symbol) const {
         SeqSizeT size = this->size();
         return rank_neq(size, symbol);
@@ -432,6 +447,12 @@ public:
 
     SelectResult select_fw_eq(SeqSizeT rank, SymbolT symbol) const {
         return select_fw_fn(rank, symbol, SelectFwEqFn());
+    }
+
+    // The places of the rank-th symbol `symbol` and of the next one, by one
+    // search: select_fw_eq(rank, symbol) and select_fw_eq(rank + 1, symbol).
+    std::pair<SelectResult, SelectResult> select_fw_eq_pair(SeqSizeT rank, SymbolT symbol) const {
+        return select_fw_pair_fn(rank, symbol, SelectFwEqFn());
     }
 
     SelectResult select_fw_neq(SeqSizeT rank, SymbolT symbol) const {
@@ -732,39 +753,51 @@ public:
 
 
 
-    struct InsertStepUS: PkdStructUpdateStepBase<MyType> {
+    // The runs from `unit_start` on with symbols [start, end) replaced by
+    // `runs` (an insert: start == end; a remove: no runs). The code units
+    // before `unit_start`, the start of the run that holds the symbol before
+    // `start`, stay as they are: only the runs from it on are decoded, and the
+    // result is written from it (as split_to() does). From the run before the
+    // place, not from the place: what comes in or is left can join that run,
+    // an append at the end too.
+    struct TailEdit {
         std::vector<SymbolsRunT> runs;
+        size_t unit_start;
+    };
+
+    struct InsertStepUS: PkdStructUpdateStepBase<MyType> {
+        // The runs from code unit `unit_start` on; the units before it stay.
+        std::vector<SymbolsRunT> runs;
+        size_t unit_start{};
         size_t new_code_units;
         SeqSizeT size;
     };
 
+    // The code units before the run that holds the symbol before `idx` stay
+    // as they are: only the runs from that run on are decoded, joined with
+    // `runs`, compacted and written back (as split_to() does). From that run,
+    // not from the place: the new runs can join the run before them, an
+    // append at the end too.
     PkdUpdateStatus prepare_insert(SeqSizeT idx, UpdateState& update_state, Span<const SymbolsRunT> runs)
     {
-        std::vector<SymbolsRunT> left;
-        std::vector<SymbolsRunT> right;
+        MEMORIA_ASSERT(idx, <=, data_->metadata()->size());
+        return prepare_insert_edit(edit_tail(idx, idx, runs), count_symbols(runs), update_state);
+    }
 
-        SeqSizeT size = this->size();
-        MEMORIA_ASSERT(idx, <=, size);
+    // An insert of `size` symbols whose runs `edit` holds already.
+    PkdUpdateStatus prepare_insert_edit(TailEdit&& edit, SeqSizeT size, UpdateState& update_state)
+    {
+        InsertStepUS* step = update_state.template make_new<InsertStepUS>();
 
-        {
-            split_buffer(left, right, idx);
+        step->runs = std::move(edit.runs);
+        step->unit_start = edit.unit_start;
+        step->new_code_units = RunTraits::compute_size(step->runs, edit.unit_start);
+        step->size = size;
 
-            append_all(left, runs);
-            append_all(left, to_const_span(right));
+        size_t required_block_size = PkdStruct::compute_block_size(step->new_code_units * sizeof(CodeUnitT));
+        size_t existing_block_size = data_->block_size();
 
-            compactify_runs(left);
-
-            InsertStepUS* step = update_state.template make_new<InsertStepUS>();
-
-            step->runs = std::move(left);
-            step->new_code_units = RunTraits::compute_size(step->runs, 0);
-            step->size = count_symbols(runs);
-
-            size_t required_block_size = PkdStruct::compute_block_size(step->new_code_units * sizeof(CodeUnitT));
-            size_t existing_block_size = data_->block_size();
-
-            return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
-        }
+        return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
     }
 
     size_t get_code_units_num(const UpdateState& update_state) const {
@@ -780,45 +813,34 @@ public:
         data_->resize_block(PkdStruct::SYMBOLS, step->new_code_units * sizeof(CodeUnitT));
 
         Span<CodeUnitT> atoms = data_->symbols_block();
-        RunTraits::write_segments_to(step->runs, atoms, 0);
+        RunTraits::write_segments_to(step->runs, atoms, step->unit_start);
 
         Metadata* meta = data_->metadata();
         meta->set_code_units(step->new_code_units);
         meta->add_size(step->size);
 
-        do_reindex(to_span(step->runs));
+        rebuild_index(step->unit_start);
     }
 
 
     PkdUpdateStatus prepare_update(SeqSizeT idx, UpdateState& update_state, Span<const SymbolsRunT> runs)
     {
-        std::vector<SymbolsRunT> left;
-        std::vector<SymbolsRunT> right;
+        SeqSizeT run_size = count_symbols(runs);
+        MEMORIA_ASSERT(idx + run_size, <=, data_->metadata()->size());
 
-        SeqSizeT size = this->size();
-        MEMORIA_ASSERT(idx, <=, size);
+        TailEdit edit = edit_tail(idx, idx + run_size, runs);
 
-        {
-            SeqSizeT run_size = count_symbols(runs);
+        InsertStepUS* step = update_state.template make_new<InsertStepUS>();
 
-            auto syms = iterator().as_vector();
-            remove_block(left, right, syms, idx, idx + run_size);
+        step->runs = std::move(edit.runs);
+        step->unit_start = edit.unit_start;
+        step->new_code_units = RunTraits::compute_size(step->runs, edit.unit_start);
+        step->size = SeqSizeT{};
 
-            append_all(left, runs);
-            append_all(left, to_const_span(right));
+        size_t required_block_size = PkdStruct::compute_block_size(step->new_code_units * sizeof(CodeUnitT));
+        size_t existing_block_size = data_->block_size();
 
-            compactify_runs(left);
-
-            InsertStepUS* step = update_state.template make_new<InsertStepUS>();
-
-            step->runs = std::move(left);
-            step->new_code_units = RunTraits::compute_size(step->runs, 0);
-
-            size_t required_block_size = PkdStruct::compute_block_size(step->new_code_units * sizeof(CodeUnitT));
-            size_t existing_block_size = data_->block_size();
-
-            return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
-        }
+        return update_state.allocator_state()->inc_allocated(existing_block_size, required_block_size);
     }
 
 
@@ -830,7 +852,9 @@ public:
 
 
     struct RemoveStepUS: PkdStructUpdateStepBase<MyType> {
+        // The runs from code unit `unit_start` on; the units before it stay.
         std::vector<SymbolsRunT> runs;
+        size_t unit_start{};
         size_t new_code_units;
         SeqSizeT size;
     };
@@ -846,14 +870,13 @@ public:
 
         if (end > start)
         {
-            std::vector<SymbolsRunT> runs = iterator().as_vector();
+            TailEdit edit = edit_tail(start, end, Span<const SymbolsRunT>{});
 
             RemoveStepUS* step = update_state.template make_new<RemoveStepUS>();
-            remove_block(step->runs, to_const_span(runs), start, end);
 
-            compactify_runs(step->runs);
-
-            step->new_code_units = RunTraits::compute_size(step->runs, 0);
+            step->runs = std::move(edit.runs);
+            step->unit_start = edit.unit_start;
+            step->new_code_units = RunTraits::compute_size(step->runs, edit.unit_start);
 
             size_t required_block_size = PkdStruct::compute_block_size(step->new_code_units * sizeof(CodeUnitT));
             size_t existing_block_size = data_->block_size();
@@ -877,12 +900,12 @@ public:
             data_->resize_block(PkdStruct::SYMBOLS, step->new_code_units * sizeof(CodeUnitT));
 
             Span<CodeUnitT> atoms = data_->symbols_block();
-            RunTraits::write_segments_to(step->runs, atoms, 0);
+            RunTraits::write_segments_to(step->runs, atoms, step->unit_start);
 
             meta->set_code_units(step->new_code_units);
             meta->sub_size(step->size);
 
-            return do_reindex(to_span(step->runs));
+            return rebuild_index(step->unit_start);
         }
     }
 
@@ -1012,8 +1035,13 @@ public:
             UpdateState& update_state
     )
     {
-        std::vector<SymbolsRunT> syms = buffer.symbol_runs(start, size);
-        return prepare_insert(at, update_state, syms);
+        MEMORIA_ASSERT(at, <=, data_->metadata()->size());
+        // The buffer's runs go straight into the runs the insert writes
+        // (docs/packed-performance.md, 5.19).
+        TailEdit edit = edit_tail_by(at, at, [&](std::vector<SymbolsRunT>& out) {
+            buffer.symbol_runs_to(out, start, size);
+        });
+        return prepare_insert_edit(std::move(edit), size, update_state);
     }
 
 
@@ -1401,38 +1429,47 @@ private:
         }
     };
 
-    template <typename Fn>
-    SelectResult select_fw_fn(SeqSizeT rank, SymbolT symbol, Fn&& fn) const
-    {
-        MEMORIA_ASSERT(symbol, <, AlphabetSize);
-
+    // Where a forward select scans from: the first run of the index block
+    // that holds the rank-th symbol, with the symbols and the matches before
+    // it; the whole sequence without an index. No value when the sequence has
+    // fewer matches (`rank_sum` is then their number).
+    struct SelectStart {
         size_t unit_pos;
         SeqSizeT rank_sum;
         SeqSizeT size_sum;
+        bool found;
+    };
 
-        if (data_->has_index()) {
+    template <typename Fn>
+    SelectStart select_start(SeqSizeT rank, SymbolT symbol, Fn& fn) const
+    {
+        MEMORIA_ASSERT(symbol, <, AlphabetSize);
+
+        if (data_->has_index())
+        {
             SumIndexSO sums = sum_index();
-
             auto res = fn.index_fn(sums, rank, symbol);
-            if (res.idx() < sums.size())
-            {
-                unit_pos = res.idx() * AtomsPerBlock;
-                rank_sum = res.prefix();
-
-                SizeIndexSO sizes  = size_index();
-                size_sum = sizes.sum(0, res.idx());
+            if (res.idx() < sums.size()) {
+                return SelectStart{res.idx() * AtomsPerBlock, res.prefix(), size_index().sum(0, res.idx()), true};
             }
-            else {
-                return SelectResult{size(), (RunSizeT)res.prefix()};
-            }
-        }
-        else {
-            unit_pos = 0;
-            rank_sum = SeqSizeT{0};
-            size_sum = SeqSizeT{0};
+            return SelectStart{0, res.prefix(), SeqSizeT{}, false};
         }
 
-        auto ii = iterator(unit_pos);
+        return SelectStart{0, SeqSizeT{0}, SeqSizeT{0}, true};
+    }
+
+    template <typename Fn>
+    SelectResult select_fw_fn(SeqSizeT rank, SymbolT symbol, Fn&& fn) const
+    {
+        SelectStart start = select_start(rank, symbol, fn);
+        if (!start.found) {
+            return SelectResult{size(), (RunSizeT)start.rank_sum};
+        }
+
+        SeqSizeT rank_sum = start.rank_sum;
+        SeqSizeT size_sum = start.size_sum;
+
+        auto ii = iterator(start.unit_pos);
 
         bool res{};
         SeqSizeT idx;
@@ -1459,6 +1496,47 @@ private:
         }
     }
 
+    // select_fw_fn() for the rank-th match and the next one: the scan goes
+    // on from the first.
+    template <typename Fn>
+    std::pair<SelectResult, SelectResult> select_fw_pair_fn(SeqSizeT rank, SymbolT symbol, Fn&& fn) const
+    {
+        SelectStart start = select_start(rank, symbol, fn);
+        if (!start.found) {
+            SelectResult none{size(), (RunSizeT)start.rank_sum};
+            return {none, none};
+        }
+
+        SeqSizeT rank_sum = start.rank_sum;
+        SeqSizeT size_sum = start.size_sum;
+
+        auto ii = iterator(start.unit_pos);
+
+        // The rank of the match the scan looks for: rank, then rank + 1.
+        SeqSizeT target = rank;
+        SelectResult found[2]{};
+        int n_found{};
+
+        ii.do_while([&](const SymbolsRunT& run) {
+            SeqSizeT run_rank = fn.full_rank_fn(run, symbol);
+            while (target < rank_sum + run_rank) {
+                found[n_found++] = SelectResult{fn.select_fn(run, target - rank_sum, symbol) + size_sum, rank_sum};
+                if (n_found == 2) {
+                    return false;
+                }
+                target += SeqSizeT{1};
+            }
+            rank_sum += run_rank;
+            size_sum += SeqSizeT{run.full_run_length()};
+            return true;
+        });
+
+        for (int c = n_found; c < 2; c++) {
+            found[c] = SelectResult{size(), rank_sum};
+        }
+        return {found[0], found[1]};
+    }
+
 
     SeqSizeT count_symbols(Span<const SymbolsRunT> runs)
     {
@@ -1473,6 +1551,65 @@ private:
     template <typename T1, typename T2>
     void append_all(std::vector<T1>& vv, Span<T2> span) const {
         vv.insert(vv.end(), span.begin(), span.end());
+    }
+
+    TailEdit edit_tail(SeqSizeT start, SeqSizeT end, Span<const SymbolsRunT> runs) const
+    {
+        return edit_tail_by(start, end, [&](std::vector<SymbolsRunT>& out) {
+            out.reserve(out.size() + runs.size());
+            append_all(out, runs);
+        });
+    }
+
+    // edit_tail() with the new runs appended by `append_runs(vector&)`. The
+    // decoded tail is cut in place: the part before `start` stays in the
+    // vector the result is built in, only the part after it is kept aside.
+    // An insert at a leaf's end, the batch fill's case, keeps nothing aside;
+    // it made four vectors, and copied the runs twice
+    // (docs/packed-performance.md, 5.19).
+    template <typename AppendRuns>
+    TailEdit edit_tail_by(SeqSizeT start, SeqSizeT end, AppendRuns&& append_runs) const
+    {
+        size_t unit_start{};
+        SeqSizeT local_start = start;
+        if (start) {
+            Location loc = find_run(start - SeqSizeT{1});
+            unit_start  = loc.unit_idx;
+            local_start = SeqSizeT{loc.local_symbol_idx} + SeqSizeT{1};
+        }
+
+        TailEdit edit{iterator(unit_start).as_vector(), unit_start};
+
+        // The runs after `local_start`, cut off the tail.
+        std::vector<SymbolsRunT> rest;
+        if (local_start == 0) {
+            rest = std::move(edit.runs);
+            edit.runs.clear();
+        }
+        else if (auto res = find_in_syms(to_const_span(edit.runs), local_start); res.run_idx < edit.runs.size())
+        {
+            auto s_res = edit.runs[res.run_idx].split(res.local_offset);
+            rest.reserve(edit.runs.size() - res.run_idx + 1);
+            append_all(rest, s_res.right.span());
+            append_all(rest, to_const_span(edit.runs).subspan(res.run_idx + 1));
+            edit.runs.resize(res.run_idx);
+            append_all(edit.runs, s_res.left.span());
+        }
+
+        append_runs(edit.runs);
+
+        if (end > start) {
+            std::vector<SymbolsRunT> removed;
+            std::vector<SymbolsRunT> right;
+            split_buffer(to_const_span(rest), removed, right, end - start);
+            append_all(edit.runs, to_const_span(right));
+        }
+        else {
+            append_all(edit.runs, to_const_span(rest));
+        }
+
+        compactify_runs(edit.runs);
+        return edit;
     }
 
     void split_buffer(
@@ -1521,6 +1658,15 @@ private:
     {
         ssrleseq::ReindexFn<MyType> reindex_fn;
         return reindex_fn.reindex(*this, data, compactify);
+    }
+
+    // The indexes from the code units as they are (their number is right);
+    // the units before `from_unit` have not changed since the last one.
+    MMA_PKD_OOM_SAFE
+    void rebuild_index(size_t from_unit = 0)
+    {
+        ssrleseq::ReindexFn<MyType> reindex_fn;
+        return reindex_fn.rebuild_index(*this, from_unit);
     }
 
 
@@ -1642,7 +1788,10 @@ private:
 
             if (run) {
                 SeqSizeT offset = local_idx - sum;
-                if (local_idx > sum + SeqSizeT{run.full_run_length()})
+                // The first symbol of a run is in it, not at the end of the
+                // run before (a run's end found from its last symbol was its
+                // start: ctr_leaf_run_end()).
+                if (local_idx >= sum + SeqSizeT{run.full_run_length()})
                 {
                     sum += run.full_run_length();
                     ii.next();
@@ -1690,40 +1839,6 @@ private:
     }
 
 
-    void remove_block(std::vector<SymbolsRunT>& dst_left, std::vector<SymbolsRunT>& dst_right, Span<const SymbolsRunT> runs, SeqSizeT start, SeqSizeT end) const
-    {
-        auto meta = data_->metadata();
-
-        if (end < meta->size()) {
-            if (start > SeqSizeT{0}) {
-                std::vector<SymbolsRunT> right1;
-                split_buffer(runs, dst_left, right1, start);
-
-                std::vector<SymbolsRunT> left2;
-                split_buffer(right1, left2, dst_right, end - start);
-            }
-            else {
-                std::vector<SymbolsRunT> left;
-                split_buffer(runs, left, dst_right, end);
-            }
-        }
-        else {
-            if (start > SeqSizeT{0}) {
-                std::vector<SymbolsRunT> right;
-                split_buffer(runs, dst_left, right, start);
-            }
-        }
-    }
-
-    void remove_block(std::vector<SymbolsRunT>& dst, Span<const SymbolsRunT> runs, SeqSizeT start, SeqSizeT end) const
-    {
-        std::vector<SymbolsRunT> right;
-        remove_block(dst, right, runs, start, end);
-
-        if (right.size()) {
-            append_all(dst, to_span(right));
-        }
-    }
 
 };
 

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memoria/core/error.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/memory/memory.hpp>
@@ -32,7 +33,10 @@
 #include <string>
 #include <functional>
 
-#define MEMORIA_READ_ONLY_API { MEMORIA_MAKE_GENERIC_ERROR("Read-only container").do_throw(); }
+// A mutation of a container's API. A container of a read-only snapshot
+// (SharedCtr, bt::ReadCtr) implements none, and refuses them with this body;
+// a writable one (RWSharedCtr) implements all.
+#define MEMORIA_READ_ONLY_API { ::memoria::throw_error(::memoria::make_error(::memoria::ErrorCode::REFUSED, "The container is read-only")); }
 
 namespace memoria {
 
@@ -163,7 +167,7 @@ struct CtrReferenceableBase {
     virtual void cleanup() MEMORIA_READ_ONLY_API
     virtual void flush()   MEMORIA_READ_ONLY_API
 
-    virtual void check(const CheckResultConsumerFn& fn) = 0;
+    virtual void check(const CheckResultConsumerFn& fn) const = 0;
 
     virtual CtrBlockPtr<Profile> root_block() = 0;
 

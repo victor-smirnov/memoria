@@ -37,6 +37,7 @@
 #include <memoria/containers/vector/vector_api_impl.hpp>
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
 #include <memoria/profiles/impl/cow_profile.hpp>
+#include <memoria/profiles/impl/no_cow_profile.hpp>
 
 #include <memoria/prototypes/bt/rides/shape.hpp>
 
@@ -49,13 +50,19 @@ namespace memoria::tests::model {
 namespace rd = memoria::bt::rides;
 
 // The container's implementation behind its API: CowProfile in the memory
-// store and the Cow SWMR store, CowLiteProfile in the CowLite SWMR store.
+// store and the Cow SWMR store, CowLiteProfile in the CowLite SWMR store,
+// NoCowProfile in the LMDB store.
 template <typename Name, typename Fn>
 void with_impl(const Trace& trace, StoreKind kind, const CtrPtr<Name>& ctr, Fn&& fn)
 {
     if (kind == StoreKind::memory || kind == StoreKind::cow) {
         auto* p = dynamic_cast<const bt::ReadCtr<bt::Ctx<CowProfile, Name>>*>(ctr.get());
         trace.expect(p != nullptr, std::string("the ") + store_name(kind) + " store's container is not a CowProfile one");
+        fn(*p);
+    }
+    else if (kind == StoreKind::lmdb) {
+        auto* p = dynamic_cast<const bt::ReadCtr<bt::Ctx<NoCowProfile, Name>>*>(ctr.get());
+        trace.expect(p != nullptr, "the LMDB store's container is not a NoCowProfile one");
         fn(*p);
     }
     else {
@@ -345,10 +352,13 @@ protected:
     int stream;
 
 public:
-    CtrHarness(Trace& t, StoreKind k, const std::string& test, uint64_t id_n, int32_t block, int s = 0):
+    // `name`: the container's type with its parameters (the key type of
+    // Writ keys).
+    CtrHarness(Trace& t, StoreKind k, const std::string& test, uint64_t id_n, int32_t block, int s = 0,
+               const Name& name = Name()):
         trace(t), kind(k), env(k, test), id(ctr_id(id_n)), stream(s)
     {
-        ctr = env.template create<Name>(id, block);
+        ctr = env.template create<Name>(id, block, name);
     }
 
     size_t height() override { return ctr->tree_height(); }

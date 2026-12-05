@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
@@ -32,7 +33,7 @@ namespace memoria {
 template <typename ExtData, typename PkdStruct>
 class PackedEmptyStructSO {
     ExtData* ext_data_;
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     using MyType = PackedEmptyStructSO;
 
@@ -45,7 +46,7 @@ public:
     using UpdateState = PkdStructNoOpUpdate<MyType>;
 
     PackedEmptyStructSO() noexcept: ext_data_(), data_() {}
-    PackedEmptyStructSO(ExtData* ext_data, PkdStruct* data) noexcept:
+    PackedEmptyStructSO(ExtData* ext_data, PkdRef<PkdStruct> data) noexcept:
         ext_data_(ext_data), data_(data)
     {}
 
@@ -54,7 +55,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(ExtData* ext_data, PkdStruct* data) noexcept {
+    void setup(ExtData* ext_data, PkdRef<PkdStruct> data) noexcept {
         ext_data_ = ext_data;
         data_ = data;
     }
@@ -63,19 +64,19 @@ public:
         ext_data_ = ext_data;
     }
 
-    void setup(PkdStruct* data) noexcept {
+    void setup(PkdRef<PkdStruct> data) noexcept {
         data_ = data;
     }
 
     operator bool() const noexcept {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
     const ExtData* ext_data() const noexcept {return ext_data_;}
     ExtData* ext_data() noexcept {return ext_data_;}
 
-    const PkdStruct* data() const noexcept {return data_;}
-    PkdStruct* data() noexcept {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     psize_t max_element_idx() const noexcept {
         return 0;
@@ -87,7 +88,7 @@ public:
 
     void split_to(MyType& other, size_t idx) noexcept
     {
-        return data_->split_to(other.data(), idx);
+        return data_->split_to(other.data().raw(), idx);
     }
 
     PkdUpdateStatus prepare_merge_with(const MyType&, UpdateState&) const {
@@ -95,7 +96,7 @@ public:
     }
 
     void commit_merge_with(MyType& other, UpdateState&) const noexcept {
-        return data_->commit_merge_with(other.data());
+        return data_->commit_merge_with(other.data().raw());
     }
 
     PkdUpdateStatus prepare_remove(size_t, size_t, UpdateState&) const {

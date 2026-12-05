@@ -24,6 +24,7 @@ target_link_libraries(profile_errors PRIVATE ContainersApi)
 target_include_directories(profile_errors PRIVATE
     ${CMAKE_SOURCE_DIR}/core/include
     ${CMAKE_SOURCE_DIR}/containers-api/include
+    ${CMAKE_SOURCE_DIR}/containers/include
     $<TARGET_PROPERTY:Logos::writ,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_definitions(profile_errors PRIVATE MMA_ICU_CXX_NS=icu)
 target_compile_options(profile_errors PRIVATE -freflection)
@@ -58,3 +59,5 @@ profile_error_test(11 "profile 'Stray' refers to API profile 'CoreApiProfile', w
 profile_error_test(12 "profile 'CowProfile' has API profile 'CoreApiProfile', not 'OtherApiProfile'")
 profile_error_test(13 "two profiles are named 'CowProfile'")
 profile_error_test(14 "profile 'Broken', service_containers\\[0\\] \\(memoria::Map<memoria::UID256, block_idd>\\): profile 'Broken', path 'block_idd': no slot 'block_idd'; did you mean 'block_id'\\?")
+profile_error_test(15 "API profile 'Repeated': binding 1 repeats binding 0: int to memoria::BigInt")
+profile_error_test(16 "the API profile does not take this type as a value of the datatype")

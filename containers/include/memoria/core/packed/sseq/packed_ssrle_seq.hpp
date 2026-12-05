@@ -101,6 +101,9 @@ public:
     static constexpr size_t SegmentSizeInAtoms         = RunTraits::SEGMENT_SIZE_UNITS;
 
     static_assert(BytesPerBlock % 8 == 0, "Must be multiple of 8 bytes");
+    // Runs do not cross an index block's boundary: a block is whole segments.
+    static_assert(BytesPerBlock % RunTraits::SEGMENT_SIZE_BYTES == 0,
+                  "an index block must be whole segments of runs");
 
     enum {
         METADATA, SIZE_INDEX, SUM_INDEX, SYMBOLS, TOTAL_SEGMENTS_

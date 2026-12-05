@@ -19,9 +19,12 @@
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
 #include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/prototypes/bt/bt_batch_input.hpp>
+#include <memoria/prototypes/bt/bt_structure_chunk.hpp>
 
 #include <memoria/api/common/ctr_api_btss.hpp>
 #include <memoria/core/memory/object_pool.hpp>
+
+#include <exception>
 
 namespace memoria::bt {
 
@@ -40,8 +43,96 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
 
     static constexpr bool HasStructureStream = Ctx::layout::HasStructureStream;
 
-    // Inserts `entry` into stream 0 at the iterator; splits the leaf in a half
-    // when the entry does not fit.
+    // Splits the iterator's leaf at `split_pos` and moves the iterator (its
+    // position idx in the leaf) to the half the position is in now: the
+    // right one when split_pos < idx, or split_pos == idx and not
+    // `stay_left`.
+    Expected<void> ctr_split_leaf_at_iter(this MyType& self, BlockIteratorStatePtr& iter,
+        CtrSizeT split_pos, CtrSizeT& idx, bool stay_left)
+    {
+        auto& path = iter->path();
+        LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_pos)));
+
+        if (split_pos < idx || (split_pos == idx && !stay_left)) {
+            // To the right half: the left half is before the leaf now.
+            const bool carry = iter->iter_prefix_valid();
+            Position p = carry ? iter->iter_leaf_prefix() : Position{};
+            Position left = self.ctr_leaf_sizes(path.leaf());
+            LOGOS_TRY(auto has_next, self.ctr_get_next_node(path, 0));
+            assert_success(has_next);
+            idx -= split_pos;
+            if (carry) {
+                p += left;
+                iter->iter_set_leaf_prefix(p);
+            }
+        }
+
+        // The iterator stays at the entry (it was set at the split
+        // position, which is the entry only by chance).
+        iter->iter_set_leaf_position(idx);
+        return {};
+    }
+
+    // Makes room for an entry at the iterator, after `try_entry` (an insert
+    // or an update there) has failed, and tries again after each step:
+    //  1. the leaf is split in a half (the room for ordinary entries), when
+    //     it has two entries at least; a root leaf of fewer is made an
+    //     ordinary leaf (of a new root), which has more room;
+    //  2. at the entry: it is at the start of a leaf, alone with what follows
+    //     it (an update: also split after it, alone in its leaf);
+    //  3. an insert: before the entry, an empty leaf for it alone.
+    // An entry that does not fit even then does not fit an empty leaf: the
+    // container refuses such ones before a mutation (Map), it is an error.
+    template <typename TryFn>
+    Expected<void> ctr_make_room_for_entry(this MyType& self, BlockIteratorStatePtr& iter, bool update,
+        TryFn&& try_entry)
+    {
+        auto& path = iter->path();
+        CtrSizeT idx = iter->iter_leaf_position();
+
+        // A half of one entry is none: no empty leaf stays in the tree.
+        bool done = false;
+        CtrSizeT size0 = self.ctr_leaf_sizes(path.leaf())[0];
+        if (size0 > 1) {
+            LOGOS_TRY_VOID(self.ctr_split_leaf_at_iter(iter, div_2(size0), idx, false));
+            LOGOS_TRY(done, try_entry(idx));
+        }
+        else if (path.leaf()->is_root()) {
+            // A root leaf has less room (the container's metadata): it
+            // becomes an ordinary leaf of a new root.
+            LOGOS_TRY_VOID(self.ctr_create_new_root_block(path));
+            LOGOS_TRY(done, try_entry(idx));
+        }
+
+        if (!done && idx > 0) {
+            LOGOS_TRY_VOID(self.ctr_split_leaf_at_iter(iter, idx, idx, false));
+            LOGOS_TRY(done, try_entry(idx));
+        }
+
+        if (!done)
+        {
+            CtrSizeT size = self.ctr_leaf_sizes(path.leaf())[0];
+            if (update) {
+                if (size > 1) {
+                    LOGOS_TRY_VOID(self.ctr_split_leaf_at_iter(iter, 1, idx, true));
+                    LOGOS_TRY(done, try_entry(idx));
+                }
+            }
+            else if (size > 0) {
+                LOGOS_TRY_VOID(self.ctr_split_leaf_at_iter(iter, 0, idx, true));
+                LOGOS_TRY(done, try_entry(idx));
+            }
+        }
+
+        if (!done) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "The entry does not fit into a leaf of container {}", self.name());
+        }
+
+        return {};
+    }
+
+    // Inserts `entry` into stream 0 at the iterator; makes room when the
+    // entry does not fit (ctr_make_room_for_entry()).
     template <typename Entry>
     Expected<BlockIteratorStatePtr> ctr_insert_entry(this MyType& self, BlockIteratorStatePtr&& iter,
         const Entry& entry)
@@ -56,31 +147,9 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
 
         if (!status0)
         {
-            CtrSizeT split_pos = div_2(self.ctr_leaf_sizes(path.leaf())[0]);
-            LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_pos)));
-
-            if (split_pos <= idx) {
-                // To the right half: the left half is before the leaf now.
-                const bool carry = iter->iter_prefix_valid();
-                Position p = carry ? iter->iter_leaf_prefix() : Position{};
-                Position left = self.ctr_leaf_sizes(path.leaf());
-                LOGOS_TRY(auto has_next, self.ctr_get_next_node(path, 0));
-                assert_success(has_next);
-                idx -= split_pos;
-                if (carry) {
-                    p += left;
-                    iter->iter_set_leaf_prefix(p);
-                }
-            }
-
-            // The iterator stays at the entry (it was set at the split
-            // position, which is the entry only by chance).
-            iter->iter_set_leaf_position(idx);
-
-            LOGOS_TRY(auto status1, self.template ctr_try_insert_stream_entry<0>(path, idx, entry));
-            if (!status1){
-                return make_error(ErrorCode::INVALID_ARGUMENT, "The entry does not fit into a leaf of container {}", self.name());
-            }
+            LOGOS_TRY_VOID(self.ctr_make_room_for_entry(iter, false, [&](CtrSizeT at) {
+                return self.template ctr_try_insert_stream_entry<0>(path, at, entry);
+            }));
         }
 
         iter->iter_reset_caches();
@@ -92,7 +161,8 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
     }
 
     // Updates the entry at the iterator in substream SubstreamPath of stream
-    // 0; splits the leaf in a half when the new entry does not fit.
+    // 0; makes room when the new entry does not fit
+    // (ctr_make_room_for_entry()).
     template <typename SubstreamPath, typename Entry>
     Expected<BlockIteratorStatePtr> ctr_update_entry2(this MyType& self, BlockIteratorStatePtr&& iter,
         const Entry& entry)
@@ -106,31 +176,9 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
 
         if (!status0)
         {
-            CtrSizeT split_pos = div_2(self.ctr_leaf_sizes(path.leaf())[0]);
-            LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_pos)));
-
-            if (split_pos <= idx) {
-                // To the right half: the left half is before the leaf now.
-                const bool carry = iter->iter_prefix_valid();
-                Position p = carry ? iter->iter_leaf_prefix() : Position{};
-                Position left = self.ctr_leaf_sizes(path.leaf());
-                LOGOS_TRY(auto has_next, self.ctr_get_next_node(path, 0));
-                assert_success(has_next);
-                idx -= split_pos;
-                if (carry) {
-                    p += left;
-                    iter->iter_set_leaf_prefix(p);
-                }
-            }
-
-            // The iterator stays at the entry (it was set at the split
-            // position, which is the entry only by chance).
-            iter->iter_set_leaf_position(idx);
-
-            LOGOS_TRY(auto status1, self.template ctr_try_update_stream_entry<SubstreamPath>(path, idx, entry));
-            if (!status1){
-                return make_error(ErrorCode::INVALID_ARGUMENT, "The entry does not fit into a leaf of container {}", self.name());
-            }
+            LOGOS_TRY_VOID(self.ctr_make_room_for_entry(iter, true, [&](CtrSizeT at) {
+                return self.template ctr_try_update_stream_entry<SubstreamPath>(path, at, entry);
+            }));
         }
 
         iter->iter_reset_caches();
@@ -148,13 +196,101 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
     {
         auto buf = get_reusable_shared_instance<CtrInputBuffer>(self.store().object_pools());
 
+        // The container tells the buffer what it takes (the key type of
+        // Writ keys), before the producer runs.
+        if constexpr (requires { self.ctr_prepare_batch_input(*buf.get()); }) {
+            LOGOS_TRY_VOID(self.ctr_prepare_batch_input(*buf.get()));
+        }
+
+        // Where the batch goes, by position in stream 0 (BTSS) or in the
+        // structure stream (BTFL: a batch may have no element of stream 0):
+        // the part inserted before an error of the producer is removed from
+        // there, by positions (the batch's keys may be out of order, and a
+        // search would not find them).
+        constexpr bool FL = Ctx::layout::HasStructureStream;
+        constexpr size_t PosStream = FL ? static_cast<size_t>(Ctx::layout::StructureStreamIdx) : 0;
+        const auto start = static_cast<uint64_t>(iter->iter_global_position(PosStream));
+
         bt::CtrBatchInputProvider<MyType> streaming(self, producer, *buf.get());
-        return self.ctr_insert_streaming(std::move(iter), streaming);
+        LOGOS_TRY(auto end, self.ctr_insert_streaming(std::move(iter), streaming));
+        const uint64_t consumed = FL ? streaming.consumed_elements() : streaming.consumed();
+
+        // The iterator ends after the inserted entries.
+        MEMORIA_ASSERT(static_cast<uint64_t>(end->iter_global_position(PosStream)), ==, start + consumed);
+
+        if (MMA_UNLIKELY(static_cast<bool>(streaming.producer_error()))) {
+            if constexpr (FL) {
+                LOGOS_TRY_VOID(self.ctr_remove_ss_positions(start, consumed));
+            }
+            else {
+                LOGOS_TRY_VOID(self.ctr_remove_positions(start, consumed));
+            }
+            // The tree is as before the batch: the error leaves as an
+            // exception, past ctr_mutate(), and the snapshot stays usable.
+            std::rethrow_exception(streaming.producer_error());
+        }
+
+        return std::move(end);
+    }
+
+    // Removes `size` entries of stream 0 from position `start` (in a BTFL
+    // container, keys with their values), by positions: the part of a batch
+    // inserted before its producer failed, say.
+    Expected<void> ctr_remove_positions(this MyType& self, uint64_t start, uint64_t size)
+    {
+        if (size == 0) {
+            return {};
+        }
+
+        // The container's own seek by position in stream 0: its chunk sets
+        // the positions of every stream.
+        using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+        auto seek = [&](uint64_t pos) {
+            if constexpr (requires { self.ctr_seek_key(CtrSizeT{}); }) {
+                return self.ctr_seek_key(static_cast<CtrSizeT>(pos));
+            }
+            else {
+                return self.ctr_seek_entry(static_cast<CtrSizeT>(pos));
+            }
+        };
+
+        LOGOS_TRY(auto from, seek(start));
+        LOGOS_TRY(auto to, seek(start + size));
+        LOGOS_TRY_VOID(self.ctr_remove_range(std::move(from), std::move(to)));
+        return {};
+    }
+
+    // Removes `size` elements of the structure stream of a BTFL container
+    // from position `start`, whatever data streams they are of, by
+    // positions.
+    Expected<void> ctr_remove_ss_positions(this MyType& self, uint64_t start, uint64_t size)
+        requires Ctx::layout::HasStructureStream
+    {
+        if (size == 0) {
+            return {};
+        }
+
+        static constexpr rides::Ride seek_ss = rides::ride({
+            .name  = "seek_ss",
+            .start = rides::from_root,
+            .guide = rides::gt(rides::size(rides::stream(static_cast<int>(Ctx::layout::StructureStreamIdx)))),
+        });
+        using ChunkT = bt::StructureChunkImpl<bt::ChunkTypes<Ctx>>;
+
+        LOGOS_TRY(auto from, self.template ctr_ride_root<seek_ss>(std::type_identity<ChunkT>{}, start));
+        LOGOS_TRY(auto to, self.template ctr_ride_root<seek_ss>(std::type_identity<ChunkT>{}, start + size));
+        LOGOS_TRY_VOID(self.ctr_remove_range(std::move(from), std::move(to)));
+        return {};
     }
 
     // Inserts the content of `input_buffer` at the iterator.
     Expected<BlockIteratorStatePtr> ctr_insert_batch(this MyType& self, BlockIteratorStatePtr&& iter, CtrInputBuffer& input_buffer)
     {
+        // A filled buffer: checked that it was filled for this container.
+        if constexpr (requires { self.ctr_check_batch_input(input_buffer); }) {
+            LOGOS_TRY_VOID(self.ctr_check_batch_input(input_buffer));
+        }
+
         auto producer = [](CtrInputBuffer&){
             return true;
         };

@@ -16,6 +16,7 @@
 
 
 #pragma once
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 #include <memoria/core/packed/datatype_buffer/packed_datatype_buffer_common_tools.hpp>
 
@@ -44,12 +45,12 @@ public:
         return DimensionsStart + Blocks * column_ + DataBlock;
     }
 
-    T* data() {
-        return pkd_buf_->template get<T>(data_block_num());
+    PkdPtr<T> data() {
+        return pkd_ptr(pkd_buf_->template get<T>(data_block_num()), pkd_buf_);
     }
 
-    const T* data() const {
-        return pkd_buf_->template get<const T>(data_block_num());
+    PkdPtr<const T> data() const {
+        return pkd_ptr(pkd_buf_->template get<const T>(data_block_num()), pkd_buf_);
     }
 
     static void allocate_empty(PkdStruct* alloc, size_t column)  {}
@@ -83,8 +84,8 @@ public:
 
     void set(TPtr& value, size_t row) const
     {
-        const T* dd = data();
-        value = dd + row;
+        // A view of the value: valid until zones of the block shift.
+        value = data().raw() + row;
     }
 
     void lengths(size_t& value, size_t row, size_t size) const {
@@ -125,7 +126,7 @@ public:
         size_t data_start  = start;
         size_t data_end    = data_start + size;
 
-        MemMoveBuffer(data + data_start, data + data_end, meta.size() - start);
+        MemMoveBuffer(data.raw() + data_start, data.raw() + data_end, meta.size() - start);
     }
 
     void remove_space(size_t start, size_t size)
@@ -134,7 +135,7 @@ public:
 
         auto data = this->data();
 
-        MemMoveBuffer(data + start + size, data + start, meta.size() - start - size);
+        MemMoveBuffer(data.raw() + start + size, data.raw() + start, meta.size() - start - size);
 
         size_t column_data_length = (meta.size() - size) * sizeof(T);
 
@@ -158,8 +159,8 @@ public:
         auto other_dim = other->template dimension<Dimension>(column_);
 
         MemCpyBuffer(
-            this->data() + copy_from,
-            other_dim.data() + copy_to,
+            this->data().raw() + copy_from,
+            other_dim.data().raw() + copy_to,
             count
         );
     }
@@ -186,7 +187,7 @@ public:
     void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const Buffer& buffer)
     {
         const auto* data_src = buffer.template data<Dimension>(start);
-        MemCpyBuffer(data_src, this->data() + idx, size);
+        MemCpyBuffer(data_src, this->data().raw() + idx, size);
     }
 
     template <typename Metadata>
@@ -219,7 +220,7 @@ public:
     template <typename SerializationData, typename Metadata>
     void serialize(const Metadata& meta, SerializationData& buf) const
     {
-        FieldFactory<T>::serialize(buf, data(), meta.size());
+        FieldFactory<T>::serialize(buf, data().raw(), meta.size());
     }
 
     template <typename SerializationData, typename Metadata, typename IDResolver>
@@ -237,7 +238,7 @@ public:
     template <typename DeserializationData, typename Metadata>
     void deserialize(Metadata& meta, DeserializationData& buf)
     {
-        FieldFactory<T>::deserialize(buf, data(), meta.size());
+        FieldFactory<T>::deserialize(buf, data().raw(), meta.size());
     }
 
 

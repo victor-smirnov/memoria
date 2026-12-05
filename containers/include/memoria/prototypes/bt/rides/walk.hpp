@@ -144,6 +144,7 @@ Result walk(W& w, const Ride& r, Trace* trace)
     // Not found up to the root: after the end (forward) or before the start.
     auto past_the_ends = [&]() {
         auto node = w.root();
+        if (!w.ok()) return;
         int level = w.level(node);
         w.set_path(level, node);
         while (level > 0) {

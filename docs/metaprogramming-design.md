@@ -852,8 +852,9 @@ Branch `meta/step3-factory`, 2026-11-28.
   and translates positions between them. The spec lists the data streams only;
   `with_structure_stream()` adds the structure stream (`StreamSize` and a `PkdSSRLESeq`
   with one symbol per data stream, indexed by the factory the spec names with
-  `structure_stream()`, `DefaultBranchStructTF` otherwise), and each `StreamRow` of the
-  layout says whether its stream is data or structure. BTSS is the degenerate instance: one
+  `structure_stream()`, `DefaultBranchStructTF` otherwise; its symbol index has a row per
+  `structure_index_block()` bytes of runs per bit of a symbol, 256 by default), and each
+  `StreamRow` of the layout says whether its stream is data or structure. BTSS is the degenerate instance: one
   data stream, so no structure stream; the prototype (`btss` or `btfl`, which chooses the
   prototype's own parts and iterator state) is derived from the number of data streams, not
   written in the spec. Multimap's spec is two data streams and its structure branch factory;

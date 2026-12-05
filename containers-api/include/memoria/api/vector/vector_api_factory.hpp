@@ -54,9 +54,7 @@ struct DataTypeTraits<Vector<T>>: DataTypeTraitsBase<Vector<T>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<T>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

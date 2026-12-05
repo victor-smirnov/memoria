@@ -77,6 +77,45 @@ public:
 public:
 
     Expected<bool> ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level);
+
+    // The next node at the level whose subtree has entries of stream S: the
+    // path moves to it in place. Subtrees of none (a multimap's leaves of
+    // values only, under S = 0) are passed by the sizes in their parents,
+    // not visited; their sizes in every stream are added to `skipped`. The
+    // path's levels below `level` are not changed (the caller descends from
+    // the new node). False when no node after this one has entries; the
+    // path is then unchanged at `level`, and `skipped` is not meaningful.
+    template <size_t S, typename PositionT>
+    Expected<bool> ctr_get_next_node_in(this const MyType& self, TreePathT& path, size_t level, PositionT& skipped)
+    {
+        TreeNodeConstPtr node = path[level];
+        if (node->is_root()) {
+            return false;
+        }
+
+        auto parent = self.ctr_get_node_parent(path, level);
+        const size_t size = self.ctr_get_node_size(parent, 0);
+        const size_t idx = self.ctr_get_child_idx_in_path(path, level);
+        const size_t next = self.template ctr_first_child_with_entries<S>(parent, idx + 1);
+        if (next < size) {
+            self.ctr_add_children_sizes(parent, idx + 1, next, skipped);
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, next, path[level]));
+            path.set_child_idx_hint(level, next);
+            return true;
+        }
+
+        self.ctr_add_children_sizes(parent, idx + 1, size, skipped);
+        LOGOS_TRY(auto has_next_parent, self.template ctr_get_next_node_in<S>(path, level + 1, skipped));
+        if (has_next_parent) {
+            // The parent's subtree has entries of S: one of its children has.
+            const size_t first = self.template ctr_first_child_with_entries<S>(path[level + 1], 0);
+            self.ctr_add_children_sizes(path[level + 1], 0, first, skipped);
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], first, path[level]));
+            path.set_child_idx_hint(level, first);
+            return true;
+        }
+        return false;
+    }
     Expected<bool> ctr_get_prev_node(this const MyType& self, TreePathT& path, size_t level);
 
     // The tree has a next (previous) node at the level: the caller knows it
@@ -117,10 +156,11 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, 
 
         auto size = self.ctr_get_node_size(parent, 0);
 
-        size_t parent_idx = self.ctr_get_child_idx(parent, node->id());
+        size_t parent_idx = self.ctr_get_child_idx_in_path(path, level);
         if (parent_idx < size - 1)
         {
             LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx + 1, path[level]));
+            path.set_child_idx_hint(level, parent_idx + 1);
             return true;
         }
         else {
@@ -129,6 +169,7 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, 
             if (has_next_parent)
             {
                 LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], 0, path[level]));
+                path.set_child_idx_hint(level, 0);
                 return true;
             }
         }
@@ -147,11 +188,12 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_prev_node(this const MyType& self, 
     if (!node->is_root())
     {
         auto parent = self.ctr_get_node_parent(path, level);
-        auto parent_idx = self.ctr_get_child_idx(parent, node->id());
+        auto parent_idx = self.ctr_get_child_idx_in_path(path, level);
 
         if (parent_idx > 0)
         {
             LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx - 1, path[level]));
+            path.set_child_idx_hint(level, parent_idx - 1);
             return true;
         }
         else {
@@ -161,6 +203,7 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_prev_node(this const MyType& self, 
             {
                 auto node_size = self.ctr_get_node_size(path[level + 1], 0);
                 LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], node_size - 1, path[level]));
+                path.set_child_idx_hint(level, node_size - 1);
                 return true;
             }
         }

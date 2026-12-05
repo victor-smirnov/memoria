@@ -50,6 +50,29 @@ struct MEMORIA_PART(bt::Access::read, bt::When::cow) CoWOpsRPart {
     {
         return self.store().unref_block(block_id);
     }
+
+    // A node merged into its sibling goes, without its children: the
+    // sibling has them (ctr_cow_ref_children_after_merge() referenced them
+    // for it).
+    Expected<void> ctr_remove_merged_node(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
+
+    // A subtree built of new leaves (a batch insertion) that did not fit:
+    // its branch nodes go; the leaves, referenced by the provider's list
+    // too, stay.
+    Expected<void> ctr_remove_built_subtree(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
+
+    // Drops a reference taken with ctr_ref_block() by a holder outside the
+    // tree (a list of new leaves).
+    Expected<void> ctr_release_block_ref(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
 };
 
 } // namespace bt

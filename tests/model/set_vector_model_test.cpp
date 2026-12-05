@@ -296,7 +296,7 @@ public:
 
     auto at_fn() {
         return [this](const auto& chunk, size_t pos) -> std::string {
-            uint8_t v = chunk->current_key().value_t();
+            uint8_t v = chunk->current_key();
             return v == m[pos] ? std::string() : "element " + std::to_string(pos) + " is " + std::to_string(v) +
                    ", the model has " + std::to_string(m[pos]);
         };
@@ -309,7 +309,7 @@ public:
                 return "the leaf at " + std::to_string(offset) + " goes past the end";
             }
             for (size_t c = 0; c < chunk->chunk_size(); c++) {
-                if (keys[c].value_t() != m[offset + c]) {
+                if (keys[c] != m[offset + c]) {
                     return "element " + std::to_string(offset + c) + " differs";
                 }
             }
@@ -424,7 +424,7 @@ public:
             std::string w = "seek_entry(" + std::to_string(pos) + ")";
             if (pos < size) {
                 check_at(trace, jj, pos, at_fn(), w);
-                trace.expect_eq(static_cast<size_t>(ctr->get(pos).value_t()), static_cast<size_t>(m[pos]),
+                trace.expect_eq(static_cast<size_t>(ctr->get(pos)), static_cast<size_t>(m[pos]),
                                 "get(" + std::to_string(pos) + ")");
 
                 size_t d = aimed_fw_distance(rng, b, pos);
@@ -495,6 +495,10 @@ TEST_CASE("model.set.cow") {
     set_test(StoreKind::cow, "model.set.cow", 2003);
 }
 
+TEST_CASE("model.set.lmdb") {
+    set_test(StoreKind::lmdb, "model.set.lmdb", 2004);
+}
+
 TEST_CASE("model.vector.memory") {
     vector_test(StoreKind::memory, "model.vector.memory", 3001);
 }
@@ -505,6 +509,10 @@ TEST_CASE("model.vector.swmr") {
 
 TEST_CASE("model.vector.cow") {
     vector_test(StoreKind::cow, "model.vector.cow", 3003);
+}
+
+TEST_CASE("model.vector.lmdb") {
+    vector_test(StoreKind::lmdb, "model.vector.lmdb", 3004);
 }
 
 }

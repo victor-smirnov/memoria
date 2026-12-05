@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <compare>
+
 #include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
@@ -156,85 +158,25 @@ public:
         return ctz() != NUM_ATOMS;
     }
 
+    // From the first atom, which tells blocks apart (a random id's, the
+    // value of a typed one: a counter, an address): a search among a
+    // node's children rejects one in a compare. It counted all four
+    // (cte), 12 instructions a child (docs/packed-performance.md, 5.22).
     bool operator==(const UID256& uuid) const noexcept {
-        return cte(uuid) == NUM_ATOMS;
+        return atoms_[0] == uuid.atoms_[0] && atoms_[1] == uuid.atoms_[1] &&
+               atoms_[2] == uuid.atoms_[2] && atoms_[3] == uuid.atoms_[3];
     }
 
-    bool operator!=(const UID256& uuid) const noexcept {
-        return cte(uuid) < NUM_ATOMS;
-    }
-
-
-    bool operator<(const UID256& other) const noexcept
+    // The most significant atom is the last.
+    std::strong_ordering operator<=>(const UID256& other) const noexcept
     {
         for (size_t c = 1; c <= NUM_ATOMS; c++)
         {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom < other_atom) {
-                return true;
-            }
-            else if (my_atom > other_atom) {
-                return false;
+            if (auto order = atoms_[NUM_ATOMS - c] <=> other.atoms_[NUM_ATOMS - c]; order != 0) {
+                return order;
             }
         }
-
-        return false;
-    }
-
-    bool operator<=(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom < other_atom) {
-                return true;
-            }
-            else if (my_atom > other_atom) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    bool operator>(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom > other_atom) {
-                return true;
-            }
-            else if (my_atom < other_atom) {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    bool operator>=(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom > other_atom) {
-                return true;
-            }
-            else if (my_atom < other_atom) {
-                return false;
-            }
-        }
-
-        return true;
+        return std::strong_ordering::equal;
     }
 
     constexpr operator bool() const noexcept {

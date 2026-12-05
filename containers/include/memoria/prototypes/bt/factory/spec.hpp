@@ -73,6 +73,16 @@ struct SubstreamSpec {
     info leaf;          // a packed struct
 };
 
+// The default of ContainerSpec::structure_index_block (docs/packed-performance.md,
+// section 5.4: what smaller blocks cost and give).
+inline constexpr std::size_t DefaultStructureIndexBlock = 256;
+
+// A structure index block is whole segments of runs (runs do not cross a
+// block's boundary): a power of two, 64 bytes or more.
+constexpr bool is_structure_index_block(std::size_t bytes) noexcept {
+    return bytes >= 64 && (bytes & (bytes - 1)) == 0;
+}
+
 struct ContainerSpec {
     info name;                              // the container's name type, Map<K, V>
     std::span<const ParamSpec> params;
@@ -82,6 +92,10 @@ struct ContainerSpec {
     info read_api;                          // the interface adaptors, class templates <Ctx, Base>
     info write_api;
     info structure_branch_tf;               // the branch struct factory of the structure stream; empty: the default
+    // The structure stream's symbol index: the bytes of runs per bit of a
+    // symbol one row covers (PkdSSRLESeq's BytesPerBlock). Smaller, shorter
+    // scans in access, rank and select and more of a leaf for the index.
+    std::size_t structure_index_block{DefaultStructureIndexBlock};
 };
 
 consteval std::string_view static_string(std::string_view s) {
@@ -124,6 +138,7 @@ class SpecBuilder {
     info read_api_{};
     info write_api_{};
     info structure_branch_tf_{};
+    std::size_t structure_index_block_{DefaultStructureIndexBlock};
     int group_{-1};
 
 public:
@@ -161,6 +176,12 @@ public:
         return *this;
     }
 
+    // The structure stream's index block (ContainerSpec::structure_index_block).
+    consteval SpecBuilder& structure_index_block(std::size_t bytes) {
+        structure_index_block_ = bytes;
+        return *this;
+    }
+
     consteval SpecBuilder& api(info read_api, info write_api) {
         read_api_ = read_api;
         write_api_ = write_api;
@@ -174,7 +195,7 @@ public:
             std::define_static_array(streams_),
             std::define_static_array(substreams_),
             std::define_static_array(parts_),
-            read_api_, write_api_, structure_branch_tf_
+            read_api_, write_api_, structure_branch_tf_, structure_index_block_
         };
     }
 };

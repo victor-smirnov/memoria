@@ -79,14 +79,37 @@ protected:
     CtrSizeT run_offset_{};
     CtrSizeT run_size_{};
 
-    mutable detail::SpanHolder<Value> span_holder_;
     mutable Optional<ValueView> view_;
 
     mutable LWMemHolder view_holder_;
+    mutable PkdStamp views_stamp_;
 
 protected:
     virtual void configure_refholder(SharedPtrHolder* owner) {
         view_holder_.set_owner(owner);
+    }
+
+    // The holder of the views handed out: they point into the leaf, which
+    // they borrow while any of them is alive (packed_checks.hpp).
+    LWMemHolder* views_holder() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            view_holder_.set_view_block(values_struct().top_level(), pkd_checks::borrow_view_block);
+        }
+        return &view_holder_;
+    }
+
+    // The cached views of the leaf were taken now; a use of them after zones
+    // of the leaf shift panics (packed_checks.hpp).
+    void stamp_views() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            views_stamp_ = PkdStamp(values_struct().top_level());
+        }
+    }
+
+    void check_views() const {
+        views_stamp_.check("an iterator's cached view of its leaf");
     }
 
 public:
@@ -99,6 +122,20 @@ public:
         run_size_ = run_size;
         leaf_run_start_ = value_off;
         Base::iter_set_leaf_position(value_off, Stream);
+        run_offset_ = 0;
+
+        update_run_size();
+    }
+
+    // The same, with the positions in the leaf known (a value's place in the
+    // leaf of `at`): no select and rank of the leaf's sequence.
+    void configure(const Base& at, CtrSizeT value_off, CtrSizeT run_size, const Position& leaf_positions)
+    {
+        Base::iter_copy_path(at);
+        size_ = values_struct().size();
+        run_size_ = run_size;
+        leaf_run_start_ = value_off;
+        Base::iter_set_leaf_positions(leaf_positions);
         run_offset_ = 0;
 
         update_run_size();
@@ -120,13 +157,14 @@ public:
         return run_size_;
     }
 
-    virtual DTView<Value> current_value() const
+    virtual DTRef<Value> current_value() const
     {
         if (leaf_pos() < size_ && !before_start_) {
             if (!view_) {
                 init_current();
             }
-            return DTView<Value>(&view_holder_, view_.value());
+            check_views();
+            return make_dt_ref<Value>(views_holder(), view_.value());
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
@@ -151,12 +189,9 @@ public:
         return leaf_pos() - leaf_run_start_;
     }
 
-    virtual DTSpan<Value> values() const {
-        if (!span_holder_.set_up) {
-            span_holder_.populate(values_struct(), Column, leaf_run_start_, leaf_run_size_, &view_holder_);
-        }
-
-        return span_holder_.span(&view_holder_);
+    // The run's part in the leaf, in its packed layout, nothing copied.
+    virtual DTColumnT<Value> values() const {
+        return bt::frame_detail::leaf_column(values_struct(), Column, views_holder()).subspan(leaf_run_start_, leaf_run_size_);
     }
 
     virtual bool is_before_start() const {
@@ -224,14 +259,9 @@ public:
         return prev(prefix);
     }
 
-    virtual ChunkPtr read_to(BatchDTBuffer<Value>& buffer, CtrSizeT num) const {
-        return ChunkPtr{};
-    }
-
     void reset_state() noexcept
     {
         Base::reset_state();
-        span_holder_.reset_state();
         view_.reset();
     }
 
@@ -250,7 +280,7 @@ public:
     }
 
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
         println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
@@ -270,12 +300,12 @@ public:
         update_run_size();
         if (leaf_pos() < size_ && !before_start_) {
             view_ = values_struct().access(0, leaf_pos());
+            stamp_views();
         }
         else {
             view_.reset();
         }
 
-        span_holder_.reset_state();
     }
 
     virtual bool is_found(const ValueView& key) const
@@ -295,6 +325,7 @@ public:
 protected:
     void init_current() const {
         view_ = values_struct().access(Column, leaf_pos());
+        stamp_views();
     }
 
 

@@ -22,6 +22,8 @@
 
 #include <memoria/core/tools/generic_error.hpp>
 
+#include <array>
+#include <limits>
 #include <vector>
 
 namespace memoria {
@@ -30,6 +32,24 @@ template <typename NodeT>
 class TreePath {
     std::vector<NodeT> path_;
     size_t size_;
+
+    // Where a level's node was in its parent the last time a walk put it
+    // there (ctr_get_next_node, ctr_get_prev_node): a hint only. A node is
+    // set through operator[] by any code, so a hint is checked against the
+    // child's id before it is taken, and a wrong one costs the search it
+    // saves (docs/packed-performance.md, 5.23). In place, for the levels a
+    // tree has: a vector of them was an allocation at every copy of a path
+    // (a chunk's iterator copies one a leaf). Levels above have none.
+    static constexpr uint32_t NoHint = std::numeric_limits<uint32_t>::max();
+    static constexpr size_t MaxHints = 16;
+
+    std::array<uint32_t, MaxHints> hints_ = make_no_hints();
+
+    static constexpr std::array<uint32_t, MaxHints> make_no_hints() noexcept {
+        std::array<uint32_t, MaxHints> hh{};
+        hh.fill(NoHint);
+        return hh;
+    }
 public:
     TreePath() : path_(), size_() {}
 
@@ -37,7 +57,8 @@ public:
 
     TreePath(const TreePath& other) :
         path_(other.path_),
-        size_(other.size_)
+        size_(other.size_),
+        hints_(other.hints_)
     {}
 
     TreePath(const TreePath& other, size_t level) :
@@ -51,19 +72,35 @@ public:
 
     TreePath(TreePath&& other) :
         path_(std::move(other.path_)),
-        size_(other.size_)
+        size_(other.size_),
+        hints_(other.hints_)
     {}
 
     TreePath& operator=(const TreePath& other)  {
         path_ = other.path_;
         size_ = other.size_;
+        hints_ = other.hints_;
         return *this;
     }
 
     TreePath& operator=(TreePath&& other)  {
         path_ = std::move(other.path_);
         size_ = other.size_;
+        hints_ = other.hints_;
         return *this;
+    }
+
+    // The hint of the node at `level`: its index in its parent, or
+    // NoHint. To be checked against the child's id.
+    uint32_t child_idx_hint(size_t level) const noexcept {
+        return level < MaxHints ? hints_[level] : NoHint;
+    }
+
+    void set_child_idx_hint(size_t level, size_t idx) noexcept
+    {
+        if (level < MaxHints) {
+            hints_[level] = static_cast<uint32_t>(idx);
+        }
     }
 
     void resize(size_t size)

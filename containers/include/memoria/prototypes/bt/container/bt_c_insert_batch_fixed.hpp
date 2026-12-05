@@ -107,6 +107,10 @@ public:
     {
 
         TreeNodeConstPtr node = path[level];
+        // The node gets new children: without CoW it is changed in place, and
+        // the store must know it (an LMDB writer writes only the blocks
+        // marked updated).
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
         auto capacity = self.ctr_get_branch_node_capacity(node);
         CtrSizeT provider_size0  = provider.size();

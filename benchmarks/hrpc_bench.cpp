@@ -37,7 +37,7 @@
 // do not depend on the machine's load.
 //
 // Each line is the best of `--rounds` runs (default 5). Before each line the
-// benchmark waits until the machine is quiet, as queues_bench does: other
+// benchmark waits until the machine is quiet, as queues_bench (removed) did: other
 // runnable tasks (those of /proc/loadavg less this process's own running
 // threads) at most `--quiet` (1.5), for at most `--max-wait` seconds (600);
 // after a wait that ran out the next waits are 30 s until a quiet sample.

@@ -129,6 +129,19 @@ private:
 
     mutable HolderT* owner_;
     int64_t references_{};
+
+public:
+    // Borrows (true) or releases (false) a block the views point into.
+    using BorrowFn = void (*)(const void* block, bool borrow) noexcept;
+
+private:
+#ifdef MEMORIA_PKD_CHECKS
+    // The block the views of this holder point into, borrowed while any of
+    // them is alive: a shift of its zones then panics (packed_checks.hpp).
+    const void* view_block_{};
+    BorrowFn borrow_fn_{};
+#endif
+
 public:
     LWMemHolder():
         mem_data_(EmptyType{}),
@@ -163,14 +176,50 @@ public:
         return owner_;
     }
 
+    // The views handed out from now on point into `block`; while any view is
+    // alive, the block is borrowed by `borrow_fn` (with MEMORIA_PKD_CHECKS;
+    // without, nothing). A block borrowed by live views is moved to the new one.
+    void set_view_block(const void* block, BorrowFn borrow_fn) noexcept
+    {
+#ifdef MEMORIA_PKD_CHECKS
+        if (block != view_block_)
+        {
+            if (references_ > 0 && view_block_) {
+                borrow_fn_(view_block_, false);
+            }
+
+            view_block_ = block;
+            borrow_fn_ = borrow_fn;
+
+            if (references_ > 0 && view_block_) {
+                borrow_fn_(view_block_, true);
+            }
+        }
+#else
+        (void)block;
+        (void)borrow_fn;
+#endif
+    }
+
     void ref_copy() {
         if (MMA_UNLIKELY((bool)(references_++ == 0))) {
+#ifdef MEMORIA_PKD_CHECKS
+            if (view_block_) {
+                borrow_fn_(view_block_, true);
+            }
+#endif
             owner_->ref_copy();
         }
     }
 
     void unref() noexcept {
         if (MMA_UNLIKELY((bool)(--references_ == 0))) {
+#ifdef MEMORIA_PKD_CHECKS
+            if (view_block_) {
+                borrow_fn_(view_block_, false);
+            }
+#endif
+            // May destroy this holder.
             owner_->unref();
         }
     }

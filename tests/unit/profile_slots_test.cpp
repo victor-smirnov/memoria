@@ -56,7 +56,7 @@ void unset(std::vector<Slot>& slots, std::string_view path)
 TEST_CASE("profile slots: the tables the compiler built are readable at run time", "[profiles]")
 {
     auto slots = profile_slots<CowLiteProfile>;
-    REQUIRE(slots.size() == 21);
+    REQUIRE(slots.size() == 24);
 
     constexpr int ct = find_slot(profile_slots<CowLiteProfile>, "store.type");
     int rt = find_slot(slots, runtime("store.type"));
@@ -99,7 +99,7 @@ TEST_CASE("profile slots: lookup messages", "[profiles]")
           "(slots: interface, type, block_shared, block_ptr)");
     CHECK(lookup("api.ctr_idd", Want::type) ==
           "profile 'CowLiteProfile', path 'api.ctr_idd': no slot 'ctr_idd' in 'api'; did you mean 'ctr_id'? "
-          "(slots: name, type_hash, tag, snapshot_id, ctr_id, ctr_size)");
+          "(slots: name, type_hash, tag, snapshot_id, ctr_id, ctr_size, bindings, value_types, batch_entries)");
     CHECK(lookup("xyz", Want::type) ==
           "profile 'CowLiteProfile', path 'xyz': no slot 'xyz' "
           "(slots: name, type_hash, tag, api, cow, block_guid, block_id, block, store, implementation, service_containers)");

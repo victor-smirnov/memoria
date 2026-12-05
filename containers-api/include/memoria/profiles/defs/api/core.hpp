@@ -1,4 +1,3 @@
-// Copyright 2026 Victor Smirnov
 // Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +18,7 @@
 #pragma once
 
 #include <memoria/profiles/descriptor.hpp>
+#include <memoria/core/datatypes/core.hpp>
 
 namespace memoria::profiles::defs {
 
@@ -29,6 +29,23 @@ inline constexpr ApiProfileDesc core_api {
     .snapshot_id = ^^UID256,
     .ctr_id      = ^^UID256,
     .ctr_size    = ^^::uint64_t,
+    // Numbers of every width to the numeric datatypes, where no value is
+    // lost (DTConvert); strings to Varchar. Varchar's value is
+    // std::string, its own default: no value type is named.
+    .bindings    = rule::rules({
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^TinyInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^SmallInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^Integer)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^BigInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^UTinyInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^USmallInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^UInteger)}),
+        rule::apply(^^bind, {rule::fixed(^^any_integer), rule::fixed(^^UBigInt)}),
+        rule::apply(^^bind, {rule::fixed(^^any_floating), rule::fixed(^^Real)}),
+        rule::apply(^^bind, {rule::fixed(^^any_floating), rule::fixed(^^Double)}),
+        rule::apply(^^bind, {rule::fixed(^^any_string), rule::fixed(^^Varchar)}),
+    }),
+    .batch_entries = 1024,
 };
 
 }

@@ -66,6 +66,7 @@ protected:
     virtual SnpSharedPtr<StoreT> snapshot_ref_opening_allowed() = 0;
 };
 
+// kb-anchor: store.common.consistency_point
 enum class ConsistencyPoint {
     AUTO, NO, YES, FULL
 };

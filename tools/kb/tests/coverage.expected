@@ -1,0 +1,41 @@
+$ kb anchors
+demo.class_with_base  src/decls.hpp:20-24  8400b07af1cc8e77
+demo.ctor  src/decls.hpp:12-17  42b83e2734d82fd9
+demo.declaration  src/decls.hpp:33-33  c67d1adce69c3f8d
+demo.enum  src/decls.hpp:27-30  fc0d8ed14eacc79d
+demo.function  src/decls.hpp:6-9  026d68e0bb070f4e
+demo.nothing  src/decls.hpp:51-51  (covers nothing)
+demo.raw_string  src/decls.hpp:48-48  78c2b3fd10cb2b6f
+demo.section  docs/guide.md:4-13  49e57b82cb096e6e
+demo.template  src/decls.hpp:36-45  f6f63410a1afd72b
+demo.whole_file  src/whole.cpp:1-2  15afe06bfcb9b54c
+[exit 0]
+
+$ kb check
+docs/guide.md:3: warning K10: anchor demo.section is named by no entry
+    add it to an entry's anchors, or remove the comment
+docs/guide.md:18: error K3: malformed anchor name 'Bad.Name'
+    an anchor name is dotted lower case, two parts or more: area.component.thing
+src/decls.hpp:5: warning K10: anchor demo.function is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:11: warning K10: anchor demo.ctor is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:19: warning K10: anchor demo.class_with_base is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:26: warning K10: anchor demo.enum is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:32: warning K10: anchor demo.declaration is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:35: warning K10: anchor demo.template is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:47: warning K10: anchor demo.raw_string is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/decls.hpp:50: error K3: anchor demo.nothing covers nothing
+    an anchor comment goes right before the declaration (or the Markdown section) it names
+src/decls.hpp:50: warning K10: anchor demo.nothing is named by no entry
+    add it to an entry's anchors, or remove the comment
+src/whole.cpp:1: warning K10: anchor demo.whole_file is named by no entry
+    add it to an entry's anchors, or remove the comment
+kb: 2 error(s), 10 warning(s)
+[exit 1]
+

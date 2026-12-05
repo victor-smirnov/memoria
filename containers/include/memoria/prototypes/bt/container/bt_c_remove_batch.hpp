@@ -65,9 +65,13 @@ struct MEMORIA_PART(bt::Access::write) RemoveBatchPart {
     }
 
     // Removes the entries [from, to) of the container, by the positions
-    // of the container's ctr_seek_entry().
+    // of the container's ctr_seek_entry(). A range with `from` after `to`
+    // is an error (not a removal that fails inside the leaves).
     Expected<void> ctr_remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
+        if (from > to) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "ctr_remove: the range [{}, {}) ends before it starts", from, to);
+        }
         LOGOS_TRY(auto ii_from, self.ctr_seek_entry(from));
         LOGOS_TRY(auto ii_to, self.ctr_seek_entry(to));
 
@@ -111,9 +115,16 @@ struct MEMORIA_PART(bt::Access::write) RemoveBatchPart {
             return {};
         }
 
-        const Position sizes = self.ctr_get_node_sizes(path.leaf());
-        const Position hi = self.ctr_leaf_run_end(path.leaf(), end);
-        const Position lo = self.ctr_leaf_run_start(path.leaf(), start);
+        const Position sizes = self.ctr_get_leaf_sizes(path.leaf());
+        Position hi = self.ctr_leaf_run_end(path.leaf(), end);
+        Position lo = self.ctr_leaf_run_start(path.leaf(), start);
+
+        // Whole runs (or the elements of a leaf of no runs) come out in
+        // place: their removal does not grow the leaf. The part between the
+        // splits is never the range alone, so it is not empty after it.
+        if (MMA_UNLIKELY(lo == start && hi == end)) {
+            panic("Removal of whole runs [{}, {}) does not fit in leaf {}", start, end, path.leaf()->id());
+        }
 
         if (hi.sum() < sizes.sum()) {
             LOGOS_TRY_VOID(self.ctr_split_leaf(path, hi));
@@ -325,7 +336,7 @@ Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_entries(this MyType& self, T
         bool merge)
 {
 
-    auto stop_sizes = self.ctr_get_node_sizes(stop_path.leaf());
+    auto stop_sizes = self.ctr_get_leaf_sizes(stop_path.leaf());
 
     bool at_end;
 
@@ -357,7 +368,7 @@ Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_entries(this MyType& self, T
 
         if (has_prev_node)
         {
-            auto sizes = self.ctr_get_node_sizes(start_path.leaf());
+            auto sizes = self.ctr_get_leaf_sizes(start_path.leaf());
             start_idx   = sizes;
             from_start  = false;
         }
@@ -411,8 +422,8 @@ Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_entries(this MyType& self, T
         start_idx   = stop_idx;
     }
 
-    self.ctr_check_path_in_tree(stop_path, "ctr_remove_entries(): stop_path");
-    self.ctr_check_path_in_tree(start_path, "ctr_remove_entries(): start_path");
+    LOGOS_TRY_VOID(self.ctr_check_path_in_tree(stop_path, "ctr_remove_entries(): stop_path"));
+    LOGOS_TRY_VOID(self.ctr_check_path_in_tree(start_path, "ctr_remove_entries(): start_path"));
     return {};
 }
 
@@ -488,7 +499,7 @@ Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_nodes_at_end(this MyType& se
         Position& start_idx)
 {
 
-    auto node_sizes = self.ctr_get_node_sizes(start_path.leaf());
+    auto node_sizes = self.ctr_get_leaf_sizes(start_path.leaf());
 
     // The leaf may be split: `start_path` then points to the last part.
     LOGOS_TRY_VOID(self.ctr_remove_leaf_range(start_path, start_idx, node_sizes));
@@ -540,7 +551,7 @@ Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_nodes(this MyType& self, Tre
 
         LOGOS_TRY_VOID(self.ctr_remove_branch_nodes(start_path, start_parent_idx + 1, stop_path, stop_parent_idx, 1));
 
-        auto start_end = self.ctr_get_node_sizes(start_path.leaf());
+        auto start_end = self.ctr_get_leaf_sizes(start_path.leaf());
 
         // Either leaf may be split (ctr_remove_leaf_range()): the start
         // leaf's last part and the stop leaf's first part are next to each

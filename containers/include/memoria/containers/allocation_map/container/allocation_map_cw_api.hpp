@@ -464,6 +464,16 @@ struct MEMORIA_PART(bt::Access::write, bt::When::always, true) LeafLayoutPart: b
     using MyType = bt::WriteCtr<Ctx>;
     using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
 
+    // A leaf's bitmap grows by whole branches of bits (ValuesPerBranch): a
+    // leaf holds one at least, or expand() would append empty leaves for
+    // ever (ctr_leaf_entry_space()).
+    static size_t ctr_leaf_min_streams_space()
+    {
+        using Bitmap = PkdAllocationMap<PkdAllocationMapTypes>;
+        return PackedAllocatable::round_up_bytes(::memoria::StreamSize::compute_block_size(0))
+            + PackedAllocatable::round_up_bytes(Bitmap::block_size(Bitmap::ValuesPerBranch));
+    }
+
     struct LayoutLeafNodeFn {
         template <typename T>
         void treeNode(T&& node_so) const

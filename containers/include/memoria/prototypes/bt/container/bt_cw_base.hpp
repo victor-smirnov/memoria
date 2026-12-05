@@ -33,6 +33,8 @@
 #include <memoria/prototypes/bt/bt_names.hpp>
 
 #include <iostream>
+#include <algorithm>
+#include <vector>
 #include <type_traits>
 
 namespace memoria {
@@ -183,12 +185,9 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
 
         TreePathT path = TreePathT::build(root, 1);
 
-        CtrPropertiesMap* map = get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX);
-
-        PackedMapSO<CtrPropertiesMap> map_so(map);
-
+        // The root of a committed snapshot is cloned before it is changed.
         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
-        map_so.setup(get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX));
+        PackedMapSO<CtrPropertiesMap> map_so(get<CtrPropertiesMap>(path.root().as_mutable()->allocator(), CTR_PROPERTIES_IDX));
 
         while (true)
         {
@@ -250,12 +249,9 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
         LOGOS_TRY(auto root, self.ctr_get_root_node());
         TreePathT path = TreePathT::build(root, 1);
 
-        CtrReferencesMap* map = get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX);
-
-        PackedMapSO<CtrReferencesMap> map_so(map);
-
+        // The root of a committed snapshot is cloned before it is changed.
         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
-        map_so.setup(get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX));
+        PackedMapSO<CtrReferencesMap> map_so(get<CtrReferencesMap>(path.root().as_mutable()->allocator(), CTR_REFERENCES_IDX));
 
         while (true)
         {
@@ -363,6 +359,8 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             TreePathT path = TreePathT::build(root_block, 1);
             LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
 
+            LOGOS_TRY_VOID(self.ctr_check_node_sizes(block_size));
+
             Metadata* meta = get<Metadata>(path.root().as_mutable()->allocator(), METADATA_IDX);
             meta->memory_block_size() = block_size;
             return {};
@@ -387,6 +385,147 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             return me_.template ctr_create_node_fn<std::decay_t<T>>(std::forward<decltype(args)>(args)...);
         }
     };
+    // A branch node holds this many children at least: a split must leave
+    // both halves something, and a batch insertion builds subtrees of them.
+    static constexpr size_t MinBranchChildren = 4;
+
+    // The smallest nodes this type of container works with, from its
+    // schema: a branch holds MinBranchChildren children, a leaf an entry of
+    // each stream (ctr_leaf_entry_space()), a root either of them and the
+    // container's metadata. Powers of two. Nodes of a smaller size
+    // (set_new_block_size()) are made this large, and a container is not
+    // created in a store whose largest block is smaller
+    // (ctr_check_node_sizes()).
+    struct NodeSizeLimits {
+        int32_t branch;
+        int32_t leaf;
+        int32_t root;
+    };
+
+    static constexpr int32_t SmallestNodeSize = 128;
+    static constexpr int32_t LargestNodeSize = 1 << 24;
+    // Nodes this large give the overhead of a node (the space it has for
+    // streams grows byte for byte).
+    static constexpr int32_t ProbeNodeSize = 1 << 16;
+
+    // The space an empty node of `size` bytes has for its streams, laid
+    // out in memory of its own: no store is involved.
+    template <typename NodeT, typename NodeSO>
+    static size_t ctr_node_streams_space(const MyType& self, int32_t size, bool root)
+    {
+        std::vector<uint64_t> buffer(div_up(static_cast<size_t>(size), sizeof(uint64_t)));
+        NodeT* node = reinterpret_cast<NodeT*>(buffer.data());
+
+        node->header().set_memory_block_size(size);
+        node->set_root(root);
+        node->set_leaf(!std::is_same_v<NodeT, BranchNode>);
+
+        NodeSO so(const_cast<MyType*>(&self), node);
+        so.prepare();
+        if (root) {
+            so.init_root_metadata();
+        }
+
+        return node->compute_streams_available_space();
+    }
+
+    // The smallest power of two `size` with fits(the streams' space at size).
+    template <typename NodeT, typename NodeSO, typename Fits>
+    static int32_t ctr_smallest_node_size(const MyType& self, bool root, Fits&& fits)
+    {
+        // The space for streams grows with the node byte for byte: the
+        // header, the allocator's and the metadata take the same.
+        size_t probe_space = ctr_node_streams_space<NodeT, NodeSO>(self, ProbeNodeSize, root);
+        size_t overhead = static_cast<size_t>(ProbeNodeSize) - probe_space;
+
+        for (int32_t size = SmallestNodeSize; size < LargestNodeSize; size *= 2) {
+            if (static_cast<size_t>(size) > overhead && fits(static_cast<size_t>(size) - overhead)) {
+                return size;
+            }
+        }
+
+        return LargestNodeSize;
+    }
+
+    // The space a leaf's streams take with an entry in each: by their
+    // structures' compute_block_size(). A container whose leaves fill by
+    // other units says how much (AllocationMap).
+    static size_t ctr_leaf_entry_space(const MyType& self)
+    {
+        if constexpr (requires { MyType::ctr_leaf_min_streams_space(); }) {
+            return MyType::ctr_leaf_min_streams_space();
+        }
+        else {
+            Position sizes;
+            for (size_t c = 0; c < Streams; c++) {
+                sizes[c] = 1;
+            }
+            return LeafNodeSO::streams_block_size(sizes);
+        }
+    }
+
+    static NodeSizeLimits ctr_compute_node_size_limits(const MyType& self)
+    {
+        size_t leaf_space = ctr_leaf_entry_space(self);
+
+        auto branch_fits = [](size_t space) {
+            return BranchNode::max_tree_size1(space, -1ull) >= MinBranchChildren;
+        };
+        auto leaf_fits = [&](size_t space) {
+            return space >= leaf_space;
+        };
+
+        NodeSizeLimits limits;
+        limits.branch = ctr_smallest_node_size<BranchNode, BranchNodeSO>(self, false, branch_fits);
+        limits.leaf = ctr_smallest_node_size<LeafNode, LeafNodeSO>(self, false, leaf_fits);
+        limits.root = std::max(
+            ctr_smallest_node_size<BranchNode, BranchNodeSO>(self, true, branch_fits),
+            ctr_smallest_node_size<LeafNode, LeafNodeSO>(self, true, leaf_fits)
+        );
+        return limits;
+    }
+
+    // Found once for this type of container.
+    static const NodeSizeLimits& ctr_node_size_limits(const MyType& self)
+    {
+        static const NodeSizeLimits limits = ctr_compute_node_size_limits(self);
+        return limits;
+    }
+
+    // A size of nodes (set_new_block_size()) fits the store: not above its
+    // largest block, and nodes of the store's default size, the smallest
+    // of the container (or `size`) fit it.
+    Expected<void> ctr_check_node_sizes(this const MyType& self, int32_t size)
+    {
+        const NodeSizeLimits& limits = ctr_node_size_limits(self);
+        int32_t max_block_size = self.store().max_block_size();
+        int32_t largest = std::max({limits.branch, limits.leaf, limits.root, size});
+
+        if (MMA_UNLIKELY(largest > max_block_size))
+        {
+            return make_error(ErrorCode::INVALID_ARGUMENT,
+                "Container {} needs nodes of {} bytes (branch {}, leaf {}, root {}), the store's largest block is {} bytes",
+                self.name(), largest, limits.branch, limits.leaf, limits.root, max_block_size);
+        }
+
+        return {};
+    }
+
+    // The size of a node to create, of the kind and where nodes are `size`
+    // bytes (-1: the store's default): at least the smallest the container
+    // works with.
+    int32_t ctr_node_size(this const MyType& self, bool root, bool leaf, int32_t size)
+    {
+        const NodeSizeLimits& limits = ctr_node_size_limits(self);
+        int32_t min = root ? limits.root : (leaf ? limits.leaf : limits.branch);
+
+        if (size <= 0) {
+            size = self.store().default_block_size();
+        }
+
+        return std::max(size, min);
+    }
+
     Expected<TreeNodePtr> createNonRootNode(this const MyType& self, int16_t level, bool leaf, int32_t size = -1)
     {
 
@@ -397,6 +536,11 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             size = meta->memory_block_size();
         }
 
+        return self.ctr_make_non_root_node(level, leaf, self.ctr_node_size(false, leaf, size));
+    }
+
+    Expected<TreeNodePtr> ctr_make_non_root_node(this const MyType& self, int16_t level, bool leaf, int32_t size)
+    {
         LOGOS_TRY(auto node, self.default_dispatcher().dispatch2(
             leaf,
             CreateNodeFn(self),
@@ -436,6 +580,8 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             const Metadata* meta = get<const Metadata>(root_block->allocator(), METADATA_IDX);
             size = meta->memory_block_size();
         }
+
+        size = self.ctr_node_size(true, leaf, size);
 
         LOGOS_TRY(auto node, self.node_dispatcher().dispatch2(
             leaf,
@@ -538,7 +684,17 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             return make_error(ErrorCode::CONFLICT, "Container with name {} already exists", ctr_id);
         }
 
-        self.configure_types(ctr_type_name, self.branch_node_ext_data(), self.leaf_node_ext_data());
+        // A container's types may be refused (a Writ key type that is not
+        // Ordered).
+        if constexpr (std::is_void_v<decltype(self.configure_types(ctr_type_name, self.branch_node_ext_data(), self.leaf_node_ext_data()))>) {
+            self.configure_types(ctr_type_name, self.branch_node_ext_data(), self.leaf_node_ext_data());
+        }
+        else {
+            LOGOS_TRY_VOID(self.configure_types(ctr_type_name, self.branch_node_ext_data(), self.leaf_node_ext_data()));
+        }
+
+        // Not in a store with blocks too small for its nodes.
+        LOGOS_TRY_VOID(self.ctr_check_node_sizes(-1));
 
         LOGOS_TRY_VOID(self.store().reserve_blocks(ctr_id, 1, -1));
         LOGOS_TRY(auto node, self.createRootLeaf());

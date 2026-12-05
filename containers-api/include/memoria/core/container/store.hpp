@@ -84,6 +84,17 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
         return true;
     }
 
+    // The size of a block createBlock() makes for -1, and the largest block
+    // it makes. A container whose nodes do not fit the largest is not
+    // created. The defaults are the memory store's: blocks from the heap.
+    virtual int32_t default_block_size() const noexcept {
+        return DEFAULT_BLOCK_SIZE;
+    }
+
+    virtual int32_t max_block_size() const noexcept {
+        return 1 << 24;
+    }
+
     // A mutating container operation returned an error: the trees may be
     // changed halfway. A writable snapshot becomes FAILED, and the only
     // operation left on it is rollback. Read-only snapshots ignore it.

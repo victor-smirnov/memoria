@@ -35,12 +35,17 @@
 
 namespace memoria::bt::factory {
 
+// Sequence's symbol index block, as the structure stream's
+// (ContainerSpec::structure_index_block): the bytes of runs per bit of a
+// symbol one index row covers.
+inline constexpr size_t SequenceIndexBlock = DefaultStructureIndexBlock;
+
 template <size_t AlphabetSize>
 constexpr ContainerSpec ctr_spec<Sequence<AlphabetSize>> = SpecBuilder(^^Sequence<AlphabetSize>)
     .param("alphabet_size", std::meta::reflect_constant(AlphabetSize))
     .stream(^^bt::DefaultBranchStructTF)
         .group({^^StreamSize})
-        .group({^^PkdSSRLESeqT<AlphabetSize, 256, true>})
+        .group({^^PkdSSRLESeqT<AlphabetSize, SequenceIndexBlock, true>})
     .parts({^^sequence::CtrRApiPart, ^^sequence::CtrWApiPart})
     .api(^^sequence::ReadApi, ^^sequence::WriteApi)
     .build();

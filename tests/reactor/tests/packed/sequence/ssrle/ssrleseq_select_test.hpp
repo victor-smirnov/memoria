@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -77,6 +78,7 @@ public:
         MMA_CLASS_TESTS(
                     suite,
                     testSelectEq,
+                    testSelectEqPair,
                     testSelectNeq,
                     testSelectGt,
                     testSelectGe,
@@ -176,6 +178,45 @@ public:
 
     void testSelectEq() {
         testSelectFn(SelectEq());
+    }
+
+    // select_fw_eq_pair(rank) against select_fw_eq(rank) and
+    // select_fw_eq(rank + 1), the last ranks too (no next match, no match).
+    void testSelectEqPair()
+    {
+        for (size_t data_size = 2; data_size <= 32768; data_size *= 2)
+        {
+            println("DataSize: {}", data_size);
+            std::vector<SymbolsRunT> syms1 = make_random_sequence(data_size);
+
+            SeqPtr seq_ss = make_sequence(syms1);
+            SeqSO seq = get_so(seq_ss);
+
+            for (size_t sym = 0; sym < AlphabetSize; sym++)
+            {
+                const uint64_t matches = (uint64_t)seq.rank_eq(seq.size(), sym);
+
+                std::vector<uint64_t> ranks{matches, matches + 1};
+                if (matches) {
+                    ranks.push_back(matches - 1);
+                }
+                for (size_t c = 0; c < data_size / 4 + 1; c++) {
+                    ranks.push_back(matches ? getBIRandomG(matches) : 0);
+                }
+
+                for (uint64_t r: ranks)
+                {
+                    auto [first, second] = seq.select_fw_eq_pair(SeqSizeT{r}, sym);
+                    auto e1 = seq.select_fw_eq(SeqSizeT{r}, sym);
+                    auto e2 = seq.select_fw_eq(SeqSizeT{r + 1}, sym);
+
+                    assert_equals(e1.idx, first.idx);
+                    assert_equals(e1.rank, first.rank);
+                    assert_equals(e2.idx, second.idx);
+                    assert_equals(e2.rank, second.rank);
+                }
+            }
+        }
     }
 
     void testSelectNeq() {

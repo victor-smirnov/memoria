@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <concepts>
+
 #include <memoria/core/types.hpp>
 #include <memoria/core/linked/common/linked_hash.hpp>
 
@@ -75,7 +77,11 @@ public:
         Base(str.data(), str.size())
     {}
 
-    constexpr U8StringView(std::string_view view) noexcept:
+    // Of a std::string_view itself, not of what converts to one: a class
+    // derived from U8StringView (HeldView<Varchar>) converts to both, and
+    // its copy would be ambiguous.
+    template <std::same_as<std::string_view> SV>
+    constexpr U8StringView(SV view) noexcept:
         Base(view)
     {}
 
@@ -578,10 +584,19 @@ inline void swap(memoria::U8String& one, memoria::U8String& two) noexcept {
 
 namespace std {
 
+// As std::string and std::string_view: equal strings of any of the four
+// types hash alike.
 template <>
 struct hash<memoria::U8String> {
     size_t operator()(const memoria::U8String& str) const noexcept {
-        return hash<std::string>()(str.to_std_string());
+        return hash<std::string_view>()(std::string_view(str.data(), str.size()));
+    }
+};
+
+template <>
+struct hash<memoria::U8StringView> {
+    size_t operator()(const memoria::U8StringView& str) const noexcept {
+        return hash<std::string_view>()(str);
     }
 };
 

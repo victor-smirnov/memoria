@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Writ/C++ from Logos (ADR 0063 C2), included by the top level and by mbt.
-# Memoria needs Logos 0.165 or newer. The package's version file accepts
+# Memoria needs Logos 0.171.1 or newer (comments in Writ text: tools/kb). The package's version file accepts
 # only its own minor (also for a version range), so the package is found
 # without a version and its version is checked here.
 #
@@ -22,7 +22,7 @@
 # build directory (LogosWritConfig.cmake at its root) or an installed version
 # tree (lib/cmake/LogosWrit).
 
-set(MEMORIA_LOGOS_WRIT_VERSION 0.165)
+set(MEMORIA_LOGOS_WRIT_VERSION 0.171.1)
 
 find_package(LogosWrit CONFIG QUIET)
 if(NOT LogosWrit_FOUND)

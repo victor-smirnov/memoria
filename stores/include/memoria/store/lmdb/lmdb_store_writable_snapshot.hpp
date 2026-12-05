@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <vector>
 #include <memoria/store/lmdb/lmdb_store_common.hpp>
 #include <memoria/store/lmdb/lmdb_store_readonly_snapshot.hpp>
 
@@ -119,6 +120,14 @@ class LMDBStoreWritableSnapshot:
     UpdatedEntriesList updated_entries_;
 
     bool committed_{false};
+
+    // The store's superblock, and the transaction's copy superblock_ points
+    // to: the writer changes the copy (the directory's root, the block id
+    // counter), and the store's gets it only when the transaction commits.
+    // A rollback, or a snapshot dropped without a commit, leaves the store's
+    // as it was.
+    Superblock* store_superblock_{};
+    std::vector<uint8_t> superblock_copy_;
     bool failed_{false};
     bool allocator_initialization_mode_{false};
 
@@ -142,7 +151,9 @@ public:
     {
         mutable_ = true;
 
-        superblock_ = superblock;
+        store_superblock_ = superblock;
+        superblock_copy_.assign(ptr_cast<uint8_t>(superblock), ptr_cast<uint8_t>(superblock) + superblock->superblock_size());
+        superblock_ = ptr_cast<Superblock>(superblock_copy_.data());
         system_db_ = system_db;
         data_db_ = data_db;
 
@@ -180,7 +191,9 @@ public:
             return this->evictionFn(keep_entry, entry);
         })
     {
-        superblock_ = superblock;
+        store_superblock_ = superblock;
+        superblock_copy_.assign(ptr_cast<uint8_t>(superblock), ptr_cast<uint8_t>(superblock) + superblock->superblock_size());
+        superblock_ = ptr_cast<Superblock>(superblock_copy_.data());
         system_db_ = system_db;
         data_db_ = data_db;
 
@@ -200,7 +213,11 @@ public:
         });
     }
 
+    // A new store gets its containers' directory in its first commit: a
+    // snapshot opened before any write must find it.
     void finish_store_initialization() {
+        mutable_ = true;
+        post_init();
         return commit(ConsistencyPoint::YES);
     }
 
@@ -244,6 +261,7 @@ public:
                 make_generic_error("Can't commit read-write transaction, error = {}", mdb_strerror(rc)).do_throw();
             }
 
+            std::memcpy(store_superblock_, superblock_, superblock_->superblock_size());
             committed_ = true;
         }
         else {
@@ -384,7 +402,10 @@ public:
             BlockCacheEntry* entry = res.value();
 
             if (entry->is_linked()) {
+                // Not in use: it goes now. A block read from the database, or
+                // written to it by an eviction, has its record there.
                 block_cache_.remove(id);
+                remove_data_if_present(id, data_db_);
                 forget_entry(entry);
             }
             else {
@@ -618,6 +639,10 @@ private:
             return block_cache_.attach(entry);
         }
         else {
+            // Removed while in use (remove_block_legacy()): it goes now, from
+            // the cache's map and from the database too.
+            block_cache_.remove_from_map(entry->id());
+            remove_data_if_present(entry->id(), data_db_);
             forget_entry(entry);
         }
     }
@@ -772,6 +797,17 @@ private:
         }
     }
 
+    void remove_data_if_present(const BlockID& block_id, MDB_dbi dbi)
+    {
+        MDB_val key = {sizeof(block_id), ptr_cast<void>(const_cast<BlockID*>(&block_id))};
+        MDB_val data{};
+
+        int rc = mdb_del(transaction_, dbi, &key, &data);
+        if (rc && rc != MDB_NOTFOUND) {
+            make_generic_error("Can't delete block {} from the database, error = {}", block_id, mdb_strerror(rc)).do_throw();
+        }
+    }
+
     static constexpr size_t nearest_log2(size_t value)  {
         size_t vv = (1 << (Log2(value)));
         return (vv / 2 == value) ? value : vv;
@@ -793,8 +829,18 @@ private:
         MEMORIA_MAKE_GENERIC_ERROR("Method prepare() is not yet implemented").do_throw();
     }
 
+    // Aborts the transaction; the store's superblock stays as it was.
     void rollback() {
-        MEMORIA_MAKE_GENERIC_ERROR("Method rollback() is not yet implemented").do_throw();
+        if (committed_) {
+            MEMORIA_MAKE_GENERIC_ERROR("The snapshot has been already committed or rolled back").do_throw();
+        }
+
+        if (transaction_) {
+            mdb_txn_abort(transaction_);
+            transaction_ = nullptr;
+        }
+
+        committed_ = true;
     }
 
     bool remove_snapshot(const SnapshotID&) {

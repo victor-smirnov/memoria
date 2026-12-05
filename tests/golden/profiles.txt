@@ -6,6 +6,9 @@ API profile CoreApiProfile
   snapshot_id (type) = memoria::UID256
   ctr_id (type) = memoria::UID256
   ctr_size (type) = uint64_t {aka long unsigned int}
+  bindings (rules) = memoria::profiles::bind<memoria::profiles::any_integer, memoria::TinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::SmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::Integer>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::BigInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UTinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::USmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UInteger>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UBigInt>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Real>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Double>; memoria::profiles::bind<memoria::profiles::any_string, memoria::Varchar>
+  value_types (rules) = (none)
+  batch_entries (number) = 1024
 profile CowProfile
   name (text) = CowProfile
   type_hash (number) = 4863967982592845444
@@ -17,6 +20,9 @@ profile CowProfile
   api.snapshot_id (type) = memoria::UID256
   api.ctr_id (type) = memoria::UID256
   api.ctr_size (type) = uint64_t {aka long unsigned int}
+  api.bindings (rules) = memoria::profiles::bind<memoria::profiles::any_integer, memoria::TinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::SmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::Integer>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::BigInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UTinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::USmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UInteger>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UBigInt>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Real>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Double>; memoria::profiles::bind<memoria::profiles::any_string, memoria::Varchar>
+  api.value_types (rules) = (none)
+  api.batch_entries (number) = 1024
   cow (flag) = true
   block_guid (type) = memoria::UID256
   block_id (type) = memoria::CowBlockID<memoria::UID256>
@@ -39,6 +45,9 @@ profile CowLiteProfile
   api.snapshot_id (type) = memoria::UID256
   api.ctr_id (type) = memoria::UID256
   api.ctr_size (type) = uint64_t {aka long unsigned int}
+  api.bindings (rules) = memoria::profiles::bind<memoria::profiles::any_integer, memoria::TinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::SmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::Integer>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::BigInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UTinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::USmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UInteger>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UBigInt>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Real>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Double>; memoria::profiles::bind<memoria::profiles::any_string, memoria::Varchar>
+  api.value_types (rules) = (none)
+  api.batch_entries (number) = 1024
   cow (flag) = true
   block_guid (type) = memoria::UID64
   block_id (type) = memoria::CowBlockID<memoria::UID64>
@@ -61,6 +70,9 @@ profile NoCowProfile
   api.snapshot_id (type) = memoria::UID256
   api.ctr_id (type) = memoria::UID256
   api.ctr_size (type) = uint64_t {aka long unsigned int}
+  api.bindings (rules) = memoria::profiles::bind<memoria::profiles::any_integer, memoria::TinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::SmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::Integer>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::BigInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UTinyInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::USmallInt>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UInteger>; memoria::profiles::bind<memoria::profiles::any_integer, memoria::UBigInt>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Real>; memoria::profiles::bind<memoria::profiles::any_floating, memoria::Double>; memoria::profiles::bind<memoria::profiles::any_string, memoria::Varchar>
+  api.value_types (rules) = (none)
+  api.batch_entries (number) = 1024
   cow (flag) = false
   block_guid (type) = memoria::UID256
   block_id (type) = memoria::UID256

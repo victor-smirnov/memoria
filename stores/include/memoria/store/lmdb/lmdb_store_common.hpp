@@ -73,6 +73,10 @@ protected:
 
     static constexpr size_t BASIC_BLOCK_SIZE = Store::BASIC_BLOCK_SIZE;
 
+    int32_t default_block_size() const noexcept override {
+        return static_cast<int32_t>(BASIC_BLOCK_SIZE);
+    }
+
     SharedPtr<Store> store_;
     Superblock* superblock_;
 
@@ -344,7 +348,7 @@ public:
                 ->get_container_operations(block->ctr_type_hash());
 
         if (scope) {
-            scope(CtrID(ctr_name.value_t()));
+            scope(CtrID(ctr_name));
         }
         ctr_intf->check(ctr_name, this->self_ptr(), consumer);
       });
@@ -436,7 +440,7 @@ public:
         std::vector<CtrID> names;
 
         directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-          names.push_back(ctr_name.value_t());
+          names.push_back(ctr_name);
         });
 
         return std::move(names);

@@ -37,6 +37,7 @@
 
 #include <memoria/prototypes/bt/factory/assembly.hpp>
 
+#include <bit>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -55,16 +56,52 @@ struct RideStart {
 // the index of the start path's child at the levels it climbed, and the
 // child it took at the levels it descended. The iterator's prefixes follow
 // from them without another search for a child (bt_c_find.hpp).
+//
+// An index is set with its level's bit; the others are not initialized, and
+// a copy copies the set ones only: a ride sets a few levels (the tree's
+// height), and the indexes are made, returned and taken apart on every ride.
 inline constexpr size_t max_ride_levels = 32;
 
 struct RideIndexes {
-    size_t started[max_ride_levels]{};  // the start path's child at level l
-    size_t chosen[max_ride_levels]{};   // the child taken at level l
+    uint32_t started[max_ride_levels];  // the start path's child at level l
+    uint32_t chosen[max_ride_levels];   // the child taken at level l
     uint32_t started_levels{};          // bit l: started[l] is set
     uint32_t chosen_levels{};           // bit l: chosen[l] is set
 
+    RideIndexes() noexcept {}
+    RideIndexes(const RideIndexes& other) noexcept { copy_from(other); }
+    RideIndexes& operator=(const RideIndexes& other) noexcept {
+        copy_from(other);
+        return *this;
+    }
+
     bool has_started(size_t l) const noexcept { return (started_levels >> l) & 1u; }
     bool has_chosen(size_t l) const noexcept { return (chosen_levels >> l) & 1u; }
+
+    void set_started(size_t l, size_t idx) noexcept {
+        started[l] = static_cast<uint32_t>(idx);
+        started_levels |= 1u << l;
+    }
+
+    void set_chosen(size_t l, size_t idx) noexcept {
+        chosen[l] = static_cast<uint32_t>(idx);
+        chosen_levels |= 1u << l;
+    }
+
+private:
+    void copy_from(const RideIndexes& other) noexcept
+    {
+        started_levels = other.started_levels;
+        chosen_levels = other.chosen_levels;
+        for (uint32_t m = started_levels; m; m &= m - 1) {
+            const int l = std::countr_zero(m);
+            started[l] = other.started[l];
+        }
+        for (uint32_t m = chosen_levels; m; m &= m - 1) {
+            const int l = std::countr_zero(m);
+            chosen[l] = other.chosen[l];
+        }
+    }
 };
 
 // The compiled ride's result: the Result and the path to its final leaf (an
@@ -74,6 +111,12 @@ template <typename TreePathT>
 struct CompiledResult {
     Result result;
     TreePathT path;
+    RideIndexes indexes;
+};
+
+// run_into()'s result: the path is the one the ride was given.
+struct RideOutcome {
+    Result result;
     RideIndexes indexes;
 };
 
@@ -156,9 +199,11 @@ public:
 private:
     const Ctr& ctr_;
     // The start path is read in place; the ride's own path is a copy of it
-    // made at the first node the ride sets (never for an uptree ride).
+    // made at the first node the ride sets (never for an uptree ride), in a
+    // path given to the walker (run_at()'s, or an iterator's, whose storage
+    // a pooled iterator keeps: no allocation a ride).
     const TreePathT& start_path_;
-    TreePathT path_;
+    TreePathT& path_;
     bool own_path_{};
     size_t start_pos_;
     const Target& target_;
@@ -166,8 +211,10 @@ private:
     mutable RideIndexes indexes_;
 
 public:
-    CompiledWalker(const Ctr& ctr, const TreePathT& start_path, size_t start_pos, const Target& target):
-        ctr_(ctr), start_path_(start_path), start_pos_(start_pos), target_(target)
+    // The ride's path built in `into` (not the start path).
+    CompiledWalker(const Ctr& ctr, const TreePathT& start_path, size_t start_pos, const Target& target,
+                   TreePathT& into):
+        ctr_(ctr), start_path_(start_path), path_(into), start_pos_(start_pos), target_(target)
     {}
 
     bool ok() const { return !error_; }
@@ -177,8 +224,7 @@ public:
     TreePathT& path()
     {
         if (!own_path_) {
-            path_ = start_path_;
-            own_path_ = true;
+            take_start_path();
         }
         return path_;
     }
@@ -204,8 +250,7 @@ public:
     {
         const size_t l = static_cast<size_t>(n->level());
         if (l < max_ride_levels) {
-            indexes_.chosen[l] = idx;
-            indexes_.chosen_levels |= 1u << l;
+            indexes_.set_chosen(l, idx);
         }
         auto r = ctr_.ctr_get_node_child(n, idx);
         if (!r) {
@@ -215,11 +260,25 @@ public:
         return std::move(*r);
     }
 
+    // The ride's path made the start path's copy. An empty start path (a
+    // ride from the root) empties the path in place: its nodes are released,
+    // its storage stays (a vector's assignment would destroy the elements and
+    // the resize after it construct them again).
+    void take_start_path()
+    {
+        if (start_path_.size() == 0) {
+            path_.resize(0);
+        }
+        else {
+            path_ = start_path_;
+        }
+        own_path_ = true;
+    }
+
     void set_path(int level, const Node& n)
     {
         if (!own_path_) {
-            path_ = start_path_;
-            own_path_ = true;
+            take_start_path();
         }
         if (static_cast<size_t>(level) >= path_.size()) {
             path_.resize(static_cast<size_t>(level) + 1);
@@ -237,8 +296,7 @@ public:
         }
         const size_t idx = ctr_.ctr_get_child_idx(start_path_[l], start_path_[l - 1]->id());
         if (l < max_ride_levels) {
-            indexes_.started[l] = idx;
-            indexes_.started_levels |= 1u << l;
+            indexes_.set_started(l, idx);
         }
         return idx;
     }
@@ -726,7 +784,10 @@ Expected<CompiledResult<typename Ctx::nodes::TreePathT>> run_at(
     static_assert(checked<typename Ctx::layout>(ride_of(RD)));
 
     using Walker = CompiledWalker<Ctx, RD, Target, std::remove_cvref_t<Finish>>;
-    Walker w(ctr, start_path, start_pos, target);
+    typename Ctx::nodes::TreePathT path;
+    // [[indeterminate]]: the walker's ride indexes are written before they
+    // are read (RideIndexes' bits); C++26 would zero them (360 bytes a ride).
+    Walker w [[indeterminate]] (ctr, start_path, start_pos, target, path);
     Result res = walk(w, ride_of(RD), trace);
     if (!w.ok()) {
         return std::unexpected(std::move(*w.error()));
@@ -736,11 +797,36 @@ Expected<CompiledResult<typename Ctx::nodes::TreePathT>> run_at(
         ctr.leaf_dispatcher().dispatch(w.final_leaf(), detail::FinishFn{}, finish, res);
     }
 
-    CompiledResult<typename Ctx::nodes::TreePathT> out{res, {}, w.indexes()};
     if constexpr (ride_of(RD).start != Start::uptree) {
-        out.path = std::move(w.path());
+        w.path();   // the start path, when the ride set no node of its own
     }
-    return out;
+    // In place: an aggregate temporary would be zeroed whole first (C++26:
+    // the ride indexes), then copied.
+    using Out = CompiledResult<typename Ctx::nodes::TreePathT>;
+    return Expected<Out>(std::in_place, res, std::move(path), w.indexes());
+}
+
+// run_into() is run_at() that builds the ride's path in `into` (an
+// iterator's path, reused), not in the result. `into` is not the start path.
+template <const auto& RD, typename Ctx, typename Target = uint64_t>
+Expected<RideOutcome> run_into(
+        const bt::ReadCtr<Ctx>& ctr,
+        const typename Ctx::nodes::TreePathT& start_path,
+        size_t start_pos,
+        const Target& target,
+        typename Ctx::nodes::TreePathT& into)
+{
+    static_assert(checked<typename Ctx::layout>(ride_of(RD)));
+    static_assert(ride_of(RD).start != Start::uptree, "run_into: an uptree ride builds no path");
+
+    using Walker = CompiledWalker<Ctx, RD, Target, NoFinish>;
+    Walker w [[indeterminate]] (ctr, start_path, start_pos, target, into);   // as in run_at()
+    Result res = walk(w, ride_of(RD), nullptr);
+    if (!w.ok()) {
+        return std::unexpected(std::move(*w.error()));
+    }
+    w.path();   // the start path, when the ride set no node of its own
+    return Expected<RideOutcome>(std::in_place, res, w.indexes());   // as in run_at()
 }
 
 template <const auto& RD, typename Ctx, typename Target = uint64_t, typename Finish = NoFinish>

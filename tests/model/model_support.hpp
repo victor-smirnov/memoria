@@ -194,11 +194,18 @@ inline void run_seeds(const std::string& test, uint64_t default_seed, const std:
 }
 
 // swmr: the CowLite SWMR store; cow: the Cow one (blocks counted by
-// references, shared between snapshots).
-enum class StoreKind { memory, swmr, cow };
+// references, shared between snapshots); lmdb: the LMDB store (NoCowProfile:
+// a node is changed in place and removed when the tree lets it go).
+enum class StoreKind { memory, swmr, cow, lmdb };
 
 inline const char* store_name(StoreKind k) {
-    return k == StoreKind::memory ? "memory" : k == StoreKind::swmr ? "swmr" : "cow";
+    switch (k) {
+        case StoreKind::memory: return "memory";
+        case StoreKind::swmr: return "swmr";
+        case StoreKind::cow: return "cow";
+        case StoreKind::lmdb: return "lmdb";
+    }
+    return "?";
 }
 
 // The store a test's containers live in, with one writable snapshot open.
@@ -214,7 +221,8 @@ class Env {
     SnpSharedPtr<IMemorySnapshot<Profile>> mem_snp_;
 
     SharedPtr<ISWMRStore<Profile>> swmr_store_;
-    SnpSharedPtr<ISWMRStoreWritableSnapshot<Profile>> swmr_snp_;
+    SharedPtr<ILMDBStore<Profile>> lmdb_store_;
+    SnpSharedPtr<ISWMRStoreWritableSnapshot<Profile>> swmr_snp_;   // also the LMDB store's
 
 public:
     using SnpPtr = SnpSharedPtr<IROStoreWritableSnapshotCtrOps<Profile>>;
@@ -233,9 +241,16 @@ public:
             path_ = (std::filesystem::temp_directory_path() /
                      (name + "-" + std::to_string(::getpid()) + ".mma2")).string();
             std::filesystem::remove(path_);
-            SWMRParams params(env_u64("MEMORIA_MODEL_SWMR_MB", 256));
-            swmr_store_ = kind == StoreKind::cow ? create_swmr_store(path_, params) : create_lite_swmr_store(path_, params);
-            swmr_snp_ = swmr_store_->begin();
+            uint64_t mb = env_u64("MEMORIA_MODEL_SWMR_MB", 256);
+            if (kind == StoreKind::lmdb) {
+                lmdb_store_ = create_lmdb_store(path_, mb);
+                swmr_snp_ = lmdb_store_->begin();
+            }
+            else {
+                SWMRParams params(mb);
+                swmr_store_ = kind == StoreKind::cow ? create_swmr_store(path_, params) : create_lite_swmr_store(path_, params);
+                swmr_snp_ = swmr_store_->begin();
+            }
         }
     }
 
@@ -250,11 +265,19 @@ public:
                 swmr_store_->close();
                 swmr_store_.reset();
             }
+            if (lmdb_store_) {
+                if (swmr_snp_) {
+                    swmr_snp_->commit(ConsistencyPoint::YES);
+                    swmr_snp_.reset();
+                }
+                lmdb_store_.reset();
+            }
         }
         catch (...) {}
         if (!path_.empty()) {
             std::error_code ec;
             std::filesystem::remove(path_, ec);
+            std::filesystem::remove(path_ + "-lock", ec);
         }
     }
 
@@ -269,9 +292,9 @@ public:
     }
 
     template <typename CtrName>
-    CtrPtr<CtrName> create(const CtrID& id, int32_t block_size = 1024)
+    CtrPtr<CtrName> create(const CtrID& id, int32_t block_size = 1024, const CtrName& name = CtrName())
     {
-        auto ctr = memoria::create(snapshot(), CtrName(), id);
+        auto ctr = memoria::create(snapshot(), name, id);
         block_size = static_cast<int32_t>(env_u64("MEMORIA_MODEL_BLOCK", static_cast<uint64_t>(block_size)));
         if (kind_ == StoreKind::memory && block_size > 0) {
             ctr->set_new_block_size(block_size);
@@ -298,7 +321,7 @@ public:
         }
         else {
             swmr_snp_->commit(ConsistencyPoint::YES);
-            swmr_snp_ = swmr_store_->begin();
+            swmr_snp_ = lmdb_store_ ? lmdb_store_->begin() : swmr_store_->begin();
         }
     }
 };

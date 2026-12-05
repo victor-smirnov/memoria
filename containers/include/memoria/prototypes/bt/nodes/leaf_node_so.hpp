@@ -443,33 +443,7 @@ public:
     }
 
 
-    struct Size2Fn {
-        template <size_t StreamIdx, typename T>
-        size_t process(const T* node)
-        {
-            return node->template streamSize<StreamIdx>();
-        }
-    };
 
-
-    size_t size(size_t stream) const
-    {
-        return bt::ForEachStream<Streams - 1>::process(stream, Size2Fn(), this);
-    }
-
-    struct SizeFn {
-        template <typename Tree>
-        size_t stream(Tree&& tree)
-        {
-            return tree ? tree.size() : 0;
-        }
-    };
-
-    template <size_t StreamIdx>
-    size_t streamSize() const
-    {
-        return this->processStream<IntList<StreamIdx>>(SizeFn());
-    }
 
 
 
@@ -531,6 +505,11 @@ public:
         }
     };
 
+    // The size of stream `stream` (ctr_get_node_size() on any node).
+    size_t size(size_t stream) const {
+        return static_cast<size_t>(sizes()[stream]);
+    }
+
     Position sizes() const
     {
         Position pos;
@@ -562,6 +541,33 @@ public:
         }
     };
 
+
+    // The space streams of these sizes take, by their structures'
+    // compute_block_size(), each rounded up as the allocator places it.
+    struct StreamsBlockSizeFn {
+        template <size_t StreamIdx, size_t AllocatorIdx, size_t Idx, typename Tree>
+        void stream(Tree&&, size_t size, size_t& mem_size)
+        {
+            using PkdTree = typename std::decay_t<Tree>::PkdStructT;
+            mem_size += PackedAllocatable::round_up_bytes(PkdTree::compute_block_size(size));
+        }
+    };
+
+    static size_t streams_block_size(const Position& sizes)
+    {
+        size_t mem_size = 0;
+        streams_block_size_from<0>(sizes, mem_size);
+        return mem_size;
+    }
+
+    template <size_t StreamIdx>
+    static void streams_block_size_from(const Position& sizes, size_t& mem_size)
+    {
+        if constexpr (StreamIdx < Streams) {
+            StreamDispatcher<StreamIdx>::dispatchAllStatic(StreamsBlockSizeFn(), static_cast<size_t>(sizes[StreamIdx]), mem_size);
+            streams_block_size_from<StreamIdx + 1>(sizes, mem_size);
+        }
+    }
 
     size_t stream_block_size(size_t size) const
     {
@@ -695,6 +701,7 @@ public:
         auto update_state = make_update_state<IntList<>>();
         if (is_success(prepare_remove(start, end, update_state))) {
             commit_remove(start, end, update_state);
+            pkd_check_consumed(allocator(), bt::get_allocator_update_state(update_state), "leaf remove");
             return PkdUpdateStatus::SUCCESS;
         }
 
@@ -708,6 +715,7 @@ public:
         auto update_state = make_update_state<IntList<Stream>>();
         if (is_success(prepare_remove(tag, start, end, update_state))) {
             commit_remove(tag, start, end, update_state);
+            pkd_check_consumed(allocator(), bt::get_allocator_update_state(update_state), "leaf stream remove");
             return PkdUpdateStatus::SUCCESS;
         }
 
@@ -772,7 +780,8 @@ public:
         auto update_state = other.template make_update_state<IntList<>>();
         if (is_success(prepare_merge_with(std::forward<OtherNodeT>(other), update_state)))
         {
-            commit_merge_with(std::forward<OtherNodeT>(other), update_state);\
+            commit_merge_with(std::forward<OtherNodeT>(other), update_state);
+            pkd_check_consumed(other.allocator(), bt::get_allocator_update_state(update_state), "leaf merge");
             return PkdUpdateStatus::SUCCESS;
         }
         else {

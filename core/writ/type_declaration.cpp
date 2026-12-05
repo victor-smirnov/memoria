@@ -1,4 +1,3 @@
-// Copyright 2026 Victor Smirnov
 // Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +27,14 @@ Expected<U8String> normalize_type_declaration(U8StringView type_decl) {
         return make_error(ErrorCode::PARSE_ERROR, "not a datatype declaration: {}", dt.error());
     }
     return U8String(dt->to_cxx_string());
+}
+
+Expected<U8String> type_declaration_text(U8StringView type_decl) {
+    auto dt = logos::writ::datatype::Datatype::parse(std::string_view(type_decl.data(), type_decl.size()));
+    if (!dt) {
+        return make_error(ErrorCode::PARSE_ERROR, "not a datatype declaration: {}", dt.error());
+    }
+    return U8String(dt->to_string());
 }
 
 }

@@ -26,7 +26,7 @@
 //
 // --cases matrix (with --threads 24): reactor threads pinned one per CPU,
 // physical cores first (CPU 0, then one thread of each other core, then the
-// SMT siblings, CPU 0's sibling last), as queues_bench does.
+// SMT siblings, CPU 0's sibling last), as queues_bench (removed) did.
 // - flood N to 1: reactors 1..N send one-way messages to reactor 0 as fast as
 //   they can for 300 ms, at most 2048 in flight per sender; M msg/s received;
 // - flood all to all: every reactor sends round robin to all the others, at

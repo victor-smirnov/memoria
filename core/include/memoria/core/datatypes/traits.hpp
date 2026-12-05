@@ -17,7 +17,7 @@
 #pragma once
 
 #include <memoria/core/datatypes/core.hpp>
-#include <memoria/core/datatypes/fxd_size_view.hpp>
+#include <memoria/core/datatypes/dt_values.hpp>
 #include <memoria/core/datatypes/dt_span.hpp>
 
 
@@ -25,7 +25,6 @@
 #include <memoria/core/strings/string_buffer.hpp>
 #include <memoria/core/tools/type_name.hpp>
 #include <memoria/core/integer/accumulator_common.hpp>
-#include <memoria/core/numbers/number_view.hpp>
 
 #include <memoria/core/memory/shared_ptr.hpp>
 
@@ -70,8 +69,6 @@ using DTTViewType = typename DataTypeTraits<T>::ViewType;
 template <typename T>
 using DTViewArg = typename DataTypeTraits<T>::ViewType;
 
-template <typename T>
-using DTView = typename DataTypeTraits<T>::View2Type;
 
 template <typename T>
 using DTTAtomType = typename DataTypeTraits<T>::AtomType;
@@ -84,51 +81,14 @@ using DTTDataDimensionsTuple = typename DataTypeTraits<T>::DataDimensionsTuple;
 
 
 
+// The views a DTSpan<T> keeps.
 template <typename T>
-using DTSpan = typename DataTypeTraits<T>::OSpanT;
-
-template <typename T>
-using DTSpanStorage = typename DataTypeTraits<T>::SpanStorageT;
-
-
-
-template <typename ViewT> class DTConstSharedPtr;
-
-template <typename ViewT> class DTFxdValueWrapper;
-
-template <typename ViewT, typename PtrT> class DTViewSpan;
-template <typename ViewT, typename PtrT> class DTConstViewSpan;
+using DTSpanStorage = DTViewT<T>;
 
 
 template <typename T>
 constexpr bool DTTisDataType = DataTypeTraits<T>::isDataType;
 
-namespace dtt_ {
-    template <typename T, typename = void>
-    struct DTTHasParametersH1: std::false_type {};
-
-    template <typename T>
-    struct DTTHasParametersH1<T, std::void_t<typename DataTypeTraits<T>::Parameters>>: std::true_type {};
-
-    template <typename T, bool HasParamsTypedecl = DTTHasParametersH1<T>::value>
-    struct DTTHasParametersH2: std::integral_constant<bool, meta::size<typename DataTypeTraits<T>::Parameters>> {};
-
-    template <typename T>
-    struct DTTHasParametersH2<T, false>: std::false_type {};
-
-    template <typename T, bool HasParamsTypedecl = DTTHasParametersH1<T>::value>
-    struct DTTParametersH: std::type_identity<typename DataTypeTraits<T>::Parameters>{};
-
-    template <typename T>
-    struct DTTParametersH<T, false>: std::type_identity<TL<>> {};
-}
-
-
-template <typename T>
-constexpr bool DTTisParametrized = dtt_::DTTHasParametersH2<T>::value;
-
-template <typename T>
-using DTTParameters = typename dtt_::DTTParametersH<T>::type;
 
 
 
@@ -165,7 +125,6 @@ struct MinimalDataTypeTraits: DataTypeTraitsBase<DataType>
 {
     using ViewType = T;
 
-    static constexpr bool HasTypeConstructors = false;
 
     using ExtData = EmptyType;
 
@@ -185,12 +144,11 @@ struct ArithmeticMinimalDataTypeTraits: MinimalDataTypeTraits<T, DataType> {
 template <typename T, typename DataType, typename LDST = T>
 struct FixedSizeDataTypeTraits: DataTypeTraitsBase<DataType>
 {
+    // The value is its own view, ref and value (dt_values.hpp).
     using ViewType  = T;
-    using View2Type = Own<FxdSizeView<T, ViewKind::BY_VALUE>, OwningKind::WRAPPING>;
 
     static constexpr bool isFixedSize = true;
 
-    static constexpr bool HasTypeConstructors = false;
 
     using ExtData = EmptyType;
 
@@ -201,10 +159,6 @@ struct FixedSizeDataTypeTraits: DataTypeTraitsBase<DataType>
     using DataDimensionsTuple = meta::as_tuple<DataDimensionsList>;
 
     using DatumSelector = FixedSizeDataTypeTag;
-
-    // FIXME Must use true storage type here
-    using SpanStorageT = ViewType;
-    using OSpanT = OSpan<View2Type, SpanStorageT>;
 
     static TypeDimensionsTuple describe_type(const DataType& data_type) {
         return TypeDimensionsTuple{};
@@ -233,8 +187,6 @@ struct FixedSizeDataTypeTraits: DataTypeTraitsBase<DataType>
 template <typename T, typename DataType, typename LDST = T>
 struct ArithmeticFixedSizeDataTypeTraits: FixedSizeDataTypeTraits<T, DataType, LDST> {
     static constexpr bool isArithmetic = true;
-
-    using View2Type = Own<NumberView<T, ViewKind::BY_VALUE>, OwningKind::WRAPPING>;
 };
 
 
@@ -363,41 +315,12 @@ struct DataTypeTraits<UAcc192T>: ArithmeticFixedSizeDataTypeTraits<UAcc192T, UAc
 template <>
 struct DataTypeTraits<UAcc256T>: ArithmeticFixedSizeDataTypeTraits<UAcc256T, UAcc256T> {};
 
-template <>
-struct DataTypeTraits<Decimal>: DataTypeTraitsBase<Decimal>
-{
-    using Parameters = TL<>;
-
-    static constexpr bool HasTypeConstructors = true;
-    static constexpr bool Arithmetic = true;
-
-
-    using ViewType = EmptyType; // Probably, hasn't been defined yet
-};
-
-
-template <>
-struct DataTypeTraits<BigDecimal>: DataTypeTraitsBase<BigDecimal>
-{
-    using Parameters = TL<>;
-
-    static constexpr bool isDataType          = true;
-    static constexpr bool HasTypeConstructors = true;
-    static constexpr bool Arithmetic = true;
-
-
-    using ViewType = EmptyType; // Probably, hasn't been defined yet
-
-};
-
 
 
 template <>
 struct DataTypeTraits<CoreApiProfileDT>: DataTypeTraitsBase<CoreApiProfileDT>
 {
-    using Parameters = TL<>;
 
-    static constexpr bool HasTypeConstructors = false;
 
     using ViewType = CoreApiProfile; // Probably, hasn't been defined yet
 };
@@ -417,8 +340,9 @@ class ArenaDataTypeContainer;
 
 template <typename Type>
 struct DatatypeComparator<Type, NumericDatatype> {
+    // -1, 0 or 1: a difference would overflow or truncate (int64, double).
     static int32_t compare(const DTTViewType<Type>& left, const DTTViewType<Type>& right) noexcept {
-        return left - right;
+        return (right < left) - (left < right);
     }
 };
 
@@ -440,7 +364,7 @@ struct DatatypeEqualityComparator<Boolean, Selector> {
 template <typename LeftType, typename RightType>
 struct CrossDatatypeComparator<LeftType, RightType, NumericDatatype> {
     static int32_t compare(const DTTViewType<LeftType>& left, const DTTViewType<RightType>& right) noexcept {
-        return left - right;
+        return (right < left) - (left < right);
     }
 };
 

@@ -39,6 +39,12 @@ namespace detail {
     template <typename PkdTuple, typename T, bool HasFF = HasFieldFactory<T>::value>
     struct PkdTupleValueHandler;
 
+    template <typename T>
+    struct IsStdTuple: std::false_type {};
+
+    template <typename... Ts>
+    struct IsStdTuple<std::tuple<Ts...>>: std::true_type {};
+
 
     template <typename PkdTuple>
     struct PkdTupleValueHandler<PkdTuple, std::tuple<>, true>
@@ -77,7 +83,7 @@ namespace detail {
                 obj = get<T>(pkd_tuple, idx);
             }
 
-            new (*obj) T(value);
+            new (obj) T(value);
         }
 
         static void get_value(T& value, psize_t idx, const PkdTuple& pkd_tuple)
@@ -101,7 +107,17 @@ namespace detail {
 
         static void generateDataEvents(const char* name, psize_t idx, IBlockDataEventHandler* handler, const PkdTuple& pkd_tuple)
         {
-            U8String str_value = format_u8("{}", *get<T>(pkd_tuple, idx));
+            U8String str_value;
+            if constexpr (IsStdTuple<T>::value) {
+                // A datatype's type dimensions: its values, space-separated.
+                std::apply([&](const auto&... vv) {
+                    size_t n = 0;
+                    ((str_value += (n++ ? format_u8(" {}", vv) : format_u8("{}", vv))), ...);
+                }, *get<T>(pkd_tuple, idx));
+            }
+            else {
+                str_value = format_u8("{}", *get<T>(pkd_tuple, idx));
+            }
             BlockValueProviderT<U8String> pp(str_value);
             handler->value(name, pp);
         }

@@ -21,6 +21,7 @@
 
 #include <memoria/core/meta/list.hpp>
 #include <memoria/core/packed/tools/packed_allocator.hpp>
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_stateful_rtn_type_list.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher_detail.hpp>
 
@@ -130,11 +131,11 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head;
+        PkdRef<StreamType> head;
         if (alloc->is_empty(AllocatorIdx))
         {
-            auto head_res = alloc->template allocate_default<StreamType>(AllocatorIdx);
-            head = head_res;
+            alloc->template allocate_default<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
         else {
             panic("packed dispatcher: substream {} is not empty", SubstreamIdx);
@@ -153,10 +154,10 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
@@ -172,15 +173,15 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        const StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
 
-        return SubstreamSO(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), const_cast<StreamType*>(head));
+        return SubstreamSO(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
     }
 
 
@@ -196,10 +197,10 @@ public:
     {
         if (idx == ListIdx)
         {
-            Head* head = nullptr;
+            PkdRef<Head> head;
             if (!alloc->is_empty(AllocatorIdx))
             {
-                head = alloc->template get<Head>(AllocatorIdx);
+                head = PkdRef<Head>(alloc, AllocatorIdx);
             }
 
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -218,13 +219,13 @@ public:
     {
         if (idx == ListIdx)
         {
-            const Head* head = nullptr;
+            PkdRef<Head> head;
             if (!alloc->is_empty(AllocatorIdx))
             {
-                head = alloc->template get<Head>(AllocatorIdx);
+                head = PkdRef<Head>(alloc, AllocatorIdx);
             }
 
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                     std::forward<Fn>(fn), so, std::forward<Args>(args)...
             );
@@ -243,15 +244,15 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        const StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         const typename StreamType::SparseObject so(
                     &std::get<AllocatorIdx - AllocatorStartIdx>(state_),
-                    const_cast<StreamType*>(head)
+                    head
         );
 
         return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, StreamIdx>(
@@ -268,10 +269,10 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         typename StreamType::SparseObject so(
@@ -320,7 +321,7 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            Head* head = alloc->template get<Head>(AllocatorIdx);
+            PkdRef<Head> head(alloc, AllocatorIdx);
 
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);            
             memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
@@ -337,8 +338,8 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            const Head* head = alloc->template get<Head>(AllocatorIdx);
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            PkdRef<Head> head(alloc, AllocatorIdx);
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
 
             memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
@@ -354,7 +355,7 @@ public:
     {
         if ((streams & (1ull << ListIdx)) && !alloc->is_empty(AllocatorIdx))
         {
-            Head* head = alloc->template get<Head>(AllocatorIdx);
+            PkdRef<Head> head(alloc, AllocatorIdx);
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
 
             memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
@@ -371,8 +372,8 @@ public:
     {
         if ((streams & (1ull << ListIdx)) && !alloc->is_empty(AllocatorIdx))
         {
-            const Head* head = alloc->template get<Head>(AllocatorIdx);
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            PkdRef<Head> head(alloc, AllocatorIdx);
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
 
             memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
@@ -390,10 +391,10 @@ public:
     >::type
     dispatchAll(PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -425,13 +426,13 @@ public:
     >::type
     dispatchAll(const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -461,10 +462,10 @@ public:
     >::type
     dispatchAll2(uint64_t streams, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -496,13 +497,13 @@ public:
     >::type
     dispatchAll2(uint64_t streams, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -579,13 +580,13 @@ public:
     >::type
     dispatchSelected(uint64_t streams, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -616,10 +617,10 @@ public:
     >::type
     dispatchSelected(uint64_t streams, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -636,10 +637,10 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, uint64_t streams, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -654,13 +655,13 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, uint64_t streams, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         std::get<ListIdx>(tuple) = memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -686,13 +687,13 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));        
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);        
         std::get<ListIdx>(tuple) = memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -704,10 +705,10 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -816,10 +817,11 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head;
+        PkdRef<StreamType> head;
         if (alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template allocate_default<StreamType>(AllocatorIdx);
+            alloc->template allocate_default<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
         else {
             panic("packed dispatcher: substream {} is not empty", SubstreamIdx);
@@ -839,10 +841,10 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
@@ -858,14 +860,14 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         using SubstreamSO = typename StreamType::SparseObject;
-        return SubstreamSO(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), const_cast<StreamType*>(head));
+        return SubstreamSO(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
     }
 
 
@@ -881,10 +883,10 @@ public:
     {
         if (idx == ListIdx)
         {
-            Head* head = nullptr;
+            PkdRef<Head> head;
             if (!alloc->is_empty(AllocatorIdx))
             {
-                head = alloc->template get<Head>(AllocatorIdx);
+                head = PkdRef<Head>(alloc, AllocatorIdx);
             }
 
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -910,13 +912,13 @@ public:
     {
         if (idx == ListIdx)
         {
-            const Head* head = nullptr;
+            PkdRef<Head> head;
             if (!alloc->is_empty(AllocatorIdx))
             {
-                head = alloc->template get<Head>(AllocatorIdx);
+                head = PkdRef<Head>(alloc, AllocatorIdx);
             }
 
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
             );
@@ -935,10 +937,10 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
@@ -956,13 +958,13 @@ public:
 
         const size_t AllocatorIdx  = StreamDescrT::Value;
 
-        const StreamType* head = nullptr;
+        PkdRef<StreamType> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<StreamType>(AllocatorIdx);
+            head = PkdRef<StreamType>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<AllocatorIdx - AllocatorStartIdx>(state_), head);
         return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, StreamIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -1002,7 +1004,7 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            Head* head = alloc->template get<Head>(AllocatorIdx);
+            PkdRef<Head> head(alloc, AllocatorIdx);
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
@@ -1016,8 +1018,8 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            const Head* head = alloc->template get<Head>(AllocatorIdx);
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));   
+            PkdRef<Head> head(alloc, AllocatorIdx);
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);   
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
             );
@@ -1030,7 +1032,7 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            Head* head = alloc->template get<Head>(AllocatorIdx);
+            PkdRef<Head> head(alloc, AllocatorIdx);
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
@@ -1044,8 +1046,8 @@ public:
     {
         if (!alloc->is_empty(AllocatorIdx))
         {
-            const Head* head = alloc->template get<Head>(AllocatorIdx);
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            PkdRef<Head> head(alloc, AllocatorIdx);
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
             );
@@ -1058,7 +1060,7 @@ public:
     {
         if ((streams & (1ull << ListIdx)) && !alloc->is_empty(AllocatorIdx))
         {
-            Head* head = alloc->template get<Head>(AllocatorIdx);
+            PkdRef<Head> head(alloc, AllocatorIdx);
             HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);   
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
@@ -1072,8 +1074,8 @@ public:
     {
         if ((streams & (1ull << ListIdx)) && !alloc->is_empty(AllocatorIdx))
         {
-            const Head* head = alloc->template get<Head>(AllocatorIdx);
-            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+            PkdRef<Head> head(alloc, AllocatorIdx);
+            const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
             return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
                 std::forward<Fn>(fn), so, std::forward<Args>(args)...
             );
@@ -1149,10 +1151,10 @@ public:
     >::type
     dispatchAll(PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -1170,13 +1172,13 @@ public:
     >::type
     dispatchAll(const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -1204,13 +1206,13 @@ public:
     >::type
     dispatchSelected(uint64_t streams, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         return memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -1237,10 +1239,10 @@ public:
     >::type
     dispatchSelected(uint64_t streams, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -1255,10 +1257,10 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, uint64_t streams, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
@@ -1271,13 +1273,13 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, uint64_t streams, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx) && (streams & (1 << ListIdx)))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         std::get<ListIdx>(tuple) = memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -1298,13 +1300,13 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, const PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        const Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
-        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), const_cast<Head*>(head));
+        const HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);
         std::get<ListIdx>(tuple) = memoria::details::pd::dispatchFn<GroupIdx, AllocatorIdx, ListIdx>(
             std::forward<Fn>(fn), so, std::forward<Args>(args)...
         );
@@ -1314,10 +1316,10 @@ public:
     template <typename Tuple, typename Fn, typename... Args>
     void dispatchAllTuple(Tuple& tuple, PackedAllocator* alloc, Fn&& fn, Args&&... args)
     {
-        Head* head = nullptr;
+        PkdRef<Head> head;
         if (!alloc->is_empty(AllocatorIdx))
         {
-            head = alloc->template get<Head>(AllocatorIdx);
+            head = PkdRef<Head>(alloc, AllocatorIdx);
         }
 
         HeadSO so(&std::get<ExtDataTupleIdx>(state_), head);        

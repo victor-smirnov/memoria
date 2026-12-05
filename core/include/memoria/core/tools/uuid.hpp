@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <compare>
+
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
 
@@ -77,25 +79,11 @@ public:
         return hi_ == uuid.hi_ && lo_ == uuid.lo_;
     }
 
-    bool operator!=(const UUID& uuid) const noexcept {
-        return hi_ != uuid.hi_ || lo_ != uuid.lo_;
-    }
-
-
-    bool operator<(const UUID& other) const noexcept {
-        return hi_ < other.hi_ || (hi_ == other.hi_ && lo_ < other.lo_);
-    }
-
-    bool operator<=(const UUID& other) const noexcept {
-        return hi_ < other.hi_ || (hi_ == other.hi_ && lo_ <= other.lo_);
-    }
-
-    bool operator>(const UUID& other) const noexcept {
-        return hi_ > other.hi_ || (hi_ == other.hi_ && lo_ > other.lo_);
-    }
-
-    bool operator>=(const UUID& other) const noexcept {
-        return hi_ > other.hi_ || (hi_ == other.hi_ && lo_ >= other.lo_);
+    std::strong_ordering operator<=>(const UUID& other) const noexcept {
+        if (auto order = hi_ <=> other.hi_; order != 0) {
+            return order;
+        }
+        return lo_ <=> other.lo_;
     }
 
     constexpr operator bool() const noexcept {

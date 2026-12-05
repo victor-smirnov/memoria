@@ -305,6 +305,7 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
 
     virtual WritableSnapshotPtr begin(U8StringView branch) = 0;
 
+    // kb-anchor: store.swmr.branch_from
     virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) = 0;
     virtual WritableSnapshotPtr branch_from(const SnapshotID& snapshot_id, U8StringView branch_name) = 0;
 
@@ -324,6 +325,7 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     // block counters stored on disk are stale. A writable open rebuilds them
     // in memory and writes them out on close; an inspection open leaves the
     // file as it is.
+    // kb-anchor: store.swmr.needs_recovery
     virtual bool needs_recovery() const = 0;
 
     // False only for an inspection open of a store that needs recovery.
@@ -405,7 +407,9 @@ std::unique_ptr<SWMRStoreGraphVisitor<CoreApiProfile>> create_graphviz_dot_visit
 
 
 
+// kb-anchor: store.swmr.open
 SharedPtr<ISWMRStore<CoreApiProfile>> open_swmr_store(U8StringView path, const SWMRParams& params = SWMRParams());
+// kb-anchor: store.swmr.create
 SharedPtr<ISWMRStore<CoreApiProfile>> create_swmr_store(U8StringView path, const SWMRParams& params);
 bool is_swmr_store(U8StringView path);
 
@@ -499,8 +503,11 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
     return find_or_create(ptr, ctr_type_name, ctr_id);
 }
 
+// A container of a read-only snapshot is const: its queries are the
+// interface's const functions, a mutation does not compile
+// (docs/ctr-api-design.md, section 9).
 template <typename CtrName, typename Profile>
-CtrSharedPtr<ICtrApi<CtrName, Profile>> find(
+CtrSharedPtr<const ICtrApi<CtrName, Profile>> find(
         SnpSharedPtr<ISWMRStoreReadOnlySnapshot<Profile>> alloc,
         const ApiProfileCtrID<Profile>& ctr_id
 ){

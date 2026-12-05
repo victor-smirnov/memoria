@@ -478,6 +478,13 @@ public:
     }
 
 
+    // Appends `run` to `self` when one run can hold both: the same pattern
+    // with the run lengths added; two literals (run length 1) as one; and a
+    // repeat with a literal or another repeat written out as one literal, when
+    // the literal fits a run and takes no more code units than the two runs.
+    // The last keeps a leaf's sequence of short patterns (a multimap's keys
+    // and values: 0 1, 0 1 1, 0 1 ...) in a few long literals instead of a
+    // run per pattern: fewer runs to scan, never more room.
     static bool merge(RunT& self, const RunT& run) noexcept
     {
         if (self.is_same_pattern(run))
@@ -496,8 +503,42 @@ public:
                 return true;
             }
         }
+        else if (self && run)
+        {
+            const size_t self_len = self.full_run_length();
+            const size_t run_len = run.full_run_length();
+            if (RunTraits::is_fit(self_len + run_len, 1))
+            {
+                RunT literal = written_out(self);
+                append_literal(literal, written_out(run));
+                if (RunTraits::estimate_size(literal) <= RunTraits::estimate_size(self) + RunTraits::estimate_size(run)) {
+                    self = literal;
+                    return true;
+                }
+            }
+        }
 
         return false;
+    }
+
+    // A run as a literal: its pattern repeated run length times. The caller
+    // checks that the symbols fit a literal.
+    static RunT written_out(const RunT& run) noexcept
+    {
+        RunT literal = run;
+        const size_t len = run.pattern_length_;
+        for (size_t c = 1; c < run.run_length_; c++) {
+            literal.pattern_ |= run.pattern_ << (c * len * Bps);
+        }
+        literal.pattern_length_ = len * run.run_length_;
+        literal.run_length_ = 1;
+        return literal;
+    }
+
+    static void append_literal(RunT& self, const RunT& literal) noexcept
+    {
+        self.pattern_ |= literal.pattern_ << (self.pattern_length_ * Bps);
+        self.pattern_length_ += literal.pattern_length_;
     }
 
 
@@ -538,7 +579,7 @@ public:
     }
 
 
-    static size_t decode_unit_to(RunDataT code_word, RunT& run, size_t unit_size) noexcept
+    [[gnu::always_inline]] static size_t decode_unit_to(RunDataT code_word, RunT& run, size_t unit_size) noexcept
     {
         constexpr size_t PATTERN_LEN = RunTraits::LEN_BITS;
 
@@ -730,7 +771,11 @@ public:
     //
     // A merge can complete the pattern of the preceding run: P^n, {abc}, {de}
     // with P = abcde becomes P^n, P^1 after the second merge. So after every
-    // step the last run is merged backwards for as long as possible.
+    // merge the last run is merged backwards for as long as possible. A run
+    // that did not merge is not: the pair it would try is the one that just
+    // failed (a failed merge changes nothing). It was tried for every run, and
+    // a leaf's insert, whose runs seldom merge, paid two merges a run
+    // (docs/packed-performance.md, 5.19).
     static void compactify_runs(Span<RunT> runs) noexcept
     {
         size_t size = 0;
@@ -743,12 +788,14 @@ public:
                 continue;
             }
 
-            if (size == 0 || !runs[size - 1].merge(run)) {
-                runs[size++] = run;
+            if (size > 0 && runs[size - 1].merge(run))
+            {
+                while (size > 1 && runs[size - 2].merge(runs[size - 1])) {
+                    runs[--size] = RunT{};
+                }
             }
-
-            while (size > 1 && runs[size - 2].merge(runs[size - 1])) {
-                runs[--size] = RunT{};
+            else {
+                runs[size++] = run;
             }
         }
     }
@@ -800,7 +847,9 @@ public:
             return pattern_rank;
         }
         else {
-            RunSizeT full_rank = pattern_rank(run, symbol);
+            // The traits' own (a popcount of two symbols); this class's
+            // counted the pattern symbol by symbol (docs/packed-performance.md, 5.20).
+            RunSizeT full_rank = RunTraits::pattern_rank(run, symbol);
 
             RunSizeT run_prefix = idx / run.pattern_length();
             RunSizeT idx_prefix = run_prefix * run.pattern_length();

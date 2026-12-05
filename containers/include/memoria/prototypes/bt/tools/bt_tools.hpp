@@ -66,36 +66,6 @@ public:
 
 template <int32_t StreamIdx> struct StreamTag {};
 
-template <int32_t Streams, int32_t Idx = 0>
-struct ForEachStream {
-    template <typename Fn, typename... Args>
-    static auto process(int32_t stream, Fn&& fn, Args&&... args)
-    {
-        if (stream == Idx)
-        {
-            return fn.template process<Idx>(std::forward<Args>(args)...);
-        }
-        else {
-            return ForEachStream<Streams, Idx + 1>::process(stream, std::forward<Fn>(fn), std::forward<Args>(args)...);
-        }
-    }
-};
-
-
-template <int32_t Idx>
-struct ForEachStream<Idx, Idx> {
-    template <typename Fn, typename... Args>
-    static auto process(int32_t stream, Fn&& fn, Args&&... args)
-    {
-        if (stream == Idx)
-        {
-            return fn.template process<Idx>(std::forward<Args>(args)...);
-        }
-        else {
-            panic("Requested stream {} not found", stream);
-        }
-    }
-};
 
 
 

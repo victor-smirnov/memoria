@@ -69,7 +69,7 @@ factory_error_test(6 "NotATemplate: stream 0: the branch struct factory memoria:
 factory_error_test(7 "memoria::Map<memoria::UBigInt, memoria::UBigInt>: member 'ctr_map_find' is defined by two parts, memoria::map::CtrRApiPart and memoria::factory_errors::DuplicatePart")
 factory_error_test(8 "const class memoria::bt::ReadCtr<memoria::bt::Ctx<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >[^ ]* has no member named [^ ]*ctr_update_map_entry")
 factory_error_test(9 "memoria::Map<memoria::UBigInt, memoria::UBigInt>: part memoria::factory_errors::UnannotatedPart has no bt::part_info annotation")
-factory_error_test(10 "memoria::Map<memoria::UBigInt, memoria::UBigInt>: part memoria::factory_errors::UnforwardedPart defines 'first_entry', a virtual function of the container's interface, which no adaptor overrides")
+factory_error_test(10 "memoria::Map<memoria::UBigInt, memoria::UBigInt>: part memoria::map::CtrRApiPart defines 'seek_entry', a virtual function of the container's interface, which no adaptor overrides")
 factory_error_test(11 "part memoria::factory_errors::CrossOverridePart \\(write\\) overrides memoria::map::CtrRApiPart \\(read\\); a part can override only a part of its own access level")
 factory_error_test(12 "'int' is not a registered profile \\(registered: CowProfile, CowLiteProfile, NoCowProfile; the registry is memoria/profiles/all.hpp\\)")
 # A substream path outside the layout table.

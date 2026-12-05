@@ -334,7 +334,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).serialize(meta, buf);
             });
         }
@@ -355,7 +355,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).cow_serialize(meta, buf, resolver);
             });
         }
@@ -375,7 +375,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).deserialize(meta, buf);
             });
         }

@@ -393,20 +393,6 @@ public:
         return fn.size_;
     }
 
-    struct SizesFn {
-        template <size_t StreamIdx, size_t AllocatorIdx, size_t Idx, typename Tree>
-        void stream(Tree&& tree, Position& pos)
-        {
-            pos.value(StreamIdx) = tree.size();
-        }
-    };
-
-    Position sizes() const
-    {
-        Position pos;
-        processSubstreamGroups(SizesFn(), pos);
-        return pos;
-    }
 
     struct SizeSumsFn {
         template <size_t ListIdx, typename Tree>
@@ -484,11 +470,74 @@ public:
             PackedAllocatorUpdateState& state = bt::get_allocator_update_state(update_state);
             if (is_success(state.inc_allocated(0, sizeof(Value)))) {
                 commit_insert(idx, keys, value, update_state);
+                pkd_check_consumed(allocator(), state, "branch insert");
                 return PkdUpdateStatus::SUCCESS;
             }
         }
 
         return PkdUpdateStatus::FAILURE;
+    }
+
+
+    struct PrepareInsertEntriesFn {
+        PkdUpdateStatus status{PkdUpdateStatus::SUCCESS};
+
+        template <size_t Idx, typename StreamType, typename KeysFn>
+        void stream(StreamType&& obj, size_t idx, size_t n, const KeysFn& keys, UpdateState& update_state)
+        {
+            if (is_success(status)) {
+                status = obj.prepare_insert(idx, n, std::get<Idx>(update_state), [&](size_t column, size_t row) {
+                    return std::get<Idx>(keys(row))[column];
+                });
+            }
+        }
+    };
+
+    struct CommitInsertEntriesFn {
+        template <size_t Idx, typename StreamType, typename KeysFn>
+        void stream(StreamType&& obj, size_t idx, size_t n, const KeysFn& keys, UpdateState& update_state)
+        {
+            obj.commit_insert(idx, n, std::get<Idx>(update_state), [&](size_t column, size_t row) {
+                return std::get<Idx>(keys(row))[column];
+            });
+        }
+    };
+
+    // Entries [idx, idx + n): the i-th has keys(i) and value(i). All of them
+    // or none (FAILURE, the node unchanged); each stream grows once, not n
+    // times (docs/packed-performance.md 5.18).
+    template <typename KeysFn, typename ValueFn>
+    PkdUpdateStatus insert_entries(size_t idx, size_t n, const KeysFn& keys, const ValueFn& value)
+    {
+        const size_t size = this->size();
+        MEMORIA_ASSERT(idx, <=, size);
+
+        UpdateState update_state = make_update_state();
+        PrepareInsertEntriesFn prepare_fn;
+        Dispatcher(state()).dispatchNotEmpty(allocator(), prepare_fn, idx, n, keys, update_state);
+        if (!is_success(prepare_fn.status)) {
+            return PkdUpdateStatus::FAILURE;
+        }
+
+        PackedAllocatorUpdateState& alloc_state = bt::get_allocator_update_state(update_state);
+        const auto values_before = PackedAllocatable::round_up_bytes(size * sizeof(Value));
+        const auto values_after = PackedAllocatable::round_up_bytes((size + n) * sizeof(Value));
+        if (!is_success(alloc_state.inc_allocated(values_before, values_after))) {
+            return PkdUpdateStatus::FAILURE;
+        }
+
+        CommitInsertEntriesFn commit_fn;
+        Dispatcher(state()).dispatchNotEmpty(allocator(), commit_fn, idx, n, keys, update_state);
+
+        allocator()->resize_block(ValuesBlockIdx, (size + n) * sizeof(Value));
+        Value* values = node_->values();
+        CopyBuffer(values + idx, values + idx + n, size - idx);
+        for (size_t c = 0; c < n; c++) {
+            values[idx + c] = value(c);
+        }
+
+        pkd_check_consumed(allocator(), alloc_state, "branch insert_entries");
+        return PkdUpdateStatus::SUCCESS;
     }
 
 
@@ -581,6 +630,7 @@ public:
         PkdUpdateStatus status = prepare_remove(start, end, update_state);
         if (is_success(status)) {
             commit_remove(start, end, update_state);
+            pkd_check_consumed(allocator(), bt::get_allocator_update_state(update_state), "branch remove");
             return PkdUpdateStatus::SUCCESS;
         }
         else {
@@ -593,9 +643,6 @@ public:
         (void)commit_remove(start, end, update_state);
     }
 
-    bool shouldBeMergedWithSiblings() const  {
-        return node_->shouldBeMergedWithSiblings();
-    }
 
     struct CommitMergeWithFn {
         template <size_t AllocatorIdx, size_t Idx, typename Tree, typename OtherNodeT>
@@ -621,12 +668,15 @@ public:
         CommitMergeWithFn fn;
         Dispatcher(state()).dispatchNotEmpty(allocator(), fn, std::forward<OtherNodeT>(other), update_state);
 
+        // The values block takes exactly the merged values, as the prepare
+        // step counted (prepare_merge_with): a block left larger would take
+        // space the prepare step did not count.
         size_t other_values_block_size          = other.allocator()->element_size(ValuesBlockIdx);
-        size_t required_other_values_block_size = (my_size + other_size) * sizeof(Value);
+        size_t required_other_values_block_size = PackedAllocatable::round_up_bytes((my_size + other_size) * sizeof(Value));
 
-        if (required_other_values_block_size >= other_values_block_size)
+        if (required_other_values_block_size != other_values_block_size)
         {
-            other.allocator()->resize_block(other.node()->values(), required_other_values_block_size);
+            other.allocator()->resize_block(ValuesBlockIdx, required_other_values_block_size);
         }
 
         CopyBuffer(node_->values(), other.node()->values() + other_size, my_size);
@@ -660,7 +710,7 @@ public:
             PackedAllocatorUpdateState& state = bt::get_allocator_update_state(update_state);
 
             size_t block_size = other.allocator()->element_size(ValuesBlockIdx);
-            size_t new_size = (this->size() + other.size()) * sizeof(Value);
+            size_t new_size = PackedAllocatable::round_up_bytes((this->size() + other.size()) * sizeof(Value));
 
             return state.inc_allocated(block_size, new_size);
         }
@@ -674,6 +724,7 @@ public:
         auto update_state = other.make_update_state();
         if (is_success(prepare_merge_with(std::forward<OtherNodeT>(other), update_state))) {
             commit_merge_with(std::forward<OtherNodeT>(other), update_state);
+            pkd_check_consumed(other.allocator(), bt::get_allocator_update_state(update_state), "branch merge");
             return PkdUpdateStatus::SUCCESS;
         }
         else {
@@ -827,6 +878,7 @@ public:
 
         if (is_success(fn1.status)) {
             commit_update(idx, keys, update_state);
+            pkd_check_consumed(allocator(), bt::get_allocator_update_state(update_state), "branch update");
             return PkdUpdateStatus::SUCCESS;
         }
         else {
@@ -876,6 +928,15 @@ public:
 
     void init_root_metadata()  {
         return node_->template init_root_metadata<RootMetadataList>();
+    }
+
+    // The child at `hint`, if it is the one; else the search.
+    size_t find_child_idx(const Value& child_id, size_t hint) const
+    {
+        if (hint < node_->size() && node_->values()[hint] == child_id) {
+            return hint;
+        }
+        return find_child_idx(child_id);
     }
 
     size_t find_child_idx(const Value& child_id) const
@@ -1019,19 +1080,6 @@ public:
 
     template <typename Fn, typename... Args>
     auto processSubstreamGroups(Fn&& fn, Args&&... args)
-    {
-        using GroupsList = typename LayoutPaths::BranchStreamRanges;
-
-        return bt::GroupDispatcher<Dispatcher, GroupsList>::dispatchGroups(
-                state(),
-                allocator(),
-                std::forward<Fn>(fn),
-                std::forward<Args>(args)...
-        );
-    }
-
-    template <typename Fn, typename... Args>
-    auto processSubstreamGroups(Fn&& fn, Args&&... args) const
     {
         using GroupsList = typename LayoutPaths::BranchStreamRanges;
 

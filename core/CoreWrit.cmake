@@ -19,6 +19,9 @@
 
 set(CORE_WRIT_SRC ${CMAKE_CURRENT_LIST_DIR})
 target_sources(Core PRIVATE
+    ${CORE_WRIT_SRC}/writ/datatype_catalog.cpp
     ${CORE_WRIT_SRC}/writ/type_declaration.cpp
-    ${CORE_WRIT_SRC}/writ/writ_datatypes.cpp)
+    ${CORE_WRIT_SRC}/writ/writ_datatypes.cpp
+    ${CORE_WRIT_SRC}/writ/writ_documents.cpp
+    ${CORE_WRIT_SRC}/writ/writ_keys.cpp)
 target_link_libraries(Core PUBLIC Logos::writ)

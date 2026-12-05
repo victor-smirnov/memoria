@@ -19,6 +19,7 @@
 #pragma once
 
 
+#include <memoria/api/common/ordered_batch.hpp>
 #include <memoria/containers/map/map_names.hpp>
 #include <memoria/containers/map/map_tools.hpp>
 #include <memoria/containers/map/map_chunk_impl.hpp>
@@ -29,6 +30,8 @@
 
 #include <memoria/core/tools/optional.hpp>
 
+#include <limits>
+#include <tuple>
 #include <vector>
 
 namespace memoria {
@@ -56,6 +59,9 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
     using ValueView = typename DataTypeTraits<Value>::ViewType;
 
+    // The owned value the API returns (the API profile's, bindings.hpp).
+    using OwnedValue = profiles::ApiValueT<ApiProfileT, Value>;
+
     using MapChunkT = MapChunk<Key, Value, ApiProfile<Profile>>;
     using ChunkSharedPtr = IterSharedPtr<MapChunkT>;
 
@@ -79,8 +85,78 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     // through ctr_mutate(), which reserves space first and fails the
     // snapshot if the B-tree returns an error halfway.
 
+    // The bytes of a view's data, for a variable-size datatype (0 for a
+    // fixed-size one).
+    template <typename DT>
+    static size_t ctr_view_data_size(const typename DataTypeTraits<DT>::ViewType& view)
+    {
+        using Traits = DataTypeTraits<DT>;
+        if constexpr (Traits::isFixedSize) {
+            return 0;
+        }
+        else if constexpr (requires { Traits::describe_data(view); }) {
+            size_t size = 0;
+            std::apply([&](const auto&... span) {
+                ((size += span.size() * sizeof(typename std::remove_cvref_t<decltype(span)>::value_type)), ...);
+            }, Traits::describe_data(view));
+            return size;
+        }
+        else {
+            return std::numeric_limits<size_t>::max();
+        }
+    }
+
+    // A batch of Writ keys is converted to the declared key type as the
+    // producer appends to it (writ_key_input.hpp).
+    Expected<void> ctr_prepare_batch_input(this const MyType& self, CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return bt::WritKeyExtData<Ctx, KeysPath>::prepare_batch(self.leaf_node_ext_data(), input.keys());
+    }
+
+    // A filled batch of Writ keys: of the declared key type, checked once.
+    Expected<void> ctr_check_batch_input(this const MyType& self, const CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return bt::WritKeyExtData<Ctx, KeysPath>::check_batch(self.leaf_node_ext_data(), input.keys());
+    }
+
+    // An entry of a variable-size key or value too large for a leaf is
+    // refused before a mutation (it would fail halfway, and so the
+    // snapshot): an INVALID_ARGUMENT error, the snapshot stays usable. Small
+    // ones (an eighth of a leaf at most) are not looked at: they fit.
+    // A Writ key not of the container's key type is refused here too.
+    Expected<void> ctr_check_map_entry(this const MyType& self, const KeyView& key, const ValueView& value)
+    {
+        LOGOS_TRY_VOID(self.ctr_check_key(key));
+
+        if constexpr (!(DataTypeTraits<Key>::isFixedSize && DataTypeTraits<Value>::isFixedSize))
+        {
+            size_t data_size = ctr_view_data_size<Key>(key);
+            size_t value_size = ctr_view_data_size<Value>(value);
+            data_size = value_size > std::numeric_limits<size_t>::max() - data_size
+                    ? std::numeric_limits<size_t>::max() : data_size + value_size;
+
+            LOGOS_TRY(int32_t leaf_size, self.ctr_new_leaf_size());
+            if (data_size > static_cast<size_t>(leaf_size) / 8)
+            {
+                LOGOS_TRY(bool fits, self.template ctr_entry_fits_empty_leaf<0>(
+                    map::KeyValueEntry<KeyView, ValueView, CtrSizeT>(key, value)
+                ));
+                if (MMA_UNLIKELY(!fits)) {
+                    return make_error(ErrorCode::INVALID_ARGUMENT,
+                        "An entry of {} bytes does not fit a leaf of {} bytes of container {}",
+                        data_size, leaf_size, self.name());
+                }
+            }
+        }
+
+        return {};
+    }
+
     bool upsert_key(this MyType& self, const KeyView& key, const ValueView& value)
     {
+      value_or_throw(self.ctr_check_map_entry(key, value));
       return self.ctr_mutate([&]() -> Expected<bool> {
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
@@ -100,6 +176,8 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     bool remove_key(this MyType& self, const KeyView& key)
     {
+      // Before the mutation: a refused key leaves the snapshot usable.
+      value_or_throw(self.ctr_check_key(key));
       return self.ctr_mutate([&]() -> Expected<bool> {
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
@@ -114,8 +192,24 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     }
 
 
+    // The keys around position `pos`, owned: the bounds of a batch there
+    // (api/common/ordered_batch.hpp).
+    KeyBounds<Key> ctr_key_bounds(this const MyType& self, CtrSizeT pos)
+    {
+        KeyBounds<Key> bounds;
+        const auto size = self.size();
+        if (pos > 0) {
+            bounds.lower = DTValue<Key>(dt_view<Key>(self.seek_entry(pos - 1)->current_key()));
+        }
+        if (pos < size) {
+            bounds.upper = DTValue<Key>(dt_view<Key>(self.seek_entry(pos)->current_key()));
+        }
+        return bounds;
+    }
+
     ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()));
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto size, self.ctr_size());
@@ -128,6 +222,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0));
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
@@ -137,6 +232,8 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     ChunkSharedPtr insert(this MyType& self, KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        producer = ordered_batches<Key>(std::move(producer),
+                                        self.ctr_key_bounds(self.find(before)->entry_offset()));
 
         auto iter = value_or_throw(self.ctr_map_find(before));
 
@@ -157,56 +254,71 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
 
 
-    Optional<DTView<Value>> remove_and_return(this MyType& self, const KeyView& key)
+    Optional<OwnedValue> remove_and_return(this MyType& self, const KeyView& key)
     {
-        return self.ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
+        value_or_throw(self.ctr_check_key(key));
+        return self.ctr_mutate([&]() -> Expected<Optional<OwnedValue>> {
 
             LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
             if (iter->is_found(key))
             {
-                auto val = iter->current_value();
+                // A copy: a view would borrow the leaf the removal changes.
+                OwnedValue val(dt_view<Value>(iter->current_value()));
                 LOGOS_TRY_VOID(self.ctr_remove_map_entry(std::move(iter)));
-                return Optional<DTView<Value>>{val};
+                return Optional<OwnedValue>{std::move(val)};
             }
             else {
-                return Optional<DTView<Value>>{};
+                return Optional<OwnedValue>{};
             }
         });
     }
 
-    Optional<DTView<Value>> replace_and_return(this MyType& self, const KeyView& key, const ValueView& value)
+    Optional<OwnedValue> replace_and_return(this MyType& self, const KeyView& key, const ValueView& value)
     {
-      return self.ctr_mutate([&]() -> Expected<Optional<DTView<Value>>> {
+      value_or_throw(self.ctr_check_map_entry(key, value));
+      return self.ctr_mutate([&]() -> Expected<Optional<OwnedValue>> {
 
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
         if (iter->is_found(key))
         {
-          auto prev = iter->current_value();
+          // A copy: a view would borrow the leaf the update changes.
+          OwnedValue prev(dt_view<Value>(iter->current_value()));
           LOGOS_TRY_VOID(self.ctr_update_map_entry(std::move(iter), value));
-          return Optional<DTView<Value>>{prev};
+          return Optional<OwnedValue>{std::move(prev)};
         }
         else {
           LOGOS_TRY_VOID(self.ctr_insert_map_entry(std::move(iter), key, value));
-          return Optional<DTView<Value>>{};
+          return Optional<OwnedValue>{};
         }
       });
     }
 
 
     void with_value(this MyType& self, KeyView key,
-            std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn)
+            std::function<Optional<DTRef<Value>> (Optional<DTRef<Value>>)> value_fn)
     {
-      using OptionalValue = Optional<DTView<Value>>;
+      using OptionalValue = Optional<DTRef<Value>>;
 
       auto iter = value_or_throw(self.ctr_map_find(key));
       if (iter->is_found(key))
       {
-        auto new_value = value_fn(iter->current_value());
+        // The new value, owned: value_fn() may return a view of the leaf
+        // the update changes (the value it got, or a part of it).
+        Optional<DTValue<Value>> new_value;
+        {
+          auto fn_value = value_fn(iter->current_value());
+          if (fn_value) {
+            new_value = dt_value<Value>(fn_value.value());
+          }
+        }
+        if (new_value) {
+          value_or_throw(self.ctr_check_map_entry(key, dt_view<Value>(new_value.value())));
+        }
         self.ctr_mutate([&]() -> Expected<void> {
           if (new_value) {
-            return self.ctr_update_map_entry(std::move(iter), new_value.value());
+            return self.ctr_update_map_entry(std::move(iter), dt_view<Value>(new_value.value()));
           }
           else {
             return self.ctr_remove_map_entry(std::move(iter));
@@ -216,6 +328,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
       else {
         auto value = value_fn(OptionalValue{});
         if (value) {
+          value_or_throw(self.ctr_check_map_entry(key, value.value()));
           self.ctr_mutate([&]() -> Expected<void> {
             return self.ctr_insert_map_entry(std::move(iter), key, value.value());
           });
@@ -285,6 +398,7 @@ struct WriteApi: Base {
     using CtrInputBuffer = typename Part::CtrInputBuffer;
     using CtrSizeT      = ApiProfileCtrSizeT<ApiProfile<typename Ctx::profile>>;
     using ChunkPtr      = IterSharedPtr<MapChunk<Key, Value, ApiProfile<typename Ctx::profile>>>;
+    using OwnedValue    = profiles::ApiValueT<ApiProfile<typename Ctx::profile>, Value>;
 
     void remove(CtrSizeT from, CtrSizeT to) override {
         return this->adapted().Part::remove(from, to);
@@ -318,15 +432,15 @@ struct WriteApi: Base {
         return this->adapted().Part::insert(before, producer);
     }
 
-    Optional<DTView<Value>> remove_and_return(const KeyView& key) override {
+    Optional<OwnedValue> remove_and_return(const KeyView& key) override {
         return this->adapted().Part::remove_and_return(key);
     }
 
-    Optional<DTView<Value>> replace_and_return(const KeyView& key, const ValueView& value) override {
+    Optional<OwnedValue> replace_and_return(const KeyView& key, const ValueView& value) override {
         return this->adapted().Part::replace_and_return(key, value);
     }
 
-    void with_value(KeyView key, std::function<Optional<DTView<Value>> (Optional<DTView<Value>>)> value_fn) override {
+    void with_value(KeyView key, std::function<Optional<DTRef<Value>> (Optional<DTRef<Value>>)> value_fn) override {
         return this->adapted().Part::with_value(key, value_fn);
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,8 +41,6 @@ struct TypeHash<AllocationMap>: UInt64Value<
 template <>
 struct DataTypeTraits<AllocationMap> {
 
-    using Parameters = TL<>;
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

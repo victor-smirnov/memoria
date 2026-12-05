@@ -1,0 +1,103 @@
+# Working on Memoria
+
+The entry point for anyone, human or agent, about to change Memoria. It says what you must
+know before the first command and points at the documents that hold the detail. The idea
+the code follows is in [docs/code-idea.md](docs/code-idea.md): knowledge about the code
+lives in the machine; ask a tool before reading code.
+
+## Before the first command
+
+**The toolchain is GCC 16.2 with `-std=c++26 -freflection`**, from `MEMORIA_GCC_ROOT`, and
+CMake 4 (the system CMake 3.28 does not know C++26). Writ comes from a Logos build
+(`-DLogosWrit_DIR=<logos-build>`). Details: [README.md](README.md), "Build and Run".
+
+**In a configured build directory, run `ninja` and nothing else.** It reruns the right CMake
+itself, and the test globs pick up new files (`CONFIGURE_DEPENDS`). A `cmake .` with
+another CMake rewrites the cache and breaks the directory. If a reconfigure is really
+needed, use the CMake recorded in the cache (`CMAKE_COMMAND` in `CMakeCache.txt`) with the
+same `MEMORIA_GCC_ROOT`.
+
+| Directory | Use |
+|---|---|
+| `build/dev` | everyday work and tests: `-O2 -g`, assertions and packed checks on |
+| `build/release` | benchmarks and instruction counts: `-O3`, `NDEBUG`, no tests |
+| `build/asan`, `build/tsan` | memory and thread checks |
+
+**Never edit sources while a build runs, and never run two builds of one directory.** A
+translation unit that started before the edit finishes with a newer mtime and the old
+content; ninja then keeps it, and objects disagree on a class's layout (silent ODR
+violations; they look like code bugs, e.g. segfaults). If it happened: `touch` the edited
+headers and rebuild.
+
+## Tests
+
+```
+cd build/dev && ninja && ctest -j16 --timeout 900
+ctest -L golden          # one label (`ctest --print-labels`): unit, model, proto, packed, rides, golden, ...
+ctest -R <regex>         # the change's own tests first
+```
+
+Run the change's own tests first, then the full suite before a commit. The `proto` tests
+are the slow ones.
+
+**Golden snapshots** ([tests/golden](tests/golden/README.md)) hold type hashes, node
+layouts, the factory's `describe` output, the rides' lowering and MBT's outputs. A diff in
+them is a change of something on disk or generated: check that it is intended, then
+`cmake --build --preset dev --target golden-update` and commit the snapshots with the change.
+
+## Asking the code
+
+| Question | Tool |
+|---|---|
+| why an instance or header exists | `build/<preset>/mbt-explicit/mbt --explain <file>` |
+| what a container is made of | `tests/golden/describe.txt`, `rides.txt`, `layouts.txt` |
+| what is in a store | `tools/datascope` (SQL; also an MCP server, docs/datascope-design.md) |
+| what a read costs | `valgrind --tool=callgrind` on a `build/release` benchmark (`benchmarks/`); count instructions, not wall time |
+
+## The solutions knowledge base
+
+`kb/` holds entries by problem: how to use Memoria for it, and when not to
+([docs/solutions-kb-design.md](docs/solutions-kb-design.md)). An entry names the code it
+relies on by anchors, `// kb-anchor: area.component.thing` before a declaration. The tool is
+`build/dev/tools/kb/kb`:
+
+```
+kb check                 # also ctest -L kb
+kb who FILE:LINE         # which entries describe the code here
+kb diff ID; kb stamp ID  # an entry made stale by a change: see what changed, review, stamp
+kb new ID                # a new entry's skeleton
+```
+
+A change that makes an entry stale (K4) reviews and stamps it in the same commit.
+
+## Rules of the code
+
+- **Errors**: recoverable failures are `Expected<T>`; programming errors terminate. No new
+  exceptions. [docs/error-model.md](docs/error-model.md).
+- **Design first.** A new concept or a change of a contract starts as a document in `docs/`
+  with a status and a date. The bar is Boost.Hana: a minimal complete definition, laws,
+  derived operations, a law suite on every model ([docs/ctr-api-design.md](docs/ctr-api-design.md)).
+- **Diagnostics are part of the API**: a misuse fails with a message in the user's terms
+  (`static_assert` with a computed message, `= delete("...")`, a named concept), and the
+  message has a test.
+- **Costs are stated**: a change on a hot path gives instruction counts before and after,
+  from a named probe ([docs/packed-performance.md](docs/packed-performance.md)).
+- **C++26 zeroes partly uninitialized locals** (erroneous behaviour, P2795): a local with
+  deliberately unwritten members costs a `memset`. Use `[[indeterminate]]` or construct in
+  place (docs/packed-performance.md 5.14).
+- Stage files by name; do not commit files you did not create or change.
+
+## Documents
+
+| Area | Document |
+|---|---|
+| the idea of the code | [docs/code-idea.md](docs/code-idea.md) |
+| the solutions knowledge base | [docs/solutions-kb-design.md](docs/solutions-kb-design.md) |
+| container API | [docs/ctr-api-design.md](docs/ctr-api-design.md) |
+| profiles, factories, MBT | [docs/metaprogramming-design.md](docs/metaprogramming-design.md) |
+| walks over trees | [docs/btfl-rides-design.md](docs/btfl-rides-design.md) |
+| packed structures, read path | [docs/packed-performance.md](docs/packed-performance.md), [docs/performance-round.md](docs/performance-round.md) |
+| errors | [docs/error-model.md](docs/error-model.md) |
+| stores | [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
+| memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
+| network | [docs/hrpc-transport.md](docs/hrpc-transport.md), [docs/hrpc-quic.md](docs/hrpc-quic.md), [docs/http-design.md](docs/http-design.md) |

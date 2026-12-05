@@ -21,6 +21,7 @@
 #include <memoria/core/memory/malloc.hpp>
 
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
+#include <memoria/core/packed/tools/packed_checks.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
 
 #include <memoria/core/tools/bitmap.hpp>
@@ -31,6 +32,7 @@
 #include <memoria/core/memory/ptr_cast.hpp>
 
 #include <type_traits>
+#include <cstdlib>
 
 namespace memoria {
 
@@ -895,56 +897,80 @@ private:
     }
 
 
+    // Elements [idx, elements()) lie one after another: their data move by
+    // one memmove, then the layout's offsets from idx on, and the allocators
+    // among them, which keep their offset from this one
+    // (docs/packed-performance.md 5.18).
     void move_elements_up(size_t idx, size_t delta)
     {
-        size_t layout_size = layout_size_/4;
-        size_t layout_end  = layout_size - 2;
+        pkd_checks::note_shift(get_top_level());
 
-        size_t size = layout_end + 1 - idx;
-
-        for (size_t jj = 0; jj < size; jj++)
-        {
-            size_t ii = layout_end - jj;
-
-            AllocationBlock block = describe(ii);
-            move_element_data(ii, block, delta, true);
+        psize_t* offsets = layout();
+        const size_t entries = layout_size_ / 4;
+        const size_t from = offsets[idx];
+        const size_t to = offsets[entries - 1];
+        if (to > from) {
+            std::memmove(base() + from + delta, base() + from, to - from);
         }
 
-        for (size_t ii = idx; ii < layout_size ; ii++) {
-            set_element_offset(ii) += delta;
+        for (size_t ii = idx; ii < entries; ii++) {
+            offsets[ii] += delta;
         }
+        reattach_allocatables(idx);
     }
 
     void move_elements_down(size_t idx, size_t delta)
     {
-        size_t layout_size = layout_size_/4;
+        pkd_checks::note_shift(get_top_level());
 
-        for (size_t e_idx = idx; e_idx < layout_size - 1; e_idx++) {
-            AllocationBlock block = describe(e_idx);
-            move_element_data(e_idx, block, delta, false);
+        psize_t* offsets = layout();
+        const size_t entries = layout_size_ / 4;
+        const size_t from = offsets[idx];
+        const size_t to = offsets[entries - 1];
+        if (to > from) {
+            std::memmove(base() + from - delta, base() + from, to - from);
         }
 
-        for (size_t e_idx = idx; e_idx < layout_size; e_idx++) {
-            set_element_offset(e_idx) -= delta;
+        for (size_t ii = idx; ii < entries; ii++) {
+            offsets[ii] -= delta;
         }
+        reattach_allocatables(idx);
     }
 
-    void move_element_data(size_t idx, const AllocationBlock& block, size_t delta, bool up_down)
+    // The allocators among elements [idx, elements()) after a move.
+    void reattach_allocatables(size_t idx)
     {
-        if (block.size() > 0)
-        {
-            uint8_t* ptr = block.ptr();
-            uint8_t* new_addr = up_down ? (ptr + delta) : (ptr - delta);
-
-            CopyByteBuffer(ptr, new_addr, block.size());
-
-            if (is_allocatable(idx)) {
-                PackedAllocatable* element = ptr_cast<PackedAllocatable>(new_addr);
-                element->set_allocator_offset(this);
+        const size_t n = elements();
+        for (size_t ii = idx; ii < n; ii++) {
+            if (is_allocatable(ii) && element_size(ii) > 0) {
+                ptr_cast<PackedAllocatable>(base() + element_offset(ii))->set_allocator_offset(this);
             }
         }
     }
 };
+
+// After a commit: the space it took from the block (its top-level
+// allocator's free space at the prepare step less now) is at most the space
+// its prepare step counted in `state`; more would have let the commit run out
+// of space halfway. With MEMORIA_PKD_CHECKS. The counts are upper bounds: a
+// prepare step need not count space a commit frees. MEMORIA_PKD_CONSUMED_LOG
+// in the environment prints every commit that took less than counted.
+inline void pkd_check_consumed(const PackedAllocator* alloc, const PackedAllocatorUpdateState& state, const char* op)
+{
+    if constexpr (pkd_checks::Checks) {
+        const PackedAllocator* top = alloc->get_top_level();
+        int64_t consumed = state.available() - static_cast<int64_t>(top->free_space());
+        if (MMA_UNLIKELY(consumed > state.allocated())) {
+            panic("packed allocator: {} took {} bytes from the block, its prepare step counted {}",
+                  op, consumed, state.allocated());
+        }
+
+        static const bool log = std::getenv("MEMORIA_PKD_CONSUMED_LOG") != nullptr;
+        if (MMA_UNLIKELY(log && consumed != state.allocated())) {
+            fmt::print(stderr, "PKD_CONSUMED {} prepared={} consumed={}\n", op, state.allocated(), consumed);
+        }
+    }
+}
 
 // Load-time validation of the structure of type T in slot `idx` of `alloc`,
 // an allocator whose own layout has been validated (PackedAllocator::validate).

@@ -184,8 +184,8 @@ public:
             else {
                 auto ii = blockmap_ctr_->find(block_id.value());
                 if (ii->is_found(block_id.value())) {
-                    at = ii->current_value().value_t().value();
-                    level = ii->current_value().value_t().metadata();
+                    at = ii->current_value().value();
+                    level = ii->current_value().metadata();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("Can't find block ID {} in the BlockMap", block_id).do_throw();
@@ -230,8 +230,8 @@ public:
                 auto ii = blockmap_ctr_->find(block_id.value());
                 if (ii->is_found(block_id.value()))
                 {
-                    at = ii->current_value().value_t().value();
-                    level = ii->current_value().value_t().metadata();
+                    at = ii->current_value().value();
+                    level = ii->current_value().metadata();
                 }
                 else {
                     MEMORIA_MAKE_GENERIC_ERROR("Can't find block ID {} in the BlockMap", block_id).do_throw();
@@ -271,8 +271,8 @@ public:
                 auto keys = chunk_->keys();
                 if (idx_ < keys.size()) {
                     auto values = chunk_->values();
-                    BlockID id{keys[idx_].value_t()};
-                    auto at = values[idx_].value_t();
+                    BlockID id{keys[idx_]};
+                    auto at = values[idx_];
                     out.block_id = id.as_any_id().to_u8();
                     out.position = at.value();
                     out.level = at.metadata();

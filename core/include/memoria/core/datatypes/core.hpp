@@ -41,7 +41,6 @@ struct Real      {};
 struct Double    {};
 
 struct Varchar   {};
-struct Varbinary {};
 struct Timestamp {};
 struct TimestampWithTZ {};
 struct Date      {};
@@ -50,7 +49,6 @@ struct TimeWithTZ {};
 struct Boolean   {};
 
 struct Uid256    {};
-struct Uid128    {};
 struct Uid64     {};
 
 // TODO: May be datatypes, but
@@ -81,51 +79,9 @@ enum class ViewKind {
 
 
 
-class Decimal {
-    bool default_;
-    short precision_;
-    short scale_;
-public:
-    constexpr Decimal(short precision, short scale):
-        default_(false), precision_(precision), scale_(scale)
-    {}
-
-    constexpr Decimal():
-        default_(true), precision_(38), scale_(0)
-    {}
-
-    constexpr Decimal(short precision):
-        default_(false), precision_(precision), scale_(0)
-    {}
-
-    short precision() const {return precision_;}
-    short scale() const {return scale_;}
-
-    bool is_default() const {return default_;}
-};
-
-class BigDecimal {
-    bool default_;
-    int32_t precision_;
-    int32_t scale_;
-
-public:
-    constexpr BigDecimal(int32_t precision, int32_t scale):
-        default_(false), precision_(precision), scale_(scale)
-    {}
-
-    constexpr BigDecimal():
-        default_(true), precision_(38), scale_(0)
-    {}
-
-    constexpr BigDecimal(int32_t precision):
-        default_(false), precision_(precision), scale_(0)
-    {}
-
-    int32_t precision() const {return precision_;}
-    int32_t scale() const {return scale_;}
-    bool is_default() const {return default_;}
-};
+// A Writ decimal (its value carries its scale): a key type of WritKey,
+// no container stores it natively.
+struct Decimal {};
 
 enum class DTOrdering {
     SUM, MAX, UNORDERED
@@ -162,9 +118,6 @@ template <>
 struct TypeHash<Varchar>:  UInt64Value<28>  {};
 
 template <>
-struct TypeHash<Varbinary>: UInt64Value<29> {};
-
-template <>
 struct TypeHash<Real>:     UInt64Value<30>  {};
 
 template <>
@@ -189,17 +142,11 @@ template <>
 struct TypeHash<Boolean>: UInt64Value<37>   {};
 
 template <>
-struct TypeHash<BigDecimal>: UInt64Value<38> {};
-
-template <>
 struct TypeHash<Decimal>: UInt64Value<39> {};
 
 
 template <>
 struct TypeHash<Uid256>: UInt64Value<40> {};
-
-template <>
-struct TypeHash<Uid128>: UInt64Value<41> {};
 
 template <>
 struct TypeHash<Uid64>: UInt64Value<42> {};

@@ -38,14 +38,24 @@ namespace memoria {
 // A container's type declaration in its canonical text: the declaration's
 // to_cxx_string (ADR 0062 R11g). A container factory is found by this text and
 // its instance by the text's hash, so make_normalized is the only way to make one.
+// The declaration itself, with constructor arguments (the runtime parameters of
+// a type, TypeDeclText), is kept too.
 class TypeSignature {
     U8String name_;
+    U8String declaration_;
 
-    explicit TypeSignature(U8String name): name_(std::move(name)) {}
+    TypeSignature(U8String name, U8String declaration):
+        name_(std::move(name)), declaration_(std::move(declaration))
+    {}
 
 public:
     const U8String& name() const {
         return name_;
+    }
+
+    // The declaration's to_string: constructor arguments kept.
+    const U8String& declaration() const {
+        return declaration_;
     }
 
     bool equals(const TypeSignature& other) const {
@@ -59,7 +69,8 @@ public:
     // ErrorCode::PARSE_ERROR when `str` is not a datatype declaration.
     static Expected<TypeSignature> make_normalized(U8StringView str) {
         LOGOS_TRY(U8String name, normalize_type_declaration(str));
-        return TypeSignature(std::move(name));
+        LOGOS_TRY(U8String declaration, type_declaration_text(str));
+        return TypeSignature(std::move(name), std::move(declaration));
     }
 };
 
@@ -69,7 +80,7 @@ public:
 template<typename T>
 TypeSignature make_datatype_signature(T obj)
 {
-    auto name = TypeNameFactory<T>::name();
+    auto name = TypeDeclText<T>::text(obj);
     return value_or_terminate(TypeSignature::make_normalized(name));
 }
 

@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,8 @@
 #pragma once
 
 #include <memoria/core/datatypes/core.hpp>
-#include <memoria/core/datatypes/varbinaries.hpp>
+#include <memoria/core/datatypes/writ_doc_dt.hpp>
+#include <memoria/core/datatypes/writ_key_dt.hpp>
 #include <memoria/core/datatypes/varchars/varchars.hpp>
 #include <memoria/core/datatypes/varchars/varchar_builder.hpp>
 #include <memoria/core/datatypes/traits.hpp>

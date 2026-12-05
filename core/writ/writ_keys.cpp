@@ -1,0 +1,168 @@
+// Copyright 2026 Ralph Montague
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <memoria/core/tools/writ_keys.hpp>
+#include <memoria/core/tools/writ_documents.hpp>
+
+#include <logos/writ/clone.hpp>
+#include <logos/writ/datatype.hpp>
+#include <logos/writ/document.hpp>
+#include <logos/writ/semantics.hpp>
+#include <logos/writ/stringify.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <new>
+
+namespace memoria {
+
+using logos::writ::AnyVal;
+using logos::writ::DocumentHeader;
+
+AnyVal writ_key_value(WritKeyView key) noexcept
+{
+    if (key.size() == 0) {
+        return AnyVal{};
+    }
+    // A copy of the root re-anchors its reference: the value stays in the
+    // image.
+    return reinterpret_cast<const DocumentHeader*>(key.data())->root;
+}
+
+int WritKeyView::compare(const WritKeyView& other) const noexcept
+{
+    if (auto order = logos::writ::writ_order(writ_key_value(*this), writ_key_value(other))) {
+        return *order;
+    }
+    auto words = std::lexicographical_compare_three_way(data_, data_ + size_, other.data_, other.data_ + other.size_);
+    return words < 0 ? -1 : (words > 0 ? 1 : 0);
+}
+
+size_t WritKeyView::hash() const noexcept
+{
+    // Keys Writ orders as equal hash alike (writ_hash agrees with Writ's
+    // equality); keys it does not order are equal only with equal images,
+    // whose values are the same.
+    return static_cast<size_t>(logos::writ::writ_hash(writ_key_value(*this)));
+}
+
+std::ostream& operator<<(std::ostream& out, const WritKeyView& view)
+{
+    if (view.size() == 0) {
+        return out << "WritKey()";
+    }
+    auto text = logos::writ::try_stringify_value(writ_key_value(view));
+    if (text) {
+        return out << *text;
+    }
+    return out << "WritKey(" << view.size() * sizeof(uint64_t) << " bytes)";
+}
+
+U8String writ_key_declaration(const WritKey& key)
+{
+    return format_u8("memoria::WritKey({}ull)", key.type_hash());
+}
+
+Expected<WritKey> writ_key_of_declaration(U8StringView declaration, size_t param)
+{
+    auto dt = logos::writ::datatype::Datatype::parse(std::string_view(declaration.data(), declaration.size()));
+    if (!dt) {
+        return make_error(ErrorCode::PARSE_ERROR, "not a datatype declaration: {}", dt.error());
+    }
+    if (param >= dt->param_count() || !dt->param_is_type(param)) {
+        return make_error(ErrorCode::PARSE_ERROR, "{}: no type parameter {}", declaration, param);
+    }
+
+    auto key = dt->param_type(param);
+    if (key.name() != "memoria::WritKey") {
+        return make_error(ErrorCode::PARSE_ERROR, "{}: parameter {} is {}, not memoria::WritKey",
+                          declaration, param, key.name());
+    }
+    if (!key.has_constructor() || key.constructor_size() == 0) {
+        return WritKey();
+    }
+
+    // The argument as spelled: digits and a suffix (20ull).
+    std::string arg = key.constructor_arg(0);
+    uint64_t hash{};
+    auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), hash);
+    if (key.constructor_size() != 1 || ec != std::errc() || end == arg.data()) {
+        return make_error(ErrorCode::PARSE_ERROR, "{}: the key type of WritKey is not a type hash: {}",
+                          declaration, key.to_string());
+    }
+    return WritKey(hash);
+}
+
+Expected<const DatatypeDescr*> writ_key_type(const WritKey& key)
+{
+    const DatatypeDescr* dt = find_datatype(key.type_hash());
+    if (!dt) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: no datatype of hash {} in the catalog", key.type_hash());
+    }
+    if (!dt->has(DTCap::ORDERED)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: {} is not an ordered datatype", dt->name);
+    }
+    return dt;
+}
+
+Expected<size_t> writ_key_append(const DatatypeDescr& type, AnyVal value, std::vector<uint64_t>& out)
+{
+    if (!type.has(DTCap::ORDERED)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: {} is not an ordered datatype", type.name);
+    }
+
+    // A conversion may make a value (a float of the type's width): in a
+    // document of its own, copied out below.
+    LOGOS_TRY(auto scratch, logos::writ::WritCtr::make(256));
+    LOGOS_TRY(AnyVal key, dt_convert(type, scratch.arena(), value));
+
+    if (!key.is_ref()) {
+        // An inline value: the image is its root word.
+        uint64_t word{};
+        static_assert(sizeof(DocumentHeader) == sizeof(uint64_t));
+        DocumentHeader* header = new (&word) DocumentHeader();
+        header->root = key;
+        out.push_back(word);
+        return size_t{1};
+    }
+
+    LOGOS_TRY(auto image, logos::writ::compactify_root(key));
+    if (image.arena().chunk_count() != 1) [[unlikely]] {
+        return make_error(ErrorCode::INTERNAL, "WritKey: a compactified key is in {} chunks", image.arena().chunk_count());
+    }
+
+    size_t bytes = image.blob_size();
+    size_t words = (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+    size_t at = out.size();
+    out.resize(at + words);
+    std::memcpy(out.data() + at, image.blob_data(), bytes);
+    return words;
+}
+
+Expected<void> writ_key_check(const DatatypeDescr& type, WritKeyView key)
+{
+    if (key.size() == 0) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: an empty key image");
+    }
+
+    LOGOS_TRY_VOID(writ_check_image(key.bytes()));
+
+    if (!dt_holds(type, writ_key_value(key))) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: the key {} is not a value of {}", key, type.name);
+    }
+    return {};
+}
+
+}

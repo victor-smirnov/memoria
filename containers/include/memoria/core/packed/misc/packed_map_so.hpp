@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -74,7 +75,7 @@ private:
     KeysExtData keys_ext_data_;
     ValuesExtData values_ext_data_;
 
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     KeysSO keys_;
     ValuesSO values_;
@@ -88,7 +89,7 @@ public:
         data_(), keys_(), values_()
     {}
 
-    PackedMapSO(PkdStruct* data) noexcept:
+    PackedMapSO(PkdRef<PkdStruct> data) noexcept:
         data_(data),
         keys_(&keys_ext_data_, data->keys()),
         values_(&values_ext_data_, data->values())
@@ -107,18 +108,18 @@ public:
     }
 
 
-    void setup(PkdStruct* data) noexcept
+    void setup(PkdRef<PkdStruct> data) noexcept
     {
         data_ = data;
         refresh_so();
     }
 
     operator bool() const noexcept {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
-    const PkdStruct* data() const noexcept {return data_;}
-    PkdStruct* data() noexcept {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     void generateDataEvents(IBlockDataEventHandler* handler) const
     {
@@ -326,8 +327,8 @@ public:
 
 private:
     void refresh_so() noexcept {
-        keys_.setup(data_->keys());
-        values_.setup(data_->values());
+        keys_.setup(data_.template child<typename PkdStruct::KeysPkdStruct>(PkdStruct::KEYS));
+        values_.setup(data_.template child<typename PkdStruct::ValuesPkdStruct>(PkdStruct::VALUES));
     }
 };
 

@@ -78,14 +78,30 @@ protected:
 private:
     TreePathT path_;
 
-    // The position in the leaf, one per stream of the layout.
-    Position leaf_pos_{};
+    // The position in the leaf, one per stream of the layout. A data
+    // stream's position set alone (iter_set_leaf_position()) leaves the
+    // others to the first read of them: `pending_stream_` is that stream,
+    // NoPending when all are set. The leaf the pending ones are counted in is
+    // the path's leaf at the set: every change of the path (path(),
+    // set_path(), iter_copy_path(), reset_state()) counts them first.
+    static constexpr uint8_t NoPending = 0xFF;
+    mutable Position leaf_pos_{};
+    mutable uint8_t pending_stream_{NoPending};
 
     // The elements of every stream before the leaf; computed on a read when
     // not valid.
     mutable Position leaf_prefix_{};
     mutable bool prefix_valid_{false};
     mutable const char* prefix_source_{"an unknown operation"};
+
+    // A ride from the root leaves the prefixes pending: the child it took at
+    // every level of the path (chosen_[l], l >= 1), summed into the
+    // prefixes at their first read or at the first change of the path (a
+    // point read, which reads none, sums none). Not valid and not pending:
+    // an uptree ride at the read.
+    static constexpr size_t MaxPendingLevels = 32;
+    mutable bool prefix_pending_{false};
+    mutable uint32_t chosen_[MaxPendingLevels];
 
 public:
     BlockIterState() = default;
@@ -97,16 +113,21 @@ public:
         model_(other.model_),
         path_(other.path_),
         leaf_pos_(other.leaf_pos_),
+        pending_stream_(other.pending_stream_),
         leaf_prefix_(other.leaf_prefix_),
         prefix_valid_(other.prefix_valid_),
         prefix_source_(other.prefix_source_)
-    {}
+    {
+        copy_pending(other);
+    }
 
     void reset_state() noexcept {
+        pending_stream_ = NoPending;
         path_.reset_state();
         ctr_holder_.reset();
         ctr_ptr_.reset();
         prefix_valid_ = false;
+        prefix_pending_ = false;
     }
 
     void iter_initialize(const CtrPtr& ctr_holder)
@@ -124,34 +145,49 @@ public:
         iter_copy_path(other);
     }
 
-    TreePathT& path() {return path_;}
+    // The path for a change: the pending positions are counted in the leaf
+    // they belong to first, and the pending prefixes on the path they were
+    // taken on.
+    TreePathT& path() {
+        iter_resolve_positions();
+        resolve_pending_prefix();
+        return path_;
+    }
     const TreePathT& path() const {return path_;}
 
     // A path from elsewhere: the prefixes are not known.
     void set_path(const TreePathT& path) {
+        iter_resolve_positions();
         path_ = path;
         prefix_valid_ = false;
+        prefix_pending_ = false;
     }
 
     // The path and the prefixes of another iterator (a chunk made at the
     // position of another).
     void iter_copy_path(const BlockIterState& other)
     {
+        iter_resolve_positions();
         path_ = other.path_;
         leaf_prefix_ = other.leaf_prefix_;
         prefix_valid_ = other.prefix_valid_;
         prefix_source_ = other.prefix_source_;
+        copy_pending(other);
     }
 
     virtual void iter_reset_caches() = 0;
 
     // The position in the leaf in stream `stream`.
     CtrSizeT iter_leaf_position(size_t stream = 0) const {
+        if (stream != pending_stream_) {
+            iter_resolve_positions();
+        }
         return leaf_pos_[stream];
     }
 
     // The positions in the leaf in every stream.
     const Position& iter_leaf_positions() const {
+        iter_resolve_positions();
         return leaf_pos_;
     }
 
@@ -161,19 +197,39 @@ public:
     // stream the place of that element; in the structure stream each data
     // stream gets the number of its elements before `pos`. The path must be
     // set.
+    //
+    // A data stream's position is set alone: the others take a select (and
+    // ranks) of the leaf's sequence, and a chunk often reads only its own
+    // stream (a key found by a ride, then its values by a select of their
+    // own). They are counted at the first read of them.
+    //
+    // With two data streams the symbols before a place are of one stream or
+    // the other: the count of one is the place minus the count of the other,
+    // no scan of the sequence (a rank costs one).
     void iter_set_leaf_position(CtrSizeT pos, size_t stream = 0)
     {
         if constexpr (!HasStructureStream) {
             leaf_pos_[0] = pos;
         }
-        else {
+        else if (stream == StructureStreamIdx)
+        {
             auto seq = structure_seq();
-
-            CtrSizeT ss_pos = stream == StructureStreamIdx ? pos : static_cast<CtrSizeT>(seq.select_fw_eq(pos, stream).idx);
-            for (size_t s = 0; s < DataStreams; s++) {
-                leaf_pos_[s] = s == stream ? pos : static_cast<CtrSizeT>(seq.rank_eq(ss_pos, s));
+            if constexpr (DataStreams == 2) {
+                const CtrSizeT r0 = static_cast<CtrSizeT>(seq.rank_eq(pos, 0));
+                leaf_pos_[0] = r0;
+                leaf_pos_[1] = pos - r0;
             }
-            leaf_pos_[StructureStreamIdx] = ss_pos;
+            else {
+                for (size_t s = 0; s < DataStreams; s++) {
+                    leaf_pos_[s] = static_cast<CtrSizeT>(seq.rank_eq(pos, s));
+                }
+            }
+            leaf_pos_[StructureStreamIdx] = pos;
+            pending_stream_ = NoPending;
+        }
+        else {
+            leaf_pos_[stream] = pos;
+            pending_stream_ = static_cast<uint8_t>(stream);
         }
     }
 
@@ -181,6 +237,36 @@ public:
     // computed them.
     void iter_set_leaf_positions(const Position& pos) {
         leaf_pos_ = pos;
+        pending_stream_ = NoPending;
+    }
+
+    // The positions a data stream's set left to a read, counted now in the
+    // path's leaf.
+    void iter_resolve_positions() const
+    {
+        if constexpr (HasStructureStream)
+        {
+            if (pending_stream_ == NoPending) [[likely]] {
+                return;
+            }
+            const size_t stream = pending_stream_;
+            pending_stream_ = NoPending;
+
+            const CtrSizeT pos = leaf_pos_[stream];
+            auto seq = structure_seq();
+            const CtrSizeT ss_pos = static_cast<CtrSizeT>(seq.select_fw_eq(pos, stream).idx);
+            if constexpr (DataStreams == 2) {
+                leaf_pos_[1 - stream] = ss_pos - pos;
+            }
+            else {
+                for (size_t s = 0; s < DataStreams; s++) {
+                    if (s != stream) {
+                        leaf_pos_[s] = static_cast<CtrSizeT>(seq.rank_eq(ss_pos, s));
+                    }
+                }
+            }
+            leaf_pos_[StructureStreamIdx] = ss_pos;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -189,7 +275,10 @@ public:
     // The elements of every stream before the leaf.
     const Position& iter_leaf_prefix() const
     {
-        if (!prefix_valid_) {
+        if (prefix_pending_) {
+            resolve_pending_prefix();
+        }
+        else if (!prefix_valid_) {
             leaf_prefix_ = iter_uptree_prefix();
             prefix_valid_ = true;
             prefix_source_ = "an uptree ride at a read";
@@ -206,24 +295,51 @@ public:
         return iter_leaf_prefix()[stream];
     }
 
-    bool iter_prefix_valid() const { return prefix_valid_; }
+    // Known without a search for a child: stored, or pending.
+    bool iter_prefix_valid() const { return prefix_valid_ || prefix_pending_; }
 
     void iter_set_leaf_prefix(const Position& prefix)
     {
         leaf_prefix_ = prefix;
         prefix_valid_ = true;
+        prefix_pending_ = false;
     }
 
-    void iter_invalidate_prefix() { prefix_valid_ = false; }
+    void iter_invalidate_prefix() {
+        prefix_valid_ = false;
+        prefix_pending_ = false;
+    }
+
+    // The prefixes of a ride from the root, pending: the child taken at
+    // every level l in [1, path().size()) of the path, chosen[l]. Summed
+    // here when the path is deeper than the state keeps.
+    template <typename Index>
+    void iter_set_prefix_pending(const Index* chosen)
+    {
+        const size_t levels = path_.size();
+        if (levels > MaxPendingLevels) {
+            Position prefix{};
+            for (size_t l = 1; l < levels; l++) {
+                ctr().branch_dispatcher().dispatch(path_[l], BranchPrefixFn{}, static_cast<size_t>(chosen[l]), prefix);
+            }
+            iter_set_leaf_prefix(prefix);
+            return;
+        }
+        for (size_t l = 1; l < levels; l++) {
+            chosen_[l] = static_cast<uint32_t>(chosen[l]);
+        }
+        prefix_valid_ = false;
+        prefix_pending_ = true;
+    }
 
     // The next leaf: the prefixes of `from` plus its leaf's sizes.
     void iter_carry_prefix_to_next_leaf(const BlockIterState& from)
     {
-        if (!from.prefix_valid_) {
-            prefix_valid_ = false;
+        if (!from.iter_prefix_valid()) {
+            iter_invalidate_prefix();
             return;
         }
-        Position p = from.leaf_prefix_;
+        Position p = from.iter_leaf_prefix();
         Position sizes = ctr().ctr_leaf_sizes(from.path_.leaf());
         for (size_t s = 0; s < Streams; s++) p[s] += sizes[s];
         iter_set_leaf_prefix(p);
@@ -232,11 +348,11 @@ public:
     // The previous leaf: the prefixes of `from` minus this leaf's sizes.
     void iter_carry_prefix_to_prev_leaf(const BlockIterState& from)
     {
-        if (!from.prefix_valid_) {
-            prefix_valid_ = false;
+        if (!from.iter_prefix_valid()) {
+            iter_invalidate_prefix();
             return;
         }
-        Position p = from.leaf_prefix_;
+        Position p = from.iter_leaf_prefix();
         Position sizes = ctr().ctr_leaf_sizes(path_.leaf());
         for (size_t s = 0; s < Streams; s++) p[s] -= sizes[s];
         iter_set_leaf_prefix(p);
@@ -246,6 +362,7 @@ public:
     // the path, the children before the path.
     Position iter_uptree_prefix() const
     {
+        // (The pending prefixes are not read here: this is what checks them.)
         Position p{};
         for (size_t l = 1; l < path_.size(); l++) {
             Position part = level_prefix(path_, l);
@@ -283,7 +400,7 @@ public:
 
     // The global position in stream `stream`: a read.
     CtrSizeT iter_global_position(size_t stream = 0) const {
-        return iter_leaf_prefix(stream) + leaf_pos_[stream];
+        return iter_leaf_prefix(stream) + iter_leaf_position(stream);
     }
 
     // The children of the level-l node of `path` before the path's level
@@ -311,12 +428,41 @@ public:
     Position level_prefix(const TreePathT& path, size_t l) const
     {
         Position out{};
-        const size_t idx = ctr().ctr_get_child_idx(path[l], path[l - 1]->id());
+        const size_t idx = ctr().ctr_get_child_idx_in_path(path, l - 1);
         ctr().branch_dispatcher().dispatch(path[l], BranchPrefixFn{}, idx, out);
         return out;
     }
 
 private:
+    // The pending prefixes summed: the children before the chosen one in
+    // every branch of the path, as the ride from the root would have.
+    void resolve_pending_prefix() const
+    {
+        if (!prefix_pending_) {
+            return;
+        }
+        Position prefix{};
+        for (size_t l = 1; l < path_.size(); l++) {
+            ctr().branch_dispatcher().dispatch(path_[l], BranchPrefixFn{}, static_cast<size_t>(chosen_[l]), prefix);
+        }
+        leaf_prefix_ = prefix;
+        prefix_valid_ = true;
+        prefix_pending_ = false;
+#ifndef NDEBUG
+        iter_check_prefix();
+#endif
+    }
+
+    void copy_pending(const BlockIterState& other)
+    {
+        prefix_pending_ = other.prefix_pending_;
+        if (prefix_pending_) {
+            for (size_t l = 1; l < other.path_.size(); l++) {
+                chosen_[l] = other.chosen_[l];
+            }
+        }
+    }
+
     struct GetStructureSeqFn {
         template <typename LeafNodeSO>
         auto treeNode(const LeafNodeSO& node) {

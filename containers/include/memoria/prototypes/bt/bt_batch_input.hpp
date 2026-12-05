@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
@@ -33,6 +34,8 @@
 #include <memoria/api/common/ctr_input_btss.hpp>
 
 #include <memoria/core/tools/static_array.hpp>
+
+#include <exception>
 
 namespace memoria::bt {
 
@@ -68,6 +71,17 @@ private:
 
     bool finished_{false};
 
+    // The leaf's bytes an element of the structure took at the last fill
+    // (0: none yet): how many of the next fit is guessed from it.
+    double bytes_per_element_{};
+
+    // Entries of data stream 0 consumed by the buffers before this one.
+    uint64_t consumed_before_{};
+    // Entries of every data stream consumed by the buffers before this one.
+    uint64_t elements_before_{};
+    // What the producer threw: the input ends there (see producer_error()).
+    std::exception_ptr producer_error_{};
+
     CtrT& ctr_;
 
     CtrBatchInputFn<CtrInputBuffer> producer_{};
@@ -86,6 +100,27 @@ public:
     {}
 
     CtrT& ctr() {return ctr_;}
+
+    // An error of the producer (a value it appended that the buffer
+    // refused, or its own) ends the input: the buffer it was filling is
+    // dropped, and the insertion completes with what was inserted before,
+    // so the tree stays consistent. The caller removes that part
+    // (ctr_insert_batch()) and rethrows the error.
+    const std::exception_ptr& producer_error() const noexcept {
+        return producer_error_;
+    }
+
+    // Entries of data stream 0 (a BTSS container's entries, a BTFL
+    // container's keys) inserted so far.
+    uint64_t consumed() const noexcept {
+        return consumed_before_ + start_[0];
+    }
+
+    // Entries of every data stream inserted so far: in a BTFL container, the
+    // symbols of the structure stream they took.
+    uint64_t consumed_elements() const noexcept {
+        return elements_before_ + start_.sum();
+    }
 
     virtual bool hasData()
     {
@@ -152,6 +187,8 @@ private:
 
     void do_populate_iobuffer()
     {
+        consumed_before_ += start_[0];
+        elements_before_ += start_.sum();
         start_.clear();
         size_.clear();
 
@@ -159,7 +196,15 @@ private:
             clear_ctr_batch_input(input_buffer_);
         }
 
-        finished_ = producer_(input_buffer_);
+        try {
+            finished_ = producer_(input_buffer_);
+        }
+        catch (...) {
+            producer_error_ = std::current_exception();
+            finished_ = true;
+            clear_ctr_batch_input(input_buffer_);
+            return;
+        }
 
         reindex_ctr_batch_input(input_buffer_);
 
@@ -299,54 +344,72 @@ private:
 
     DataPositions insert_buffer(const TreeNodePtr& leaf, DataPositions at, const DataPositions& size)
     {
-        if (try_insert_buffer(leaf, at, size))
+        // All of them, unless the guess says they do not fit (a prepare of
+        // a batch that does not fit costs as one that does).
+        const uint64_t all = size.sum();
+        if ((bytes_per_element_ <= 0 || guess_fit(leaf, all) >= all) && try_insert_buffer(leaf, at, size))
         {
             start_ += size;
             return size;
         }
         else {
-            auto imax = size.sum();
-            decltype(imax) imin  = 0;
-            decltype(imax) start = 0;
-
+            // As many as fit, guessed from the bytes an element took (the
+            // leaf's bytes the inserts here took over their elements): the
+            // leaf's free bytes over that (guess_fit); a guess that does not
+            // fit is halved.
+            // The tries were a binary search of the buffer's sizes: about
+            // ten inserts a leaf, each of them editing the leaf's SSRLE tail
+            // and resizing its blocks (docs/packed-performance.md, 5.17).
+            const uint64_t total = size.sum();
+            uint64_t done = 0;
+            // All of them do not fit.
+            uint64_t guess = std::min(guess_fit(leaf, total), total > 1 ? total - 1 : 1);
             DataPositions tmp = at;
+            const double free_at_start = leaf->allocator()->free_space();
 
-            while (imax > imin && has_free_space(leaf))
+            while (done < total && has_free_space(leaf))
             {
-                if (imax - 1 != imin)
+                const uint64_t k = std::clamp<uint64_t>(guess, 1, total - done);
+                const auto sizes = rank(k);
+                if (try_insert_buffer(leaf, at, sizes))
                 {
-                    auto mid = imin + ((imax - imin) / 2);
-
-                    auto sizes = rank(mid - start);
-
-                    if (try_insert_buffer(leaf, at, sizes))
-                    {
-                        imin = mid + 1;
-
-                        start = mid;
-                        at += sizes;
-                        start_ += sizes;
+                    done += k;
+                    at += sizes;
+                    start_ += sizes;
+                    // Over all inserted here: a block grows with room to
+                    // spare, one insert's bytes can be none.
+                    const double used = free_at_start - leaf->allocator()->free_space();
+                    if (used > 0) {
+                        bytes_per_element_ = used / static_cast<double>(done);
                     }
-                    else {
-                        imax = mid - 1;
-                    }
+                    guess = guess_fit(leaf, total - done);
+                }
+                else if (k == 1) {
+                    break;
                 }
                 else {
-                    auto sizes = rank(1);
-
-                    if (try_insert_buffer(leaf, at, sizes))
-                    {
-                        start += 1;
-                        at += sizes;
-                        start_ += sizes;
-                    }
-
-                    break;
+                    guess = k / 2;
                 }
             }
 
             return at - tmp;
         }
+    }
+
+    // How many of `rest` elements the leaf takes, by the last insert's bytes
+    // per element; half of them before any insert.
+    uint64_t guess_fit(const TreeNodePtr& leaf, uint64_t rest) const
+    {
+        if (bytes_per_element_ <= 0) {
+            return std::max<uint64_t>(rest / 2, 1);
+        }
+        // The leaf's whole free space, less a twentieth: a guess that fits
+        // leaves it below the threshold, and the fill ends; one that aimed
+        // at the threshold left a tenth of the room each time, and the
+        // fills of a leaf were many small inserts.
+        const double room = static_cast<double>(leaf->allocator()->free_space());
+        const double fit = 0.95 * room / bytes_per_element_;
+        return std::max<uint64_t>(static_cast<uint64_t>(fit), 1);
     }
 
     struct PrepareInsertBuffersFn

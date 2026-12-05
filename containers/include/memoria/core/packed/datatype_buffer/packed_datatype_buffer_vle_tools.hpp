@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 #include <memoria/core/packed/datatype_buffer/packed_datatype_buffer_common_tools.hpp>
 #include <memoria/core/tools/span.hpp>
@@ -25,6 +26,7 @@
 
 #include <memoria/api/common/ctr_batch_input.hpp>
 
+#include <cstring>
 #include <type_traits>
 
 
@@ -32,6 +34,15 @@ namespace memoria {
 namespace pdtbuf_ {
 
 
+// A dimension of variable-length values: a data block with the values one
+// after another and an offsets block of size + 1 offsets, row r being the
+// bytes [offsets[r], offsets[r + 1]) of the data block.
+//
+// The offsets are in BYTES, as the sizes of the packed blocks are: no
+// computation in here mixes units. Values are spans of T (atoms); the
+// interface to the buffer counts in atoms (lengths, Span<const T>), and the
+// conversion happens once, where a length enters or leaves. Every offset is a
+// whole number of atoms (validate()).
 template <typename T0, typename PkdStruct, size_t Dimension, size_t Block, size_t Blocks, size_t DimensionsStart>
 class PDTDimension<Span<T0>, PkdStruct, Dimension, Block, Blocks, DimensionsStart> {
     using T = std::remove_const_t<T0>;
@@ -43,6 +54,9 @@ class PDTDimension<Span<T0>, PkdStruct, Dimension, Block, Blocks, DimensionsStar
 
     static constexpr size_t DataBlock       = Block + 0;
     static constexpr size_t OffsetsBlock    = Block + 1;
+
+    // Bytes of an atom.
+    static constexpr size_t AtomSize = sizeof(T);
 
     using MyType = PDTDimension;
 
@@ -63,22 +77,29 @@ public:
         return DimensionsStart + Blocks * column_ + OffsetsBlock;
     }
 
-
-
-    T* data() {
-        return pkd_buf_->template get<T>(data_block_num());
+    PkdPtr<T> data() {
+        return pkd_ptr(pkd_buf_->template get<T>(data_block_num()), pkd_buf_);
     }
 
-    const T* data() const {
-        return pkd_buf_->template get<T>(data_block_num());
+    PkdPtr<const T> data() const {
+        return pkd_ptr(pkd_buf_->template get<const T>(data_block_num()), pkd_buf_);
     }
 
-    DataSizeType* offsets() {
-        return pkd_buf_->template get<DataSizeType>(offsets_block_num());
+    // The data block as bytes.
+    PkdPtr<uint8_t> bytes() {
+        return pkd_ptr(pkd_buf_->template get<uint8_t>(data_block_num()), pkd_buf_);
     }
 
-    const DataSizeType* offsets() const {
-        return pkd_buf_->template get<DataSizeType>(offsets_block_num());
+    PkdPtr<const uint8_t> bytes() const {
+        return pkd_ptr(pkd_buf_->template get<const uint8_t>(data_block_num()), pkd_buf_);
+    }
+
+    PkdPtr<DataSizeType> offsets() {
+        return pkd_ptr(pkd_buf_->template get<DataSizeType>(offsets_block_num()), pkd_buf_);
+    }
+
+    PkdPtr<const DataSizeType> offsets() const {
+        return pkd_ptr(pkd_buf_->template get<DataSizeType>(offsets_block_num()), pkd_buf_);
     }
 
     static void allocate_empty(PkdStruct* alloc, size_t column)
@@ -91,7 +112,8 @@ public:
     }
 
     // Load-time validation: the offsets block holds size + 1 offsets, they do
-    // not decrease, and the last one is inside the data block.
+    // not decrease, each is a whole number of atoms, and the last one is
+    // inside the data block.
     template <typename Metadata>
     Expected<void> validate(const Metadata& meta) const
     {
@@ -104,9 +126,15 @@ public:
             );
         }
 
-        const DataSizeType* offs = offsets();
-        for (size_t c = 0; c < size; c++) {
-            if (offs[c + 1] < offs[c]) {
+        auto offs = offsets();
+        for (size_t c = 0; c <= size; c++) {
+            if (offs[c] % AtomSize) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "PackedDataTypeBuffer: column {}, offset {} of row {} is not a whole number of {}-byte atoms",
+                    column_, offs[c], c, AtomSize
+                );
+            }
+            if (c < size && offs[c + 1] < offs[c]) {
                 return make_error(ErrorCode::CORRUPT_DATA,
                     "PackedDataTypeBuffer: column {}, offset {} of row {} is less than offset {} of row {}",
                     column_, offs[c + 1], c + 1, offs[c], c
@@ -114,10 +142,10 @@ public:
             }
         }
 
-        size_t data_capacity = pkd_buf_->element_size(data_block_num()) / sizeof(T);
+        size_t data_capacity = pkd_buf_->element_size(data_block_num());
         if (offs[size] > data_capacity) {
             return make_error(ErrorCode::CORRUPT_DATA,
-                "PackedDataTypeBuffer: column {}, the data ends at {}, the data block holds {}",
+                "PackedDataTypeBuffer: column {}, the data ends at byte {}, the data block holds {}",
                 column_, offs[size], data_capacity
             );
         }
@@ -133,20 +161,25 @@ public:
         return PackedAllocatable::round_up_bytes(sizeof(psize_t));
     }
 
+    // Bytes of the values.
+    template <typename Metadata>
+    size_t data_bytes(const Metadata& meta) const {
+        return offsets()[meta.size()];
+    }
+
+    // Atoms of the values.
     template <typename Metadata>
     size_t data_size(const Metadata& meta) const {
-        return offsets()[meta.size()];
+        return data_bytes(meta) / AtomSize;
     }
 
     template <typename Metadata>
     size_t joint_data_length(const Metadata& my_meta, const PkdStruct* other, const Metadata& other_meta) const
     {
-        size_t my_data_size = data_size(my_meta);
-        size_t other_data_size = other->template dimension<Dimension>(column_).data_size(other_meta);
+        size_t my_data_bytes = data_bytes(my_meta);
+        size_t other_data_bytes = other->template dimension<Dimension>(column_).data_bytes(other_meta);
 
-        size_t data_size = PackedAllocatable::round_up_bytes(
-             (my_data_size + other_data_size) * sizeof(T)
-        );
+        size_t data_size = PackedAllocatable::round_up_bytes(my_data_bytes + other_data_bytes);
 
         size_t offsets_size = PackedAllocatable::round_up_bytes(
              (my_meta.offsets_size() + other_meta.offsets_size() - 1) * sizeof (DataSizeType)
@@ -157,72 +190,48 @@ public:
 
     void set(Span<const T>& span, size_t row) const
     {
-        const DataSizeType* offs = offsets();
-        const T* dd = data();
-        span = Span<const T>(dd + offs[row], offs[row + 1] - offs[row]);
+        auto offs = offsets();
+        // A view of the value: valid until zones of the block shift.
+        const T* start = ptr_cast<const T>(bytes().raw() + offs[row]);
+        span = Span<const T>(start, (offs[row + 1] - offs[row]) / AtomSize);
     }
 
-    void lengths(size_t& value, size_t row, size_t size) const
-    {
-        const DataSizeType* offs = offsets();
-        value = offs[row + size] - offs[row];
+    void lengths(size_t& value, size_t row, size_t size) const {
+        value = length(row, size);
     }
 
+    // Atoms of rows [row, row + size).
     size_t length(size_t row, size_t size) const
     {
-        const DataSizeType* offs = offsets();
-        return offs[row + size] - offs[row];
+        auto offs = offsets();
+        return (offs[row + size] - offs[row]) / AtomSize;
     }
 
-    size_t length(size_t row) const
-    {
-        const DataSizeType* offs = offsets();
-        return offs[row + 1] - offs[row];
+    size_t length(size_t row) const {
+        return length(row, 1);
     }
 
-
-
-    size_t compute_new_size(size_t extra_size, size_t extra_data_len)
-    {
-        auto meta = pkd_buf_->metadata();
-
-        size_t data_size = this->data_size();
-
-        size_t offsets_length_aligned = PackedAllocatable::round_up_bytes(
-                    (meta.offsets_size() + extra_size) * sizeof(DataSizeType)
-        );
-
-        size_t data_length_aligned = PackedAllocatable::round_up_bytes(
-                    (extra_data_len + data_size) * sizeof(T)
-        );
-
-        return data_length_aligned + offsets_length_aligned;
-    }
-
+    // Room for `extra_size` rows of `extra_data_length` atoms at `start`.
     void insert_space(size_t start, size_t extra_size, size_t extra_data_length)
     {
         auto& meta = pkd_buf_->metadata();
 
-        size_t offsets_length = (meta.offsets_size() + extra_size) * sizeof(DataSizeType);
-
-        pkd_buf_->resize_block(offsets_block_num(), offsets_length);
-
-        size_t data_size = this->data_size(meta);
-        size_t column_data_length = extra_data_length + data_size;
-
-        pkd_buf_->resize_block(data_block_num(), column_data_length * sizeof(T));
-
+        size_t extra_bytes = extra_data_length * AtomSize;
         size_t offsets_size = meta.offsets_size();
+        size_t data_bytes = this->data_bytes(meta);
+
+        pkd_buf_->resize_block(offsets_block_num(), (offsets_size + extra_size) * sizeof(DataSizeType));
+        pkd_buf_->resize_block(data_block_num(), data_bytes + extra_bytes);
+
         auto offsets = this->offsets();
-        auto data = this->data();
+        auto data = this->bytes();
 
-        size_t data_start  = offsets[start];
-        size_t data_end    = data_start + extra_data_length;
+        size_t data_start = offsets[start];
 
-        MemMoveBuffer(offsets + start, offsets + (start + extra_size), offsets_size - start);
-        MemMoveBuffer(data + data_start, data + data_end, data_size - data_start);
+        MemMoveBuffer(offsets.raw() + start, offsets.raw() + (start + extra_size), offsets_size - start);
+        MemMoveBuffer(data.raw() + data_start, data.raw() + data_start + extra_bytes, data_bytes - data_start);
 
-        shift_offsets_right(start + extra_size, offsets_size + extra_size, extra_data_length);
+        shift_offsets_right(start + extra_size, offsets_size + extra_size, extra_bytes);
     }
 
     void remove_space(size_t start, size_t size)
@@ -232,251 +241,190 @@ public:
         size_t room_start = start;
         size_t room_end = start + size;
 
-        size_t data_size = this->data_size(meta);
+        size_t data_bytes = this->data_bytes(meta);
         size_t offsets_size = meta.offsets_size();
 
         auto offsets = this->offsets();
-        auto data    = this->data();
+        auto data    = this->bytes();
 
         size_t data_start  = offsets[room_start];
         size_t data_end    = offsets[room_end];
-        size_t data_length = data_end - data_start;
+        size_t removed     = data_end - data_start;
 
-        shift_offsets_left(room_end, offsets_size, data_length);
+        shift_offsets_left(room_end, offsets_size, removed);
 
-        MemMoveBuffer(offsets + room_end, offsets + room_start, offsets_size - room_end);
-        MemMoveBuffer(data + data_end, data + data_start, data_size - data_end);
+        MemMoveBuffer(offsets.raw() + room_end, offsets.raw() + room_start, offsets_size - room_end);
+        MemMoveBuffer(data.raw() + data_end, data.raw() + data_start, data_bytes - data_end);
 
-        data_size -= data_length;
-
-        size_t new_offsets_length = (meta.offsets_size() - size) * sizeof(DataSizeType);
-
-        pkd_buf_->resize_block(offsets_block_num(), new_offsets_length);
-        size_t column_data_length = data_size * sizeof(T);
-
-        pkd_buf_->resize_block(data_block_num(), column_data_length);
+        pkd_buf_->resize_block(offsets_block_num(), (offsets_size - size) * sizeof(DataSizeType));
+        pkd_buf_->resize_block(data_block_num(), data_bytes - removed);
     }
 
-    void resize_row(size_t idx, const Span<const T>& value)
-    {
-        auto& meta = pkd_buf_->metadata();
-
-        size_t current_value_size = this->length(idx);
-        size_t new_value_size = value.length();
-
-        if (current_value_size < new_value_size)
-        {
-            size_t size_delta = new_value_size - current_value_size;
-
-            size_t data_size = this->data_size(meta);
-            size_t column_data_length = size_delta + data_size;
-
-            pkd_buf_->resize_block(data_block_num(), column_data_length);
-
-            auto offsets = this->offsets();
-            auto data    = this->data();
-
-            size_t data_start  = offsets[idx + 1];
-            size_t data_end    = data_start + size_delta;
-
-
-            MemMoveBuffer(data + data_start, data + data_end, data_size - data_start);
-
-            size_t offsets_size = meta.offsets_size();
-            shift_offsets_right(idx + 1, offsets_size, size_delta);
-        }
-        else if (current_value_size > new_value_size)
-        {
-            size_t size_delta = current_value_size - new_value_size;
-
-            auto offsets = this->offsets();
-            auto data    = this->data();
-
-            size_t data_start  = offsets[idx + 1];
-            size_t data_end    = data_start - size_delta;
-
-            size_t data_size = this->data_size(meta);
-            MemMoveBuffer(data + data_start, data + data_end, data_size - data_start);
-
-            size_t offsets_size = meta.offsets_size();
-            shift_offsets_left(idx + 1, offsets_size, size_delta);
-
-            size_t column_data_length = data_size - size_delta;
-
-            pkd_buf_->resize_block(data_block_num(), column_data_length);
-        }
+    // Row `idx` takes the length of `value`; its bytes are not written.
+    void resize_row(size_t idx, const Span<const T>& value) {
+        resize_block(idx, 1, value.length());
     }
 
-
+    // Rows [idx, idx + size) take new_len atoms in all; the rows after them
+    // move, the bytes of the rows are not written.
     void resize_block(size_t idx, size_t size, size_t new_len)
     {
         auto& meta = pkd_buf_->metadata();
 
-        size_t buf_size = meta.size();
-        DataSizeType* offsets = this->offsets();
-        T* data    = this->data();
+        size_t offsets_size = meta.offsets_size();
+        size_t data_bytes = this->data_bytes(meta);
 
-        size_t offset2 = offsets[idx + size];
+        auto offsets = this->offsets();
+
         size_t offset1 = offsets[idx];
+        size_t offset2 = offsets[idx + size];
 
-        size_t current_len = offset2 - offset1;
+        size_t current_bytes = offset2 - offset1;
+        size_t new_bytes = new_len * AtomSize;
 
-        size_t data_len = data_size(meta);
-        size_t new_data_len = data_len - current_len + new_len;
+        size_t tail_bytes = data_bytes - offset2;
 
-        size_t copy_len = data_len - offset2;
-
-        if (current_len < new_len)
+        if (current_bytes < new_bytes)
         {
-            pkd_buf_->resize_block(data_block_num(), new_data_len);
-            offsets = this->offsets();
-            data    = this->data();
+            size_t delta = new_bytes - current_bytes;
 
-            size_t delta = new_len - current_len;
-            CopyBuffer(data + offset2, data + offset2 + delta, copy_len);
+            pkd_buf_->resize_block(data_block_num(), data_bytes + delta);
+            auto data = this->bytes();
+            MemMoveBuffer(data.raw() + offset2, data.raw() + offset2 + delta, tail_bytes);
 
-            for (size_t r = idx + size; r <= buf_size; r++) {
-                offsets[r] += delta;
-            }
+            shift_offsets_right(idx + size, offsets_size, delta);
         }
-        else if (current_len > new_len)
+        else if (current_bytes > new_bytes)
         {
-            size_t delta = current_len - new_len;
+            size_t delta = current_bytes - new_bytes;
 
-            CopyBuffer(data + offset2, data + offset2 - delta, copy_len);
-            pkd_buf_->resize_block(data_block_num(), new_data_len);
-            offsets = this->offsets();
+            auto data = this->bytes();
+            MemMoveBuffer(data.raw() + offset2, data.raw() + offset2 - delta, tail_bytes);
+            pkd_buf_->resize_block(data_block_num(), data_bytes - delta);
 
-            for (size_t r = idx + size; r <= buf_size; r++) {
-                offsets[r] -= delta;
-            }
+            shift_offsets_left(idx + size, offsets_size, delta);
         }
     }
 
+    // Writes `value` at the start of row `idx` and makes row idx + 1 start
+    // right after it. Rows written one after another this way fill a room
+    // resize_block() made for them, the boundaries between them included.
     void replace_row(size_t idx, const Span<const T>& value)
     {
-        auto* data = this->data();
-        size_t offset = this->offsets()[idx];
-        MemCpyBuffer(value.data(), data + offset, value.size());
+        auto offsets = this->offsets();
+        size_t offset = offsets[idx];
+        size_t value_bytes = value.size() * AtomSize;
+
+        if (value_bytes) {
+            std::memcpy(this->bytes().raw() + offset, value.data(), value_bytes);
+        }
+
+        offsets[idx + 1] = offset + value_bytes;
     }
 
+    // Rows [copy_from, copy_from + count), `data_length` atoms, to rows
+    // [copy_to, ...) of `other`, which has room for them.
     void copy_to(PkdStruct* other, size_t copy_from, size_t count, size_t copy_to, size_t data_length) const
     {
         auto other_dim = other->template dimension<Dimension>(column_);
 
-        const DataSizeType* offsets = this->offsets();
-        DataSizeType* other_offsets = other_dim.offsets();
+        auto offsets = this->offsets();
+        auto other_offsets = other_dim.offsets();
 
         size_t other_data_start = other_offsets[copy_to];
         size_t data_start = offsets[copy_from];
 
-        MemCpyBuffer(
-            this->data() + data_start,
-            other_dim.data() + other_data_start,
-            data_length
-        );
-
-        size_t other_prefix_data_length = other_offsets[copy_to];
-        size_t prefix_data_length = offsets[copy_from];
+        size_t length_bytes = data_length * AtomSize;
+        if (length_bytes) {
+            std::memcpy(other_dim.bytes().raw() + other_data_start, this->bytes().raw() + data_start, length_bytes);
+        }
 
         for (size_t i = 0; i < count; i++)
         {
-            other_offsets[copy_to + i] = offsets[copy_from + i] - prefix_data_length + other_prefix_data_length;
+            other_offsets[copy_to + i] = offsets[copy_from + i] - data_start + other_data_start;
         }
     }
 
+    // Rows [idx, idx + size) from rows [start, start + size) of an input
+    // buffer, whose offsets are in atoms; `data_length` atoms in all.
     template <typename Buffer>
     void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const Buffer& buffer)
     {
-        const auto* offsets = buffer.template offsets<Dimension>(start);
+        const auto* buffer_offsets = buffer.template offsets<Dimension>(start);
         const auto* data_src = buffer.template data<Dimension>(start);
 
-        auto* local_offsets = this->offsets();
+        auto local_offsets = this->offsets();
 
         size_t local_offset_prefix  = local_offsets[idx];
-        size_t buffer_offset_prefix = offsets[0];
+        size_t buffer_offset_prefix = buffer_offsets[0];
 
-        MemCpyBuffer(data_src, this->data() + local_offset_prefix, data_length);
+        size_t length_bytes = data_length * AtomSize;
+        if (length_bytes) {
+            std::memcpy(this->bytes().raw() + local_offset_prefix, data_src, length_bytes);
+        }
 
         for (size_t c = 0; c < size; c++) {
-            local_offsets[c + idx] = offsets[c] - buffer_offset_prefix + local_offset_prefix;
+            local_offsets[c + idx] = (buffer_offsets[c] - buffer_offset_prefix) * AtomSize + local_offset_prefix;
         }
     }
 
     template <typename DT>
     void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const BatchDTBuffer<DT>& buffer)
     {
-        auto* local_offsets = this->offsets();
+        auto local_offsets = this->offsets();
         size_t local_offset_prefix  = local_offsets[idx];
 
         for (size_t c = 0; c < size; c++) {
             auto val = buffer.get(c + start);
             auto descr = DataTypeTraits<DT>::describe_data(val);
             auto span = std::get<0>(descr);
-            size_t data_length = span.size();
+            size_t value_bytes = span.size() * AtomSize;
 
-            MemCpyBuffer(span.data(), this->data() + local_offset_prefix, data_length);
+            if (value_bytes) {
+                std::memcpy(this->bytes().raw() + local_offset_prefix, span.data(), value_bytes);
+            }
 
-            local_offset_prefix += data_length;
+            local_offset_prefix += value_bytes;
             local_offsets[c + idx + 1] = local_offset_prefix;
         }
     }
 
-
-    void copy_from(size_t idx, const Span<const T>& span)
-    {
-        auto* offsets = this->offsets();
-
-        size_t local_offset_prefix = offsets[idx];
-
-        MemCpyBuffer(span.data(), this->data() + local_offset_prefix, span.size());
-
-        offsets[idx + 1] = local_offset_prefix + span.size();
+    void copy_from(size_t idx, const Span<const T>& span) {
+        replace_row(idx, span);
     }
 
+    // The bytes the block grows by when `span` is inserted.
     template <typename Metadata>
     size_t estimate_insert_upsize(const Span<const T>& span, const Metadata& meta) const
     {
-        size_t column_data_size = this->data_size(meta);
-        size_t view_length = span.length();
-
-        size_t offsets_size = meta.offsets_size();
-
-        size_t offsets_block_size_aligned0 = pkd_buf_->element_size(offsets_block_num());
-
-        size_t offsets_block_size_aligned1 = PackedAllocatable::round_up_bytes(
-            (offsets_size + 1) * sizeof(DataSizeType)
+        size_t offsets_block0 = pkd_buf_->element_size(offsets_block_num());
+        size_t offsets_block1 = PackedAllocatable::round_up_bytes(
+            (meta.offsets_size() + 1) * sizeof(DataSizeType)
         );
 
-        size_t column_data_size_aligned0 = pkd_buf_->element_size(data_block_num());
-
-        size_t column_data_size_aligned1 = PackedAllocatable::round_up_bytes(
-            (view_length + column_data_size) * sizeof(T)
+        size_t data_block0 = pkd_buf_->element_size(data_block_num());
+        size_t data_block1 = PackedAllocatable::round_up_bytes(
+            data_bytes(meta) + span.length() * AtomSize
         );
 
-        return column_data_size_aligned1 - column_data_size_aligned0
-                + offsets_block_size_aligned1 - offsets_block_size_aligned0;
+        return data_block1 - data_block0 + offsets_block1 - offsets_block0;
     }
 
-
+    // The bytes the block grows by when row `idx` takes `span`.
     template <typename Metadata>
     size_t estimate_replace_upsize(size_t idx, const Span<const T>& span, const Metadata& meta) const
     {
-        size_t existing_value_length = this->length(idx);
-        size_t new_value_length      = span.length();
+        size_t existing_bytes = this->length(idx) * AtomSize;
+        size_t new_bytes      = span.length() * AtomSize;
 
-        if (existing_value_length < new_value_length)
+        if (existing_bytes < new_bytes)
         {
-            size_t column_data_size = this->data_size(meta);
-            size_t column_data_size_aligned0 = pkd_buf_->element_size(offsets_block_num());
-
-            size_t size_delta = new_value_length - existing_value_length;
-
-            size_t column_data_size_aligned1 = PackedAllocatable::round_up_bytes(
-                        size_delta + column_data_size
+            size_t data_block0 = pkd_buf_->element_size(data_block_num());
+            size_t data_block1 = PackedAllocatable::round_up_bytes(
+                data_bytes(meta) - existing_bytes + new_bytes
             );
 
-            return column_data_size_aligned1 - column_data_size_aligned0;
+            return data_block1 > data_block0 ? data_block1 - data_block0 : 0;
         }
 
         return 0;
@@ -485,112 +433,96 @@ public:
     template <typename SerializationData, typename Metadata>
     void serialize(const Metadata& meta, SerializationData& buf) const
     {
-        FieldFactory<DataSizeType>::serialize(buf, offsets(), meta.offsets_size());
-        FieldFactory<T>::serialize(buf, data(), this->data_size(meta));
+        FieldFactory<DataSizeType>::serialize(buf, offsets().raw(), meta.offsets_size());
+        FieldFactory<T>::serialize(buf, data().raw(), this->data_size(meta));
     }
 
     template <typename DeserializationData, typename Metadata>
     void deserialize(const Metadata& meta, DeserializationData& buf)
     {
-        FieldFactory<DataSizeType>::deserialize(buf, offsets(), meta.offsets_size());
-        FieldFactory<T>::deserialize(buf, data(), this->data_size(meta));
+        FieldFactory<DataSizeType>::deserialize(buf, offsets().raw(), meta.offsets_size());
+        FieldFactory<T>::deserialize(buf, data().raw(), this->data_size(meta));
     }
 
 
+    // The dimension's blocks, in bytes, after `other` is merged into it.
     template <typename Metadata>
     size_t compute_dimension_size_for_merge(const PDTDimension& other, const Metadata& meta, const Metadata& other_meta) const
     {
-        size_t my_size = meta.size();
-        size_t other_size = other_meta.size();
-
         size_t offsets_size = PackedAllocatable::round_up_bytes(
-            (my_size + other_size + 1) * sizeof (DataSizeType)
+            (meta.size() + other_meta.size() + 1) * sizeof (DataSizeType)
         );
 
-        size_t my_data_size = this->data_size(meta);
-        size_t other_data_size = other.data_size(other_meta);
-
         size_t data_size = PackedAllocatable::round_up_bytes(
-            (my_data_size + other_data_size) * sizeof (T)
+            this->data_bytes(meta) + other.data_bytes(other_meta)
         );
 
         return offsets_size + data_size;
     }
 
+    // ... after `size` rows of `data_len` atoms are inserted.
     template <typename Metadata>
     size_t compute_dimension_size_for_insert(size_t size, size_t data_len, const Metadata& meta) const
     {
-        size_t my_size = meta.size();
-
         size_t offsets_size = PackedAllocatable::round_up_bytes(
-            (my_size + size + 1) * sizeof (DataSizeType)
+            (meta.size() + size + 1) * sizeof (DataSizeType)
         );
 
-        size_t my_data_size = this->data_size(meta);
-
         size_t data_size = PackedAllocatable::round_up_bytes(
-            (my_data_size + data_len) * sizeof (T)
+            this->data_bytes(meta) + data_len * AtomSize
         );
 
         return offsets_size + data_size;
     }
 
+    // ... after rows [idx, idx + size) take `data_len` atoms in all.
     template <typename Metadata>
     size_t compute_dimension_size_for_update(size_t idx, size_t size, size_t data_len, const Metadata& meta) const
     {
-        size_t my_size = meta.size();
-
         size_t offsets_size = PackedAllocatable::round_up_bytes(
-            (my_size + 1) * sizeof (DataSizeType)
+            (meta.size() + 1) * sizeof (DataSizeType)
         );
 
-        size_t my_data_size = this->data_size(meta);
-
-        const DataSizeType* offsets = this->offsets();
-
-        size_t existing_data_len = offsets[idx + size] - offsets[idx];
+        auto offsets = this->offsets();
+        size_t existing_bytes = offsets[idx + size] - offsets[idx];
 
         size_t data_size = PackedAllocatable::round_up_bytes(
-            (my_data_size + data_len - existing_data_len) * sizeof (T)
+            this->data_bytes(meta) - existing_bytes + data_len * AtomSize
         );
 
         return offsets_size + data_size;
     }
 
+    // ... after rows [start, end) are removed.
     template <typename Metadata>
     size_t compute_dimension_size_for_remove(size_t start, size_t end, const Metadata& meta) const
     {
-        size_t my_size = meta.size();
-
         size_t offsets_size = PackedAllocatable::round_up_bytes(
-            (my_size + 1) * sizeof (DataSizeType)
+            (meta.size() - (end - start) + 1) * sizeof (DataSizeType)
         );
 
-        size_t my_data_size = this->data_size(meta);
-
-        const DataSizeType* offsets = this->offsets();
-
-        size_t existing_data_len = offsets[end] - offsets[start];
+        auto offsets = this->offsets();
+        size_t removed_bytes = offsets[end] - offsets[start];
 
         size_t data_size = PackedAllocatable::round_up_bytes(
-            (my_data_size + existing_data_len) * sizeof (T)
+            this->data_bytes(meta) - removed_bytes
         );
 
         return offsets_size + data_size;
     }
 
 private:
-    void shift_offsets_right(size_t start, size_t end, size_t shift_length) {
-        DataSizeType* offsets = this->offsets();
+    void shift_offsets_right(size_t start, size_t end, size_t shift_bytes) {
+        auto offsets = this->offsets();
         for (size_t c = start; c < end; c++){
-            offsets[c] += shift_length;
+            offsets[c] += shift_bytes;
         }
     }
 
-    void shift_offsets_left(size_t start, size_t end, size_t shift_length) {
-        DataSizeType* offsets = this->offsets();
+    void shift_offsets_left(size_t start, size_t end, size_t shift_bytes) {
+        auto offsets = this->offsets();
         for (size_t c = start; c < end; c++){
-            offsets[c] -= shift_length;
+            offsets[c] -= shift_bytes;
         }
     }
 };

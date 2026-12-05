@@ -83,8 +83,8 @@ public:
 
     std::string at(const auto& chunk, size_t pos)
     {
-        int64_t k = chunk->current_key().value_t();
-        int64_t v = chunk->current_value().value_t();
+        int64_t k = chunk->current_key();
+        int64_t v = chunk->current_value();
         if (k != m.keys[pos] || v != m.values[pos]) {
             return "entry " + std::to_string(pos) + " is (" + std::to_string(k) + ", " + std::to_string(v) +
                    "), the model has (" + std::to_string(m.keys[pos]) + ", " + std::to_string(m.values[pos]) + ")";
@@ -101,7 +101,7 @@ public:
                    " goes past the end";
         }
         for (size_t c = 0; c < chunk->chunk_size(); c++) {
-            if (keys[c].value_t() != m.keys[offset + c] || values[c].value_t() != m.values[offset + c]) {
+            if (keys[c] != m.keys[offset + c] || values[c] != m.values[offset + c]) {
                 return "entry " + std::to_string(offset + c) + " differs";
             }
         }
@@ -338,6 +338,41 @@ TEST_CASE("model.map.swmr") {
 
 TEST_CASE("model.map.cow") {
     map_test(StoreKind::cow, "model.map.cow", 1003);
+}
+
+TEST_CASE("model.map.lmdb") {
+    map_test(StoreKind::lmdb, "model.map.lmdb", 1004);
+}
+
+// Small nodes (512 bytes) must work: a node size from set_new_block_size()
+// is the leaves' size, at least the smallest nodes of the container's
+// schema (ctr_node_size_limits(): a branch holds MinBranchChildren
+// children, a leaf an entry of each stream).
+// A 512-byte Map branch held one or two children: a split of a branch of
+// one child made an empty node, and the insert after it panicked ("Can't
+// insert node ... into the right path"). Reduced from model.map.memory with
+// MEMORIA_MODEL_BLOCK=512, seed 1001.
+TEST_CASE("model.regress.small_nodes_map") {
+    run_seeds("model.regress.small_nodes_map", 1001, [&](Trace& trace, Rng&) {
+        Plan plan;
+        MapHarness h(trace, StoreKind::memory, "model.regress.small_nodes_map", 512);
+        Runner r(trace, h, trace.seed(), plan);
+        r.replay(parse_ops(
+            "ins(0,5,16925);app(145,4636);app(310,30411);up(1050278,631149);app(234,47087);"
+            "ins(547,3,13961);ins(634,3,49857);app(23,44742);app(25,13877);app(17,11589);"
+            "ins(781,174,6720);app(12,11565);up(1051396,851540);app(22,62328);app(20,32267);"
+            "ins(611,4,59362);app(59,50098);ins(1013,10,51539);up(1052679,178418);app(18,55482);"
+            "app(109,14562);ins(1095,12,33688);app(11,13533);up(1049005,452783);ins(693,6,19605);"
+            "app(9,29302);up(1052613,327640);app(12,11167);ins(482,4,56338);up(1051223,802924);"
+            "up(1051808,550335);ins(262,3,8958);up(1051418,81536);app(4,20710);app(20,50070);app(2,1510);"
+            "ins(165,4,30833);up(1052103,619406);up(1050902,623068);ins(522,2,58249);ins(1192,4,39980);"
+            "app(9,11364);ins(676,4,44880);app(13,13198);ins(1163,7,58646);up(1051250,874955);"
+            "ins(549,9,12907);app(6,47790);app(15,15173);ins(622,6,42797);up(1052237,685138);"
+            "up(1051669,284665);ins(755,6,26189);up(1052226,125926);ins(774,3,6401);app(64,14556);"
+            "app(104,20947);ins(1521,1,42519);ins(1455,1,929);ins(0,11,26032);rm(1486,1493);rm(81,510);"
+            "rm(821,827);ins(326,6,17961);ins(1095,1,25027)"));
+        h.cleanup();
+    });
 }
 
 }

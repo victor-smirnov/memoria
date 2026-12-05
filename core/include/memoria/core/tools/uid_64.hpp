@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <compare>
+
 #include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
@@ -111,26 +113,8 @@ public:
         return value() == uuid.value();
     }
 
-    bool operator!=(const UID64& uuid) const noexcept {
-        return value() != uuid.value();
-    }
-
-
-    bool operator<(const UID64& other) const noexcept {
-        return value() < other.value();
-    }
-
-    bool operator<=(const UID64& other) const noexcept {
-        return value() <= other.value();
-    }
-
-    bool operator>(const UID64& other) const noexcept {
-        return value() > other.value();
-    }
-
-    bool operator>=(const UID64& other) const noexcept
-    {
-        return value() >= other.value();
+    std::strong_ordering operator<=>(const UID64& other) const noexcept {
+        return value() <=> other.value();
     }
 
     constexpr operator bool() const noexcept {

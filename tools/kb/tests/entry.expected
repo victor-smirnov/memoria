@@ -1,0 +1,93 @@
+$ kb check
+kb/map-insert.md:11: error K4: stale: kb/map-insert.md describes demo.map.insert, which changed
+    at src/map.hpp:13
+    see:  kb diff map-insert   (git diff 1234567.. of the anchored files)
+    then: review the entry; kb stamp map-insert
+kb/versioned-kv.md:21: error K4: anchor demo.map.find is not stamped
+    review the entry against src/map.hpp:8; then kb stamp versioned-kv
+kb/versioned-kv.md:22: error K4: anchor demo.guide.branches is not stamped
+    review the entry against docs/guide.md:4; then kb stamp versioned-kv
+kb: 3 error(s), 0 warning(s)
+[exit 1]
+
+$ kb stamp versioned-kv
+kb/versioned-kv.md: stamped 2 anchor(s), reviewed 2026-01-02
+[exit 0]
+
+$ kb stamp map-insert demo.map.insert
+kb/map-insert.md: stamped 1 anchor(s), reviewed 2026-01-02
+[exit 0]
+
+$ kb check
+[exit 0]
+
+$ kb show versioned-kv
+kb/versioned-kv.md  status: works  reviewed: 2026-01-02  stamped at: abcdef012
+anchors:
+    demo.map.find  src/map.hpp:8-10  ok
+    demo.guide.branches  docs/guide.md:4-6  ok
+example: kb/examples/versioned-kv/main.cpp
+doc: docs/guide.md#Branches
+evidence: find = 2026 instr/find
+
+# An ordered map with snapshots and branches
+
+A find costs 2026 instr/find.
+[exit 0]
+
+$ kb who demo.map.find
+demo.map.find  src/map.hpp:8-10
+    kb/versioned-kv.md  (ok)
+[exit 0]
+
+$ kb who src/map.hpp:9
+demo.map.find  src/map.hpp:8-10
+    kb/versioned-kv.md  (ok)
+[exit 0]
+
+$ kb who src/map.hpp:15
+src/map.hpp:15  kb: versioned-kv
+[exit 0]
+
+$ kb who src/map.hpp:17
+kb who: 'src/map.hpp:17' is not an anchor, and no anchor or reference is at src/map.hpp:17
+    give an anchor's name (kb anchors lists them), or FILE[:LINE] relative to the root
+[exit 1]
+
+$ kb anchors demo.map
+demo.map.find  src/map.hpp:8-10  e7712f03e7585603
+demo.map.insert  src/map.hpp:13-13  a21c7b59f045cc3e
+[exit 0]
+
+$ kb stamp versioned-kv demo.map.insert
+kb stamp: kb/versioned-kv.md does not name anchor demo.map.insert; add it to anchors first
+[exit 1]
+
+$ kb new Bad_Id
+kb new: 'Bad_Id' is not an entry id: lower case words joined by '-', named after the problem
+[exit 1]
+
+$ kb new versioned-kv
+kb new: kb/versioned-kv.md exists
+[exit 1]
+
+$ kb new fresh-problem
+kb/fresh-problem.md: written; kb check lists what is still to fill in (the TODOs)
+[exit 0]
+
+$ kb check
+kb/fresh-problem.md:4: error K1: title is unfinished: "TODO: the problem, as a user would state it"
+    replace the TODO with the text
+kb/fresh-problem.md:8: error K1: problem is unfinished: "TODO: what has to be done, and under which constraints"
+    replace the TODO with the text
+kb/fresh-problem.md:11: error K1: use_when[0] is unfinished: "TODO: when Memoria fits"
+    replace the TODO with the text
+kb/fresh-problem.md:12: error K1: avoid_when[0].if is unfinished: "TODO: what breaks the fit"
+    replace the TODO with the text
+kb/fresh-problem.md:12: error K1: avoid_when[0].instead is unfinished: "TODO: what to use then"
+    replace the TODO with the text
+kb/fresh-problem.md:12: error K1: avoid_when[0].because is unfinished: "TODO: why"
+    replace the TODO with the text
+kb: 6 error(s), 0 warning(s)
+[exit 1]
+

@@ -23,8 +23,11 @@
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/datatypes/dt_span.hpp>
+#include <memoria/core/datatypes/dt_column.hpp>
 
 #include <tuple>
+#include <algorithm>
+#include <cstring>
 #include <vector>
 
 namespace memoria {
@@ -228,6 +231,11 @@ public:
         return values_[c];
     }
 
+    // The values, contiguous (an order check runs over them at once).
+    Span<const ViewT> span() const noexcept {
+        return Span<const ViewT>(values_.data(), values_.size());
+    }
+
     uint64_t size() const {
         return values_.size();
     }
@@ -238,8 +246,11 @@ public:
 
     void reindex() {}
 
+    // In elements, as the packed structs' fixed-size dimensions take it (a
+    // variable-size one takes atoms). Bytes here made a prepare ask for
+    // sizeof(DT) times the room of the batch (docs/packed-performance.md).
     DataLengths data_lengths(size_t start, size_t size) const {
-        return size * sizeof(DTSpanStorage<DT>);
+        return size;
     }
 
     void append(const ViewT& value) {
@@ -260,11 +271,12 @@ public:
         }
     }
 
-    template <typename T, typename S>
-    void append(OSpan<T, S> value) {
-        for (auto& vv: value) {
-            values_.push_back(vv.value_t());
-        }
+    // A leaf's column slice: at once (it was a push_back a value, 10
+    // instructions per value of a multimap's clone).
+    template <typename DT2>
+    void append(const DTSpan<DT2>& span) {
+        const auto& storage = span.storage();
+        values_.insert(values_.end(), std::ranges::begin(storage), std::ranges::end(storage));
     }
 
     void reset_state() {
@@ -273,7 +285,7 @@ public:
 };
 
 
-// Variable-size datatypes with one data dimension (Varchar, Varbinary): the
+// Variable-size datatypes with one data dimension (Varchar): the
 // values' bytes back to back, and each value's start offset; get() rebuilds the
 // view with DataTypeTraits<DT>::make_view.
 template <typename DT>
@@ -285,10 +297,33 @@ class BatchDTBuffer<DT, EmptyType> {
     static_assert(std::tuple_size_v<typename Traits::DataDimensionsTuple> == 1,
                   "BatchDTBuffer: a variable-size datatype with one data dimension");
 
+    // The bytes: [0, size_) of data_, which is the room (it grows by
+    // doubling, and a clear keeps it). Appended by a copy into the room;
+    // vector::insert at the end is the general range insert, out of line,
+    // and whether it was inlined into a producer's loop changed with
+    // unrelated code: 21 to 59 instructions a value of a build of
+    // Multimap<Varchar> geo 1 (docs/packed-performance.md, 5.22).
     std::vector<AtomT> data_;
+    size_t size_{};
     std::vector<size_t> offsets_{0};
 
     using DataLengths = std::tuple<size_t>;
+
+    [[gnu::noinline]] void grow(size_t need) {
+        data_.resize(std::max(need, data_.size() * 2));
+    }
+
+    void append_atoms(const AtomT* atoms, size_t n)
+    {
+        if (data_.size() - size_ < n) [[unlikely]] {
+            grow(size_ + n);
+        }
+        if (n) {
+            std::memcpy(data_.data() + size_, atoms, n * sizeof(AtomT));
+        }
+        size_ += n;
+    }
+
 public:
     BatchDTBuffer() {}
 
@@ -303,7 +338,7 @@ public:
     }
 
     void clear() {
-        data_.clear();
+        size_ = 0;
         offsets_.resize(1);
     }
 
@@ -315,8 +350,8 @@ public:
 
     void append(const ViewT& value) {
         auto span = std::get<0>(Traits::describe_data(value));
-        data_.insert(data_.end(), span.data(), span.data() + span.size());
-        offsets_.push_back(data_.size());
+        append_atoms(span.data(), span.size());
+        offsets_.push_back(size_);
     }
 
     template <typename T>
@@ -333,18 +368,35 @@ public:
         }
     }
 
-    template <typename T, typename S>
-    void append(OSpan<T, S> value) {
-        for (auto& vv: value) {
-            if constexpr (std::is_base_of_v<ViewT, std::remove_cvref_t<decltype(vv)>>) {
-                // GCC finds ViewT(vv) ambiguous when ViewT has a constructor
-                // from one of its own bases (U8StringView(std::string_view)).
-                append(static_cast<const ViewT&>(vv));
-            }
-            else {
-                append(ViewT(vv));
-            }
+    template <typename DT2>
+    void append(const DTSpan<DT2>& span) {
+        for (const auto& vv: span.storage()) {
+            append(ViewT(vv));
         }
+    }
+
+    // A column in the packed layout (a frame's): its bytes at once, its
+    // offsets moved to the buffer's.
+    void append(const VarColumn<DT>& col)
+    {
+        const size_t n = col.size();
+        if (n == 0) {
+            return;
+        }
+        const uint32_t* o = col.offsets();
+        const size_t base = size_;
+        const auto* atoms = reinterpret_cast<const AtomT*>(col.data() + o[0]);
+        append_atoms(atoms, (o[n] - o[0]) / sizeof(AtomT));
+        const size_t at = offsets_.size();
+        offsets_.resize(at + n);
+        size_t* out = offsets_.data() + at;
+        for (size_t c = 1; c <= n; c++) {
+            out[c - 1] = base + (o[c] - o[0]) / sizeof(AtomT);
+        }
+    }
+
+    void append(const DTColumn<DT>& col) {
+        col.visit([&](const auto& c) { append(c); });
     }
 
     void reset_state() {

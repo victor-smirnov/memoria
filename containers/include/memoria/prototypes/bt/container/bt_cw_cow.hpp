@@ -127,9 +127,16 @@ struct MEMORIA_PART(bt::Access::write, bt::When::cow) CoWOpsWPart {
         bool root = path[level]->is_root();
         bool leaf = path[level]->is_leaf();
 
-        LOGOS_TRY(auto new_node, self.ctr_create_node(level, root, leaf, new_size));
+        // The node's own level: `level` indexes the path, which may start
+        // above the leaves (ctr_upsize_node_2x()'s path is the root alone).
+        LOGOS_TRY(auto new_node, self.ctr_create_node(path[level]->level(), root, leaf, new_size));
 
-        self.leaf_dispatcher().dispatch_1st_const(path[level], new_node, CopyDataToFn());
+        // A root may be a branch (its properties grow it): the node
+        // dispatcher, not the leaves'. The copy's children (a leaf's
+        // references) are its own: the old node, unreferenced below or by
+        // set_root(), releases its.
+        self.node_dispatcher().dispatch_1st_const(path[level], new_node, CopyDataToFn());
+        LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(new_node.as_immutable()));
 
         if (MMA_UNLIKELY(root))
         {

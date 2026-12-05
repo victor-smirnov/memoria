@@ -218,7 +218,7 @@ Expected<bool> bt::BranchCommonPart<Ctx>::ctr_try_merge_branch_nodes(this MyType
     LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src));
 
     LOGOS_TRY_VOID(self.ctr_update_path(tgt_path, level));
-    LOGOS_TRY_VOID(self.ctr_unref_block(src->id()));
+    LOGOS_TRY_VOID(self.ctr_remove_merged_node(src->id()));
 
     return true;
 }

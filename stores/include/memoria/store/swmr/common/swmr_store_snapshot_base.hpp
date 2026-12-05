@@ -127,6 +127,14 @@ protected:
 
     static constexpr size_t MAX_BLOCK_SIZE               = (1ull << (ALLOCATION_MAP_LEVELS - 1)) * BASIC_BLOCK_SIZE;
 
+    int32_t default_block_size() const noexcept override {
+        return BASIC_BLOCK_SIZE;
+    }
+
+    int32_t max_block_size() const noexcept override {
+        return static_cast<int32_t>(MAX_BLOCK_SIZE);
+    }
+
     SharedPtr<Store> store_;
 
     mutable ObjectPools object_pools_;
@@ -478,7 +486,7 @@ public:
           auto ctr_intf = ProfileMetadata<Profile>::local()
                   ->get_container_operations(block->ctr_type_hash());
 
-          enter(CtrID(ctr_name.value_t()));
+          enter(CtrID(ctr_name));
           ctr_intf->check(ctr_name, this->self_ptr(), consumer);
         });
     }
@@ -610,7 +618,7 @@ public:
         std::vector<CtrID> names;
 
         directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-          names.push_back(ctr_name.value_t());
+          names.push_back(ctr_name);
         });
         return std::move(names);
     }
@@ -1005,7 +1013,7 @@ public:
     {
         init_history_ctr();
         history_ctr_->for_each_chunk([&](auto snp_id_span, auto snp_metadata_span){
-            fn(snp_id_span.raw_span(), snp_metadata_span.raw_span());
+            fn(snp_id_span.storage(), snp_metadata_span.storage());
         });
     }
 
@@ -1216,7 +1224,7 @@ public:
 
         if (directory_ctr_) {
             directory_ctr_->for_each([&](auto ctr_name, auto root_id){
-                CtrID id = ctr_name.value_t();
+                CtrID id = ctr_name;
                 roots.push_back(Root{root_id, id.to_u8(), U8String{}});
             });
         }

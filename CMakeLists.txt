@@ -70,6 +70,18 @@ ENDIF()
 
 
 
+# Checks of packed blocks (containers/.../packed/tools/packed_checks.hpp):
+# addresses into zones used after the zones shifted, shifts while a view is
+# borrowed. On in every build but Release.
+if (CMAKE_BUILD_TYPE STREQUAL "Release")
+    option(MEMORIA_PKD_CHECKS "Check packed blocks for stale addresses and borrowed views" OFF)
+else()
+    option(MEMORIA_PKD_CHECKS "Check packed blocks for stale addresses and borrowed views" ON)
+endif()
+if (MEMORIA_PKD_CHECKS)
+    add_compile_definitions(MEMORIA_PKD_CHECKS)
+endif()
+
 option(USE_TSAN "Compile with Thread Sanitizer ON" OFF)
 option(USE_USAN "Compile with UB Sanitizer ON (Default with Debug build)" OFF)
 
@@ -134,6 +146,7 @@ add_subdirectory(core)
 # Datascope: introspection relations, the SQLite adapter and the datascope tool.
 # With the stores, the tool is added after them (below), with the store relations.
 add_subdirectory(introspect)
+add_subdirectory(tools/kb)
 if (BUILD_CORE_ONLY)
   add_subdirectory(tools/datascope)
 endif()
@@ -277,6 +290,7 @@ if (BUILD_TESTS)
   add_subdirectory(tests/generator)
   add_subdirectory(tests/factory)
   add_subdirectory(tests/model)
+  add_subdirectory(tests/proto)
   add_subdirectory(tests/rides)
 
   if (BUILD_TESTS_HRPC)
@@ -295,6 +309,11 @@ endif()
 
 if (BUILD_EXAMPLES)
   add_subdirectory(examples)
+endif()
+
+# The examples of the solutions knowledge base's entries, run as tests.
+if (BUILD_TESTS AND NOT BUILD_CORE_ONLY)
+  add_subdirectory(kb)
 endif()
 
 if (BUILD_BENCHMARKS)

@@ -27,6 +27,7 @@
 #include <memoria/prototypes/bt/container/bt_api.hpp>
 
 #include <memoria/core/tools/static_array.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_writ_keys.hpp>
 
 #include <memoria/api/multimap/multimap_api.hpp>
 
@@ -84,15 +85,52 @@ public:
 
 
 public:
-    void configure_types(this MyType& self, const ContainerTypeName& type_name,
-        BranchNodeExtData& branch_node_ext_data,
-        LeafNodeExtData& leaf_node_ext_data) {
+    using CtrInputBuffer = typename ICtrApiTypes<typename Ctx::name, typename Ctx::profile>::CtrInputBuffer;
+    using WritKeys = bt::WritKeyExtData<Ctx, KeysPath>;
 
+    // A container of Writ keys keeps its declared key type in the keys'
+    // ext data (bt_tools_writ_keys.hpp).
+    Expected<void> configure_types(this MyType& self, const ContainerTypeName& type_name,
+        BranchNodeExtData& branch_node_ext_data,
+        LeafNodeExtData& leaf_node_ext_data)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::configure(type_name.key(), branch_node_ext_data, leaf_node_ext_data);
+        }
+        return {};
+    }
+
+    // A key given to the container: for Writ keys, a key image of the
+    // declared type (INVALID_ARGUMENT otherwise).
+    Expected<void> ctr_check_key(this const MyType& self, const KeyView& key)
+    {
+        if constexpr (std::is_same_v<Key, WritKey>) {
+            return WritKeys::check(self.leaf_node_ext_data(), key);
+        }
+        else {
+            return {};
+        }
+    }
+
+    // A batch of Writ keys is converted to the declared key type as the
+    // producer appends to it (writ_key_input.hpp).
+    Expected<void> ctr_prepare_batch_input(this const MyType& self, CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return WritKeys::prepare_batch(self.leaf_node_ext_data(), input.keys());
+    }
+
+    // A filled batch of Writ keys: of the declared key type.
+    Expected<void> ctr_check_batch_input(this const MyType& self, const CtrInputBuffer& input)
+        requires std::is_same_v<Key, WritKey>
+    {
+        return WritKeys::check_batch(self.leaf_node_ext_data(), input.keys());
     }
 
 
     Expected<IterSharedPtr<KeysChunkImplT>> ctr_map_find(this const MyType& self, const KeyView& k)
     {
+        LOGOS_TRY_VOID(self.ctr_check_key(k));
         return self.template ctr_ride_root<bt::rides::standard::find_key>(std::type_identity<KeysChunkImplT>{}, k);
     }
 

@@ -20,7 +20,6 @@ Constants
   BigInt                       0x000000000000001a
   UBigInt                      0x000000000000001b
   Varchar                      0x000000000000001c
-  Varbinary                    0x000000000000001d
   Real                         0x000000000000001e
   Double                       0x000000000000001f
   Timestamp                    0x0000000000000020
@@ -29,10 +28,8 @@ Constants
   Time                         0x0000000000000023
   TimeWithTZ                   0x0000000000000024
   Boolean                      0x0000000000000025
-  BigDecimal                   0x0000000000000026
   Decimal                      0x0000000000000027
   Uid256                       0x0000000000000028
-  Uid128                       0x0000000000000029
   Uid64                        0x000000000000002a
   UUID                         0x00000000000b4f6f
   UID64                        0x0056a0f551608616
@@ -150,6 +147,34 @@ CowProfile Multimap<UBigInt, UBigInt>
   node base       0x02ad0c7181f725ea
   branch[0]       0xf22ef878ecc8f9ee
   leaf  [0]       0x3c8d7da19872ab9e
+
+CowProfile Map<BigInt, WritDoc>
+  container       0x65de81359fc14c03
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x30c7b2b46ea664ec
+  leaf  [0]       0x49160beffc600114
+
+CowProfile Map<WritKey, WritDoc>
+  container       0x9823038384e55fa5
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xca1a80371fc1bccc
+  leaf  [0]       0x293bc2327883c503
+
+CowProfile Set<WritKey>
+  container       0x6c03c1ed04ae4dea
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0xc1aa6d96d6068ecf
+  leaf  [0]       0x35b7d92379eabdb4
+
+CowProfile Multimap<WritKey, UBigInt>
+  container       0x139afb1026ffa2dc
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x8d22c3d643a46a76
+  leaf  [0]       0x44764bc2f2d2c46a
 
 CowProfile AllocationMap
   container       0x00141eeac6e921a2
@@ -290,6 +315,34 @@ CowLiteProfile Multimap<UBigInt, UBigInt>
   branch[0]       0x30ca31742d86bca0
   leaf  [0]       0xda60376c37b4e53f
 
+CowLiteProfile Map<BigInt, WritDoc>
+  container       0x65de81359fc14c03
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x06d1d6cc6eb4dfa0
+  leaf  [0]       0x3396f77a322d14cd
+
+CowLiteProfile Map<WritKey, WritDoc>
+  container       0x9823038384e55fa5
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x1b01c024fec92e0e
+  leaf  [0]       0xdf53b8e23a30ebb2
+
+CowLiteProfile Set<WritKey>
+  container       0x6c03c1ed04ae4dea
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x9052133dbfd9cfeb
+  leaf  [0]       0xb4540fbef10b2546
+
+CowLiteProfile Multimap<WritKey, UBigInt>
+  container       0x139afb1026ffa2dc
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xf278dfdfcdf0869f
+  leaf  [0]       0xc848744c33f52c63
+
 CowLiteProfile AllocationMap
   container       0x00141eeac6e921a2
   metadata        0xec9397d669993bdc
@@ -429,6 +482,34 @@ NoCowProfile Multimap<UBigInt, UBigInt>
   branch[0]       0xef004ac20d3623da
   leaf  [0]       0x9e7c81c11c4375c8
 
+NoCowProfile Map<BigInt, WritDoc>
+  container       0x65de81359fc14c03
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xd72d8a6f659c5bae
+  leaf  [0]       0xcbdea967d9dba077
+
+NoCowProfile Map<WritKey, WritDoc>
+  container       0x9823038384e55fa5
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x92c46c5ff552be2d
+  leaf  [0]       0x4360bd2764440c89
+
+NoCowProfile Set<WritKey>
+  container       0x6c03c1ed04ae4dea
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x6d4df295276828f1
+  leaf  [0]       0x4321abd43e03aff1
+
+NoCowProfile Multimap<WritKey, UBigInt>
+  container       0x139afb1026ffa2dc
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x343bbacdf9d099f1
+  leaf  [0]       0x1b8b4cc6ccb100d7
+
 Registry CowProfile
   0x00141eeac6e921a2 memoria::AllocationMap
     block 0x010726a64bd74609
@@ -436,6 +517,9 @@ Registry CowProfile
   0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
     block 0x996beda0acd3e986
     block 0xfb4a1ef3803c9b50
+  0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
+    block 0x44764bc2f2d2c46a
+    block 0x8d22c3d643a46a76
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x3c8d7da19872ab9e
     block 0xf22ef878ecc8f9ee
@@ -457,6 +541,12 @@ Registry CowProfile
   0x5a763fdbeee89973 memoria::Set<memoria::UUID>
     block 0x125aa5df4e13e7d0
     block 0xc4375279d341717f
+  0x65de81359fc14c03 memoria::Map<memoria::BigInt, memoria::WritDoc>
+    block 0x30c7b2b46ea664ec
+    block 0x49160beffc600114
+  0x6c03c1ed04ae4dea memoria::Set<memoria::WritKey>
+    block 0x35b7d92379eabdb4
+    block 0xc1aa6d96d6068ecf
   0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
     block 0x63714211c57738d4
     block 0xe7720a08bc1a9e84
@@ -475,6 +565,9 @@ Registry CowProfile
   0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
     block 0x8352380c68e1e209
     block 0x85ba4af741b8614e
+  0x9823038384e55fa5 memoria::Map<memoria::WritKey, memoria::WritDoc>
+    block 0x293bc2327883c503
+    block 0xca1a80371fc1bccc
   0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
     block 0xc4b4a1cb4793f305
     block 0xc864aeb7f86f14a7
@@ -495,6 +588,9 @@ Registry CowLiteProfile
   0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
     block 0x7fcf7e18a7c3e19b
     block 0xdfd9d3b4597be42d
+  0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
+    block 0xc848744c33f52c63
+    block 0xf278dfdfcdf0869f
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x30ca31742d86bca0
     block 0xda60376c37b4e53f
@@ -516,6 +612,12 @@ Registry CowLiteProfile
   0x5a763fdbeee89973 memoria::Set<memoria::UUID>
     block 0x17813d2e31210c6c
     block 0x274cb0dc881a69b2
+  0x65de81359fc14c03 memoria::Map<memoria::BigInt, memoria::WritDoc>
+    block 0x06d1d6cc6eb4dfa0
+    block 0x3396f77a322d14cd
+  0x6c03c1ed04ae4dea memoria::Set<memoria::WritKey>
+    block 0x9052133dbfd9cfeb
+    block 0xb4540fbef10b2546
   0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
     block 0x807a3c73695d7b6c
     block 0xa85fe2d395a6176f
@@ -531,6 +633,9 @@ Registry CowLiteProfile
   0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
     block 0x6580904ba1f3a895
     block 0xa2a889d8864b69f4
+  0x9823038384e55fa5 memoria::Map<memoria::WritKey, memoria::WritDoc>
+    block 0x1b01c024fec92e0e
+    block 0xdf53b8e23a30ebb2
   0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
     block 0x50b9153b3afe26cb
     block 0xcb7a981c8973c026
@@ -551,6 +656,9 @@ Registry NoCowProfile
   0x1350c0798710fd5b memoria::Map<memoria::UID256, memoria::UID256>
     block 0x7dc4e2195477216b
     block 0x8ff4997d263f89c9
+  0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
+    block 0x1b8b4cc6ccb100d7
+    block 0x343bbacdf9d099f1
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x9e7c81c11c4375c8
     block 0xef004ac20d3623da
@@ -563,6 +671,12 @@ Registry NoCowProfile
   0x5a763fdbeee89973 memoria::Set<memoria::UUID>
     block 0x705921193fe4c12f
     block 0x9e96899c43fe69a5
+  0x65de81359fc14c03 memoria::Map<memoria::BigInt, memoria::WritDoc>
+    block 0xcbdea967d9dba077
+    block 0xd72d8a6f659c5bae
+  0x6c03c1ed04ae4dea memoria::Set<memoria::WritKey>
+    block 0x4321abd43e03aff1
+    block 0x6d4df295276828f1
   0x703d18dd7a39c255 memoria::Map<memoria::Varchar, memoria::Varchar>
     block 0x025122d38c1c6abc
     block 0xa28790b9b83e8caf
@@ -578,6 +692,9 @@ Registry NoCowProfile
   0x8df8e4bdc3438c36 memoria::Set<memoria::Varchar>
     block 0x0de5b8d90b968230
     block 0x4f55d88938bd5787
+  0x9823038384e55fa5 memoria::Map<memoria::WritKey, memoria::WritDoc>
+    block 0x4360bd2764440c89
+    block 0x92c46c5ff552be2d
   0x996ee895924c4c7c memoria::Set<memoria::FixedArray<16>>
     block 0x1653d629c837d952
     block 0xbec0bcb55367c71d

@@ -603,4 +603,21 @@ TEST_CASE("model.alcmap.cow") {
     alcmap_test(StoreKind::cow, "model.alcmap.cow", 6003);
 }
 
+// Small nodes (512 bytes) must work: a node size from set_new_block_size()
+// is the leaves' size, at least the smallest nodes of the container's
+// schema (ctr_node_size_limits(): a branch holds MinBranchChildren
+// children, a leaf an entry of each stream).
+// A 512-byte AllocationMap leaf has no room for a branch of bits
+// (ValuesPerBranch): expand() appended empty leaves until memory ran out.
+// From model.alcmap.memory with MEMORIA_MODEL_BLOCK=512, seed 6001.
+TEST_CASE("model.regress.small_nodes_alcmap") {
+    run_seeds("model.regress.small_nodes_alcmap", 6001, [&](Trace& trace, Rng&) {
+        Plan plan;
+        AlcHarness h(trace, StoreKind::memory, "model.regress.small_nodes_alcmap", 512, 512);
+        Runner r(trace, h, trace.seed(), plan);
+        r.replay(parse_ops("ex(0,3072);ex(0,16384);ex(1,512);ex(0,39936)"));
+        h.cleanup();
+    });
+}
+
 }

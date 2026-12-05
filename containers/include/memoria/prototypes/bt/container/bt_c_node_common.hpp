@@ -56,7 +56,7 @@ struct MEMORIA_PART(bt::Access::write) NodeCommonPart {
     };
     bool ctr_should_merge_node(this const MyType& self, const TreeNodeConstPtr& node)
     {
-       return self.node_dispatcher().dispatch(node, ShouldBeMergedNodeFn());
+       return self.leaf_dispatcher().dispatch(node, ShouldBeMergedNodeFn());
     }
 
     ////  ------------------------ CONTAINER PART PRIVATE API ------------------------

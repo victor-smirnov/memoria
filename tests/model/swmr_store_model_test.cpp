@@ -35,7 +35,7 @@
 // Seeds and scale as in model_support.hpp (MEMORIA_MODEL_SEED, _RUNS,
 // _SCALE). A failure names the step and the operations before it.
 
-#include "model_support.hpp"
+#include "store_model_support.hpp"
 
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/core/error_adapters.hpp>
@@ -55,17 +55,8 @@
 namespace memoria::tests::model {
 namespace {
 
-using MapT = Map<BigInt, BigInt>;
 using StorePtr = SharedPtr<ISWMRStore<Profile>>;
-using ROSnapshotPtr = SharedPtr<ISWMRStoreReadOnlySnapshot<Profile>>;
-using WSnapshotPtr = SharedPtr<ISWMRStoreWritableSnapshot<Profile>>;
 using SnapshotID = ApiProfileSnapshotID<Profile>;
-
-using Entries = std::map<int64_t, int64_t>;
-using Content = std::map<uint64_t, Entries>;   // container number -> entries
-
-constexpr uint64_t MaxCtrs = 6;
-constexpr uint64_t CtrNumbers = 32;
 
 // raw: the lite store in a memory buffer (create_lite_raw_swmr_store()).
 // Its buffers stand for files: kept here by the path a file would have.
@@ -254,119 +245,9 @@ private:
 
     static CtrID id_of(uint64_t n) { return ctr_id(n); }
 
-    CtrPtr<MapT> find_map(const WSnapshotPtr& snp, uint64_t n)
-    {
-        auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-        auto ctr = memoria::find<MapT>(ro, id_of(n));
-        trace.expect(static_cast<bool>(ctr), "container " + std::to_string(n) + " is not found in the writer");
-        return ctr;
-    }
-
-    uint64_t free_number(const Content& cur)
-    {
-        for (int c = 0; c < 100; c++) {
-            uint64_t n = rng(CtrNumbers);
-            if (!cur.count(n)) return n;
-        }
-        for (uint64_t n = 0; n < CtrNumbers; n++) {
-            if (!cur.count(n)) return n;
-        }
-        return CtrNumbers;
-    }
-
-    uint64_t some_number(const Content& cur)
-    {
-        auto ii = cur.begin();
-        std::advance(ii, static_cast<ptrdiff_t>(rng(cur.size())));
-        return ii->first;
-    }
-
     void operation(const WSnapshotPtr& snp, Content& cur)
     {
-        uint64_t r = rng(100);
-        if (cur.empty() || (r < 8 && cur.size() < MaxCtrs)) {
-            uint64_t n = free_number(cur);
-            begin("create map " + std::to_string(n));
-            auto ctr = memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), id_of(n));
-            (void)ctr;
-            cur[n] = {};
-            return;
-        }
-
-        uint64_t n = some_number(cur);
-        Entries& m = cur[n];
-
-        if (r < 12) {
-            begin("drop map " + std::to_string(n));
-            trace.expect(snp->drop_ctr(id_of(n)), "drop_ctr() returns false");
-            cur.erase(n);
-        }
-        else if (r < 40) {
-            // A run after the last key: trees of a few levels.
-            int64_t k = m.empty() ? 1000 : m.rbegin()->first;
-            size_t len = rng.coin(0.2) ? rng.in(2000, 20000) : rng.in(1, 500);
-            begin("append " + std::to_string(len) + " to map " + std::to_string(n));
-            std::vector<std::pair<int64_t, int64_t>> kv;
-            for (size_t c = 0; c < len; c++) {
-                k += 1 + static_cast<int64_t>(rng(4));
-                kv.emplace_back(k, static_cast<int64_t>(rng(1000000)));
-            }
-            auto ctr = find_map(snp, n);
-            ctr->append([&, done = size_t{0}](auto& buf) mutable {
-                size_t batch = std::min<size_t>(kv.size() - done, 1000);
-                for (size_t c = 0; c < batch; c++) {
-                    buf.keys().append(kv[done + c].first);
-                    buf.values().append(kv[done + c].second);
-                }
-                done += batch;
-                return done >= kv.size();
-            });
-            for (auto& [kk, vv]: kv) m[kk] = vv;
-        }
-        else if (r < 70) {
-            size_t len = rng.in(1, 50);
-            begin("upsert " + std::to_string(len) + " keys in map " + std::to_string(n));
-            auto ctr = find_map(snp, n);
-            int64_t hi = m.empty() ? 2000 : m.rbegin()->first + 100;
-            for (size_t c = 0; c < len; c++) {
-                int64_t k = static_cast<int64_t>(rng(static_cast<uint64_t>(hi)));
-                int64_t v = static_cast<int64_t>(rng(1000000));
-                bool updated = ctr->upsert_key(k, v);
-                trace.expect_eq(updated, m.count(k) > 0, "upsert_key(" + std::to_string(k) + ")'s result");
-                m[k] = v;
-            }
-        }
-        else if (r < 85) {
-            size_t len = rng.in(1, 50);
-            begin("remove " + std::to_string(len) + " keys from map " + std::to_string(n));
-            auto ctr = find_map(snp, n);
-            for (size_t c = 0; c < len && !m.empty(); c++) {
-                int64_t k;
-                if (rng.coin(0.7)) {
-                    auto ii = m.begin();
-                    std::advance(ii, static_cast<ptrdiff_t>(rng(m.size())));
-                    k = ii->first;
-                }
-                else {
-                    k = static_cast<int64_t>(rng(static_cast<uint64_t>(m.rbegin()->first + 10)));
-                }
-                bool removed = ctr->remove_key(k);
-                trace.expect_eq(removed, m.erase(k) > 0, "remove_key(" + std::to_string(k) + ")'s result");
-            }
-        }
-        else {
-            size_t size = m.size();
-            size_t from = size ? rng(size) : 0;
-            size_t to = std::min(size, from + (rng.coin(0.2) ? rng.in(1, size + 1) : rng.in(1, 300)));
-            begin("remove [" + std::to_string(from) + ", " + std::to_string(to) + ") of map " + std::to_string(n));
-            auto ctr = find_map(snp, n);
-            ctr->remove(from, to);
-            auto a = m.begin();
-            std::advance(a, static_cast<ptrdiff_t>(from));
-            auto b = a;
-            std::advance(b, static_cast<ptrdiff_t>(to - from));
-            m.erase(a, b);
-        }
+        map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
     }
 
     // Commits `snp` with `cur`, or rolls it back. Returns the snapshot's id
@@ -748,60 +629,8 @@ private:
     }
 
 public:
-    // The first difference of the snapshot from `content`; empty if none.
-    // Touches nothing of the model: reader threads call it.
-    static std::string differences(const ROSnapshotPtr& snp, const Content& content, const std::string& what)
-    {
-        std::set<uint64_t> names;
-        for (const auto& name: snp->container_names()) {
-            for (uint64_t n = 0; n < CtrNumbers; n++) {
-                if (name == id_of(n)) names.insert(n);
-            }
-        }
-        std::set<uint64_t> expected;
-        for (auto& [n, m]: content) expected.insert(n);
-        if (names != expected) {
-            std::string s = what + ": the snapshot has maps";
-            for (auto n: names) s += " " + std::to_string(n);
-            s += ", the model";
-            for (auto n: expected) s += " " + std::to_string(n);
-            return s;
-        }
-
-        auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-        for (auto& [n, m]: content)
-        {
-            std::string w = what + ", map " + std::to_string(n);
-            auto ctr = memoria::find<MapT>(ro, id_of(n));
-            if (!ctr) return w + ": not found";
-            if (static_cast<size_t>(ctr->size()) != m.size()) {
-                return w + ": size() is " + std::to_string(ctr->size()) + ", the model has " + std::to_string(m.size());
-            }
-
-            auto ii = m.begin();
-            size_t offset = 0;
-            auto chunk = ctr->first_entry();
-            while (is_valid_chunk(chunk))
-            {
-                auto keys = chunk->keys();
-                auto values = chunk->values();
-                for (size_t c = 0; c < chunk->chunk_size(); c++, ++ii, ++offset) {
-                    if (ii == m.end()) return w + ": more entries than the model's " + std::to_string(m.size());
-                    int64_t k = keys[c].value_t();
-                    int64_t v = values[c].value_t();
-                    if (k != ii->first || v != ii->second) {
-                        return w + ": entry " + std::to_string(offset) + " is (" + std::to_string(k) + ", " +
-                               std::to_string(v) + "), the model has (" + std::to_string(ii->first) + ", " +
-                               std::to_string(ii->second) + ")";
-                    }
-                }
-                chunk = chunk->next_chunk();
-            }
-            if (ii != m.end()) {
-                return w + ": " + std::to_string(offset) + " entries, the model has " + std::to_string(m.size());
-            }
-        }
-        return {};
+    static std::string differences(const ROSnapshotPtr& snp, const Content& content, const std::string& what) {
+        return snapshot_differences(snp, content, what);
     }
 
 private:

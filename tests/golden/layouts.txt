@@ -257,6 +257,66 @@ CowProfile Multimap<UBigInt, UBigInt>
   leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
   leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
 
+CowProfile Map<BigInt, WritDoc>
+  metadata BalancedTreeMetadata<CowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4
+    header_ @0 PackedAllocatable: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+
+CowProfile Map<WritKey, WritDoc>
+  metadata BalancedTreeMetadata<CowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
+
+CowProfile Set<WritKey>
+  metadata BalancedTreeMetadata<CowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowProfileT<void>, Set<WritKey> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowProfileT<void>, Set<WritKey> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+
+CowProfile Multimap<WritKey, UBigInt>
+  metadata BalancedTreeMetadata<CowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowProfileT<void> >, AbstractPage<CowBlockID<UID256>, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 3 PackedEmptyStruct<UBigInt, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  branch struct 4 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 5 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 3 PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
+  leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
+
 CowProfile AllocationMap
   metadata BalancedTreeMetadata<CowProfileT<void> >: sizeof 48, alignof 8 (above)
   branch[0] bt::BranchNode<bt::NodeTypes<CowProfileT<void>, AllocationMap> >: sizeof 224, alignof 8
@@ -583,6 +643,66 @@ CowLiteProfile Multimap<UBigInt, UBigInt>
   leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
   leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
 
+CowLiteProfile Map<BigInt, WritDoc>
+  metadata BalancedTreeMetadata<CowLiteProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowLiteProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowLiteProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4
+    header_ @0 PackedAllocatable: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+
+CowLiteProfile Map<WritKey, WritDoc>
+  metadata BalancedTreeMetadata<CowLiteProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowLiteProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowLiteProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
+
+CowLiteProfile Set<WritKey>
+  metadata BalancedTreeMetadata<CowLiteProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowLiteProfileT<void>, Set<WritKey> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowLiteProfileT<void>, Set<WritKey> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+
+CowLiteProfile Multimap<WritKey, UBigInt>
+  metadata BalancedTreeMetadata<CowLiteProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<CowLiteProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<CowLiteProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 152, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<CowLiteProfileT<void> >, AbstractPage<CowBlockID<UID64>, UID256> >: sizeof 152, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 3 PackedEmptyStruct<UBigInt, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  branch struct 4 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 5 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 3 PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
+  leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
+
 CowLiteProfile AllocationMap
   metadata BalancedTreeMetadata<CowLiteProfileT<void> >: sizeof 48, alignof 8 (above)
   branch[0] bt::BranchNode<bt::NodeTypes<CowLiteProfileT<void>, AllocationMap> >: sizeof 152, alignof 8
@@ -904,6 +1024,66 @@ NoCowProfile Multimap<UBigInt, UBigInt>
   leaf struct 2 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
   leaf struct 3 PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8
     base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
+
+NoCowProfile Map<BigInt, WritDoc>
+  metadata BalancedTreeMetadata<NoCowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<NoCowProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<NoCowProfileT<void>, Map<BigInt, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4
+    header_ @0 PackedAllocatable: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+
+NoCowProfile Map<WritKey, WritDoc>
+  metadata BalancedTreeMetadata<NoCowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<NoCowProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<NoCowProfileT<void>, Map<WritKey, WritDoc> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedEmptyStruct<WritDoc, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritDoc, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
+
+NoCowProfile Set<WritKey>
+  metadata BalancedTreeMetadata<NoCowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<NoCowProfileT<void>, Set<WritKey> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<NoCowProfileT<void>, Set<WritKey> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+
+NoCowProfile Multimap<WritKey, UBigInt>
+  metadata BalancedTreeMetadata<NoCowProfileT<void> >: sizeof 48, alignof 8 (above)
+  branch[0] bt::BranchNode<bt::NodeTypes<NoCowProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  leaf  [0] bt::LeafNode<bt::NodeTypes<NoCowProfileT<void>, Multimap<WritKey, UBigInt> > >: sizeof 224, alignof 8
+    base @0 bt::TreeNodeBase<BalancedTreeMetadata<NoCowProfileT<void> >, AbstractPage<UID256, UID256> >: sizeof 224, alignof 8 (above)
+  branch struct 0 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 1 PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8
+    base @0 PackedAllocator: sizeof 24, alignof 8 (above)
+  branch struct 2 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 3 PackedEmptyStruct<UBigInt, (PkdSearchType)1>: sizeof 4, alignof 4 (above)
+  branch struct 4 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  branch struct 5 PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >: sizeof 24, alignof 8 (above)
+  leaf struct 0 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 1 PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >: sizeof 24, alignof 8 (above)
+  leaf struct 2 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
+  leaf struct 3 PackedDataTypeBuffer<PackedDataTypeBufferTypes<UBigInt, false, 1ul, (DTOrdering)2> >: sizeof 24, alignof 8 (above)
   leaf struct 4 PackedSizedStruct<long, 1ul, (PkdSearchType)0>: sizeof 8, alignof 4 (above)
   leaf struct 5 PkdSSRLESeq<PkdSSRLSeqTypes<2ul, 256ul, true> >: sizeof 24, alignof 8 (above)
 

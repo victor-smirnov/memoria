@@ -325,6 +325,13 @@ public:
     ROAllocator* allocator_{};
     CtrID name_{};
 
+    // The root node as ctr_get_root_node() last read and checked it: a ride
+    // from the root takes it without a store lookup. Kept while the root
+    // stays (set_root() and set_root_id() drop it) and only while the
+    // container holds its store (a handle is the store's: after the store
+    // holder, so released before it).
+    mutable typename Ctx::nodes::TreeNodeConstPtr root_node_{};
+
     mutable typename Ctx::nodes::LeafNodeExtData leaf_node_ext_data_{};
     mutable typename Ctx::nodes::BranchNodeExtData branch_node_ext_data_{};
 
@@ -379,11 +386,13 @@ public:
     Expected<void> set_root(const BlockID& root)
     {
         root_ = root;
+        root_node_ = {};
         return store().setRoot(master_name(), root);
     }
 
     void set_root_id(const BlockID& root) noexcept {
         root_ = root;
+        root_node_ = {};
     }
 
     const BlockID& root() const noexcept {
@@ -423,6 +432,7 @@ public:
     }
 
     void internal_detouch_from_store() noexcept override {
+        root_node_ = {};
         store_holder_.reset();
     }
 
@@ -526,20 +536,22 @@ public:
         public:
             CtrNodesWalkerAdapter(BlockCallbackFn consumer): consumer_(consumer) {}
 
-            virtual void beginRoot(int32_t idx, const BlockType* block) {
-                ctr_begin_node(idx, block);
+            // Every node of the tree, root, branches and leaves (the
+            // walker's signatures: `override` keeps them so).
+            void beginRoot(const BlockType* block) override {
+                ctr_begin_node(block);
             }
 
-            virtual void ctr_begin_node(int32_t idx, const BlockType* block) {
+            void ctr_begin_node(const BlockType* block) override {
                 consumer_(block->uid(), block->id(), block);
             }
 
-            virtual void rootLeaf(int32_t idx, const BlockType* block) {
-                ctr_begin_node(idx, block);
+            void rootLeaf(const BlockType* block) override {
+                ctr_begin_node(block);
             }
 
-            virtual void leaf(int32_t idx, const BlockType* block) {
-                ctr_begin_node(idx, block);
+            void leaf(const BlockType* block) override {
+                ctr_begin_node(block);
             }
         };
 
