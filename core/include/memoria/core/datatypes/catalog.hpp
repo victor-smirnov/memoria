@@ -41,6 +41,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace memoria {
 
@@ -68,6 +69,11 @@ enum class WritForm: uint8_t {
     USER,
     // A Writ document: any Writ value.
     DOCUMENT,
+    // A Writ array of ordered values (WritTuple): a composite key.
+    TUPLE,
+    // Bytes: a Writ ArrayU8, ordered bytewise, then by length (Writ does not
+    // order typed arrays: dt_compare does).
+    BYTES,
 };
 
 struct DatatypeDescr {
@@ -124,6 +130,45 @@ Expected<logos::writ::AnyVal> dt_convert(const DatatypeDescr& dt, logos::writ::A
 // either is not a value of `dt` (dt_holds) or `dt` is not ORDERED.
 std::optional<int> dt_compare(const DatatypeDescr& dt, logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept;
 
+// ── Dense forms: a type's values as 64-bit words (docs/sql-tables-design.md, T4) ──
+//
+// A value of a type with a dense form is a run of 64-bit words, 8-aligned, with
+// no tag: the type is known from where the words are (a container's metadata, a
+// row's header). Dense forms by the type's Writ form:
+//
+//   BOOL               one word, 0 or 1
+//   INT                one word: the value as int64 (signed types) or uint64
+//   FLOAT              one word: a Real's float bits in the low half, a Double's bits
+//   USER               the user datatype's bytes (sizes of whole words: 8, 16, 32)
+//   STRING, BYTES      the body of a Writ string (ArenaString): the varint of the
+//                      length, then the bytes; zero bytes to the word's end
+//
+// DECIMAL (until Writ's decimal is 128 bits, C11), DOCUMENT and TUPLE have none.
+//
+// The laws (datatype_ops_test): from_writ then to_writ gives the value back;
+// compare is dt_compare of the Writ values; equal is compare == 0; equal values
+// hash equal; words is what from_writ wrote; a form's pad bytes are zero.
+struct DatatypeOps {
+    // The words of the value at `p`.
+    size_t   (*words)(const uint64_t* p) noexcept;
+    // -1, 0 or 1: the type's order (dt_compare's).
+    int      (*compare)(const uint64_t* a, const uint64_t* b) noexcept;
+    bool     (*equal)(const uint64_t* a, const uint64_t* b) noexcept;
+    uint64_t (*hash)(const uint64_t* p) noexcept;
+    // The value as a Writ value made in `arena` (a copy; docs/sql-tables-design.md L2).
+    Expected<logos::writ::AnyVal> (*to_writ)(logos::writ::Arena& arena, const uint64_t* p);
+    // A Writ value of the type (dt_holds; dt_convert first for others): its dense
+    // form appended to `out`. INVALID_ARGUMENT for a value not of the type.
+    Expected<void> (*from_writ)(logos::writ::AnyVal v, std::vector<uint64_t>& out);
+};
+
+// The dense form's operations of a type, or nullptr for a type without one.
+const DatatypeOps* datatype_ops(uint64_t type_hash) noexcept;
+
+inline const DatatypeOps* datatype_ops(const DatatypeDescr& dt) noexcept {
+    return datatype_ops(dt.type_hash);
+}
+
 // The Writ user datatype codes of Memoria types: USER_DATATYPE_CODE_BASE + the
 // type hash.
 template <typename DT>
@@ -142,7 +187,24 @@ Expected<logos::writ::AnyVal> dt_make_f32(logos::writ::Arena& arena, float v);
 Expected<logos::writ::AnyVal> dt_make_f64(logos::writ::Arena& arena, double v);
 Expected<logos::writ::AnyVal> dt_make_str(logos::writ::Arena& arena, std::string_view v);
 
-// The user datatype bytes of a Memoria type: temporal types as int64.
+// An Interval's span in microseconds, a month as 30 days (PostgreSQL's
+// interval_cmp_value): Interval values order and are equal by it. `bytes`:
+// {int64 us; int32 days; int32 months}.
+inline __int128 dt_interval_span(const uint8_t* bytes) noexcept
+{
+    int64_t us;
+    int32_t days, months;
+    std::memcpy(&us, bytes, 8);
+    std::memcpy(&days, bytes + 8, 4);
+    std::memcpy(&months, bytes + 12, 4);
+    return (__int128(months) * 30 + days) * __int128(86'400'000'000) + us;
+}
+
+// The user datatype bytes of a Memoria type: temporal types as int64, in
+// Arrow's and Parquet's units (date32, time64[us], timestamp[us]): a Date is
+// days from 1970-01-01, a Time (TimeWithTZ) microseconds from midnight, a
+// Timestamp microseconds from 1970-01-01 00:00:00 (TimestampWithTZ: of UTC).
+// Dates before 1970 are negative.
 template <typename DT> struct DTUserRepr;
 template <> struct DTUserRepr<Timestamp>       { using Type = int64_t; };
 template <> struct DTUserRepr<TimestampWithTZ> { using Type = int64_t; };

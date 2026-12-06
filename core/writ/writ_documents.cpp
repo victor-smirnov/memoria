@@ -85,4 +85,23 @@ Expected<logos::writ::WritCtr> writ_load_image(std::span<const uint8_t> image)
     return logos::writ::WritCtr::from_bytes(image.data(), image.size());
 }
 
+logos::writ::AnyVal writ_image_root(std::span<const uint64_t> image) noexcept
+{
+    if (image.empty()) {
+        return logos::writ::AnyVal{};
+    }
+    // A copy of the root re-anchors its reference: the value stays in the image.
+    return reinterpret_cast<const logos::writ::DocumentHeader*>(image.data())->root;
+}
+
+std::span<const uint64_t> writ_image_aligned(std::span<const uint64_t> image, std::vector<uint64_t>& buffer)
+{
+    if (reinterpret_cast<uintptr_t>(image.data()) % alignof(uint64_t) == 0) {
+        return image;
+    }
+    buffer.resize(image.size());
+    std::memcpy(buffer.data(), image.data(), image.size() * sizeof(uint64_t));
+    return {buffer.data(), buffer.size()};
+}
+
 }

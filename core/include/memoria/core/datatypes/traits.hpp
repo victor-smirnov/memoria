@@ -260,6 +260,9 @@ template <>
 struct DataTypeTraits<UBigInt>: ArithmeticFixedSizeDataTypeTraits<uint64_t, UBigInt> {};
 
 template <>
+struct DataTypeTraits<RowId>: ArithmeticFixedSizeDataTypeTraits<uint64_t, RowId> {};
+
+template <>
 struct DataTypeTraits<Real>: ArithmeticFixedSizeDataTypeTraits<float, Real> {};
 
 template <>
@@ -272,7 +275,7 @@ template <>
 struct DataTypeTraits<TimestampWithTZ>: FixedSizeDataTypeTraits<int64_t, TimestampWithTZ> {};
 
 template <>
-struct DataTypeTraits<Time>: FixedSizeDataTypeTraits<int32_t, Time> {};
+struct DataTypeTraits<Time>: FixedSizeDataTypeTraits<int64_t, Time> {};   // microseconds (catalog.hpp)
 
 template <>
 struct DataTypeTraits<TimeWithTZ>: FixedSizeDataTypeTraits<int64_t, TimeWithTZ> {};

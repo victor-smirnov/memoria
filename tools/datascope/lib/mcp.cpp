@@ -54,8 +54,14 @@ constexpr std::int64_t cache_ttl_ms = 3'600'000;
 
 constexpr std::string_view server_version = "0.1.0";
 
+#ifdef MEMORIA_DATASCOPE_ENGINE
+#define DATASCOPE_DIALECT "PostgreSQL dialect, Memoria's SQL engine"
+#else
+#define DATASCOPE_DIALECT "SQLite dialect"
+#endif
+
 constexpr std::string_view instructions =
-    "Datascope runs SQL (SQLite dialect) over introspection relations of Memoria stores. "
+    "Datascope runs SQL (" DATASCOPE_DIALECT ") over introspection relations of Memoria stores. "
     "Open a store with open_store(name, path); the name is the store_id column of every store "
     "relation, and several stores can be open at once. Call schema first: it lists the relations, their columns with types and docs, and the access "
     "patterns, the column sets that make a lookup cheap. Bind those columns with = in joins and "
@@ -212,7 +218,7 @@ struct ToolDef {
 
 constexpr ToolDef tools[] = {
     {"query", "Run SQL",
-     "Run SQL (SQLite dialect, WITH RECURSIVE included) over the introspection relations. Returns "
+     "Run SQL (" DATASCOPE_DIALECT ", WITH RECURSIVE included) over the introspection relations. Returns "
      "JSON: {columns, rows (arrays in column order), row_count, truncated}. Several statements may "
      "be given; the result is the last one's.",
      R"({"type":"object","properties":{"sql":{"type":"string","description":"SQL text"},)"
@@ -299,7 +305,7 @@ std::string run_query(Session& s, const McpOptions& opts, const Object& args) {
         if (!i || *i < 1) throw ToolError{"query: limit must be a positive integer"};
         limit = std::min<std::size_t>(static_cast<std::size_t>(*i), opts.max_limit);
     }
-    std::vector<introspect::sqlite::ResultSet> results;
+    std::vector<ResultSet> results;
     try {
         results = s.db().run(*sql, limit);
     }

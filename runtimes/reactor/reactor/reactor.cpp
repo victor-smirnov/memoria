@@ -78,6 +78,12 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
         .default_stack_size = FIBER_STACK_SIZE,
         .stack_cache_size = 8
     });
+    // A wake-up of this CPU (WakeWord) ends the event loop's sleep in epoll.
+    smp_->wake_word(cpu_).set_fd(io_poller_.wake_fd());
+    {
+        int64_t spin_us = app().idle_spin();
+        idle_spin_ns_ = spin_us < 0 ? -1 : spin_us * 1000;
+    }
     running_ = true;
     
     CallDuration fiber_stat;
@@ -119,59 +125,56 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
         }
     };
 
-    bool restart_iocontext{};
+    (void)iopoll_timeout;
 
     uint64_t io_poll_batch = 32;
     while(running_)
     {
+        // Something ran this iteration: a message, an I/O event, a task, a
+        // fiber (idle sleep).
+        bool worked = false;
+
         // Blocks of this CPU that threads other than reactors freed (the
         // reactors' frees arrive in batches with the messages).
         memory::drain_remote_frees();
 
+        // I/O events: polled every 32 iterations; the events an idle sleep
+        // received are in the buffer already.
         if (++io_poll_cnt_ >= io_poll_batch)
         {
             io_poll_cnt_ = 0;
-
-            bool use_long_timeout{};
-
-//            if (this->idle_ticks() >= io_poll_batch)
-//            {
-//                auto duration = this->idle_duration();
-//                if (duration > 10)
-//                {
-//                    use_long_timeout = true;
-//                }
-//            }
-
-            io_poller_.poll(use_long_timeout ? iopoll_timeout : 0);
-            
-            while (ring_buffer_.available())
-            {
-                this->reset_idle_ticks();
-                auto msg = ring_buffer_.pop_back();
-                if (msg) {
-                    process_fn(msg);
-                }
+            io_poller_.poll(0);
+        }
+        while (ring_buffer_.available())
+        {
+            worked = true;
+            auto msg = ring_buffer_.pop_back();
+            if (msg) {
+                process_fn(msg);
             }
         }
 
         if (MMA_UNLIKELY(event_loop_tasks_.size() > 0))
         {
-            for (auto& task : event_loop_tasks_) {
+            worked = true;
+            // A task may add tasks: they run in the next iteration.
+            std::vector<EventLoopTask> tasks = std::move(event_loop_tasks_);
+            event_loop_tasks_.clear();
+            for (auto& task : tasks) {
                 task();
             }
-
-            event_loop_tasks_.clear();
         }
         
         // The matrix (every ring's published items) and the queue from
         // threads that are not reactors. The replies to each ring's
         // messages are published before the next ring is read.
-        incoming_.receive(process_fn, [this] { outgoing_.publish_all(); });
+        if (incoming_.receive(process_fn, [this] { outgoing_.publish_all(); }) > 0) {
+            worked = true;
+        }
 
         // Shared queues: at most one batch from each.
-        if (!subscriptions_.empty()) {
-            take_shared_tasks();
+        if (!subscriptions_.empty() && take_shared_tasks() > 0) {
+            worked = true;
         }
 
         auto acct0 = scheduler_->stats().switches;
@@ -180,13 +183,8 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
             scheduler_->yield();
         });
 
-        auto acct1 = scheduler_->stats().switches;
-
-        if (acct1 - acct0 <= service_fibers_) {
-            this->inc_idle_ticks();
-        }
-        else {
-            this->reset_idle_ticks();
+        if (scheduler_->stats().switches != acct0) {
+            worked = true;
         }
 
         // The end of the iteration: the lists for shared queues and the
@@ -195,7 +193,10 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
         // written this iteration is published.
         shared_out_.flush();
         outgoing_.flush();
+
+        idle_iteration(worked);
     }
+    smp_->wake_word(cpu_).set_fd(-1);
 
     // Tasks for shared queues that do not fit now are dropped: the
     // reactors are stopping. This CPU takes no more tasks.
@@ -302,14 +303,15 @@ bool Reactor::subscribed(const SharedQueue& queue) const
     return false;
 }
 
-void Reactor::take_shared_tasks()
+size_t Reactor::take_shared_tasks()
 {
+    size_t ran = 0;
     taking_shared_ = true;
     // By index: a task may subscribe this CPU to another queue, which grows
     // the vector; the queues themselves do not move.
     for (size_t c = 0; c < subscriptions_.size(); c++) {
         SharedQueue* q = subscriptions_[c].get();
-        q->take(cpu_, [this, q](Message* msg) { run_shared_task(*q, msg); });
+        ran += q->take(cpu_, [this, q](Message* msg) { run_shared_task(*q, msg); });
     }
     taking_shared_ = false;
     if (MMA_UNLIKELY(!unsubscribed_.empty())) {
@@ -318,6 +320,81 @@ void Reactor::take_shared_tasks()
         for (const SharedQueue* q : gone) {
             unsubscribe_here(*q);
         }
+    }
+    return ran;
+}
+
+void Reactor::idle_iteration(bool worked)
+{
+    if (worked) {
+        idle_iterations_ = 0;
+        return;
+    }
+    if (MMA_LIKELY(++idle_iterations_ % IDLE_CLOCK_EVERY != 0) || idle_spin_ns_ < 0) {
+        return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (idle_iterations_ == IDLE_CLOCK_EVERY) {
+        idle_since_ = now;
+    }
+    else if (now - idle_since_ >= std::chrono::nanoseconds(idle_spin_ns_)) {
+        try_idle_sleep();
+        idle_iterations_ = 0;
+    }
+}
+
+void Reactor::wake_parked(void* word) noexcept
+{
+    static_cast<WakeWord*>(word)->wake();
+}
+
+// docs/reactor-queues.md, "Idle sleep".
+void Reactor::try_idle_sleep()
+{
+    // Work the loop itself must retry: a ring that was full, a shared
+    // queue's ring that was full, an event-loop task.
+    if (outgoing_.pending() > 0 || shared_out_.pending() > 0 || !event_loop_tasks_.empty()) {
+        return;
+    }
+
+    // 1. Announce: the word, the shared queues; then the barrier that makes
+    // every sender either see the word or have its work seen below.
+    WakeWord& wake = smp_->wake_word(cpu_);
+    for (SharedQueuePtr& q : subscriptions_) {
+        q->announce_sleep(cpu_, &wake);
+    }
+    wake.prepare_sleep();
+
+    // The scheduler: under its mutex, a remote wakeup is either queued now
+    // (no sleep) or calls wake_parked() from now on.
+    bool parked = scheduler_->park(&Reactor::wake_parked, &wake);
+
+    // 2. The last look.
+    bool work = !parked || !incoming_.empty() || ring_buffer_.available();
+    for (SharedQueuePtr& q : subscriptions_) {
+        work = work || q->has_tasks();
+    }
+
+    // 3. Sleep until I/O, a wake-up, or the earliest fiber timer.
+    if (!work) {
+        int64_t timeout_ns = -1;
+        if (auto deadline = scheduler_->next_deadline()) {
+            auto left = *deadline - std::chrono::steady_clock::now();
+            timeout_ns = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(left).count());
+        }
+        if (timeout_ns != 0) {
+            idle_sleeps_.fetch_add(1, std::memory_order_relaxed);
+            io_poller_.wait(timeout_ns);
+        }
+    }
+
+    // 4. Undo the announcement.
+    if (parked) {
+        scheduler_->unpark();
+    }
+    wake.cancel_sleep();
+    for (SharedQueuePtr& q : subscriptions_) {
+        q->end_sleep(cpu_);
     }
 }
 

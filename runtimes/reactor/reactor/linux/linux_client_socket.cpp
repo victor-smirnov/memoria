@@ -62,8 +62,12 @@ Expected<void> ClientSocketImpl::open()
 
     MEMORIA_TRY_VOID_CONTEXT(set_tcp_nodelay(fd_), "client socket {}:{}", ip_address_, ip_port_);
 
+    // Edge-triggered, as a server's connections: a connected socket is
+    // writable nearly always, and level-triggered EPOLLOUT would be an event
+    // in every poll (and end every idle sleep at once). Reads and writes try
+    // the call first and wait only on EAGAIN.
     MEMORIA_TRY_VOID_CONTEXT(
-        epoll_add(fd_, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP, &fiber_io_message_),
+        epoll_add(fd_, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET, &fiber_io_message_),
         "client socket {}:{}", ip_address_, ip_port_
     );
     registered_ = true;

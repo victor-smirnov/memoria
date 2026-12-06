@@ -243,3 +243,6 @@ public:
 };
 
 }
+
+// Multimap<RowId, Value>: a heap of rows whose ids the container gives.
+#include <memoria/api/multimap/rowid_multimap_api.hpp>

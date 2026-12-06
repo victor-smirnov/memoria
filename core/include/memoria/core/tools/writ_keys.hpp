@@ -17,12 +17,14 @@
 // Writ keys (writ_key_dt.hpp): making a key of a declared type from a Writ
 // value, and checking a key image given to a container.
 
+#include <optional>
 #include <memoria/core/error.hpp>
 #include <memoria/core/strings/u8_string.hpp>
 #include <memoria/core/datatypes/catalog.hpp>
 #include <memoria/core/datatypes/writ_key_dt.hpp>
 
 #include <logos/writ/any_val.hpp>
+#include <logos/writ/document.hpp>
 
 #include <cstdint>
 #include <vector>
@@ -46,6 +48,11 @@ Expected<WritKey> writ_key_of_declaration(U8StringView declaration, size_t param
 // The key's value: the image's root, read in place (the image is not
 // checked).
 logos::writ::AnyVal writ_key_value(WritKeyView key) noexcept;
+
+// writ_order of two arrays (WritTuple's values), integers and strings among
+// their elements compared in place: the same order, cheaper (no Num a cell).
+// nullopt where writ_order has none, or either is not an array.
+std::optional<int> writ_tuple_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept;
 
 // `value` converted to `type` (dt_convert: an INVALID_ARGUMENT error when it
 // does not convert), its key image appended to `out`; the image's size in
@@ -72,6 +79,27 @@ public:
 };
 
 // `value` converted to `type`, as a key image.
+// Key images made one at a time in a document reused (12.1 of
+// docs/sql-engine-design.md, C14's cost): the value built in `arena()` after
+// `start()`, then `finish` makes its image the document's own bytes, with no
+// compaction or copy. The view is valid until the next start(). The value must be
+// a value of the type as it is (no conversion, dt_holds).
+class WritKeyBuilder {
+    logos::writ::WritCtr doc_;
+    size_t empty_{};
+
+    WritKeyBuilder(logos::writ::WritCtr doc, size_t empty): doc_(std::move(doc)), empty_(empty) {}
+
+public:
+    static Expected<WritKeyBuilder> make(size_t capacity = 4096);
+
+    // Empties the document: the arena to build the next key's value in, with
+    // `bytes` free (the document is one chunk that moves when it grows: values
+    // of up to `bytes` are built without a move under their pointers).
+    Expected<logos::writ::Arena*> start(size_t bytes = 256);
+    Expected<WritKeyView> finish(const DatatypeDescr& type, logos::writ::AnyVal value);
+};
+
 inline Expected<WritKeyImage> writ_key_image(const DatatypeDescr& type, logos::writ::AnyVal value)
 {
     std::vector<uint64_t> words;

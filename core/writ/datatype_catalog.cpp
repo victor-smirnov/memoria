@@ -16,9 +16,12 @@
 
 #include <memoria/core/datatypes/catalog.hpp>
 #include <memoria/core/datatypes/writ_doc_dt.hpp>
+#include <memoria/core/datatypes/writ_key_dt.hpp>
+#include <memoria/core/tools/writ_keys.hpp>
 
 #include <logos/writ/semantics.hpp>
 #include <logos/writ/type_codes.hpp>
+#include <logos/writ/typed_array.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +78,9 @@ constexpr DatatypeDescr CATALOG[] = {
     user_dt<Uid256>("Uid256", 32),
     user_dt<Uid64>("Uid64", 8),
     {TypeHash<WritDoc>::Value, "WritDoc", WritForm::DOCUMENT, 0, 0, EQUALITY_CAPS},
+    {TypeHash<WritTuple>::Value, "WritTuple", WritForm::TUPLE, tc::ARRAY, 0, ORDERED_CAPS},
+    {TypeHash<Binary>::Value, "Binary", WritForm::BYTES, tc::ARRAY_U8, 0, ORDERED_CAPS},
+    user_dt<Interval>("Interval", 16),
     user_dt<UUID>("UUID", 16),
 };
 
@@ -111,6 +117,7 @@ const char* kind_name(AnyVal v) noexcept
     if (obj.is_float()) return "float";
     if (obj.is_string()) return "string";
     if (logos::writ::is_ref_of(v, tc::DECIMAL)) return "decimal";
+    if (logos::writ::is_ref_of(v, tc::ARRAY_U8)) return "byte array";
     if (obj.is_array()) return "array";
     if (obj.is_map() || obj.is_tiny_map()) return "map";
     if (v.is_ref() && logos::writ::kind_code(v) >= logos::writ::USER_DATATYPE_CODE_BASE) return "user datatype value";
@@ -240,6 +247,10 @@ bool dt_holds(const DatatypeDescr& dt, AnyVal v) noexcept
         case WritForm::DECIMAL:  return logos::writ::is_ref_of(v, tc::DECIMAL);
         case WritForm::USER:     return detail::dt_user_bytes(v, dt.writ_code) != nullptr;
         case WritForm::DOCUMENT: return true;
+        case WritForm::TUPLE:
+            // An array whose elements Writ orders (no maps at any depth).
+            return logos::writ::is_ref_of(v, tc::ARRAY) && writ_tuple_order(v, v).has_value();
+        case WritForm::BYTES:    return logos::writ::is_ref_of(v, tc::ARRAY_U8);
     }
     return false;
 }
@@ -298,6 +309,15 @@ std::optional<int> dt_compare(const DatatypeDescr& dt, AnyVal a, AnyVal b) noexc
 {
     if (!dt.has(DTCap::ORDERED) || !dt_holds(dt, a) || !dt_holds(dt, b)) {
         return std::nullopt;
+    }
+    if (dt.form == WritForm::BYTES) {
+        // Writ does not order typed arrays: bytewise, then by length.
+        const auto* x = reinterpret_cast<const logos::writ::TypedArray<uint8_t>*>(a.resolve());
+        const auto* y = reinterpret_cast<const logos::writ::TypedArray<uint8_t>*>(b.resolve());
+        const size_t n = std::min(x->size(), y->size());
+        const int r = n ? std::memcmp(x->data(), y->data(), n) : 0;
+        if (r != 0) return r < 0 ? -1 : 1;
+        return x->size() == y->size() ? 0 : (x->size() < y->size() ? -1 : 1);
     }
     return logos::writ::writ_order(a, b);
 }

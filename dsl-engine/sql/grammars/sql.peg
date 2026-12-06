@@ -1,0 +1,930 @@
+// sql.peg: the SQL front end of the engine (docs/sql-engine-design.md, 6, 6.1 and 6.7),
+// PostgreSQL's grammar as the reference. peg_gen generates the parser in AST mode: the
+// parse is a Writ document of TOM nodes (tiny object maps keyed by %fields, with the
+// node's CODE from %nodes), as Logos's grammars. The grammar holds syntax only and no
+// target language, so peg_gen_cpp (Memoria) and peg_gen_logos (Logos) generate one tree
+// from it. Memoria's reader of the tree is lib/sql_lower.cpp.
+//
+// The tree's conventions:
+// - a token captured is an interned string of its text as written: keywords keep their
+//   case (`SELECT`), a string literal its quotes (`'it''s'`), a quoted name its quotes;
+//   an operator its spelling (`!=`, `<>`, `OR`); the reader normalises;
+// - an absent option is null; a flag is a token's text or null (NEG: `NOT` or null);
+// - a list is a LIST node (ITEMS) or a repetition's array;
+// - every node has SRC_LINE and SRC_SPAN (its first byte's offset << 23 | its length).
+//
+// Keywords are tokens matched without case before IDENT (the lexer prefers the earlier
+// declaration at an equal length); the non-reserved ones are names too (kw_name).
+// Expressions follow PostgreSQL's precedence, lowest first: OR, AND, NOT, IS,
+// comparison, BETWEEN/IN/LIKE, other operators (||, ~), + -, * / %, ^, unary + -, ::.
+//
+// A PEG rule never has two alternatives starting with one expensive nonterminal: each
+// would parse it again, exponentially in nesting. Suffixes are folds over `$0` instead.
+
+%meta {
+    name:      "sql"
+    version:   "2.0"
+    namespace: "memoria::sql::sql_grammar"
+    output:    "sql_parser"
+    prefix:    "Sql"
+    quiet:     "true"
+    lexer:     "dfa"
+}
+
+%memo { query expr primary name }
+
+%export { script }
+
+// ── Fields of a node ─────────────────────────────────────────────────────
+%fields {
+    CODE        = 0
+    NAME        = 1     // a name (IDENTIFIER), a function's, a table's
+    ITEMS       = 2     // a list's elements
+    VALUE       = 3     // the operand, the literal's text, the expression
+    OP          = 4     // an operator's or a keyword's text
+    LHS         = 5
+    RHS         = 6
+    ARGS        = 7     // a call's arguments (LIST or null)
+    QUERY       = 8
+    TYPE        = 9     // TYPE_NAME
+    ALIAS       = 10
+    COLS        = 11    // LIST of IDENTIFIER
+    WHERE       = 12
+    FROM        = 13
+    GROUP       = 14
+    HAVING      = 15
+    ORDER       = 16    // LIST of ORDER_ITEM
+    LIMIT       = 17    // array of LIMIT_N / OFFSET_N / FETCH_ONE
+    WITH        = 18
+    BODY        = 19
+    DISTINCT    = 20
+    NEG         = 21    // `NOT` or null
+    ALL         = 22
+    KIND        = 23
+    QUAL        = 24    // a column's or a star's qualifier
+    STAR        = 25
+    FILTER      = 26
+    OVER        = 27
+    PARTITION   = 28
+    FRAME       = 29
+    ELSE        = 30
+    SETS        = 31    // LIST of SET_ITEM
+    RETURNING   = 32    // LIST of select items
+    CONFLICT    = 33
+    TARGET      = 34
+    TABLE       = 35
+    UNIQUE      = 36
+    IF_EXISTS   = 37    // IF EXISTS / IF NOT EXISTS
+    RECURSIVE   = 38
+    SYMMETRIC   = 39
+    NATURAL     = 40
+    NULLS       = 41
+    DESC        = 42
+    MODS        = 43
+    TZ          = 44
+    ESCAPE      = 45
+    TAIL        = 46
+    SCHEMA      = 47    // a qualified name's schema
+    SRC_LINE    = 50
+    SRC_SPAN    = 51
+}
+
+// ── Node codes ───────────────────────────────────────────────────────────
+%nodes {
+    SCRIPT              = 1     // ITEMS: the statements
+    IDENTIFIER          = 2     // VALUE: IDENT, QIDENT or a non-reserved keyword
+    LIST                = 3     // ITEMS
+    // statements (a query is one too)
+    EXPLAIN             = 10    // QUERY
+    CREATE_TABLE        = 11    // IF_EXISTS, NAME, BODY: TABLE_ELEMS | TABLE_AS
+    TABLE_ELEMS         = 12    // ITEMS: COLUMN_DEF, PRIMARY_KEY, UNIQUE_KEY, CHECK, NAMED_CONSTRAINT
+    TABLE_AS            = 13    // COLS (or null), QUERY
+    NAMED_CONSTRAINT    = 14    // NAME, VALUE: the table constraint
+    CHECK               = 15    // VALUE
+    PRIMARY_KEY         = 16    // COLS (a table's; null: a column's)
+    UNIQUE_KEY          = 17    // COLS (a table's; null: a column's)
+    COLUMN_DEF          = 18    // NAME, TYPE, ITEMS: NOT_NULL, NULLABLE, PRIMARY_KEY, UNIQUE_KEY,
+                                //   DEFAULT_VALUE, CONSTRAINT_NAME, CHECK in their order
+    NOT_NULL            = 19
+    NULLABLE            = 20
+    DEFAULT_VALUE       = 21    // VALUE
+    CONSTRAINT_NAME     = 22    // NAME: of the column constraint after it
+    CREATE_INDEX        = 23    // UNIQUE, IF_EXISTS, NAME (or null), TABLE, COLS: LIST of INDEX_COL
+    INDEX_COL           = 24    // NAME, DESC, NULLS
+    CREATE_VIEW         = 25    // NAME, COLS, QUERY
+    DROP                = 26    // KIND: TABLE | INDEX | VIEW | SCHEMA, IF_EXISTS, COLS: the names, OP: CASCADE | RESTRICT | null
+    INSERT              = 27    // NAME, ALIAS, COLS, QUERY, CONFLICT, RETURNING
+    ON_CONFLICT         = 28    // TARGET: CONFLICT_COLS | CONFLICT_CONSTRAINT | null, VALUE: DO_*
+    CONFLICT_COLS       = 29    // COLS
+    CONFLICT_CONSTRAINT = 30    // NAME
+    DO_NOTHING          = 31
+    DO_UPDATE           = 32    // SETS, WHERE
+    SET_ITEM            = 33    // NAME, VALUE
+    UPDATE              = 34    // NAME, ALIAS, SETS, WHERE, RETURNING
+    DELETE              = 35    // NAME, ALIAS, WHERE, RETURNING
+    BEGIN               = 36
+    COMMIT              = 37
+    ROLLBACK            = 38    // NAME: TO SAVEPOINT's
+    SAVEPOINT           = 39    // NAME
+    RELEASE             = 40    // NAME
+    TRUNCATE            = 41    // COLS: the tables
+    ALTER_RENAME        = 42    // KIND: TABLE | INDEX | VIEW, IF_EXISTS, NAME (a QNAME), TARGET: the new name
+    QNAME               = 43    // SCHEMA, NAME: a schema-qualified name (unqualified: an IDENTIFIER)
+    CREATE_SCHEMA       = 44    // IF_EXISTS, NAME
+    SET_VAR             = 45    // NAME, ITEMS: LIST of IDENTIFIER | LIT_STR | DEFAULT_VALUE; null: RESET
+    SHOW                = 46    // NAME
+    ALTER_TABLE         = 47    // IF_EXISTS, NAME (a QNAME), VALUE: ADD_COLUMN | DROP_COLUMN | RENAME_COLUMN
+    ADD_COLUMN          = 48    // IF_EXISTS (IF NOT EXISTS), VALUE: COLUMN_DEF
+    DROP_COLUMN         = 49    // IF_EXISTS, NAME, OP: CASCADE | RESTRICT
+    // queries
+    QUERY_EXPR          = 50    // WITH, BODY (a query), ORDER, LIMIT, OP: the locking clauses (FOR UPDATE ...)
+    WITH_CLAUSE         = 51    // RECURSIVE, ITEMS: CTE
+    CTE                 = 52    // NAME, COLS, QUERY
+    SET_OP              = 53    // OP: UNION | EXCEPT | INTERSECT, ALL: ALL | DISTINCT | null, LHS, RHS
+    VALUES              = 54    // ITEMS: LIST per row
+    SELECT              = 55    // DISTINCT, ITEMS, FROM, WHERE, GROUP, HAVING
+    DISTINCT_CLAUSE     = 56    // OP: DISTINCT | ALL, ARGS: DISTINCT ON's
+    STAR_ITEM           = 57    // SCHEMA, QUAL
+    SELECT_ITEM         = 58    // VALUE, ALIAS
+    JOIN                = 59    // KIND (JOIN_TYPE or CROSS), NATURAL, LHS, RHS, VALUE: ON_COND | USING_COLS
+    JOIN_TYPE           = 60    // OP: INNER | LEFT | RIGHT | FULL
+    ON_COND             = 61    // VALUE
+    USING_COLS          = 62    // COLS
+    SUBQUERY_REF        = 63    // QUERY, ALIAS
+    LATERAL             = 64    // VALUE: SUBQUERY_REF | TABLE_REF
+    TABLE_REF           = 65    // NAME, ARGS: FUNC_ARGS (a function), ALIAS
+    FUNC_ARGS           = 66    // ARGS
+    TABLE_ALIAS         = 67    // NAME, COLS
+    ORDER_ITEM          = 68    // VALUE, DESC: ASC | DESC, NULLS
+    NULLS_ORDER         = 69    // OP: FIRST | LAST
+    LIMIT_N             = 70    // VALUE, ALL
+    OFFSET_N            = 71    // VALUE
+    FETCH_ONE           = 72    // FETCH FIRST ROW ONLY: a count of 1
+    RENAME_COLUMN       = 73    // NAME, TARGET
+    CHECKPOINT          = 74    // the database written to its file
+    DEALLOCATE          = 75    // NAME (none: ALL): a session's prepared statement dropped
+    DECLARE_CURSOR      = 76    // NAME, ITEMS: LIST of CURSOR_OPT, QUERY
+    FETCH_CURSOR        = 77    // OP: FETCH | MOVE, VALUE: FETCH_DIR (or null), NAME
+    CLOSE_CURSOR        = 78    // NAME (none: ALL)
+    FETCH_DIR           = 79    // OP: NEXT | PRIOR | FIRST | LAST | ABSOLUTE | RELATIVE | FORWARD | BACKWARD | ALL | null,
+                                // VALUE: a count (INTEGER or FETCH_NEG), ALL: FORWARD ALL / BACKWARD ALL
+    // types
+    TYPE_NAME           = 80    // NAME: IDENTIFIER or the words' text, MODS, TZ
+    TYPE_MODS           = 81    // LHS, RHS: INTEGER tokens (RHS an INT_MOD)
+    INT_MOD             = 82    // VALUE
+    TIME_ZONE           = 83    // OP: WITH | WITHOUT
+    // expressions
+    BINOP               = 90    // OP, LHS, RHS
+    UNARY               = 91    // OP, VALUE
+    IS                  = 92    // LHS, NEG, OP: NULL | TRUE | FALSE | DISTINCT | ISNULL | NOTNULL, RHS
+    QUANTIFIED          = 93    // OP, LHS, ALL: ALL | ANY | SOME, QUERY
+    BETWEEN             = 94    // LHS, NEG, SYMMETRIC, ARGS: the bounds
+    IN_QUERY            = 95    // LHS, NEG, QUERY
+    IN_LIST             = 96    // LHS, NEG, ARGS
+    LIKE                = 97    // LHS, NEG, OP: LIKE | ILIKE, RHS, ESCAPE
+    CAST                = 98    // VALUE, TYPE
+    LIT_INT             = 99    // VALUE
+    LIT_DEC             = 100   // VALUE
+    LIT_STR             = 101   // VALUE
+    LIT_NULL            = 102
+    LIT_BOOL            = 103   // VALUE
+    PARAM_REF           = 104   // VALUE: $n or ?
+    EXISTS              = 105   // QUERY
+    SUBQUERY            = 106   // QUERY
+    PAREN               = 107   // ITEMS: one (parentheses) or more (a row)
+    ROW                 = 108   // ARGS
+    CASE                = 109   // VALUE: the operand, ITEMS: WHEN, ELSE
+    WHEN                = 110   // LHS, RHS
+    FUNC                = 111   // NAME, STAR, DISTINCT, ARGS, TAIL, ORDER, FILTER, OVER
+    TRIM                = 112   // OP: LEADING | TRAILING | BOTH, ARGS: TRIM_ARGS
+    TRIM_ARGS           = 113   // VALUE: the first expression, ARGS: FROM's LIST, TAIL: TRIM_FROM | LIST
+    TRIM_FROM           = 114   // ARGS
+    CALL_TAIL           = 115   // OP: FROM | FOR | IN, LHS, RHS: FOR's after FROM
+    COLUMN              = 116   // SCHEMA, QUAL, NAME
+    WORD                = 117   // VALUE: extract's field
+    WINDOW              = 118   // PARTITION, ORDER, FRAME
+    WINDOW_FRAME        = 119   // OP: ROWS | RANGE | GROUPS, LHS, RHS: FRAME_BOUND
+    FRAME_BOUND         = 120   // OP: UNBOUNDED | CURRENT | null, KIND: PRECEDING | FOLLOWING, VALUE
+    // docs/sql-pg-compat-design.md
+    ARRAY_TYPE          = 121   // TYPE: the element's TYPE_NAME (T[], T[n], T ARRAY)
+    ARRAY_CTOR          = 122   // ARGS: ARRAY[...]'s elements, or QUERY: ARRAY(...)
+    SUBSCRIPT           = 123   // VALUE, LHS: the index or a slice's lower, OP: COLON (a slice), RHS: its upper
+    OPERATOR_REF        = 124   // OPERATOR([SCHEMA.]OP): a binary or prefix operator so spelled
+    FIELD               = 125   // VALUE, NAME: a record's field, (expr).name
+    REFERENCES          = 126   // a foreign key (refused: 0A000)
+    CURSOR_OPT          = 127   // OP: BINARY | ASENSITIVE | INSENSITIVE | SCROLL | NO (NO SCROLL) | WITH | WITHOUT (HOLD)
+    FETCH_NEG           = 128   // VALUE: INTEGER, a negative count
+    COLLATE             = 129   // VALUE, NAME: a collation's name (QNAME or IDENTIFIER)
+    PREPARE             = 130   // NAME, ITEMS: LIST of type names (or null), VALUE: the statement
+    EXECUTE             = 131   // NAME, ARGS: LIST of expressions (or null)
+    DEFAULT_EXPR        = 132   // DEFAULT in an INSERT's VALUES row or an UPDATE's SET
+    DEFAULT_VALUES      = 133   // INSERT ... DEFAULT VALUES (the QUERY)
+    GENERIC_OPT         = 134   // NAME, VALUE (a token or null): an option of EXPLAIN (...), VACUUM (...)
+    MAINTENANCE         = 135   // OP: ANALYZE | VACUUM | REINDEX; COLS: LISTs (VALUE: a relation) or null;
+                                //   REINDEX's VALUE: TABLE | INDEX | SCHEMA | DATABASE | SYSTEM, NAME
+    TXN_MODE            = 136   // OP: ISOLATION | READ | DEFERRABLE; VALUE: the level's last word
+                                //   (SERIALIZABLE | REPEATABLE | COMMITTED | UNCOMMITTED), ONLY | WRITE, NOT
+    SET_TRANSACTION     = 137   // ITEMS: TXN_MODEs; OP: SESSION (SET SESSION CHARACTERISTICS AS TRANSACTION) or null
+}
+
+%tokens {
+    KW_ALL         = /[aA][lL][lL]/
+    KW_AND         = /[aA][nN][dD]/
+    KW_AS          = /[aA][sS]/
+    KW_ASC         = /[aA][sS][cC]/
+    KW_BEGIN       = /[bB][eE][gG][iI][nN]/
+    KW_BETWEEN     = /[bB][eE][tT][wW][eE][eE][nN]/
+    KW_BY          = /[bB][yY]/
+    KW_CASE        = /[cC][aA][sS][eE]/
+    KW_CAST        = /[cC][aA][sS][tT]/
+    KW_COLLATE     = /[cC][oO][lL][lL][aA][tT][eE]/
+    KW_COMMIT      = /[cC][oO][mM][mM][iI][tT]/
+    KW_CREATE      = /[cC][rR][eE][aA][tT][eE]/
+    KW_CROSS       = /[cC][rR][oO][sS][sS]/
+    KW_DEFAULT     = /[dD][eE][fF][aA][uU][lL][tT]/
+    KW_DELETE      = /[dD][eE][lL][eE][tT][eE]/
+    KW_DESC        = /[dD][eE][sS][cC]/
+    KW_DISTINCT    = /[dD][iI][sS][tT][iI][nN][cC][tT]/
+    KW_DROP        = /[dD][rR][oO][pP]/
+    KW_ELSE        = /[eE][lL][sS][eE]/
+    KW_END         = /[eE][nN][dD]/
+    KW_ESCAPE      = /[eE][sS][cC][aA][pP][eE]/
+    KW_EXCEPT      = /[eE][xX][cC][eE][pP][tT]/
+    KW_EXISTS      = /[eE][xX][iI][sS][tT][sS]/
+    KW_FALSE       = /[fF][aA][lL][sS][eE]/
+    KW_FIRST       = /[fF][iI][rR][sS][tT]/
+    KW_FROM        = /[fF][rR][oO][mM]/
+    KW_FULL        = /[fF][uU][lL][lL]/
+    KW_GROUP       = /[gG][rR][oO][uU][pP]/
+    KW_HAVING      = /[hH][aA][vV][iI][nN][gG]/
+    KW_IF          = /[iI][fF]/
+    KW_ILIKE       = /[iI][lL][iI][kK][eE]/
+    KW_IN          = /[iI][nN]/
+    KW_INDEX       = /[iI][nN][dD][eE][xX]/
+    KW_INNER       = /[iI][nN][nN][eE][rR]/
+    KW_INSERT      = /[iI][nN][sS][eE][rR][tT]/
+    KW_INTERSECT   = /[iI][nN][tT][eE][rR][sS][eE][cC][tT]/
+    KW_INTO        = /[iI][nN][tT][oO]/
+    KW_IS          = /[iI][sS]/
+    KW_ISNULL      = /[iI][sS][nN][uU][lL][lL]/
+    KW_JOIN        = /[jJ][oO][iI][nN]/
+    KW_KEY         = /[kK][eE][yY]/
+    KW_LAST        = /[lL][aA][sS][tT]/
+    KW_LEFT        = /[lL][eE][fF][tT]/
+    KW_LIKE        = /[lL][iI][kK][eE]/
+    KW_LIMIT       = /[lL][iI][mM][iI][tT]/
+    KW_NATURAL     = /[nN][aA][tT][uU][rR][aA][lL]/
+    KW_NOT         = /[nN][oO][tT]/
+    KW_NOTNULL     = /[nN][oO][tT][nN][uU][lL][lL]/
+    KW_NULL        = /[nN][uU][lL][lL]/
+    KW_NULLS       = /[nN][uU][lL][lL][sS]/
+    KW_OFFSET      = /[oO][fF][fF][sS][eE][tT]/
+    KW_ON          = /[oO][nN]/
+    KW_OR          = /[oO][rR]/
+    KW_ORDER       = /[oO][rR][dD][eE][rR]/
+    KW_OUTER       = /[oO][uU][tT][eE][rR]/
+    KW_PRIMARY     = /[pP][rR][iI][mM][aA][rR][yY]/
+    KW_RECURSIVE   = /[rR][eE][cC][uU][rR][sS][iI][vV][eE]/
+    KW_RIGHT       = /[rR][iI][gG][hH][tT]/
+    KW_ROLLBACK    = /[rR][oO][lL][lL][bB][aA][cC][kK]/
+    KW_SELECT      = /[sS][eE][lL][eE][cC][tT]/
+    KW_SET         = /[sS][eE][tT]/
+    KW_SYMMETRIC   = /[sS][yY][mM][mM][eE][tT][rR][iI][cC]/
+    KW_TABLE       = /[tT][aA][bB][lL][eE]/
+    KW_THEN        = /[tT][hH][eE][nN]/
+    KW_TRANSACTION = /[tT][rR][aA][nN][sS][aA][cC][tT][iI][oO][nN]/
+    KW_TRUE        = /[tT][rR][uU][eE]/
+    KW_UNION       = /[uU][nN][iI][oO][nN]/
+    KW_UNIQUE      = /[uU][nN][iI][qQ][uU][eE]/
+    KW_UPDATE      = /[uU][pP][dD][aA][tT][eE]/
+    KW_USING       = /[uU][sS][iI][nN][gG]/
+    KW_VALUES      = /[vV][aA][lL][uU][eE][sS]/
+    KW_VIEW        = /[vV][iI][eE][wW]/
+    KW_WHEN        = /[wW][hH][eE][nN]/
+    KW_WHERE       = /[wW][hH][eE][rR][eE]/
+    KW_WITH        = /[wW][iI][tT][hH]/
+    KW_WORK        = /[wW][oO][rR][kK]/
+    KW_SAVEPOINT   = /[sS][aA][vV][eE][pP][oO][iI][nN][tT]/
+    KW_RETURNING   = /[rR][eE][tT][uU][rR][nN][iI][nN][gG]/
+    KW_CONFLICT    = /[cC][oO][nN][fF][lL][iI][cC][tT]/
+    KW_DO          = /[dD][oO]/
+    KW_NOTHING     = /[nN][oO][tT][hH][iI][nN][gG]/
+    KW_CONSTRAINT  = /[cC][oO][nN][sS][tT][rR][aA][iI][nN][tT]/
+    KW_CHECK       = /[cC][hH][eE][cC][kK]/
+    KW_TRUNCATE    = /[tT][rR][uU][nN][cC][aA][tT][eE]/
+    KW_FETCH       = /[fF][eE][tT][cC][hH]/
+    KW_NEXT        = /[nN][eE][xX][tT]/
+    KW_ONLY        = /[oO][nN][lL][yY]/
+    KW_FOR         = /[fF][oO][rR]/
+    KW_TRIM        = /[tT][rR][iI][mM]/
+    KW_LEADING     = /[lL][eE][aA][dD][iI][nN][gG]/
+    KW_TRAILING    = /[tT][rR][aA][iI][lL][iI][nN][gG]/
+    KW_BOTH        = /[bB][oO][tT][hH]/
+    KW_RELEASE     = /[rR][eE][lL][eE][aA][sS][eE]/
+    KW_TO          = /[tT][oO]/
+    KW_ALTER       = /[aA][lL][tT][eE][rR]/
+    KW_RENAME      = /[rR][eE][nN][aA][mM][eE]/
+    KW_CASCADE     = /[cC][aA][sS][cC][aA][dD][eE]/
+    KW_REFERENCES  = /[rR][eE][fF][eE][rR][eE][nN][cC][eE][sS]/
+    KW_FOREIGN     = /[fF][oO][rR][eE][iI][gG][nN]/
+    KW_REPLACE     = /[rR][eE][pP][lL][aA][cC][eE]/
+    KW_RESTRICT    = /[rR][eE][sS][tT][rR][iI][cC][tT]/
+    KW_SCHEMA      = /[sS][cC][hH][eE][mM][aA]/
+    KW_SHOW        = /[sS][hH][oO][wW]/
+    KW_RESET       = /[rR][eE][sS][eE][tT]/
+    KW_ADD         = /[aA][dD][dD]/
+    KW_CHECKPOINT  = /[cC][hH][eE][cC][kK][pP][oO][iI][nN][tT]/
+    KW_DEALLOCATE  = /[dD][eE][aA][lL][lL][oO][cC][aA][tT][eE]/
+    KW_DECLARE     = /[dD][eE][cC][lL][aA][rR][eE]/
+    KW_CURSOR      = /[cC][uU][rR][sS][oO][rR]/
+    KW_MOVE        = /[mM][oO][vV][eE]/
+    KW_CLOSE       = /[cC][lL][oO][sS][eE]/
+    KW_SCROLL      = /[sS][cC][rR][oO][lL][lL]/
+    KW_HOLD        = /[hH][oO][lL][dD]/
+    KW_BINARY      = /[bB][iI][nN][aA][rR][yY]/
+    KW_INSENSITIVE = /[iI][nN][sS][eE][nN][sS][iI][tT][iI][vV][eE]/
+    KW_ASENSITIVE  = /[aA][sS][eE][nN][sS][iI][tT][iI][vV][eE]/
+    KW_PRIOR       = /[pP][rR][iI][oO][rR]/
+    KW_ABSOLUTE    = /[aA][bB][sS][oO][lL][uU][tT][eE]/
+    KW_RELATIVE    = /[rR][eE][lL][aA][tT][iI][vV][eE]/
+    KW_FORWARD     = /[fF][oO][rR][wW][aA][rR][dD]/
+    KW_BACKWARD    = /[bB][aA][cC][kK][wW][aA][rR][dD]/
+    KW_NO          = /[nN][oO]/
+    KW_PREPARE     = /[pP][rR][eE][pP][aA][rR][eE]/
+    KW_EXECUTE     = /[eE][xX][eE][cC][uU][tT][eE]/
+    KW_OPERATOR    = /[oO][pP][eE][rR][aA][tT][oO][rR]/
+    KW_COLUMN      = /[cC][oO][lL][uU][mM][nN]/
+    KW_DOUBLE      = /[dD][oO][uU][bB][lL][eE]/
+    KW_PRECISION   = /[pP][rR][eE][cC][iI][sS][iI][oO][nN]/
+    KW_VARYING     = /[vV][aA][rR][yY][iI][nN][gG]/
+    KW_CHARACTER   = /[cC][hH][aA][rR][aA][cC][tT][eE][rR]/
+    KW_START       = /[sS][tT][aA][rR][tT]/
+    KW_OVER        = /[oO][vV][eE][rR]/
+    KW_FILTER      = /[fF][iI][lL][tT][eE][rR]/
+    KW_ISOLATION   = /[Ii][Ss][Oo][Ll][Aa][Tt][Ii][Oo][Nn]/
+    KW_LEVEL       = /[Ll][Ee][Vv][Ee][Ll]/
+    KW_READ        = /[Rr][Ee][Aa][Dd]/
+    KW_WRITE       = /[Ww][Rr][Ii][Tt][Ee]/
+    KW_DEFERRABLE  = /[Dd][Ee][Ff][Ee][Rr][Rr][Aa][Bb][Ll][Ee]/
+    KW_SERIALIZABLE = /[Ss][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Aa][Bb][Ll][Ee]/
+    KW_REPEATABLE  = /[Rr][Ee][Pp][Ee][Aa][Tt][Aa][Bb][Ll][Ee]/
+    KW_COMMITTED   = /[Cc][Oo][Mm][Mm][Ii][Tt][Tt][Ee][Dd]/
+    KW_UNCOMMITTED = /[Uu][Nn][Cc][Oo][Mm][Mm][Ii][Tt][Tt][Ee][Dd]/
+    KW_VACUUM      = /[Vv][Aa][Cc][Uu][Uu][Mm]/
+    KW_REINDEX     = /[Rr][Ee][Ii][Nn][Dd][Ee][Xx]/
+    KW_VERBOSE     = /[Vv][Ee][Rr][Bb][Oo][Ss][Ee]/
+    KW_MATERIALIZED = /[Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd]/
+    KW_SHARE       = /[Ss][Hh][Aa][Rr][Ee]/
+    KW_NOWAIT      = /[Nn][Oo][Ww][Aa][Ii][Tt]/
+    KW_SKIP        = /[Ss][Kk][Ii][Pp]/
+    KW_LOCKED      = /[Ll][Oo][Cc][Kk][Ee][Dd]/
+    KW_OF          = /[Oo][Ff]/
+    KW_SESSION     = /[Ss][Ee][Ss][Ss][Ii][Oo][Nn]/
+    KW_CHARACTERISTICS = /[Cc][Hh][Aa][Rr][Aa][Cc][Tt][Ee][Rr][Ii][Ss][Tt][Ii][Cc][Ss]/
+    KW_ANALYZE     = /[aA][nN][aA][lL][yY][sSzZ][eE]/
+    KW_EXPLAIN     = /[eE][xX][pP][lL][aA][iI][nN]/
+    KW_TEMPORARY   = /[tT][eE][mM][pP][oO][rR][aA][rR][yY]/
+    KW_TEMP        = /[tT][eE][mM][pP]/
+    KW_LATERAL     = /[lL][aA][tT][eE][rR][aA][lL]/
+    KW_DATE        = /[dD][aA][tT][eE]/
+    KW_TIME        = /[tT][iI][mM][eE]/
+    KW_TIMESTAMP   = /[tT][iI][mM][eE][sS][tT][aA][mM][pP]/
+    KW_INTERVAL    = /[iI][nN][tT][eE][rR][vV][aA][lL]/
+    KW_WITHOUT     = /[wW][iI][tT][hH][oO][uU][tT]/
+    KW_ZONE        = /[zZ][oO][nN][eE]/
+    KW_EXTRACT     = /[eE][xX][tT][rR][aA][cC][tT]/
+    KW_PARTITION   = /[pP][aA][rR][tT][iI][tT][iI][oO][nN]/
+    KW_ROWS        = /[rR][oO][wW][sS]/
+    KW_RANGE       = /[rR][aA][nN][gG][eE]/
+    KW_GROUPS      = /[gG][rR][oO][uU][pP][sS]/
+    KW_UNBOUNDED   = /[uU][nN][bB][oO][uU][nN][dD][eE][dD]/
+    KW_PRECEDING   = /[pP][rR][eE][cC][eE][dD][iI][nN][gG]/
+    KW_FOLLOWING   = /[fF][oO][lL][lL][oO][wW][iI][nN][gG]/
+    KW_CURRENT     = /[cC][uU][rR][rR][eE][nN][tT]/
+    KW_ROW         = /[rR][oO][wW]/
+    KW_ANY         = /[aA][nN][yY]/
+    KW_ARRAY       = /[aA][rR][rR][aA][yY]/
+    KW_SOME        = /[sS][oO][mM][eE]/
+    NE         = "<>"
+    NE2        = "!="
+    NLIKE_STAR = "!~~*"
+    NLIKE_OP   = "!~~"
+    LIKE_STAR  = "~~*"
+    LIKE_OP    = "~~"
+    NTILDE_STAR = "!~*"
+    NTILDE     = "!~"
+    TILDE_STAR = "~*"
+    TILDE      = "~"
+    SHL        = "<<"
+    SHR        = ">>"
+    LE         = "<="
+    GE         = ">="
+    LT         = "<"
+    GT         = ">"
+    EQ         = "="
+    CONCAT     = "||"
+    CONTAINS   = "@>"
+    CONTAINED  = "<@"
+    OVERLAP    = "&&"
+    AMP        = "&"
+    PIPE       = "|"
+    HASH       = "#"
+    DCOLON     = "::"
+    COLON      = ":"
+    LBRACKET   = "["
+    RBRACKET   = "]"
+    LPAREN     = "("
+    RPAREN     = ")"
+    COMMA      = ","
+    DOT        = "."
+    SEMI       = ";"
+    PLUS       = "+"
+    MINUS      = "-"
+    STAR       = "*"
+    SLASH      = "/"
+    PERCENT    = "%"
+    CARET      = "^"
+    QMARK      = "?"
+    PARAM      = /\$[0-9]+/
+    STRING     = /'([^']|'')*'/
+    // PostgreSQL's escape string constant: E'...' with backslash escapes.
+    ESTRING    = /[eE]'([^'\\]|\\[^\n]|\\\n|'')*'/
+    DECIMAL    = /([0-9]+\.[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+/
+    INTEGER    = /[0-9]+/
+    QIDENT     = /"([^"]|"")+"/
+    IDENT      = /[a-zA-Z_][a-zA-Z0-9_$]*/
+    %skip      = /[ \t\n\r]+/
+    %skip      = /--[^\n]*/
+    %skip      = /\/\*([^*]|\*+[^*\/])*\*+\//
+}
+
+%rules {
+    script <- stmt? (SEMI stmt?)* => { CODE: SCRIPT, ITEMS: $... }
+
+    stmt <- explain_stmt / query / create_table / create_index / create_view / drop_stmt
+          / insert_stmt / update_stmt / delete_stmt / txn_stmt / truncate_stmt / alter_stmt
+          / create_schema / set_stmt / show_stmt / checkpoint_stmt / deallocate_stmt
+          / declare_stmt / fetch_stmt / close_stmt / prepare_stmt / execute_stmt / maintenance_stmt
+
+    truncate_stmt <- KW_TRUNCATE KW_TABLE? qname_list => { CODE: TRUNCATE, COLS: $3 }
+    // EXPLAIN's options: the engine's plan is one text (FORMAT TEXT); the
+    // others (COSTS, VERBOSE, ANALYZE, ...) are taken and do not change it.
+    explain_stmt <- KW_EXPLAIN LPAREN generic_opts RPAREN query => { CODE: EXPLAIN, ITEMS: $3, QUERY: $5 }
+                  / KW_EXPLAIN explain_word? query => { CODE: EXPLAIN, QUERY: $3 }
+    explain_word <- KW_ANALYZE KW_VERBOSE => { CODE: LIST }
+                  / KW_ANALYZE => { CODE: LIST }
+                  / KW_VERBOSE => { CODE: LIST }
+    generic_opts <- generic_opt (COMMA generic_opt)* => { CODE: LIST, ITEMS: $... }
+    generic_opt <- opt_name generic_val? => { CODE: GENERIC_OPT, NAME: $1, VALUE: $2 }
+    opt_name <- name_token / KW_ANALYZE / KW_VERBOSE
+    generic_val <- name_token / KW_ON / KW_TRUE / KW_FALSE / INTEGER / DECIMAL / STRING
+    // ANALYZE, VACUUM, REINDEX: the engine keeps no statistics and no dead
+    // rows; the relations named are checked (docs/sql-testing-plan.md, V3).
+    maintenance_stmt <- KW_ANALYZE maint_opts? KW_VERBOSE? maint_rels?
+                        => { CODE: MAINTENANCE, OP: $1, COLS: $4 }
+                      / KW_VACUUM maint_opts? vacuum_word* maint_rels?
+                        => { CODE: MAINTENANCE, OP: $1, COLS: $4 }
+                      / KW_REINDEX maint_opts? reindex_kind qname
+                        => { CODE: MAINTENANCE, OP: $1, VALUE: $3, NAME: $4 }
+    maint_opts <- LPAREN generic_opts RPAREN => { CODE: LIST }
+    vacuum_word <- KW_FULL / KW_VERBOSE / KW_ANALYZE
+    maint_rels <- maint_rel (COMMA maint_rel)* => { CODE: LIST, ITEMS: $... }
+    maint_rel <- qname paren_names? => { CODE: LIST, VALUE: $1 }
+    reindex_kind <- KW_TABLE / KW_INDEX / KW_SCHEMA / name_token
+
+    // ── DDL
+
+    create_table <- KW_CREATE temp? KW_TABLE if_not_exists? qname table_body
+                    => { CODE: CREATE_TABLE, IF_EXISTS: $4, NAME: $5, BODY: $6 }
+    // The columns, or a query's rows (CREATE TABLE ... AS): its column names given or
+    // the query's.
+    table_body <- LPAREN table_elem (COMMA table_elem)* RPAREN => { CODE: TABLE_ELEMS, ITEMS: $... }
+                / table_as_names? KW_AS query => { CODE: TABLE_AS, COLS: $1, QUERY: $3 }
+    table_as_names <- LPAREN name_list RPAREN
+    if_not_exists <- KW_IF KW_NOT KW_EXISTS
+    if_exists <- KW_IF KW_EXISTS
+    table_elem <- KW_CONSTRAINT name table_constraint => { CODE: NAMED_CONSTRAINT, NAME: $2, VALUE: $3 }
+                / table_constraint
+                / column_def
+    table_constraint <- KW_PRIMARY KW_KEY LPAREN name_list RPAREN => { CODE: PRIMARY_KEY, COLS: $4 }
+                      / KW_UNIQUE LPAREN name_list RPAREN => { CODE: UNIQUE_KEY, COLS: $3 }
+                      / KW_CHECK LPAREN expr RPAREN => { CODE: CHECK, VALUE: $3 }
+                      / KW_FOREIGN KW_KEY LPAREN name_list RPAREN references => { CODE: REFERENCES }
+    references <- KW_REFERENCES qname paren_names? (KW_ON (KW_DELETE / KW_UPDATE) fk_action)*
+    fk_action <- KW_CASCADE / KW_RESTRICT / KW_SET KW_NULL / KW_SET KW_DEFAULT / name name
+    column_def <- name type_name col_constraint* => { CODE: COLUMN_DEF, NAME: $1, TYPE: $2, ITEMS: $3 }
+    col_constraint <- KW_NOT KW_NULL => { CODE: NOT_NULL }
+                    / KW_NULL => { CODE: NULLABLE }
+                    / KW_PRIMARY KW_KEY => { CODE: PRIMARY_KEY }
+                    / KW_UNIQUE => { CODE: UNIQUE_KEY }
+                    / KW_DEFAULT b_expr => { CODE: DEFAULT_VALUE, VALUE: $2 }
+                    / KW_CONSTRAINT name => { CODE: CONSTRAINT_NAME, NAME: $2 }
+                    / KW_CHECK LPAREN expr RPAREN => { CODE: CHECK, VALUE: $3 }
+                    / references => { CODE: REFERENCES }
+
+    create_index <- KW_CREATE KW_UNIQUE? KW_INDEX if_not_exists? name? KW_ON KW_ONLY? qname index_method? LPAREN index_cols RPAREN
+                    => { CODE: CREATE_INDEX, UNIQUE: $2, IF_EXISTS: $4, NAME: $5, TABLE: $8, OP: $9, COLS: $11 }
+    index_method <- KW_USING name_token
+    // An index's columns; their order does not change the set it indexes.
+    index_cols <- index_col (COMMA index_col)* => { CODE: LIST, ITEMS: $... }
+    index_col <- name order_dir? nulls_order? => { CODE: INDEX_COL, NAME: $1, DESC: $2, NULLS: $3 }
+    create_view <- KW_CREATE or_replace? KW_VIEW qname paren_names? KW_AS query
+                   => { CODE: CREATE_VIEW, OP: $2, NAME: $4, COLS: $5, QUERY: $7 }
+    or_replace <- KW_OR KW_REPLACE
+    drop_stmt <- KW_DROP drop_kind if_exists? qname_list drop_behavior?
+                 => { CODE: DROP, KIND: $2, IF_EXISTS: $3, COLS: $4, OP: $5 }
+               / KW_DROP KW_SCHEMA if_exists? name_list drop_behavior?
+                 => { CODE: DROP, KIND: $2, IF_EXISTS: $3, COLS: $4, OP: $5 }
+    drop_kind <- KW_TABLE / KW_INDEX / KW_VIEW
+    drop_behavior <- KW_CASCADE / KW_RESTRICT
+    create_schema <- KW_CREATE KW_SCHEMA if_not_exists? name => { CODE: CREATE_SCHEMA, IF_EXISTS: $3, NAME: $4 }
+    // SET name TO | = values, RESET name, SHOW name: of the session's settings.
+    set_stmt <- KW_SET KW_TRANSACTION txn_modes => { CODE: SET_TRANSACTION, ITEMS: $3 }
+              / KW_SET KW_SESSION KW_CHARACTERISTICS KW_AS KW_TRANSACTION txn_modes
+                => { CODE: SET_TRANSACTION, OP: $2, ITEMS: $6 }
+              / KW_SET KW_SESSION? name set_to set_values => { CODE: SET_VAR, NAME: $3, ITEMS: $5 }
+              / KW_RESET name => { CODE: SET_VAR, NAME: $2 }
+    set_to <- KW_TO / EQ
+    set_values <- set_value (COMMA set_value)* => { CODE: LIST, ITEMS: $... }
+    set_value <- KW_DEFAULT => { CODE: DEFAULT_VALUE }
+               / str_lit
+               / DECIMAL => { CODE: LIT_DEC, VALUE: $1 }
+               / INTEGER => { CODE: LIT_INT, VALUE: $1 }
+               / name
+               / KW_ON => { CODE: IDENTIFIER, VALUE: $1 }
+               / KW_TRUE => { CODE: IDENTIFIER, VALUE: $1 }
+               / KW_FALSE => { CODE: IDENTIFIER, VALUE: $1 }
+    show_stmt <- KW_SHOW name => { CODE: SHOW, NAME: $2 }
+    checkpoint_stmt <- KW_CHECKPOINT => { CODE: CHECKPOINT }
+    // SQL cursors (docs/sql-session-messages-design.md, S3).
+    declare_stmt <- KW_DECLARE name cursor_opts KW_CURSOR hold_opt? KW_FOR query
+                    => { CODE: DECLARE_CURSOR, NAME: $2, ITEMS: $3, OP: $5, QUERY: $7 }
+    cursor_opts <- cursor_opt* => { CODE: LIST, ITEMS: $... }
+    cursor_opt <- KW_BINARY => { CODE: CURSOR_OPT, OP: $1 }
+                / KW_ASENSITIVE => { CODE: CURSOR_OPT, OP: $1 }
+                / KW_INSENSITIVE => { CODE: CURSOR_OPT, OP: $1 }
+                / KW_SCROLL => { CODE: CURSOR_OPT, OP: $1 }
+                / KW_NO KW_SCROLL => { CODE: CURSOR_OPT, OP: $1 }
+    hold_opt <- KW_WITH KW_HOLD => { CODE: CURSOR_OPT, OP: $1 }
+              / KW_WITHOUT KW_HOLD => { CODE: CURSOR_OPT, OP: $1 }
+    fetch_stmt <- fetch_word fetch_dir? from_in? name => { CODE: FETCH_CURSOR, OP: $1, VALUE: $2, NAME: $4 }
+    fetch_word <- KW_FETCH / KW_MOVE
+    from_in <- KW_FROM / KW_IN
+    fetch_dir <- KW_NEXT => { CODE: FETCH_DIR, OP: $1 }
+               / KW_PRIOR => { CODE: FETCH_DIR, OP: $1 }
+               / KW_FIRST => { CODE: FETCH_DIR, OP: $1 }
+               / KW_LAST => { CODE: FETCH_DIR, OP: $1 }
+               / KW_ABSOLUTE fetch_count => { CODE: FETCH_DIR, OP: $1, VALUE: $2 }
+               / KW_RELATIVE fetch_count => { CODE: FETCH_DIR, OP: $1, VALUE: $2 }
+               / KW_FORWARD KW_ALL => { CODE: FETCH_DIR, OP: $1, ALL: $2 }
+               / KW_FORWARD fetch_count => { CODE: FETCH_DIR, OP: $1, VALUE: $2 }
+               / KW_FORWARD => { CODE: FETCH_DIR, OP: $1 }
+               / KW_BACKWARD KW_ALL => { CODE: FETCH_DIR, OP: $1, ALL: $2 }
+               / KW_BACKWARD fetch_count => { CODE: FETCH_DIR, OP: $1, VALUE: $2 }
+               / KW_BACKWARD => { CODE: FETCH_DIR, OP: $1 }
+               / KW_ALL => { CODE: FETCH_DIR, OP: $1 }
+               / fetch_count => { CODE: FETCH_DIR, VALUE: $1 }
+    fetch_count <- MINUS INTEGER => { CODE: FETCH_NEG, VALUE: $2 }
+                 / INTEGER
+    close_stmt <- KW_CLOSE KW_ALL => { CODE: CLOSE_CURSOR }
+                / KW_CLOSE name => { CODE: CLOSE_CURSOR, NAME: $2 }
+
+    // PREPARE name [(type, ...)] AS statement; EXECUTE name [(expr, ...)]: the
+    // session's prepared statements, one namespace with a protocol's named ones
+    // (docs/sql-testing-plan.md, V0).
+    prepare_stmt <- KW_PREPARE name prepare_types? KW_AS preparable
+                    => { CODE: PREPARE, NAME: $2, ITEMS: $3, VALUE: $5 }
+    prepare_types <- LPAREN type_name (COMMA type_name)* RPAREN => { CODE: LIST, ITEMS: $... }
+    preparable <- query / insert_stmt / update_stmt / delete_stmt
+    execute_stmt <- KW_EXECUTE name execute_args? => { CODE: EXECUTE, NAME: $2, ARGS: $3 }
+    execute_args <- LPAREN expr (COMMA expr)* RPAREN => { CODE: LIST, ITEMS: $... }
+
+    // DEALLOCATE [PREPARE] name | ALL: a prepared statement dropped.
+    deallocate_stmt <- KW_DEALLOCATE KW_PREPARE? KW_ALL => { CODE: DEALLOCATE }
+                     / KW_DEALLOCATE KW_PREPARE? name => { CODE: DEALLOCATE, NAME: $3 }
+    alter_stmt <- KW_ALTER drop_kind if_exists? qname KW_RENAME KW_TO name
+                  => { CODE: ALTER_RENAME, KIND: $2, IF_EXISTS: $3, NAME: $4, TARGET: $7 }
+                / KW_ALTER KW_TABLE if_exists? qname alter_column
+                  => { CODE: ALTER_TABLE, IF_EXISTS: $3, NAME: $4, VALUE: $5 }
+    alter_column <- KW_ADD KW_COLUMN? if_not_exists? column_def => { CODE: ADD_COLUMN, IF_EXISTS: $3, VALUE: $4 }
+                  / KW_DROP KW_COLUMN? if_exists? name drop_behavior?
+                    => { CODE: DROP_COLUMN, IF_EXISTS: $3, NAME: $4, OP: $5 }
+                  / KW_RENAME KW_COLUMN? name KW_TO name => { CODE: RENAME_COLUMN, NAME: $3, TARGET: $5 }
+
+    // ── DML
+
+    insert_stmt <- KW_INSERT KW_INTO qname as_alias? paren_names? insert_source on_conflict? returning?
+                   => { CODE: INSERT, NAME: $3, ALIAS: $4, COLS: $5, QUERY: $6, CONFLICT: $7, RETURNING: $8 }
+    on_conflict <- KW_ON KW_CONFLICT conflict_target? KW_DO conflict_action
+                   => { CODE: ON_CONFLICT, TARGET: $3, VALUE: $5 }
+    conflict_target <- LPAREN name_list RPAREN => { CODE: CONFLICT_COLS, COLS: $2 }
+                     / KW_ON KW_CONSTRAINT name => { CODE: CONFLICT_CONSTRAINT, NAME: $3 }
+    conflict_action <- KW_NOTHING => { CODE: DO_NOTHING }
+                     / KW_UPDATE KW_SET set_items where_clause? => { CODE: DO_UPDATE, SETS: $3, WHERE: $4 }
+    returning <- KW_RETURNING select_items
+    update_stmt <- KW_UPDATE qname as_alias? KW_SET set_items where_clause? returning?
+                   => { CODE: UPDATE, NAME: $2, ALIAS: $3, SETS: $5, WHERE: $6, RETURNING: $7 }
+    insert_source <- KW_DEFAULT KW_VALUES => { CODE: DEFAULT_VALUES }
+                   / query
+    as_alias <- KW_AS name
+    set_items <- set_item (COMMA set_item)* => { CODE: LIST, ITEMS: $... }
+    set_item <- name EQ expr => { CODE: SET_ITEM, NAME: $1, VALUE: $3 }
+    delete_stmt <- KW_DELETE KW_FROM qname as_alias? where_clause? returning?
+                   => { CODE: DELETE, NAME: $3, ALIAS: $4, WHERE: $5, RETURNING: $6 }
+    txn_stmt <- KW_BEGIN txn_word? txn_modes? => { CODE: BEGIN, ITEMS: $3 }
+              / KW_START KW_TRANSACTION txn_modes? => { CODE: BEGIN, ITEMS: $3 }
+              / KW_COMMIT txn_word? => { CODE: COMMIT }
+              / KW_END txn_word? => { CODE: COMMIT }
+              / KW_ROLLBACK txn_word? rollback_to? => { CODE: ROLLBACK, NAME: $3 }
+              / KW_SAVEPOINT name => { CODE: SAVEPOINT, NAME: $2 }
+              / KW_RELEASE KW_SAVEPOINT? name => { CODE: RELEASE, NAME: $3 }
+    txn_word <- KW_TRANSACTION / KW_WORK
+    // The modes: every isolation level is had (one transaction at a time);
+    // READ ONLY is kept (transaction_read_only) and writes fail.
+    txn_modes <- txn_mode (COMMA? txn_mode)* => { CODE: LIST, ITEMS: $... }
+    txn_mode <- KW_ISOLATION KW_LEVEL KW_SERIALIZABLE => { CODE: TXN_MODE, OP: $1, VALUE: $3 }
+              / KW_ISOLATION KW_LEVEL KW_REPEATABLE KW_READ => { CODE: TXN_MODE, OP: $1, VALUE: $3 }
+              / KW_ISOLATION KW_LEVEL KW_READ KW_COMMITTED => { CODE: TXN_MODE, OP: $1, VALUE: $4 }
+              / KW_ISOLATION KW_LEVEL KW_READ KW_UNCOMMITTED => { CODE: TXN_MODE, OP: $1, VALUE: $4 }
+              / KW_READ KW_ONLY => { CODE: TXN_MODE, OP: $1, VALUE: $2 }
+              / KW_READ KW_WRITE => { CODE: TXN_MODE, OP: $1, VALUE: $2 }
+              / KW_NOT? KW_DEFERRABLE => { CODE: TXN_MODE, OP: $2, VALUE: $1 }
+    rollback_to <- KW_TO KW_SAVEPOINT? name
+
+    // ── Queries
+
+    query <- with_clause? set_query order_clause? limit_clause* locking_clause*
+             => { CODE: QUERY_EXPR, WITH: $1, BODY: $2, ORDER: $3, LIMIT: $4, OP: $5 }
+    with_clause <- KW_WITH KW_RECURSIVE? cte (COMMA cte)* => { CODE: WITH_CLAUSE, RECURSIVE: $2, ITEMS: $... }
+    cte <- name paren_names? KW_AS cte_materialized? LPAREN query RPAREN => { CODE: CTE, NAME: $1, COLS: $2, QUERY: $6 }
+    // [NOT] MATERIALIZED: a planner's hint; the engine's CTE is run once either way.
+    cte_materialized <- KW_MATERIALIZED => { CODE: LIST }
+                      / KW_NOT KW_MATERIALIZED => { CODE: LIST }
+    // FOR UPDATE | SHARE ...: a session's transaction holds the database
+    // (msqld's lock), so the rows read are locked as asked.
+    locking_clause <- KW_FOR lock_strength lock_option* => { CODE: LIST }
+    lock_strength <- KW_UPDATE => { CODE: LIST }
+                   / KW_NO KW_KEY KW_UPDATE => { CODE: LIST }
+                   / KW_SHARE => { CODE: LIST }
+                   / KW_KEY KW_SHARE => { CODE: LIST }
+    lock_option <- KW_OF qname_list => { CODE: LIST }
+                 / KW_NOWAIT => { CODE: LIST }
+                 / KW_SKIP KW_LOCKED => { CODE: LIST }
+
+    // UNION and EXCEPT left-associative, INTERSECT binding tighter.
+    set_query <- intersect_query
+                 ( set_word set_quant? intersect_query => { CODE: SET_OP, OP: $1, ALL: $2, LHS: $0, RHS: $3 } )*
+    set_word <- KW_UNION / KW_EXCEPT
+    set_quant <- KW_ALL / KW_DISTINCT
+    intersect_query <- primary_query
+                       ( KW_INTERSECT set_quant? primary_query => { CODE: SET_OP, OP: $1, ALL: $2, LHS: $0, RHS: $3 } )*
+    primary_query <- select_core / values_query / LPAREN query RPAREN
+
+    values_query <- KW_VALUES row_values (COMMA row_values)* => { CODE: VALUES, ITEMS: $... }
+    row_values <- LPAREN expr_list RPAREN
+
+    select_core <- KW_SELECT distinct_clause? select_items from_clause? where_clause? group_clause? having_clause?
+                   => { CODE: SELECT, DISTINCT: $2, ITEMS: $3, FROM: $4, WHERE: $5, GROUP: $6, HAVING: $7 }
+    distinct_clause <- KW_DISTINCT KW_ON LPAREN expr_list RPAREN => { CODE: DISTINCT_CLAUSE, OP: $1, ARGS: $4 }
+                     / KW_DISTINCT => { CODE: DISTINCT_CLAUSE, OP: $1 }
+                     / KW_ALL => { CODE: DISTINCT_CLAUSE, OP: $1 }
+    select_items <- select_item (COMMA select_item)* => { CODE: LIST, ITEMS: $... }
+    select_item <- STAR => { CODE: STAR_ITEM }
+                 / name DOT name DOT STAR => { CODE: STAR_ITEM, SCHEMA: $1, QUAL: $3 }
+                 / name DOT STAR => { CODE: STAR_ITEM, QUAL: $1 }
+                 / expr alias? => { CODE: SELECT_ITEM, VALUE: $1, ALIAS: $2 }
+    alias <- KW_AS col_label
+           / IDENT => { CODE: IDENTIFIER, VALUE: $1 }
+           / QIDENT => { CODE: IDENTIFIER, VALUE: $1 }
+           / bare_kw => { CODE: IDENTIFIER, VALUE: $1 }
+    // Keywords that are bare labels too (PostgreSQL's), as they were names
+    // before they were keywords: the cursor statements' (S3).
+    bare_kw <- KW_DECLARE / KW_CURSOR / KW_MOVE / KW_CLOSE / KW_SCROLL / KW_HOLD / KW_BINARY / KW_INSENSITIVE
+             / KW_ASENSITIVE / KW_PRIOR / KW_ABSOLUTE / KW_RELATIVE / KW_FORWARD / KW_BACKWARD / KW_NO
+
+    from_clause <- KW_FROM table_ref (COMMA table_ref)* => { CODE: LIST, ITEMS: $... }
+    table_ref <- table_primary
+                 ( KW_CROSS KW_JOIN table_primary => { CODE: JOIN, KIND: $1, LHS: $0, RHS: $3 }
+                 / KW_NATURAL join_type? KW_JOIN table_primary => { CODE: JOIN, NATURAL: $1, KIND: $2, LHS: $0, RHS: $4 }
+                 / join_type? KW_JOIN table_primary join_cond => { CODE: JOIN, KIND: $1, LHS: $0, RHS: $3, VALUE: $4 }
+                 )*
+    join_type <- KW_INNER => { CODE: JOIN_TYPE, OP: $1 }
+               / KW_LEFT KW_OUTER? => { CODE: JOIN_TYPE, OP: $1 }
+               / KW_RIGHT KW_OUTER? => { CODE: JOIN_TYPE, OP: $1 }
+               / KW_FULL KW_OUTER? => { CODE: JOIN_TYPE, OP: $1 }
+    join_cond <- KW_ON expr => { CODE: ON_COND, VALUE: $2 }
+               / KW_USING LPAREN name_list RPAREN => { CODE: USING_COLS, COLS: $3 }
+    table_primary <- LPAREN query RPAREN table_alias? => { CODE: SUBQUERY_REF, QUERY: $2, ALIAS: $4 }
+                   / KW_LATERAL lateral_item => { CODE: LATERAL, VALUE: $2 }
+                   / LPAREN table_ref RPAREN
+                   / qname func_args? table_alias? => { CODE: TABLE_REF, NAME: $1, ARGS: $2, ALIAS: $3 }
+    // LATERAL: a subquery's; a function's is so anyway.
+    lateral_item <- LPAREN query RPAREN table_alias? => { CODE: SUBQUERY_REF, QUERY: $2, ALIAS: $4 }
+                  / name func_args table_alias? => { CODE: TABLE_REF, NAME: $1, ARGS: $2, ALIAS: $3 }
+    func_args <- LPAREN expr_list? RPAREN => { CODE: FUNC_ARGS, ARGS: $2 }
+    table_alias <- KW_AS? alias_name paren_names? => { CODE: TABLE_ALIAS, NAME: $2, COLS: $3 }
+    alias_name <- IDENT / QIDENT / bare_kw
+
+    where_clause <- KW_WHERE expr
+    group_clause <- KW_GROUP KW_BY expr_list
+    having_clause <- KW_HAVING expr
+    order_clause <- KW_ORDER KW_BY order_item (COMMA order_item)* => { CODE: LIST, ITEMS: $... }
+    order_item <- expr order_dir? nulls_order? => { CODE: ORDER_ITEM, VALUE: $1, DESC: $2, NULLS: $3 }
+    order_dir <- KW_ASC / KW_DESC
+    nulls_order <- KW_NULLS KW_FIRST => { CODE: NULLS_ORDER, OP: $2 }
+                 / KW_NULLS KW_LAST => { CODE: NULLS_ORDER, OP: $2 }
+    limit_clause <- KW_LIMIT KW_ALL => { CODE: LIMIT_N, ALL: $2 }
+                  / KW_LIMIT expr => { CODE: LIMIT_N, VALUE: $2 }
+                  / KW_OFFSET expr row_word? => { CODE: OFFSET_N, VALUE: $2 }
+                  / KW_FETCH first_next row_word KW_ONLY => { CODE: FETCH_ONE }
+                  / KW_FETCH first_next expr row_word KW_ONLY => { CODE: LIMIT_N, VALUE: $3 }
+    first_next <- KW_FIRST / KW_NEXT
+    row_word <- KW_ROWS / KW_ROW
+
+    // ── Names and types
+
+    name <- name_token => { CODE: IDENTIFIER, VALUE: $1 }
+    name_token <- IDENT / QIDENT / kw_name
+    kw_name <- KW_FIRST / KW_LAST / KW_NULLS / KW_KEY / KW_OVER / KW_FILTER / KW_TEMP / KW_TEMPORARY
+             / KW_PARTITION / KW_ROWS / KW_RANGE / KW_GROUPS / KW_UNBOUNDED / KW_PRECEDING
+             / KW_FOLLOWING / KW_CURRENT / KW_ROW / KW_ANY / KW_DATE / KW_TIME / KW_TIMESTAMP
+             / KW_INTERVAL / KW_WITHOUT / KW_ZONE / KW_EXTRACT / KW_SOME / KW_INDEX / KW_VIEW
+             / KW_TRANSACTION / KW_WORK / KW_BEGIN / KW_COMMIT / KW_ROLLBACK / KW_SAVEPOINT
+             / KW_RELEASE / KW_CONFLICT / KW_NOTHING / KW_TRUNCATE / KW_NEXT / KW_TRIM / KW_TO
+             / KW_IF / KW_SET / KW_ESCAPE / KW_PRECISION / KW_VARYING / KW_INSERT / KW_UPDATE
+             / KW_DELETE / KW_VALUES / KW_RECURSIVE / KW_DOUBLE / KW_CHARACTER / KW_START
+             / KW_ALTER / KW_RENAME / KW_CASCADE / KW_RESTRICT / KW_REPLACE / KW_SCHEMA / KW_SHOW / KW_RESET / KW_BY
+             / KW_ADD / KW_CHECKPOINT / KW_DEALLOCATE / KW_PREPARE / KW_EXECUTE / KW_OPERATOR
+             / KW_ISOLATION / KW_LEVEL / KW_READ / KW_WRITE / KW_DEFERRABLE / KW_SERIALIZABLE / KW_REPEATABLE
+             / KW_COMMITTED / KW_UNCOMMITTED / KW_VACUUM / KW_REINDEX / KW_MATERIALIZED / KW_SHARE / KW_NOWAIT
+             / KW_SKIP / KW_LOCKED / KW_OF / KW_SESSION / KW_CHARACTERISTICS / bare_kw
+    // A column's label after AS: any name, a reserved word too (PostgreSQL's ColLabel).
+    col_label <- name
+               / reserved_kw => { CODE: IDENTIFIER, VALUE: $1 }
+    reserved_kw <- KW_ALL / KW_AND / KW_AS / KW_ASC / KW_BETWEEN / KW_CASE / KW_CAST / KW_COLLATE / KW_CREATE
+                 / KW_CROSS / KW_DEFAULT / KW_DESC / KW_DISTINCT / KW_DROP / KW_ELSE / KW_END / KW_EXCEPT
+                 / KW_EXISTS / KW_FALSE / KW_FROM / KW_FULL / KW_GROUP / KW_HAVING / KW_ILIKE / KW_IN
+                 / KW_INNER / KW_INTERSECT / KW_INTO / KW_IS / KW_ISNULL / KW_JOIN / KW_LEFT / KW_LIKE
+                 / KW_LIMIT / KW_NATURAL / KW_NOT / KW_NOTNULL / KW_NULL / KW_OFFSET / KW_ON / KW_OR
+                 / KW_ORDER / KW_OUTER / KW_PRIMARY / KW_RIGHT / KW_SELECT / KW_SYMMETRIC / KW_TABLE / KW_THEN
+                 / KW_TRUE / KW_UNION / KW_UNIQUE / KW_USING / KW_WHEN / KW_WHERE / KW_WITH / KW_RETURNING
+                 / KW_DO / KW_CONSTRAINT / KW_CHECK / KW_FETCH / KW_ONLY / KW_FOR / KW_LEADING / KW_TRAILING
+                 / KW_BOTH / KW_REFERENCES / KW_FOREIGN / KW_COLUMN / KW_VERBOSE / KW_ANALYZE / KW_EXPLAIN
+                 / KW_LATERAL / KW_ARRAY
+    name_list <- name (COMMA name)* => { CODE: LIST, ITEMS: $... }
+    // A relation's name, its schema's before it or not.
+    qname <- name DOT name => { CODE: QNAME, SCHEMA: $1, NAME: $3 }
+           / name
+    qname_list <- qname (COMMA qname)* => { CODE: LIST, ITEMS: $... }
+    paren_names <- LPAREN name_list RPAREN
+
+    // T[] (any count of [] or [n]: one dimension, PostgreSQL's), T ARRAY[n]?.
+    type_name <- type_base array_dims => { CODE: ARRAY_TYPE, TYPE: $1 }
+               / type_base
+    array_dims <- (LBRACKET INTEGER? RBRACKET)+
+                / KW_ARRAY (LBRACKET INTEGER RBRACKET)?
+    type_base <- KW_DOUBLE KW_PRECISION => { CODE: TYPE_NAME, NAME: "double precision" }
+               / KW_CHARACTER KW_VARYING type_mods? => { CODE: TYPE_NAME, NAME: "character varying", MODS: $3 }
+               / KW_TIMESTAMP type_mods? tz_spec? => { CODE: TYPE_NAME, NAME: "timestamp", MODS: $2, TZ: $3 }
+               / KW_TIME type_mods? tz_spec? => { CODE: TYPE_NAME, NAME: "time", MODS: $2, TZ: $3 }
+               / name DOT name type_mods? => { CODE: TYPE_NAME, SCHEMA: $1, NAME: $3, MODS: $4 }
+               / name type_mods? => { CODE: TYPE_NAME, NAME: $1, MODS: $2 }
+    tz_spec <- KW_WITH KW_TIME KW_ZONE => { CODE: TIME_ZONE, OP: $1 }
+             / KW_WITHOUT KW_TIME KW_ZONE => { CODE: TIME_ZONE, OP: $1 }
+    type_mods <- LPAREN INTEGER int_mod? RPAREN => { CODE: TYPE_MODS, LHS: $2, RHS: $3 }
+    int_mod <- COMMA INTEGER => { CODE: INT_MOD, VALUE: $2 }
+
+    // ── Expressions
+
+    expr_list <- expr (COMMA expr)* => { CODE: LIST, ITEMS: $... }
+
+    expr <- or_expr
+    or_expr <- and_expr ( KW_OR and_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    and_expr <- not_expr ( KW_AND not_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    not_expr <- KW_NOT not_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+              / is_expr
+    is_expr <- cmp_expr
+               ( KW_IS KW_NOT? is_what => { CODE: IS, LHS: $0, NEG: $2, OP: $3 }
+               / KW_IS KW_NOT? KW_DISTINCT KW_FROM cmp_expr => { CODE: IS, LHS: $0, NEG: $2, OP: $3, RHS: $5 }
+               / KW_ISNULL => { CODE: IS, LHS: $0, OP: $1 }
+               / KW_NOTNULL => { CODE: IS, LHS: $0, OP: $1 }
+               )*
+    is_what <- KW_NULL / KW_TRUE / KW_FALSE
+    cmp_expr <- pred_expr
+                ( cmp_op quant LPAREN query RPAREN => { CODE: QUANTIFIED, OP: $1, LHS: $0, ALL: $2, QUERY: $4 }
+                / cmp_op quant LPAREN expr RPAREN => { CODE: QUANTIFIED, OP: $1, LHS: $0, ALL: $2, RHS: $4 }
+                / cmp_op pred_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 }
+                / operator_ref quant LPAREN query RPAREN => { CODE: QUANTIFIED, OP: $1, LHS: $0, ALL: $2, QUERY: $4 }
+                / operator_ref quant LPAREN expr RPAREN => { CODE: QUANTIFIED, OP: $1, LHS: $0, ALL: $2, RHS: $4 }
+                )?
+    quant <- KW_ALL / KW_ANY / KW_SOME
+    cmp_op <- EQ / NE / NE2 / LE / GE / LT / GT
+
+    pred_expr <- other_expr
+                 ( KW_NOT? KW_BETWEEN KW_SYMMETRIC? other_expr KW_AND other_expr
+                       => { CODE: BETWEEN, LHS: $0, NEG: $1, SYMMETRIC: $3, ARGS: $... }
+                 / KW_NOT? KW_IN LPAREN query RPAREN => { CODE: IN_QUERY, LHS: $0, NEG: $1, QUERY: $4 }
+                 / KW_NOT? KW_IN LPAREN expr_list RPAREN => { CODE: IN_LIST, LHS: $0, NEG: $1, ARGS: $4 }
+                 / KW_NOT? like_word other_expr escape? => { CODE: LIKE, LHS: $0, NEG: $1, OP: $2, RHS: $3, ESCAPE: $4 }
+                 )?
+    like_word <- KW_LIKE / KW_ILIKE
+    escape <- KW_ESCAPE other_expr
+
+    // b_expr: no boolean operators (DEFAULT's value).
+    b_expr <- other_expr
+
+    // PostgreSQL's "any other operator": ||, the regular expressions' matches.
+    // An OPERATOR(op) before ANY (...) or ALL (...) is a quantified comparison's.
+    other_expr <- add_expr ( other_op !(quant LPAREN) add_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $3 } )*
+    other_op <- CONCAT / NLIKE_STAR / NLIKE_OP / LIKE_STAR / LIKE_OP / NTILDE_STAR / NTILDE / TILDE_STAR / TILDE
+              / CONTAINS / CONTAINED / OVERLAP / AMP / PIPE / HASH / SHL / SHR / operator_ref
+    // OPERATOR(pg_catalog.=): PostgreSQL's spelling of any operator, binding as
+    // "any other operator" whatever the operator is.
+    operator_ref <- KW_OPERATOR LPAREN name DOT op_symbol RPAREN => { CODE: OPERATOR_REF, SCHEMA: $3, OP: $5 }
+                  / KW_OPERATOR LPAREN op_symbol RPAREN => { CODE: OPERATOR_REF, OP: $3 }
+    op_symbol <- EQ / NE / NE2 / LE / GE / LT / GT / CONCAT / NLIKE_STAR / NLIKE_OP / LIKE_STAR / LIKE_OP
+               / NTILDE_STAR / NTILDE / TILDE_STAR / TILDE / CONTAINS / CONTAINED / OVERLAP / AMP / PIPE / HASH
+               / SHL / SHR / PLUS / MINUS / STAR / SLASH / PERCENT / CARET
+    add_expr <- mul_expr ( add_op mul_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    add_op <- PLUS / MINUS
+    mul_expr <- pow_expr ( mul_op pow_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    mul_op <- STAR / SLASH / PERCENT
+    pow_expr <- unary_expr ( CARET unary_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    unary_expr <- MINUS unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / PLUS unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / TILDE unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / operator_ref unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / cast_expr
+    cast_expr <- primary ( DCOLON type_name => { CODE: CAST, VALUE: $0, TYPE: $2 }
+                         / LBRACKET expr RBRACKET => { CODE: SUBSCRIPT, VALUE: $0, LHS: $2 }
+                         / LBRACKET expr? COLON expr? RBRACKET => { CODE: SUBSCRIPT, VALUE: $0, LHS: $2, OP: $3, RHS: $4 }
+                         / DOT name => { CODE: FIELD, VALUE: $0, NAME: $2 }
+                         / KW_COLLATE collation_name => { CODE: COLLATE, VALUE: $0, NAME: $2 }
+                         )*
+    // pg_catalog.default, as psql writes it: DEFAULT is a keyword.
+    collation_name <- name DOT (name / KW_DEFAULT) => { CODE: QNAME, SCHEMA: $1, NAME: $3 }
+                    / name
+
+    primary <- INTEGER => { CODE: LIT_INT, VALUE: $1 }
+             / DECIMAL => { CODE: LIT_DEC, VALUE: $1 }
+             / str_lit
+             / KW_NULL => { CODE: LIT_NULL }
+             / KW_DEFAULT => { CODE: DEFAULT_EXPR }
+             / KW_TRUE => { CODE: LIT_BOOL, VALUE: $1 }
+             / KW_FALSE => { CODE: LIT_BOOL, VALUE: $1 }
+             / PARAM => { CODE: PARAM_REF, VALUE: $1 }
+             / QMARK => { CODE: PARAM_REF, VALUE: $1 }
+             / KW_EXISTS LPAREN query RPAREN => { CODE: EXISTS, QUERY: $3 }
+             / LPAREN query RPAREN => { CODE: SUBQUERY, QUERY: $2 }
+             / LPAREN expr (COMMA expr)* RPAREN => { CODE: PAREN, ITEMS: $... }
+             / KW_ROW LPAREN expr_list? RPAREN => { CODE: ROW, ARGS: $3 }
+             / KW_ARRAY LBRACKET expr_list? RBRACKET => { CODE: ARRAY_CTOR, ARGS: $3 }
+             / KW_ARRAY LPAREN query RPAREN => { CODE: ARRAY_CTOR, QUERY: $3 }
+             / KW_CASE expr? when_clause+ else_clause? KW_END => { CODE: CASE, VALUE: $2, ITEMS: $3, ELSE: $4 }
+             / KW_CAST LPAREN expr KW_AS type_name RPAREN => { CODE: CAST, VALUE: $3, TYPE: $5 }
+             / KW_EXTRACT LPAREN extract_field KW_FROM expr RPAREN => { CODE: FUNC, NAME: $1, ARGS: $... }
+             / type_name str_lit => { CODE: CAST, TYPE: $1, VALUE: $2 }
+             / func_name LPAREN STAR RPAREN filter_clause? over_clause?
+                   => { CODE: FUNC, NAME: $1, STAR: $3, FILTER: $5, OVER: $6 }
+             / func_name LPAREN KW_DISTINCT expr_list order_clause? RPAREN filter_clause? over_clause?
+                   => { CODE: FUNC, NAME: $1, DISTINCT: $3, ARGS: $4, ORDER: $5, FILTER: $7, OVER: $8 }
+             / KW_TRIM LPAREN trim_spec? trim_args RPAREN => { CODE: TRIM, OP: $3, ARGS: $4 }
+             / func_name LPAREN expr_list? call_tail? order_clause? RPAREN filter_clause? over_clause?
+                   => { CODE: FUNC, NAME: $1, ARGS: $3, TAIL: $4, ORDER: $5, FILTER: $7, OVER: $8 }
+             / name DOT name DOT name => { CODE: COLUMN, SCHEMA: $1, QUAL: $3, NAME: $5 }
+             / name DOT name => { CODE: COLUMN, QUAL: $1, NAME: $3 }
+             / name => { CODE: COLUMN, NAME: $1 }
+    str_lit <- STRING => { CODE: LIT_STR, VALUE: $1 }
+             / ESTRING => { CODE: LIT_STR, VALUE: $1 }
+    extract_field <- str_lit
+                   / name => { CODE: WORD, VALUE: $1 }
+    // SQL's forms of calls: substring(s FROM a FOR b), position(a IN s).
+    call_tail <- KW_FROM expr for_tail? => { CODE: CALL_TAIL, OP: $1, LHS: $2, RHS: $3 }
+               / KW_FOR expr => { CODE: CALL_TAIL, OP: $1, LHS: $2 }
+               / KW_IN expr => { CODE: CALL_TAIL, OP: $1, LHS: $2 }
+    for_tail <- KW_FOR expr
+    // trim([LEADING | TRAILING | BOTH] [chars] FROM s), trim(s[, chars]).
+    trim_spec <- KW_LEADING / KW_TRAILING / KW_BOTH
+    trim_args <- KW_FROM expr_list => { CODE: TRIM_ARGS, ARGS: $2 }
+               / expr trim_rest? => { CODE: TRIM_ARGS, VALUE: $1, TAIL: $2 }
+    trim_rest <- KW_FROM expr_list => { CODE: TRIM_FROM, ARGS: $2 }
+               / (COMMA expr)+ => { CODE: LIST, ITEMS: $... }
+    func_name <- qname
+               / name / KW_LEFT => { CODE: IDENTIFIER, VALUE: $1 } / KW_RIGHT => { CODE: IDENTIFIER, VALUE: $1 }
+    // TEMP: every table of a database is its session's (the store is in memory).
+    temp <- KW_TEMPORARY / KW_TEMP
+    filter_clause <- KW_FILTER LPAREN KW_WHERE expr RPAREN
+    over_clause <- KW_OVER LPAREN partition_clause? order_clause? frame_clause? RPAREN
+                   => { CODE: WINDOW, PARTITION: $3, ORDER: $4, FRAME: $5 }
+    partition_clause <- KW_PARTITION KW_BY expr_list
+    frame_clause <- frame_mode KW_BETWEEN frame_bound KW_AND frame_bound => { CODE: WINDOW_FRAME, OP: $1, LHS: $3, RHS: $5 }
+                  / frame_mode frame_bound => { CODE: WINDOW_FRAME, OP: $1, LHS: $2 }
+    frame_mode <- KW_ROWS / KW_RANGE / KW_GROUPS
+    frame_bound <- KW_UNBOUNDED KW_PRECEDING => { CODE: FRAME_BOUND, OP: $1, KIND: $2 }
+                 / KW_UNBOUNDED KW_FOLLOWING => { CODE: FRAME_BOUND, OP: $1, KIND: $2 }
+                 / KW_CURRENT KW_ROW => { CODE: FRAME_BOUND, OP: $1 }
+                 / cmp_expr preceding_following => { CODE: FRAME_BOUND, VALUE: $1, KIND: $2 }
+    preceding_following <- KW_PRECEDING / KW_FOLLOWING
+    when_clause <- KW_WHEN expr KW_THEN expr => { CODE: WHEN, LHS: $2, RHS: $4 }
+    else_clause <- KW_ELSE expr
+}

@@ -213,6 +213,13 @@ patterns and reports the cheapest; `xFilter` passes the bound values to `open()`
 SQLite types (identifier to text). A relation is not tied to SQLite: the adapter is generic over
 `Relation`.
 
+**Memoria's SQL engine** (docs/sql-engine-design.md 6.5, R3–R4), datascope's engine since
+2026-12-05: each relation is an external relation of the engine through the table model
+(`tables::introspect_relation`); the binder chooses the pattern from the equalities of the
+relation's columns to constants and parameters, or to the columns of what is joined before it
+(a bind join, opening the relation per row, as SQLite's nested loop over a virtual table did).
+SQLite stays the engine of a core-only build.
+
 **Datalog (later).** Each relation becomes an extensional predicate; a goal's bound arguments
 select the access pattern, and the cursor's rows are its facts. The access patterns and cost
 estimates are what a Datalog planner needs for join ordering, so nothing in layer 2 changes.

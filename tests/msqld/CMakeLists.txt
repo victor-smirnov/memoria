@@ -1,0 +1,44 @@
+# Copyright 2026 Ralph Montague
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# msqld (docs/msql-design.md, M-c), label `msqld`:
+#  - msqld.protocol: a client of the protocol in Python, message by message;
+#  - msqld.msql_remote: msql's remote connections (msql_remote_test.py);
+#  - msqld.psql: psql against msqld on tests/msql/formats.sql, its output
+#    compared with PostgreSQL's (tests/msql/formats.expected), when psql is here.
+
+if (NOT TARGET msqld)
+  return()
+endif()
+find_program(MSQLD_PYTHON python3)
+if (MSQLD_PYTHON)
+  add_test(NAME msqld.protocol
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol)
+  set_tests_properties(msqld.protocol PROPERTIES LABELS msqld TIMEOUT 300)
+endif()
+find_program(MSQLD_PSQL psql)
+if (MSQLD_PYTHON)
+  # msql's remote connections: against msqld, and against a temporary
+  # PostgreSQL cluster when its server is installed.
+  add_test(NAME msqld.msql_remote
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msql_remote_test.py $<TARGET_FILE:msqld> $<TARGET_FILE:msql>
+            "${MSQLD_PSQL}" ${CMAKE_CURRENT_BINARY_DIR}/msql_remote)
+  set_tests_properties(msqld.msql_remote PROPERTIES LABELS "msqld;msql" TIMEOUT 300)
+endif()
+if (MSQLD_PSQL AND MSQLD_PYTHON)
+  add_test(NAME msqld.psql
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/psql_test.py $<TARGET_FILE:msqld> ${MSQLD_PSQL}
+            ${CMAKE_SOURCE_DIR}/tests/msql/formats.sql ${CMAKE_SOURCE_DIR}/tests/msql/formats.expected)
+  set_tests_properties(msqld.psql PROPERTIES LABELS msqld TIMEOUT 300)
+endif()

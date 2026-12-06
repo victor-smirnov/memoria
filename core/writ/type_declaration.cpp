@@ -19,6 +19,9 @@
 
 #include <logos/writ/datatype.hpp>
 
+#include <string>
+#include <unordered_map>
+
 namespace memoria {
 
 Expected<U8String> normalize_type_declaration(U8StringView type_decl) {
@@ -27,6 +30,28 @@ Expected<U8String> normalize_type_declaration(U8StringView type_decl) {
         return make_error(ErrorCode::PARSE_ERROR, "not a datatype declaration: {}", dt.error());
     }
     return U8String(dt->to_cxx_string());
+}
+
+Expected<TypeDeclarationForms> type_declaration_forms(U8StringView type_decl)
+{
+    // Parsed once a text a thread (C19 of docs/sql-engine-design.md: a
+    // container's find made and parsed its type's signature every time, ~100,000
+    // instructions); a bounded cache, emptied when full.
+    thread_local std::unordered_map<std::string, TypeDeclarationForms> cache;
+    const std::string key(type_decl.data(), type_decl.size());
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    auto dt = logos::writ::datatype::Datatype::parse(std::string_view(key));
+    if (!dt) {
+        return make_error(ErrorCode::PARSE_ERROR, "not a datatype declaration: {}", dt.error());
+    }
+    TypeDeclarationForms forms{U8String(dt->to_cxx_string()), U8String(dt->to_string())};
+    if (cache.size() >= 4096) {
+        cache.clear();
+    }
+    cache.emplace(key, forms);
+    return forms;
 }
 
 Expected<U8String> type_declaration_text(U8StringView type_decl) {

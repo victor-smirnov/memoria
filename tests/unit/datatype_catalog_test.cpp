@@ -20,10 +20,15 @@
 #include <memoria/core/datatypes/catalog.hpp>
 #include <memoria/core/datatypes/datatypes.hpp>
 #include <memoria/core/datatypes/writ_doc_dt.hpp>
+#include <memoria/core/datatypes/writ_key_dt.hpp>
+#include <memoria/core/tools/writ_keys.hpp>
 #include <memoria/core/tools/writ_datatypes.hpp>
 #include <memoria/memoria_core.hpp>
 
 #include <logos/writ/document.hpp>
+#include <logos/writ/text_parser.hpp>
+#include <logos/writ/compound_types.hpp>
+#include <logos/writ/object_array.hpp>
 
 #include "expected_checks.hpp"
 
@@ -145,8 +150,7 @@ TEST_CASE("catalog: the static order is the Writ order", "[datatypes][catalog]")
     check_order<TimestampWithTZ>(i64);
     check_order<Date>(i64);
     check_order<TimeWithTZ>(i64);
-    auto i32 = int_values<int32_t>(10);
-    check_order<Time>(i32);
+    check_order<Time>(i64);
 
     std::mt19937_64 rng(11);
     std::vector<UUID> uuids{UUID(), UUID(0, 1), UUID(1, 0), UUID(~0ull, ~0ull)};
@@ -233,4 +237,83 @@ TEST_CASE("catalog: conversion is strict", "[datatypes][catalog]") {
     auto err = dt_convert(datatype_of<TinyInt>(), ar, f64(1.5));
     REQUIRE_FALSE(err.has_value());
     CHECK(to_string(err.error()).find("a float does not convert") != std::string::npos);
+}
+
+
+// WritTuple (12.1, C10 of docs/sql-engine-design.md): an array of ordered values,
+// ordered element by element, a prefix before its extensions; a map anywhere in it
+// is not a tuple (Writ does not order maps).
+TEST_CASE("catalog: tuples are arrays of ordered values, ordered element by element", "[datatypes][catalog]") {
+    InitMemoriaCoreExplicit();
+    const DatatypeDescr& dt = datatype_of<WritTuple>();
+    CHECK(dt.has(DTCap::ORDERED));
+    CHECK(dt.form == WritForm::TUPLE);
+
+    std::vector<lw::WritCtr> docs;
+    auto val = [&](std::string_view text) {
+        docs.push_back(require_ok(lw::text_parse(text)));
+        return docs.back().root();
+    };
+
+    CHECK(dt_holds(dt, val("[1, \"a\", [2, null], 1.5]")));
+    CHECK(dt_holds(dt, val("[]")));
+    CHECK_FALSE(dt_holds(dt, val("1")));
+    CHECK_FALSE(dt_holds(dt, val("[1, {a: 1}]")));
+    CHECK_FALSE(dt_holds(dt, val("[[{a: 1}]]")));
+
+    // In order: null first, a prefix before its extensions, then element by element.
+    const std::vector<std::string_view> ordered{
+        "[]", "[null]", "[null, 5]", "[1]", "[1, \"a\"]", "[1, \"a\", 0]", "[1, \"b\"]", "[2, \"a\"]", "[\"a\"]",
+    };
+    std::vector<WritKeyImage> keys;
+    for (auto text: ordered) {
+        keys.push_back(require_ok(writ_key_image(dt, val(text))));
+        require_ok(writ_key_check(dt, keys.back().view()));
+    }
+    for (size_t a = 0; a < keys.size(); a++) {
+        for (size_t b = 0; b < keys.size(); b++) {
+            INFO(ordered[a] << " vs " << ordered[b]);
+            CHECK(keys[a].view().compare(keys[b].view()) == (a < b ? -1 : (a > b ? 1 : 0)));
+            CHECK(sign(*dt_compare(dt, writ_key_value(keys[a].view()), writ_key_value(keys[b].view()))) == (a < b ? -1 : (a > b ? 1 : 0)));
+        }
+    }
+    // Equal values, equal keys: an integer whatever its width, a decimal whatever its scale.
+    CHECK(require_ok(writ_key_image(dt, val("[1, 2.50m]"))).view() == require_ok(writ_key_image(dt, val("[1, 2.5m]"))).view());
+    CHECK_FALSE(writ_key_image(dt, val("[{a: 1}]")).has_value());
+}
+
+// WritKeyBuilder: an image made in place equals the compactified one's value, is
+// a valid image, and the builder takes the next key after start().
+TEST_CASE("catalog: keys built in place are keys", "[datatypes][catalog]") {
+    InitMemoriaCoreExplicit();
+    const DatatypeDescr& dt = datatype_of<WritTuple>();
+    auto b = require_ok(WritKeyBuilder::make(64));
+
+    // [i, s, 2.5m] in `ar`.
+    auto tuple = [](lw::Arena& ar, int64_t i, std::string_view s) {
+        auto* arr = require_ok(lw::ObjectArray::create(ar, 3));
+        require_ok(arr->push_back(require_ok(lw::make_i64_in(ar, i)), ar));
+        require_ok(arr->push_back(require_ok(lw::make_str_in(ar, s)), ar));
+        auto* d = require_ok(lw::Decimal::create(ar, 25, 1, false));
+        lw::AnyVal dv;
+        dv.set_ref(d);
+        require_ok(arr->push_back(dv, ar));
+        lw::AnyVal a;
+        a.set_ref(arr);
+        return a;
+    };
+    const std::string long_text(500, 'x');
+    for (auto [i, text]: std::vector<std::pair<int64_t, std::string_view>>{{1, "a"}, {-7, ""}, {int64_t(1) << 60, long_text}}) {
+        INFO(i << " " << text.size());
+        Doc doc;
+        const auto compact = require_ok(writ_key_image(dt, tuple(doc.arena(), i, text)));
+        auto* ar = require_ok(b.start(64 + text.size() * 2 + 256));
+        const WritKeyView k = require_ok(b.finish(dt, tuple(*ar, i, text)));
+        require_ok(writ_key_check(dt, k));
+        CHECK(k == compact.view());
+        CHECK(k.hash() == compact.view().hash());
+    }
+    auto* ar = require_ok(b.start());
+    CHECK_FALSE(b.finish(dt, require_ok(lw::make_i64_in(*ar, 1))).has_value());
+    CHECK_FALSE(b.finish(datatype_of<WritDoc>(), tuple(*ar, 1, "a")).has_value());
 }

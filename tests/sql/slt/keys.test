@@ -1,0 +1,581 @@
+# Composite keys (docs/sql-engine-design.md, 12.1, C10 and C14): unique keys and
+# indexes of several columns, kept as tuple keys (values, row id) in a Set of
+# WritTuple. The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE ev(a integer, b text, c numeric(8,2), d date, PRIMARY KEY (a, b))
+
+statement ok
+CREATE UNIQUE INDEX ev_cd ON ev(c, d)
+
+statement ok
+INSERT INTO ev VALUES (1, 'x', 1.50, '2026-01-01'), (1, 'y', 1.50, '2026-01-02'), (2, 'x', 2, '2026-01-01')
+
+statement error
+INSERT INTO ev VALUES (1, 'x', 9, '2026-02-01')
+
+statement error
+INSERT INTO ev VALUES (3, 'z', 1.5, '2026-01-01')
+
+statement error
+INSERT INTO ev VALUES (3, 'z', 1.500, '2026-01-01')
+
+statement ok
+INSERT INTO ev VALUES (3, 'z', 1.5, NULL), (4, 'z', 1.5, NULL)
+
+statement error
+UPDATE ev SET b = 'x' WHERE a = 1 AND b = 'y'
+
+statement ok
+UPDATE ev SET a = a + 10
+
+statement ok
+UPDATE ev SET a = a - 10
+
+statement ok
+UPDATE ev SET b = 'w' WHERE a = 1 AND b = 'y'
+
+statement ok
+INSERT INTO ev VALUES (1, 'y', 7, '2026-03-01')
+
+statement ok
+DELETE FROM ev WHERE a = 2
+
+statement ok
+INSERT INTO ev VALUES (2, 'x', 2, '2026-01-01')
+
+query ITRT rowsort
+SELECT a, b, c, d FROM ev
+----
+1
+w
+1.500
+2026-01-02
+1
+x
+1.500
+2026-01-01
+1
+y
+7.000
+2026-03-01
+2
+x
+2.000
+2026-01-01
+3
+z
+1.500
+NULL
+4
+z
+1.500
+NULL
+
+statement ok
+CREATE TABLE p(x integer, y integer, z text)
+
+statement ok
+INSERT INTO p VALUES (1, 1, 'a'), (1, 2, 'b'), (1, 1, 'c'), (NULL, 1, 'd'), (NULL, 1, 'e')
+
+statement error
+CREATE UNIQUE INDEX p_xy ON p(x, y)
+
+statement ok
+CREATE INDEX p_xy ON p(x, y)
+
+statement ok
+DELETE FROM p WHERE z = 'c'
+
+statement ok
+CREATE UNIQUE INDEX p_xy2 ON p(x, y)
+
+statement error
+INSERT INTO p VALUES (1, 2, 'f')
+
+statement ok
+INSERT INTO p VALUES (NULL, 2, 'f'), (2, 2, 'g')
+
+statement ok
+CREATE TABLE f(k double precision, s char(4), t timestamp, UNIQUE (k, s, t))
+
+statement ok
+INSERT INTO f VALUES (0.0, 'ab', '2026-01-01 10:00'), (1e10, 'ab', '2026-01-01 10:00')
+
+statement error
+INSERT INTO f VALUES (-0.0, 'ab  ', '2026-01-01 10:00:00')
+
+statement ok
+INSERT INTO f VALUES (-0.0, 'ab', '2026-01-01 10:00:01')
+
+query R nosort
+SELECT count(*) FROM f
+----
+3.000
+
+query IIT rowsort
+SELECT x, y, z FROM p
+----
+1
+1
+a
+1
+2
+b
+2
+2
+g
+NULL
+1
+d
+NULL
+1
+e
+NULL
+2
+f
+
+# ---- reads by an index (C5): equalities on an index's leading columns
+statement ok
+CREATE TABLE big(id integer PRIMARY KEY, g integer, h text, n numeric)
+
+statement ok
+INSERT INTO big WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300) SELECT i, i % 7, 'h' || (i % 5), i / 4.0 FROM r
+
+statement ok
+INSERT INTO big VALUES (1000, NULL, NULL, NULL)
+
+statement ok
+CREATE INDEX big_gh ON big(g, h)
+
+statement ok
+CREATE INDEX big_n ON big(n)
+
+query ITR nosort
+SELECT id, h, n FROM big WHERE id = 17
+----
+17
+h2
+4.250
+
+query I nosort
+SELECT count(*) FROM big WHERE g = 3
+----
+43
+
+query I rowsort
+SELECT id FROM big WHERE g = 3 AND h = 'h4'
+----
+129
+164
+199
+234
+24
+269
+59
+94
+
+query I nosort
+SELECT count(*) FROM big WHERE g = NULL
+----
+0
+
+query I nosort
+SELECT id FROM big WHERE n = 2.5
+----
+10
+
+query I nosort
+SELECT id FROM big WHERE n = 2.50
+----
+10
+
+query I nosort
+SELECT id FROM big WHERE id = 3::bigint
+----
+3
+
+query I nosort
+SELECT id FROM big WHERE g = 2 ORDER BY id LIMIT 3
+----
+2
+9
+16
+
+query IT rowsort
+SELECT ev.a, big.h FROM ev JOIN big ON big.id = ev.a
+----
+1
+h1
+1
+h1
+1
+h1
+2
+h2
+3
+h3
+4
+h4
+
+query IT rowsort
+SELECT p.y, big.h FROM p, big WHERE big.g = p.y AND big.h = 'h1'
+----
+108 values hashing to 0cb0f34905cc976665f4cd93917d2a0e
+
+query II rowsort
+SELECT a, (SELECT count(*) FROM big WHERE big.g = ev.a) FROM ev
+----
+1
+43
+1
+43
+1
+43
+2
+43
+3
+43
+4
+43
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE big SET g = 100 WHERE id = 5
+
+statement ok
+DELETE FROM big WHERE id = 6
+
+query I rowsort
+SELECT id FROM big WHERE g = 100
+----
+5
+
+query I nosort
+SELECT count(*) FROM big WHERE id = 6
+----
+0
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM big WHERE g = 100
+----
+0
+
+query I nosort
+SELECT count(*) FROM big WHERE id = 6
+----
+1
+
+# ---- UPDATE and DELETE by an index
+statement ok
+UPDATE big SET h = 'upd' WHERE id = 10
+
+statement ok
+UPDATE big SET h = h || '!' WHERE g = 4 AND h = 'h0'
+
+statement error
+UPDATE big SET id = 11 WHERE id = 12
+
+statement ok
+UPDATE big SET id = 2000 WHERE id = 12
+
+statement ok
+DELETE FROM big WHERE g = 6 AND id > 100
+
+statement ok
+DELETE FROM big WHERE id = NULL
+
+statement ok
+DELETE FROM big WHERE n = 7.25
+
+query ITT rowsort
+SELECT id, g, h FROM big WHERE id IN (10, 12, 2000, 29) OR h LIKE '%!'
+----
+10
+3
+upd
+130
+4
+h0!
+165
+4
+h0!
+200
+4
+h0!
+2000
+5
+h2
+235
+4
+h0!
+25
+4
+h0!
+270
+4
+h0!
+60
+4
+h0!
+95
+4
+h0!
+
+query I nosort
+SELECT count(*) FROM big
+----
+271
+
+query I nosort
+SELECT count(*) FROM big WHERE g = 6
+----
+14
+
+# ---- ranges by an index: numerics ordered by their key text, negatives too
+statement ok
+CREATE TABLE r(id integer PRIMARY KEY, n numeric, t text, d date, f double precision, k integer)
+
+statement ok
+CREATE INDEX r_n ON r(n)
+
+statement ok
+CREATE INDEX r_t ON r(t)
+
+statement ok
+CREATE INDEX r_kd ON r(k, d)
+
+statement ok
+CREATE INDEX r_f ON r(f)
+
+statement ok
+INSERT INTO r VALUES (1, -100.5, 'apple', '2026-01-01', -1.5, 1), (2, -100.25, 'apples', '2026-01-02', 0, 1), (3, -2, 'b', '2026-02-01', 2.5, 1), (4, -0.001, 'banana', '2025-12-31', 'NaN', 2), (5, 0, '', '2026-01-15', 1e30, 2), (6, 0.001, 'a', '2026-01-10', -0.0, 2), (7, 1.5, 'Apple', '2026-03-01', 3, 1), (8, 1.50, 'c', NULL, 4, NULL), (9, 10, NULL, '2026-01-01', NULL, 1), (10, 99999999999999999999.5, 'zz', '2026-01-01', 5, 2), (11, -99999999999999999999.5, 'zz', '2026-01-01', 6, 2), (12, NULL, 'q', '2026-01-01', 7, 2)
+
+query I rowsort
+SELECT id FROM r WHERE n > -100.3
+----
+10
+2
+3
+4
+5
+6
+7
+8
+9
+
+query I rowsort
+SELECT id FROM r WHERE n >= -100.25 AND n < 0
+----
+2
+3
+4
+
+query I rowsort
+SELECT id FROM r WHERE n BETWEEN -2 AND 1.5
+----
+3
+4
+5
+6
+7
+8
+
+query I rowsort
+SELECT id FROM r WHERE n <= -100.25
+----
+1
+11
+2
+
+query I rowsort
+SELECT id FROM r WHERE 1.5 < n
+----
+10
+9
+
+query I rowsort
+SELECT id FROM r WHERE n > NULL
+----
+
+query I rowsort
+SELECT id FROM r WHERE t >= 'apple' AND t < 'b'
+----
+1
+2
+
+query I rowsort
+SELECT id FROM r WHERE t > 'b'
+----
+10
+11
+12
+4
+8
+
+query I rowsort
+SELECT id FROM r WHERE t <= 'a'
+----
+5
+6
+7
+
+query I rowsort
+SELECT id FROM r WHERE k = 1 AND d > '2026-01-01'
+----
+2
+3
+7
+
+query I rowsort
+SELECT id FROM r WHERE k = 2 AND d BETWEEN '2025-12-31' AND '2026-01-10'
+----
+10
+11
+12
+4
+6
+
+query I rowsort
+SELECT id FROM r WHERE f > 0
+----
+10
+11
+12
+3
+4
+5
+7
+8
+
+query I rowsort
+SELECT id FROM r WHERE f >= -1.5 AND f <= 0
+----
+1
+2
+6
+
+query I rowsort
+SELECT id FROM r WHERE f > 1e29
+----
+4
+5
+
+query I rowsort
+SELECT id FROM r WHERE id > 3 AND id <= 7
+----
+4
+5
+6
+7
+
+statement ok
+UPDATE r SET k = 3 WHERE n > 1 AND n < 100
+
+statement ok
+DELETE FROM r WHERE t < 'apples'
+
+query IR rowsort
+SELECT id, k FROM r
+----
+10
+2.000
+11
+2.000
+12
+2.000
+2
+1.000
+3
+1.000
+4
+2.000
+8
+3.000
+9
+3.000
+
+# ---- IN lists by an index: a lookup per value
+query I rowsort
+SELECT id FROM big WHERE id IN (3, 17, 3, 999, NULL, 250)
+----
+17
+250
+3
+
+query I rowsort
+SELECT id FROM big WHERE g = 3 AND h IN ('h1', 'h2', 'h1')
+----
+101
+122
+136
+157
+17
+171
+192
+206
+227
+241
+262
+276
+297
+31
+52
+66
+87
+
+query I nosort
+SELECT count(*) FROM big WHERE id NOT IN (1, 2, 3)
+----
+268
+
+query I rowsort
+SELECT id FROM r WHERE n IN (1.5, -100.25, 0)
+----
+2
+8
+
+query I rowsort
+SELECT id FROM r WHERE t IN ('zz', 'apple')
+----
+10
+11
+
+statement ok
+UPDATE big SET h = 'in' WHERE id IN (20, 21, 22)
+
+statement ok
+DELETE FROM big WHERE id IN (30, 31) AND g = 2
+
+query IT rowsort
+SELECT id, h FROM big WHERE id BETWEEN 20 AND 32
+----
+20
+in
+21
+in
+22
+in
+23
+h3
+24
+h4
+25
+h0!
+26
+h1
+27
+h2
+28
+h3
+31
+h1
+32
+h2
+

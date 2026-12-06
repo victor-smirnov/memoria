@@ -116,6 +116,7 @@ Expected<void> SharedQueue::push_from_thread(Message* msg) noexcept
 {
     for (int c = 0; c < SPINS; c++) {
         if (ring_.try_push(&msg, 1)) {
+            wake_sleepers();
             return {};
         }
         if (closed_.load(std::memory_order_relaxed)) {
@@ -135,12 +136,25 @@ Expected<void> SharedQueue::push_from_thread(Message* msg) noexcept
             break;
         }
         if (ring_.try_push(&msg, 1)) {
+            wake_sleepers();
             break;
         }
         epoch_.wait(epoch, std::memory_order_acquire);
     }
     waiters_.fetch_sub(1, std::memory_order_relaxed);
     return result;
+}
+
+void SharedQueue::wake_sleepers_slow() noexcept
+{
+    for (int c = 0; c < cpus_; c++) {
+        CpuSlot& s = slots_[c];
+        if (s.asleep.load(std::memory_order_relaxed)) {
+            if (WakeWord* w = s.wake.load(std::memory_order_relaxed)) {
+                w->wake_if_sleeping();
+            }
+        }
+    }
 }
 
 void SharedQueue::wake_threads_slow() noexcept
@@ -168,6 +182,9 @@ bool SharedQueue::push_list(CpuSlot& s) noexcept
             rest = rest->next_out_;
         }
         size_t k = ring_.try_push(chunk, n);
+        if (k > 0) {
+            wake_sleepers();
+        }
         // The pushed messages belong to the consumers now (they may already
         // run and reuse next_out_): the new head was found before the push.
         s.head = k == n ? rest : chunk[k];

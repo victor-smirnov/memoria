@@ -1,8 +1,11 @@
 # datascope
 
 SQL over Memoria introspection relations (design: [docs/datascope-design.md](../../docs/datascope-design.md)).
-The query engine is SQLite: every relation is a read-only virtual table of the same name, and
-`WITH RECURSIVE` walks hierarchies. Stores are opened for inspection, so nothing writes to their
+The query engine is Memoria's SQL engine (`dsl-engine/sql`, PostgreSQL's dialect;
+docs/sql-engine-design.md 6.5): every relation is a read-only external relation of the same name,
+and `WITH RECURSIVE` walks hierarchies. A build of the core only (`BUILD_CORE_ONLY`) has no SQL
+engine and uses SQLite, with the relations as virtual tables. Booleans come out as 1 and 0, an
+integral numeric (a `sum` of integers) as an integer. Stores are opened for inspection, so nothing writes to their
 files. `--demo` adds synthetic relations, for trying the tool without a store.
 
 <!-- kb-anchor: tools.datascope.command_line -->
@@ -40,9 +43,11 @@ The shell reads statements ending with `;` (they may span lines) and these comma
 `.close <name>`, `.quit`; `open <name>=<path> ...` and `close <name>` do the same as `.open` and
 `.close`. It prints prompts only when stdin is a terminal, so it also runs scripts.
 
-`EXPLAIN QUERY PLAN` shows which access pattern a relation was read with:
-`SCAN c VIRTUAL TABLE INDEX 1:0:store_id=,2:parent_id=` is pattern 1, `store_id` and `parent_id`
-bound.
+`EXPLAIN <query>` shows the plan and the access pattern each relation is read with:
+`External containers by (store_id, snapshot_id)` binds those columns once, a `Bind Join (per row)`
+above it opens the relation per row of what it is joined to, `External Scan edges` reads all of
+it. Equalities of a relation's columns to constants, parameters or the columns of what is joined
+before it choose the pattern (SQLite's `EXPLAIN QUERY PLAN` in a core-only build).
 
 <!-- kb-anchor: tools.datascope.store_relations -->
 ## Store relations
@@ -330,6 +335,30 @@ WHERE b.store_id = 's' AND b.system_kind = 'directory'
   AND b.snapshot_id = (SELECT head_snapshot_id FROM branches WHERE store_id = 's' AND name = 'main');
 ```
 
+## SQL database relations
+
+A database of Memoria's SQL engine (`msql --db PATH`, `sql::Database::open(path)`) is a memory
+store's image; opened as a store, each snapshot that has the engine's catalog is a database, read
+with the engine's own catalog and rows (`memoria/sql/inspect.hpp`; docs/sql-tables-design.md, T-i).
+A build with the SQL engine and the stores.
+
+| Relation | Access patterns |
+|---|---|
+| `sql_relations(store_id, snapshot_id, oid, schema, name, kind, table_name, clustered, ctr_ids, sql)` | `{store_id, snapshot_id}`, `{store_id}`, `{}` |
+| `sql_columns(store_id, snapshot_id, table_oid, ordinal, name, type, not_null)` | `{store_id, snapshot_id, table_oid}`, `{store_id, snapshot_id}`, `{store_id}`, `{}` |
+| `sql_rows(store_id, snapshot_id, table_oid, rid, row)` | `{store_id, snapshot_id, table_oid}`, `{store_id, table_oid}`, `{}` |
+
+`kind` is `table`, `view` or `index`; `ctr_ids` are the relation's containers (a table's rows,
+its unique keys' indexes, its large values), the ids `containers` has. `row` is the row as a JSON
+object of its columns (numbers and booleans as JSON's, the rest as their SQL texts, NULL as
+`null`), large values read whole; `rid` is the row's id (a clustered table's: its key).
+
+```
+datascope open db=app.mdb -e "SELECT d.rid, d.row FROM sql_relations r JOIN sql_rows d
+  ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid
+  WHERE r.name = 'orders' ORDER BY d.rid LIMIT 10"
+```
+
 ## Synthetic relations (`--demo`)
 
 | Relation | Columns | Access patterns |
@@ -375,7 +404,10 @@ its `args` to get the synthetic relations.
 
 - `introspect/core`: the relation model (`memoria::introspect`: `Value`, `Relation`, `Cursor`,
   `Catalog`, `RowRelation` for relations over C++ ranges) and the synthetic relations.
-- `introspect/sqlite`: the SQLite adapter (`register_catalog`, `Database`).
+- `introspect/sqlite`: the SQLite adapter (`register_catalog`, `Database`), datascope's engine in a
+  core-only build.
+- `tools/datascope/lib/sql`: datascope's SQL (`SqlDatabase`): the relations attached to Memoria's
+  SQL engine through the table model (`dsl-engine/tables/introspect_relation.hpp`), or SQLite.
 - `introspect/store`: the store registry (`Registry`, `InspectedStore`, kind detection, the
   snapshot cache) and the store relations (`make_store_catalog`, the `Levels` of edges and objects;
   `nodes.cpp` for the node relations, over `CtrBlock` in

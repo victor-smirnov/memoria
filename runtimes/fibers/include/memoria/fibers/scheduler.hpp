@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -134,6 +135,19 @@ public:
     // resume() on the owner thread, resume_remote() from anywhere else.
     static void wake(FiberContext* ctx);
 
+    // An event loop that sleeps itself (the reactor's, in epoll) instead of
+    // the scheduler's idle wait. park(): owner thread; false if a context is
+    // ready or a wakeup from another thread is queued; otherwise, until
+    // unpark(), resume_remote() calls `waker(arg)` after it queues a context
+    // (on the calling thread, under the scheduler's remote mutex). The
+    // waker must not block, nor call back into the scheduler.
+    using Waker = void (*)(void* arg) noexcept;
+    bool park(Waker waker, void* arg) noexcept;
+    void unpark() noexcept;
+
+    // The earliest deadline of a suspend_until(), if any. Owner thread.
+    std::optional<std::chrono::steady_clock::time_point> next_deadline() const noexcept;
+
     SchedulerStats stats() const noexcept;
 
     // Every live context, the main context first.
@@ -185,6 +199,9 @@ private:
     std::vector<FiberContext*> remote_;
     std::atomic<bool> remote_pending_{false};
     bool idle_{false};
+    bool parked_{false};
+    Waker parked_waker_{};
+    void* parked_arg_{};
 
     SchedulerStats stats_{};
 

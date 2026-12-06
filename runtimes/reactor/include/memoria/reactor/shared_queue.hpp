@@ -60,6 +60,7 @@
 #include <memoria/core/error.hpp>
 #include <memoria/core/memory/heaps.hpp>
 #include <memoria/reactor/batch_ring.hpp>
+#include <memoria/reactor/inbox.hpp>
 #include <memoria/reactor/message/message.hpp>
 
 #include <atomic>
@@ -137,6 +138,11 @@ private:
         std::atomic<uint64_t> completed{0};
         std::atomic<uint64_t> batches{0};
         std::atomic<uint64_t> long_tasks{0};
+
+        // Idle sleep (docs/reactor-queues.md): set by the subscribed reactor
+        // while it sleeps; a producer that sees it wakes `wake`.
+        std::atomic<bool> asleep{false};
+        std::atomic<WakeWord*> wake{nullptr};
     };
 
     struct PrivateTag {};
@@ -149,6 +155,9 @@ private:
 
     alignas(64) std::atomic<bool> closed_{false};
     std::atomic<uint32_t> subscribers_{0};
+    // Subscribers asleep now: producers read it after each push, and look at
+    // the CPUs' flags only if it is not 0.
+    std::atomic<uint32_t> sleepers_{0};
     std::atomic<uint64_t> rejected_{0};
 
     // Threads that wait for room: a consumer that took a batch bumps `epoch_`
@@ -232,6 +241,44 @@ private:
     // Pushes the reactor's list into the ring, PUSH_CHUNK cells per CAS.
     // False if the ring had no room for all of it.
     bool push_list(CpuSlot& s) noexcept;
+
+    // Idle sleep, on subscribed reactor `cpu`'s thread: announce() before
+    // the process barrier, then has_tasks() as the last look; end_sleep()
+    // after the sleep (or instead of it).
+    void announce_sleep(int cpu, WakeWord* wake) noexcept
+    {
+        CpuSlot& s = slots_[cpu];
+        s.wake.store(wake, std::memory_order_relaxed);
+        s.asleep.store(true, std::memory_order_relaxed);
+        sleepers_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void end_sleep(int cpu) noexcept
+    {
+        slots_[cpu].asleep.store(false, std::memory_order_relaxed);
+        sleepers_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    bool has_tasks() const noexcept {
+        return !ring_.empty();
+    }
+
+    // After a push: wakes the subscribers asleep. The fence pairs with the
+    // sleeper's process barrier, as WakeWord::wake_if_sleeping().
+    void wake_sleepers() noexcept
+    {
+        if (MMA_UNLIKELY(senders_fence())) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        else {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+        if (MMA_UNLIKELY(sleepers_.load(std::memory_order_relaxed) > 0)) {
+            wake_sleepers_slow();
+        }
+    }
+
+    [[gnu::noinline]] void wake_sleepers_slow() noexcept;
 
     void wake_threads() noexcept
     {

@@ -95,6 +95,9 @@ class Application final: protected ApplicationInit {
 	Environment env_;
 
     uint64_t iopoll_timeout_{10}; // 10 ms
+    // The idle time after which a reactor's event loop sleeps, in
+    // microseconds; negative: never (docs/reactor-queues.md, "Idle sleep").
+    int64_t idle_spin_{200};
 
     uint32_t threads_{1};
 
@@ -161,6 +164,12 @@ public:
     }
 
     uint64_t iopoll_timeout() const {return iopoll_timeout_;}
+
+    int64_t idle_spin() const {return idle_spin_;}
+    // Before the reactors start.
+    void set_idle_spin(int64_t us) {
+        idle_spin_ = us;
+    }
     void set_iopoll_timeout(uint64_t value_ms) {
         iopoll_timeout_ = value_ms;
     }
@@ -256,6 +265,8 @@ public:
             ("threads,t", boost::program_options::value<uint32_t>()->default_value(1), "Specifies number of threads to use")
             ("debug,d", boost::program_options::value<bool>()->default_value(false), "Enable debug output")
             ("io-timeout", boost::program_options::value<uint64_t>()->default_value(20), "Event poller timeout value, in milliseconds.")
+            ("idle-spin", boost::program_options::value<int64_t>()->default_value(200),
+                "Microseconds a reactor stays idle before it sleeps until it gets work; -1: never sleep")
             ("memory", boost::program_options::value<std::string>()->default_value(""),
                 "The process memory limit, over all CPU heaps and the global heap: bytes, or a number with K, M, G or T. None by default")
             ("memory-per-cpu", boost::program_options::value<std::string>()->default_value(""),

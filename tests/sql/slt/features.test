@@ -1,0 +1,712 @@
+# Memoria's own records of stage Q3 (docs/sql-engine-design.md, 6.1): what the
+# SQLite corpus does not reach. The results are PostgreSQL's, written by
+# tests/sql/pg-oracle.sh; a record's SQL is the test, its results the oracle's.
+hash-threshold 100
+
+statement ok
+CREATE TABLE emp(id integer PRIMARY KEY, name text NOT NULL, dept integer, salary numeric(10,2), boss integer)
+
+statement ok
+CREATE TABLE dept(id integer PRIMARY KEY, title varchar(20) UNIQUE, budget double precision)
+
+statement ok
+INSERT INTO dept VALUES (1, 'eng', 1000.5), (2, 'ops', 250), (3, 'empty', NULL)
+
+statement ok
+INSERT INTO emp VALUES (1, 'ann', 1, 120.50, NULL), (2, 'bob', 1, 99.99, 1), (3, 'cid', 2, 75, 1), (4, 'dan', NULL, 50.25, 3), (5, 'eve', 1, NULL, 2)
+
+# ---- constraints
+statement error
+INSERT INTO emp VALUES (1, 'dup', 1, 1, NULL)
+
+statement error
+INSERT INTO emp VALUES (6, NULL, 1, 1, NULL)
+
+statement error
+INSERT INTO dept VALUES (4, 'eng', 1)
+
+statement error
+UPDATE emp SET id = 2 WHERE id = 1
+
+statement ok
+UPDATE emp SET id = id + 10
+
+statement ok
+UPDATE emp SET id = id - 10
+
+statement error
+INSERT INTO emp(id, name) VALUES (7, 'x', 3)
+
+statement error
+INSERT INTO nosuch VALUES (1)
+
+statement error
+SELECT nosuch FROM emp
+
+statement error
+SELECT id FROM emp, dept
+
+# ---- joins
+query ITT rowsort
+SELECT e.id, e.name, d.title FROM emp e JOIN dept d ON e.dept = d.id
+----
+1
+ann
+eng
+2
+bob
+eng
+3
+cid
+ops
+5
+eve
+eng
+
+query ITT rowsort
+SELECT e.id, e.name, d.title FROM emp e LEFT JOIN dept d ON e.dept = d.id
+----
+1
+ann
+eng
+2
+bob
+eng
+3
+cid
+ops
+4
+dan
+NULL
+5
+eve
+eng
+
+query ITT rowsort
+SELECT e.id, e.name, d.title FROM emp e RIGHT JOIN dept d ON e.dept = d.id
+----
+1
+ann
+eng
+2
+bob
+eng
+3
+cid
+ops
+5
+eve
+eng
+NULL
+NULL
+empty
+
+query ITT rowsort
+SELECT e.id, e.name, d.title FROM emp e FULL JOIN dept d ON e.dept = d.id
+----
+1
+ann
+eng
+2
+bob
+eng
+3
+cid
+ops
+4
+dan
+NULL
+5
+eve
+eng
+NULL
+NULL
+empty
+
+query IT rowsort
+SELECT e.id, d.title FROM emp e LEFT JOIN dept d ON e.dept = d.id AND d.budget > 500
+----
+1
+eng
+2
+eng
+3
+NULL
+4
+NULL
+5
+eng
+
+query TT rowsort
+SELECT a.name, b.name FROM emp a JOIN emp b ON a.boss = b.id
+----
+bob
+ann
+cid
+ann
+dan
+cid
+eve
+bob
+
+query IT rowsort
+SELECT id, title FROM dept JOIN (SELECT dept AS id, count(*) AS n FROM emp GROUP BY dept) c USING (id)
+----
+1
+eng
+2
+ops
+
+query IIT rowsort
+SELECT * FROM (VALUES (1, 2), (3, 4)) v(a, b) CROSS JOIN (VALUES ('x'), ('y')) w(c)
+----
+1
+2
+x
+1
+2
+y
+3
+4
+x
+3
+4
+y
+
+# ---- grouping
+query IIRR rowsort
+SELECT dept, count(*), sum(salary), avg(salary) FROM emp GROUP BY dept
+----
+1
+3
+220.490
+110.245
+2
+1
+75.000
+75.000
+NULL
+1
+50.250
+50.250
+
+query IR rowsort
+SELECT dept, max(salary) FROM emp GROUP BY dept HAVING count(*) > 1
+----
+1
+120.500
+
+query I nosort
+SELECT count(DISTINCT dept) FROM emp
+----
+2
+
+query T nosort
+SELECT sum(salary)::text FROM emp
+----
+345.74
+
+query T nosort
+SELECT avg(salary)::text FROM emp
+----
+86.4350000000000000
+
+query T nosort
+SELECT avg(id)::text FROM emp
+----
+3.0000000000000000
+
+query I nosort
+SELECT count(*) FROM emp WHERE false
+----
+0
+
+query T nosort
+SELECT coalesce(max(name), 'none') FROM emp WHERE false
+----
+none
+
+statement error
+SELECT name, count(*) FROM emp
+
+statement error
+SELECT count(sum(id)) FROM emp
+
+statement error
+SELECT id FROM emp WHERE count(*) > 1
+
+# ---- ordering, limits, distinct
+query IT nosort
+SELECT id, name FROM emp ORDER BY salary DESC NULLS LAST, id
+----
+1
+ann
+2
+bob
+3
+cid
+4
+dan
+5
+eve
+
+query IT nosort
+SELECT id, name FROM emp ORDER BY salary NULLS FIRST
+----
+5
+eve
+4
+dan
+3
+cid
+2
+bob
+1
+ann
+
+query I nosort
+SELECT id FROM emp ORDER BY id LIMIT 2 OFFSET 1
+----
+2
+3
+
+query I nosort
+SELECT DISTINCT dept FROM emp ORDER BY dept
+----
+1
+2
+NULL
+
+query II nosort
+SELECT DISTINCT ON (dept) dept, id FROM emp ORDER BY dept, id DESC
+----
+1
+5
+2
+3
+NULL
+4
+
+query T nosort
+SELECT name FROM emp ORDER BY 1 DESC LIMIT 3
+----
+eve
+dan
+cid
+
+query I nosort
+SELECT id AS x FROM emp ORDER BY x DESC
+----
+5
+4
+3
+2
+1
+
+statement error
+SELECT DISTINCT name FROM emp ORDER BY id
+
+# ---- set operations
+query I nosort
+SELECT dept FROM emp UNION SELECT id FROM dept ORDER BY 1
+----
+1
+2
+3
+NULL
+
+query I nosort
+SELECT dept FROM emp UNION ALL SELECT id FROM dept ORDER BY 1
+----
+1
+1
+1
+1
+2
+2
+3
+NULL
+
+query I nosort
+SELECT dept FROM emp INTERSECT SELECT id FROM dept ORDER BY 1
+----
+1
+2
+
+query I nosort
+SELECT id FROM dept EXCEPT SELECT dept FROM emp ORDER BY 1
+----
+3
+
+query I nosort
+SELECT dept FROM emp INTERSECT ALL SELECT 1 ORDER BY 1
+----
+1
+
+query I nosort
+SELECT dept FROM emp EXCEPT ALL SELECT 1 ORDER BY 1
+----
+1
+1
+2
+NULL
+
+statement error
+SELECT 1, 2 UNION SELECT 1
+
+# ---- subqueries
+query T rowsort
+SELECT name FROM emp e WHERE salary > (SELECT avg(salary) FROM emp f WHERE f.dept = e.dept)
+----
+ann
+
+query T rowsort
+SELECT title FROM dept d WHERE EXISTS (SELECT 1 FROM emp WHERE dept = d.id)
+----
+eng
+ops
+
+query T rowsort
+SELECT title FROM dept d WHERE NOT EXISTS (SELECT 1 FROM emp WHERE dept = d.id)
+----
+empty
+
+query T rowsort
+SELECT name FROM emp WHERE dept IN (SELECT id FROM dept WHERE budget > 100)
+----
+ann
+bob
+cid
+eve
+
+query T rowsort
+SELECT name FROM emp WHERE dept NOT IN (SELECT id FROM dept WHERE budget IS NULL)
+----
+ann
+bob
+cid
+eve
+
+query I nosort
+SELECT count(*) FROM emp WHERE dept NOT IN (SELECT dept FROM emp)
+----
+0
+
+query TI rowsort
+SELECT name, (SELECT count(*) FROM emp f WHERE f.boss = e.id) FROM emp e
+----
+ann
+2
+bob
+1
+cid
+1
+dan
+0
+eve
+0
+
+statement error
+SELECT (SELECT id FROM emp)
+
+query I nosort
+SELECT (SELECT 1 WHERE false)
+----
+NULL
+
+# ---- WITH
+query II nosort
+WITH RECURSIVE t(n, f) AS (SELECT 1, 1 UNION ALL SELECT n + 1, f * (n + 1) FROM t WHERE n < 10) SELECT n, f FROM t
+----
+1
+1
+2
+2
+3
+6
+4
+24
+5
+120
+6
+720
+7
+5040
+8
+40320
+9
+362880
+10
+3628800
+
+query IT rowsort
+WITH RECURSIVE chain(id, path) AS (SELECT id, name FROM emp WHERE boss IS NULL UNION ALL SELECT e.id, c.path || '/' || e.name FROM emp e JOIN chain c ON e.boss = c.id) SELECT id, path FROM chain
+----
+1
+ann
+2
+ann/bob
+3
+ann/cid
+4
+ann/cid/dan
+5
+ann/bob/eve
+
+query I nosort
+WITH RECURSIVE r(x) AS (SELECT 1 UNION SELECT x % 3 + 1 FROM r) SELECT x FROM r ORDER BY x
+----
+1
+2
+3
+
+query II nosort
+WITH a AS (SELECT dept, count(*) AS n FROM emp GROUP BY dept), b AS (SELECT * FROM a WHERE n > 1) SELECT * FROM b
+----
+1
+3
+
+# ---- expressions
+query T nosort
+SELECT 7 / 2 || ' ' || -7 / 2 || ' ' || -7 % 3 || ' ' || 7.0 / 2 || ' ' || 1 / 3.0
+----
+3 -3 -1 3.5000000000000000 0.33333333333333333333
+
+query T nosort
+SELECT 2.5::float8::int || ' ' || 3.5::float8::int || ' ' || 2.5::numeric::int || ' ' || (-2.5)::numeric::int
+----
+2 4 3 -3
+
+query T nosort
+SELECT round(2.5) || ' ' || round(-2.5) || ' ' || round(2.5::float8) || ' ' || round(1.2345, 2) || ' ' || trunc(-1.99)
+----
+3 -3 2 1.23 -1
+
+query T nosort
+SELECT 1e15::float8 || ' ' || 1.5e-5::float8 || ' ' || 0.1::float8 + 0.2::float8 || ' ' || 123456.789::real
+----
+1e+15 1.5e-05 0.30000000000000004 123456.79
+
+query T nosort
+SELECT 'ab' || NULL IS NULL, NULL::int + 1 IS NULL, NOT (NULL AND false), NULL OR true
+----
+t
+t
+t
+t
+
+query T nosort
+SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' END || CASE 3 WHEN 1 THEN 'x' ELSE 'y' END
+----
+by
+
+query T nosort
+SELECT coalesce(NULL, NULL, 'z') || nullif(1, 1)::text IS NULL
+----
+t
+
+query T nosort
+SELECT 'abc' LIKE 'a%', 'abc' LIKE '_b_', 'abc' NOT LIKE '%d', 'ABC' ILIKE 'a%', 'a_c' LIKE 'a\_c'
+----
+t
+t
+t
+t
+t
+
+query T nosort
+SELECT 5 BETWEEN 1 AND 10, 5 NOT BETWEEN 6 AND 10, 5 BETWEEN SYMMETRIC 10 AND 1
+----
+t
+t
+t
+
+query T nosort
+SELECT 1 IN (1, 2), 3 IN (1, NULL), 3 NOT IN (1, 2), NULL IN (1)
+----
+t
+NULL
+t
+NULL
+
+query T nosort
+SELECT 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, 1 IS DISTINCT FROM 1
+----
+t
+t
+f
+
+query T nosort
+SELECT length('héllo'), upper('abc'), lower('ABC'), substr('hello', 2, 3), substr('hello', -1, 3), abs(-5), abs(-2.5)
+----
+5
+ABC
+abc
+ell
+h
+5
+2.5
+
+query T nosort
+SELECT 'x'::char(3) || 'y', length('x '::char(3)), 'ab'::varchar(5), 'abc  '::char(3) = 'abc'::char(5)
+----
+xy
+1
+ab
+t
+
+query T nosort
+SELECT 2 ^ 10, sqrt(16), ceil(1.2), floor(-1.2), sign(-3), mod(7, 3), greatest(1, 5, 3), least('b', 'a')
+----
+1024
+4
+2
+-2
+-1
+1
+5
+a
+
+query T nosort
+SELECT 9223372036854775807::bigint::text, (-32768)::smallint::text, 12345678901234567890::numeric::text
+----
+9223372036854775807
+-32768
+12345678901234567890
+
+statement error
+SELECT 2147483647 + 1
+
+statement error
+SELECT 1 / 0
+
+statement error
+SELECT 1.0 / 0
+
+statement error
+SELECT 'abc'::int
+
+statement error
+SELECT 1 + 'a'
+
+statement error
+SELECT 1 = 'a'::text
+
+statement error
+SELECT 32768::smallint
+
+query T nosort
+SELECT 'abcdef'::varchar(3)
+----
+abc
+
+statement ok
+CREATE TABLE s(v varchar(3))
+
+statement error
+INSERT INTO s VALUES ('abcd')
+
+statement ok
+INSERT INTO s VALUES ('abc'), (NULL)
+
+query T rowsort
+SELECT v FROM s
+----
+NULL
+abc
+
+# ---- views, transactions, DML
+statement ok
+CREATE VIEW rich AS SELECT name, salary FROM emp WHERE salary > 80
+
+query TR rowsort
+SELECT * FROM rich
+----
+ann
+120.500
+bob
+99.990
+
+statement error
+DROP TABLE emp
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM emp WHERE id > 3
+
+query I nosort
+SELECT count(*) FROM emp
+----
+3
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM emp
+----
+5
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE emp SET salary = salary * 2 WHERE dept = 1
+
+statement ok
+COMMIT
+
+query TR rowsort
+SELECT name, salary FROM emp
+----
+ann
+241.000
+bob
+199.980
+cid
+75.000
+dan
+50.250
+eve
+NULL
+
+statement ok
+DELETE FROM emp WHERE salary IS NULL
+
+query I nosort
+SELECT count(*) FROM emp
+----
+4
+
+statement ok
+DROP VIEW rich
+
+statement ok
+DROP TABLE emp
+
+statement error
+SELECT * FROM emp
+
+statement ok
+CREATE TABLE emp(x int DEFAULT 42, y text DEFAULT 'd')
+
+statement ok
+INSERT INTO emp(y) VALUES ('given')
+
+statement ok
+INSERT INTO emp(x) SELECT id FROM dept
+
+query IT rowsort
+SELECT x, y FROM emp
+----
+1
+d
+2
+d
+3
+d
+42
+given
+

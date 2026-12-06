@@ -1,0 +1,166 @@
+# Copyright 2026 Ralph Montague
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# memoria_sql's test (docs/sql-capi-design.md, F2): one DB-API program,
+# embedded or through psycopg by its connection string; tests/bindings/run.py
+# compares the outputs.
+#
+#   python_test.py PACKAGE MODE      MODE: memory, file:PATH, remote
+
+import datetime as dt
+import decimal
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import memoria_sql as ms  # noqa: E402
+
+mode = sys.argv[2]
+if mode == "memory":
+    target = ":memory:"
+elif mode.startswith("file:"):
+    target = mode[5:]
+else:
+    target = "postgresql://%s@%s:%s/%s" % (os.environ["PGUSER"], os.environ["PGHOST"], os.environ["PGPORT"], os.environ["PGDATABASE"])
+
+
+def show(v):
+    # Aware datetimes in UTC: the connection's zone is the driver's.
+    if isinstance(v, dt.datetime) and v.tzinfo is not None:
+        return "aware " + v.astimezone(dt.timezone.utc).isoformat()
+    if isinstance(v, (tuple, list)):
+        return "(" + ", ".join(show(x) for x in v) + ")"
+    return repr(v)
+
+
+def log(*xs):
+    print(" | ".join(show(x) for x in xs))
+
+
+def status(conn):
+    s = getattr(conn, "transaction_status", None)
+    if isinstance(s, str):
+        return s
+    return {"IDLE": "I", "INTRANS": "T", "INERROR": "E"}[conn.info.transaction_status.name]
+
+
+def classes(e):
+    return [c.__name__ for c in type(e).__mro__ if c.__name__ in ("IntegrityError", "ProgrammingError", "DataError")]
+
+
+conn = ms.connect(target)
+log("connected", status(conn))
+conn.add_notice_handler(lambda d: log("notice", d.severity, d.sqlstate, d.message_primary))
+cur = conn.cursor()
+cur.execute("DROP TABLE IF EXISTS t")
+cur.execute("CREATE TABLE t(id int PRIMARY KEY, name text, price numeric(10,2), ok boolean, born date, at timestamp, f float8, "
+            "big bigint, data bytea)")
+log("create", cur.rowcount, cur.statusmessage, cur.description, status(conn))
+rows = [(1, "one", decimal.Decimal("1.50"), True, dt.date(2026, 1, 2), dt.datetime(2026, 1, 2, 3, 4, 5, 250000), 0.5, 2 ** 40,
+         b"\x00\x01\xff"),
+        (2, "two's", None, False, None, None, -1.25, -7, None),
+        (3, "три", decimal.Decimal("-0.01"), None, dt.date(1999, 12, 31), dt.datetime(1999, 12, 31, 23, 59, 59), 1e300, 0, b"")]
+cur.executemany("INSERT INTO t VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", rows)
+log("executemany", cur.rowcount, status(conn))
+conn.commit()
+log("committed", status(conn))
+
+cur.execute("SELECT * FROM t ORDER BY id")
+log("description", [(d.name, d.type_code) for d in cur.description], cur.rowcount, cur.statusmessage)
+log("fetchone", cur.fetchone())
+log("fetchmany", cur.fetchmany(1))
+log("fetchall", cur.fetchall())
+log("after the end", cur.fetchone(), cur.fetchall())
+log("same rows", list(cur.execute("SELECT * FROM t ORDER BY id")) == [tuple(r) for r in rows])
+
+cur.execute("SELECT name FROM t WHERE id = %(id)s AND name <> %(n)s AND id < %(id)s + 1", {"id": 1, "n": "x"})
+log("named", cur.fetchall())
+cur.execute("SELECT '100%%' AS pct, %s::text AS s, '%%s' AS lit, %s AS n, %s AS big, %s AS f, %s AS t -- 50%%\n",
+            ("a'b", 7, 2 ** 40, 0.5, True))
+log("escapes", cur.fetchall())
+cur.execute("SELECT '50%' AS raw, 'it''s' AS q")
+log("no parameters", cur.fetchall())
+# Memoria SQL's arrays have one dimension (docs/sql-pg-compat-design.md, P-a).
+cur.execute("SELECT ARRAY[1, 2, NULL], ARRAY['a b', 'c\"d', NULL], %s::int[], %s::text[]", ([3, 4], ["x", None, "y z"]))
+log("arrays", cur.fetchall())
+cur.execute("SELECT %s = ANY(%s::int[]), %s::text IS NULL", (2, [1, 2], None))
+log("any", cur.fetchall())
+cur.execute("SELECT interval '1 day 02:00:00', timestamptz '2026-12-05 10:00:00+00', time '10:11:12.5', 1::int2, 2::int4, "
+            "3.5::float4, 'x'::varchar(3), 'y'::char(2), true, 10::numeric / 4")
+log("types", [d.type_code for d in cur.description], cur.fetchall())
+cur.execute("SELECT %s::date + 1, %s::timestamp, %s::numeric * 2, %s::bytea", (dt.date(2026, 2, 28), dt.datetime(2026, 3, 1, 12),
+                                                                              decimal.Decimal("2.25"), b"\x10"))
+log("parameters typed", cur.fetchall())
+cur.execute("SELECT %s, %s, %s", (2 ** 62, -(2 ** 62), 12345678901234567890123))
+log("big integers", cur.fetchall())
+
+# Errors: the class and SQLSTATE; the transaction fails until rollback.
+try:
+    cur.execute("INSERT INTO t(id, name) VALUES (1, 'dup')")
+    log("no error")
+except ms.Error if not mode == "remote" else Exception as e:
+    log("unique", e.sqlstate, classes(e), status(conn), e.diag.message_detail)
+try:
+    cur.execute("SELECT 1")
+except Exception as e:
+    log("in a failed transaction", e.sqlstate, status(conn))
+conn.rollback()
+log("rolled back", status(conn))
+for q in ("SELECT nope FROM t", "SELECT 1 / 0", "SELECT * FROM missing"):
+    try:
+        cur.execute(q)
+    except Exception as e:
+        log("error", q, e.sqlstate, classes(e))
+    conn.rollback()
+try:
+    cur.execute("SELECT %s, %s", (1,))
+except Exception as e:
+    log("parameters miscounted", type(e).__name__ in ("ProgrammingError",))
+
+# Transactions: transaction() blocks, savepoints inside; autocommit.
+with conn.transaction():
+    cur.execute("INSERT INTO t(id, name) VALUES (10, 'ten')")
+    try:
+        with conn.transaction():
+            cur.execute("INSERT INTO t(id, name) VALUES (11, 'eleven')")
+            raise RuntimeError("inner")
+    except RuntimeError:
+        pass
+conn.commit()
+cur.execute("SELECT id FROM t WHERE id >= 10 ORDER BY id")
+log("savepoint rolled back", cur.fetchall())
+conn.rollback()
+conn.autocommit = True
+cur.execute("INSERT INTO t(id, name) VALUES (12, 'twelve')")
+log("autocommit", status(conn))
+cur.execute("DROP TABLE IF EXISTS nope")
+cur.execute("SELECT 1 AS a; SELECT 2 AS b, 3 AS c")
+log("first set", cur.description[0].name, cur.fetchall())
+log("nextset", cur.nextset(), [d.name for d in cur.description], cur.fetchall(), cur.nextset())
+cur.execute("SELECT i, 'v' || i FROM generate_series(1, 1000) i")
+log("a thousand rows", cur.rowcount, sum(r[0] for r in cur))
+cur.execute("UPDATE t SET name = upper(name) WHERE id < 3")
+log("update", cur.rowcount, cur.statusmessage)
+cur.execute("DELETE FROM t WHERE id = 12 RETURNING id, name")
+log("returning", cur.rowcount, cur.fetchall())
+with conn.cursor() as c2:
+    c2.execute("SELECT count(*) FROM t")
+    log("another cursor", c2.fetchone())
+conn.close()
+log("closed", conn.closed)
+
+if mode.startswith("file:"):
+    # Written at close: read again.
+    with ms.connect(target) as again:
+        print("# reopened", again.execute("SELECT count(*), max(name) FROM t").fetchone())

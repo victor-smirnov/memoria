@@ -71,6 +71,9 @@ Application::Application(CommandLine&& cmd_line, char** argv, char** envp):
     
     application_ = this;
     iopoll_timeout_ = options_["io-timeout"].as<uint64_t>();
+    if (options_.count("idle-spin")) {
+        idle_spin_ = options_["idle-spin"].as<int64_t>();
+    }
 
     threads_ = options_["threads"].as<uint32_t>();
 }

@@ -1,0 +1,181 @@
+# Savepoints and aborted transactions (docs/sql-engine-design.md, 12.1, C12):
+# PostgreSQL's semantics; the results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(a integer PRIMARY KEY, b text)
+
+statement error
+SAVEPOINT outside
+
+statement error
+ROLLBACK TO SAVEPOINT outside
+
+statement error
+RELEASE SAVEPOINT outside
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1, 'one')
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+INSERT INTO t VALUES (2, 'two')
+
+statement ok
+SAVEPOINT s2
+
+statement ok
+INSERT INTO t VALUES (3, 'three')
+
+query I nosort
+SELECT count(*) FROM t
+----
+3
+
+statement ok
+ROLLBACK TO SAVEPOINT s2
+
+query I nosort
+SELECT max(a) FROM t
+----
+2
+
+statement ok
+INSERT INTO t VALUES (4, 'four')
+
+statement ok
+ROLLBACK TO s1
+
+query IT rowsort
+SELECT a, b FROM t
+----
+1
+one
+
+# s2 went with the rollback to s1
+statement error
+ROLLBACK TO s2
+
+# the error aborted the transaction
+statement error
+SELECT 1
+
+statement ok
+ROLLBACK TO s1
+
+statement ok
+INSERT INTO t VALUES (5, 'five')
+
+statement error
+INSERT INTO t VALUES (5, 'again')
+
+statement error
+SELECT count(*) FROM t
+
+statement ok
+ROLLBACK TO SAVEPOINT s1
+
+query I nosort
+SELECT count(*) FROM t
+----
+1
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+UPDATE t SET b = 'uno' WHERE a = 1
+
+statement ok
+SAVEPOINT sp_in
+
+statement ok
+CREATE TABLE u(x integer)
+
+statement ok
+INSERT INTO u VALUES (1)
+
+statement ok
+ROLLBACK TO sp_in
+
+statement error
+SELECT * FROM u
+
+statement ok
+ROLLBACK TO sp_in
+
+statement ok
+RELEASE s1
+
+statement error
+ROLLBACK TO sp_in
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT a, b FROM t
+----
+
+# COMMIT of an aborted transaction rolls back
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (6, 'six')
+
+statement ok
+INSERT INTO t VALUES (1, 'dup')
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT count(*) FROM t
+----
+2
+
+# Savepoints of the same name: the latest
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT x
+
+statement ok
+INSERT INTO t VALUES (7, 'seven')
+
+statement ok
+SAVEPOINT x
+
+statement ok
+INSERT INTO t VALUES (8, 'eight')
+
+statement ok
+ROLLBACK TO x
+
+statement ok
+RELEASE x
+
+statement ok
+INSERT INTO t VALUES (9, 'nine')
+
+statement ok
+ROLLBACK TO x
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT a, b FROM t
+----
+1
+dup
+6
+six
+

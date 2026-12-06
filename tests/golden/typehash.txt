@@ -176,6 +176,13 @@ CowProfile Multimap<WritKey, UBigInt>
   branch[0]       0x8d22c3d643a46a76
   leaf  [0]       0x44764bc2f2d2c46a
 
+CowProfile Multimap<RowId, UTinyInt>
+  container       0x1b15d7ee2951fb0a
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x77ff2365cddb21ed
+  leaf  [0]       0x3a3993bc4465d422
+
 CowProfile AllocationMap
   container       0x00141eeac6e921a2
   metadata        0xec9397d669993bdc
@@ -342,6 +349,13 @@ CowLiteProfile Multimap<WritKey, UBigInt>
   node base       0x80b13e41adbc0105
   branch[0]       0xf278dfdfcdf0869f
   leaf  [0]       0xc848744c33f52c63
+
+CowLiteProfile Multimap<RowId, UTinyInt>
+  container       0x1b15d7ee2951fb0a
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x67150059cd630a37
+  leaf  [0]       0x0c9e68d0ce69a8bb
 
 CowLiteProfile AllocationMap
   container       0x00141eeac6e921a2
@@ -510,6 +524,13 @@ NoCowProfile Multimap<WritKey, UBigInt>
   branch[0]       0x343bbacdf9d099f1
   leaf  [0]       0x1b8b4cc6ccb100d7
 
+NoCowProfile Multimap<RowId, UTinyInt>
+  container       0x1b15d7ee2951fb0a
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0xe26aa37001b2e534
+  leaf  [0]       0x8a47b119cf720052
+
 Registry CowProfile
   0x00141eeac6e921a2 memoria::AllocationMap
     block 0x010726a64bd74609
@@ -520,6 +541,9 @@ Registry CowProfile
   0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
     block 0x44764bc2f2d2c46a
     block 0x8d22c3d643a46a76
+  0x1b15d7ee2951fb0a memoria::Multimap<memoria::RowId, memoria::UTinyInt>
+    block 0x3a3993bc4465d422
+    block 0x77ff2365cddb21ed
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x3c8d7da19872ab9e
     block 0xf22ef878ecc8f9ee
@@ -591,6 +615,9 @@ Registry CowLiteProfile
   0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
     block 0xc848744c33f52c63
     block 0xf278dfdfcdf0869f
+  0x1b15d7ee2951fb0a memoria::Multimap<memoria::RowId, memoria::UTinyInt>
+    block 0x0c9e68d0ce69a8bb
+    block 0x67150059cd630a37
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x30ca31742d86bca0
     block 0xda60376c37b4e53f
@@ -659,6 +686,9 @@ Registry NoCowProfile
   0x139afb1026ffa2dc memoria::Multimap<memoria::WritKey, memoria::UBigInt>
     block 0x1b8b4cc6ccb100d7
     block 0x343bbacdf9d099f1
+  0x1b15d7ee2951fb0a memoria::Multimap<memoria::RowId, memoria::UTinyInt>
+    block 0x8a47b119cf720052
+    block 0xe26aa37001b2e534
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x9e7c81c11c4375c8
     block 0xef004ac20d3623da

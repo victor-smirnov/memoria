@@ -54,3 +54,5 @@ constexpr ContainerSpec ctr_spec<Multimap<Key, Value>> = SpecBuilder(^^Multimap<
 
 }
 
+// Multimap<RowId, Value>: its factory and parts.
+#include <memoria/containers/multimap/rowid_multimap.hpp>

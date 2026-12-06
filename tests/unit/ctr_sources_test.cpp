@@ -34,6 +34,7 @@
 #include <functional>
 #include <generator>
 #include <map>
+#include <set>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -226,6 +227,64 @@ TEST_CASE("sources: sets, and upsert in any order", "[ctr-sources]")
     auto map = create(snp, Map<BigInt, BigInt>(), ctr_id(4));
     ctr::upsert(map, std::vector<std::pair<int, int>>{{5, 50}, {1, 10}, {5, 55}});
     CHECK(entries_of(map) == std::vector<std::pair<int64_t, int64_t>>{{1, 10}, {5, 55}});
+}
+
+// upsert_sorted's laws (docs/ctr-api-design.md, 7.4): upsert's entries, set_union
+// by keys with the source's values; the count is the keys new; a source out of
+// order is refused.
+TEST_CASE("sources: a sorted source merged in runs", "[ctr-sources]")
+{
+    auto store = create_memory_store();
+    auto snp = store->master()->branch();
+
+    // Shapes: into an empty set, after its keys, runs between them, keys it
+    // has, keys alone, before its first key.
+    struct Shape {
+        int from, to, step;
+    };
+    const Shape shapes[] = {{0, 5000, 1}, {6000, 9000, 3}, {1, 5000, 10}, {0, 5000, 7},
+                            {-50, 10000, 997}, {-3000, -1, 2}, {0, 1, 1}};
+    auto set = create(snp, Set<Varchar>(), ctr_id(10));
+    auto twin = create(snp, Set<Varchar>(), ctr_id(11));
+    std::set<std::string> model;
+    for (const auto& [from, to, step]: shapes) {
+        std::vector<std::string> run;
+        size_t fresh = 0;
+        for (int c = from; c < to; c += step) {
+            auto k = fmt::format("k{:+07}", c);
+            fresh += !model.contains(k);
+            run.push_back(std::move(k));
+        }
+        std::ranges::sort(run);
+        CHECK(size_t(ctr::upsert_sorted(set, run)) == fresh);
+        ctr::upsert(twin, run);
+        model.insert(run.begin(), run.end());
+        CHECK(entries_of(set) == std::vector<std::string>(model.begin(), model.end()));
+        CHECK(entries_of(set) == entries_of(twin));
+    }
+
+    // A map: the source's values replace the map's.
+    auto map = create(snp, Map<BigInt, BigInt>(), ctr_id(20));
+    std::map<int64_t, int64_t> mm;
+    for (int round = 0; round < 4; round++) {
+        std::vector<std::pair<int64_t, int64_t>> run;
+        for (int64_t k = round; k < 6000; k += 1 + round * 2) {
+            run.emplace_back(k, k * 10 + round);
+        }
+        size_t fresh = 0;
+        for (auto [k, v]: run) {
+            fresh += !mm.contains(k);
+            mm[k] = v;
+        }
+        CHECK(size_t(ctr::upsert_sorted(map, run)) == fresh);
+        CHECK(entries_of(map) == std::vector<std::pair<int64_t, int64_t>>(mm.begin(), mm.end()));
+    }
+
+    // Out of order: refused; the runs before it stay.
+    const auto before = entries_of(set);
+    std::vector<std::string> bad{"k+999990", "k+999991", "k+999995", "k+999993"};
+    CHECK(error_of([&] { ctr::upsert_sorted(set, bad); }) == code(ErrorCode::INVALID_ARGUMENT));
+    CHECK(entries_of(set).size() <= before.size() + 2);
 }
 
 TEST_CASE("sources: a vector, at any position", "[ctr-sources]")

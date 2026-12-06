@@ -14,7 +14,7 @@
 
 #pragma once
 
-// A datascope session: the catalog of relations, the SQLite connection over it and
+// A datascope session: the catalog of relations, the SQL database over it and
 // the stores opened for inspection. The shell and the MCP server share this.
 //
 // The store relations (stores, snapshots, containers, checks, edges, ...) are
@@ -22,7 +22,7 @@
 // their store_id column: opening a store adds rows, not tables. A build without the
 // stores (BUILD_CORE_ONLY) has only the synthetic relations.
 
-#include <memoria/introspect/sqlite.hpp>
+#include <memoria/datascope/sql.hpp>
 #include <memoria/introspect/synthetic.hpp>
 
 namespace memoria::introspect::store {
@@ -77,7 +77,7 @@ class Session {
 public:
     explicit Session(const SessionOptions& opts = {});
 
-    introspect::sqlite::Database& db() noexcept { return *db_; }
+    SqlDatabase& db() noexcept { return *db_; }
     const introspect::Catalog& catalog() const noexcept { return db_->catalog(); }
     const introspect::synthetic::SyntheticSet* demo() const noexcept { return demo_ ? &*demo_ : nullptr; }
 
@@ -110,7 +110,7 @@ public:
 
 private:
     std::optional<introspect::synthetic::SyntheticSet> demo_;
-    std::unique_ptr<introspect::sqlite::Database> db_;
+    std::unique_ptr<SqlDatabase> db_;
     std::size_t snapshot_cache_;
     std::shared_ptr<introspect::store::Registry> registry_;
 };

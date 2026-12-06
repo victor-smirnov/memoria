@@ -22,11 +22,25 @@ target_sources(DatascopeLib PRIVATE ${DATASCOPE_LIB_SOURCES})
 target_include_directories(DatascopeLib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
-target_link_libraries(DatascopeLib PUBLIC IntrospectSqlite)
+# The SQL: Memoria's engine when the build has it (docs/sql-engine-design.md 6.5, R4),
+# SQLite in a build of the core only.
+target_sources(DatascopeLib PRIVATE lib/sql/sql_common.cpp)
+if (TARGET MemoriaSql)
+  target_sources(DatascopeLib PRIVATE lib/sql/sql_engine.cpp)
+  target_link_libraries(DatascopeLib PUBLIC MemoriaSql MemoriaTables IntrospectCore)
+  target_compile_definitions(DatascopeLib PUBLIC MEMORIA_DATASCOPE_ENGINE)
+else()
+  target_sources(DatascopeLib PRIVATE lib/sql/sql_sqlite.cpp)
+  target_link_libraries(DatascopeLib PUBLIC IntrospectSqlite)
+endif()
 if (NOT BUILD_CORE_ONLY)
   # The store relations (introspect/store, added after the stores).
   target_link_libraries(DatascopeLib PUBLIC IntrospectStore)
   target_compile_definitions(DatascopeLib PUBLIC MEMORIA_DATASCOPE_STORES)
+  if (TARGET MemoriaSql)
+    # The SQL databases in the stores (docs/sql-tables-design.md, T-i).
+    target_sources(DatascopeLib PRIVATE lib/sql/sql_tables.cpp)
+  endif()
 endif()
 set_target_properties(DatascopeLib PROPERTIES OUTPUT_NAME memoria_datascope)
 
@@ -102,6 +116,26 @@ if (BUILD_TESTS AND NOT BUILD_CORE_ONLY)
       -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/tests/store_mcp_session.expected.jsonl
       -DARGS=mcp
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_store_session.cmake)
+  # A SQL database made by msql (docs/sql-tables-design.md, T-i): its relations,
+  # columns and rows.
+  if (TARGET msql)
+    set(DATASCOPE_SQL_ARGS open db=@STORE@
+      -e "SELECT oid, schema, name, kind, table_name, clustered, ctr_ids IS NOT NULL AS has_ctrs FROM sql_relations ORDER BY oid"
+      -e "SELECT r.name AS tbl, c.ordinal, c.name, c.type, c.not_null FROM sql_columns c JOIN sql_relations r ON r.store_id = c.store_id AND r.snapshot_id = c.snapshot_id AND r.oid = c.table_oid ORDER BY 1, 2"
+      -e "SELECT r.name AS tbl, d.rid, d.row FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.kind = 'table' AND r.name <> 'docs' ORDER BY 1, 2"
+      -e "SELECT r.name, length(d.row) AS bytes FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.name = 'docs'")
+    list(JOIN DATASCOPE_SQL_ARGS "$<SEMICOLON>" DATASCOPE_SQL_ARGS)
+    add_test(NAME datascope.sql_database
+      COMMAND ${CMAKE_COMMAND}
+        -DDATASCOPE=$<TARGET_FILE:datascope>
+        -DMAKE_STORE=$<TARGET_FILE:msql>
+        -DSQL_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/tests/sql_database.sql
+        -DSTORE=${CMAKE_CURRENT_BINARY_DIR}/sql_database.mdb
+        -DINPUT=/dev/null
+        -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/tests/sql_database.expected.txt
+        "-DARGS=${DATASCOPE_SQL_ARGS}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_store_session.cmake)
+  endif()
   # The MCP Streamable HTTP transport, on the HTTP tests' harness (tests/http):
   # one process per test, `datascope_http_tests NAME`.
   if (MEMORIA_HTTP_FOUND)

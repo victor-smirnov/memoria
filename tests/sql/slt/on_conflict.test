@@ -1,0 +1,175 @@
+# INSERT ... ON CONFLICT (docs/sql-engine-design.md 6.6): the arbiters, DO
+# NOTHING, DO UPDATE with excluded, keys with and without an index. The
+# results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE kv(k integer PRIMARY KEY, v text, n integer DEFAULT 0)
+
+statement ok
+INSERT INTO kv VALUES (1, 'a', 1), (2, 'b', 1)
+
+statement ok
+INSERT INTO kv VALUES (1, 'x', 5) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO kv VALUES (2, 'y'), (3, 'z'), (3, 'zz') ON CONFLICT (k) DO NOTHING
+
+query ITI rowsort
+SELECT * FROM kv
+----
+1
+a
+1
+2
+b
+1
+3
+z
+0
+
+query ITI rowsort
+INSERT INTO kv VALUES (1, 'one'), (4, 'four') ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = kv.n + 1 RETURNING *
+----
+1
+one
+2
+4
+four
+0
+
+query ITI rowsort
+INSERT INTO kv AS t VALUES (2, 'two', 7) ON CONFLICT ON CONSTRAINT kv_pkey DO UPDATE SET n = t.n + excluded.n WHERE t.v <> 'b' RETURNING *
+----
+
+query ITI rowsort
+INSERT INTO kv AS t VALUES (2, 'two', 7), (3, 'three', 7) ON CONFLICT (k) DO UPDATE SET n = t.n + excluded.n WHERE t.v = 'b' RETURNING *
+----
+2
+b
+8
+
+statement error
+INSERT INTO kv VALUES (5, 'a'), (5, 'b') ON CONFLICT (k) DO UPDATE SET v = excluded.v
+
+query ITI rowsort
+SELECT * FROM kv
+----
+1
+one
+2
+2
+b
+8
+3
+z
+0
+4
+four
+0
+
+statement error
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT (v) DO NOTHING
+
+statement error
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT DO UPDATE SET v = 'q'
+
+statement error
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT ON CONSTRAINT nosuch DO NOTHING
+
+statement error
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT (k) DO UPDATE SET nosuch = 1
+
+statement error
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT (k) DO UPDATE SET k = 2
+
+statement ok
+INSERT INTO kv VALUES (1, 'a') ON CONFLICT (k) DO UPDATE SET v = NULL, n = NULL WHERE false OR excluded.k = 1 AND kv.k IS NULL
+
+query ITI rowsort
+SELECT * FROM kv
+----
+1
+one
+2
+2
+b
+8
+3
+z
+0
+4
+four
+0
+
+statement ok
+CREATE TABLE pair(a integer, b integer, c text, UNIQUE (a, b), UNIQUE (c))
+
+statement ok
+INSERT INTO pair VALUES (1, 1, 'x'), (1, 2, 'y'), (NULL, 1, 'n1')
+
+statement ok
+INSERT INTO pair VALUES (NULL, 1, 'n2'), (1, 1, 'q') ON CONFLICT (b, a) DO NOTHING
+
+statement error
+INSERT INTO pair VALUES (2, 2, 'x') ON CONFLICT (a, b) DO NOTHING
+
+query IIT rowsort
+INSERT INTO pair VALUES (1, 2, 'w'), (3, 3, 'x') ON CONFLICT DO NOTHING RETURNING *
+----
+
+query IIT rowsort
+INSERT INTO pair VALUES (1, 2, 'w'), (9, 9, 'v') ON CONFLICT (a, b) DO UPDATE SET c = pair.c || excluded.c RETURNING *
+----
+1
+2
+yw
+9
+9
+v
+
+statement error
+INSERT INTO pair VALUES (1, 1, 'q') ON CONFLICT (a, b) DO UPDATE SET c = 'v'
+
+query IIT rowsort
+INSERT INTO pair VALUES (1, 1, 'q') ON CONFLICT (a, b) DO UPDATE SET a = 7, c = 'moved' RETURNING *
+----
+7
+1
+moved
+
+query IIT rowsort
+SELECT * FROM pair
+----
+1
+2
+yw
+7
+1
+moved
+9
+9
+v
+NULL
+1
+n1
+NULL
+1
+n2
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO kv SELECT g, 'g' || g FROM generate_series(1, 200) g ON CONFLICT (k) DO UPDATE SET n = kv.n + 100
+
+statement ok
+COMMIT
+
+query III nosort
+SELECT count(*), sum(n), count(*) FILTER (WHERE v LIKE 'g%') FROM kv
+----
+200
+410
+196
+

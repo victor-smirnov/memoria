@@ -3,7 +3,7 @@
   id: "embedded-ordered-store",
   title: "An embedded, persistent store of ordered containers",
   status: "partial",
-  reviewed: "2026-12-04",
+  reviewed: "2026-12-06",
 
   problem: "Keep ordered maps and other containers in a file inside a C++ process, durable across crashes, with snapshots that readers keep while one writer goes on.",
   forces: ["durability across a crash", "one writer, many readers", "snapshots and branches on disk", "data larger than memory"],
@@ -21,8 +21,8 @@
       instead: "RocksDB, or PostgreSQL",
       because: "the store has one writer at a time by design" },
     { if: "the data are queried with SQL",
-      instead: "SQLite or DuckDB",
-      because: "Memoria's containers have a C++ API, not a query language (the query API is on the roadmap)" },
+      instead: "kb/embedded-sql.md (its tables are containers of a memory store), or SQLite",
+      because: "the SWMR store's containers have a C++ API; the SQL engine runs over the memory store, not over this one yet" },
     { if: "every commit must be durable on its own at a low latency",
       instead: "a store with a write-ahead log (SQLite in WAL mode, RocksDB)",
       because: "a commit is durable only at a consistency point; making one on every commit writes a superblock and syncs each time" }
@@ -45,7 +45,7 @@
   stamped_at: "78ce15fc0",
   docs: ["docs/allocation-pool.md"],
   examples: ["kb/examples/embedded-ordered-store/file_store.cpp"],
-  related: ["versioned-kv", "store-introspection"]
+  related: ["versioned-kv", "store-introspection", "embedded-sql"]
 }
 ```
 

@@ -124,8 +124,15 @@ public:
     using TimePoint = std::chrono::time_point<Clock>;
 
 private:
-    TimePoint idle_start_{};
-    uint64_t idle_ticks_;
+    // Idle sleep (docs/reactor-queues.md, "Idle sleep"): the idle time after
+    // which the event loop sleeps (negative: never), the idle iterations so
+    // far, when the idle time started (read every IDLE_CLOCK_EVERY idle
+    // iterations), and the sleeps.
+    static constexpr uint64_t IDLE_CLOCK_EVERY = 64;
+    int64_t idle_spin_ns_{200'000};
+    uint64_t idle_iterations_{};
+    std::chrono::steady_clock::time_point idle_since_{};
+    std::atomic<uint64_t> idle_sleeps_{0};
 
 public:
 	using EventLoopTask = std::function<void(void)>;
@@ -162,27 +169,9 @@ public:
         service_fibers_--;
     }
 
-    uint64_t idle_ticks() const {
-        return idle_ticks_;
-    }
-
-    void inc_idle_ticks() {
-        if (++idle_ticks_ == 1) {
-            idle_start_ = std::chrono::system_clock::now();
-        }
-    }
-
-    void reset_idle_ticks() {
-        idle_ticks_ = 0;
-    }
-
-
-    uint64_t idle_duration() const
-    {
-        auto now = Clock::now();
-        using Ms = std::chrono::milliseconds;
-        auto duration = std::chrono::duration_cast<Ms>(now - idle_start_).count();
-        return duration;
+    // The idle sleeps of this reactor's event loop so far; any thread.
+    uint64_t idle_sleeps() const noexcept {
+        return idle_sleeps_.load(std::memory_order_relaxed);
     }
     
     int cpu() const {return cpu_;}
@@ -195,12 +184,13 @@ public:
     // of its wake-ups; read on any thread.
     InboxStats inbox_stats(int cpu) const {return smp_->inbox_stats(cpu);}
 
-    // Idle sleep (inbox.hpp, WakeWord). The event loop does not sleep yet:
-    // this is the receiver's half of the contract, for the loop to call when
-    // it does, and for tests. On this reactor's thread: announces the sleep,
-    // looks at the queues once more, and if nothing was published to this
-    // CPU, blocks the thread until a sender wakes it. Returns false if it
-    // found work and did not sleep. Nothing else runs on the CPU meanwhile.
+    // Idle sleep (inbox.hpp, WakeWord), the receiver's half of the contract
+    // without the event loop, for tests: on this reactor's thread, announces
+    // the sleep, looks at the queues once more, and if nothing was published
+    // to this CPU, blocks the thread on the word's futex until a sender wakes
+    // it. Returns false if it found work and did not sleep. Nothing else runs
+    // on the CPU meanwhile. (The event loop's own sleep is in epoll, with I/O
+    // and timers: try_idle_sleep().)
     bool sleep_until_woken()
     {
         WakeWord& wake = smp_->wake_word(cpu_);
@@ -559,13 +549,19 @@ public:
 private:
 
     // Step 5 of the event loop: one batch from each subscribed queue.
-    void take_shared_tasks();
+    size_t take_shared_tasks();
     void run_shared_task(SharedQueue& queue, Message* msg) noexcept;
 
     static thread_local Reactor* local_engine_;
     
     void start();
     void event_loop(uint64_t iopoll_timeout);
+
+    // The idle accounting of one iteration of the event loop, and the sleep
+    // when the loop has been idle for idle_spin_ns_.
+    void idle_iteration(bool worked);
+    void try_idle_sleep();
+    static void wake_parked(void* word) noexcept;
 
     // The heaps' sender of remote-free batches (memory::start_remote_batches()).
     static bool send_free_batch(void* reactor, int owner, void* batch) noexcept;

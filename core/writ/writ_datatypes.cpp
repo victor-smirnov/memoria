@@ -57,8 +57,23 @@ const char* uid256_check(const uint8_t* v)
     return nullptr;
 }
 
-// The temporal types: an int64 (Time widened), ordered as integers.
+// The temporal types: an int64, ordered as integers.
 void int64_text(const uint8_t* v, std::string& out) { out += std::to_string(load<int64_t>(v)); }
+
+void interval_text(const uint8_t* v, std::string& out)
+{
+    int64_t us;
+    int32_t days, months;
+    std::memcpy(&us, v, 8);
+    std::memcpy(&days, v + 8, 4);
+    std::memcpy(&months, v + 12, 4);
+    out += std::to_string(months) + " mons " + std::to_string(days) + " days " + std::to_string(us) + " us";
+}
+
+int interval_compare(const uint8_t* a, const uint8_t* b) {
+    const __int128 x = detail::dt_interval_span(a), y = detail::dt_interval_span(b);
+    return x < y ? -1 : (y < x ? 1 : 0);
+}
 
 int int64_compare(const uint8_t* a, const uint8_t* b) {
     int64_t x = load<int64_t>(a), y = load<int64_t>(b);
@@ -101,6 +116,8 @@ void register_writ_datatypes() {
          .to_text = int64_text, .compare = int64_compare},
         {.code = WritUserCode<TimeWithTZ>, .name = "memoria::TimeWithTZ", .size = 8,
          .to_text = int64_text, .compare = int64_compare},
+        {.code = WritUserCode<Interval>, .name = "memoria::Interval", .size = 16,
+         .to_text = interval_text, .compare = interval_compare},
     };
     for (const UserDatatype& dt: types) {
         if (find_user_datatype(dt.code)) continue;

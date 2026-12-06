@@ -1,0 +1,308 @@
+# The system catalog (docs/sql-tables-design.md, T7, T-c): DROP ... RESTRICT and
+# CASCADE over the reverse references, ALTER ... RENAME TO, transactional DDL.
+# The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+statement ok
+CREATE TABLE a(x integer, y text)
+
+statement ok
+INSERT INTO a VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+statement ok
+CREATE VIEW v1 AS SELECT x, y FROM a
+
+statement ok
+CREATE VIEW v2 AS SELECT x FROM v1 WHERE x > 1
+
+statement ok
+CREATE VIEW v3 AS SELECT count(*) AS n FROM v2
+
+# ---- RESTRICT, the default
+statement error
+DROP TABLE a
+
+statement error
+DROP TABLE a RESTRICT
+
+statement error
+DROP VIEW v1
+
+statement error
+DROP VIEW v1, v2
+
+statement ok
+DROP VIEW v3, v2
+
+query I rowsort
+SELECT x FROM v1
+----
+1
+2
+3
+
+# ---- CASCADE: the views that read it, and theirs
+statement ok
+CREATE VIEW v2 AS SELECT x FROM v1 WHERE x > 1
+
+statement ok
+CREATE VIEW v3 AS SELECT count(*) AS n FROM v2
+
+statement ok
+DROP VIEW v1 CASCADE
+
+statement error
+SELECT * FROM v2
+
+statement error
+SELECT * FROM v3
+
+query I rowsort
+SELECT x FROM a
+----
+1
+2
+3
+
+statement ok
+CREATE VIEW v1 AS SELECT x, y FROM a
+
+statement ok
+CREATE VIEW v2 AS SELECT x FROM v1 WHERE x > 1
+
+statement ok
+CREATE INDEX a_x ON a(x)
+
+statement ok
+DROP TABLE a CASCADE
+
+statement error
+SELECT * FROM v1
+
+statement error
+SELECT * FROM v2
+
+statement error
+DROP INDEX a_x
+
+statement ok
+DROP TABLE IF EXISTS a CASCADE
+
+# ---- CASCADE in a transaction rolled back
+statement ok
+CREATE TABLE b(k integer PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO b VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE VIEW bv AS SELECT k FROM b
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE b CASCADE
+
+statement error
+SELECT * FROM bv
+
+statement ok
+ROLLBACK
+
+query I rowsort
+SELECT k FROM bv
+----
+1
+2
+
+# ---- RENAME: tables, views, indexes; the views read the new name
+statement ok
+CREATE TABLE t(a integer, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 'p'), (2, 'q'), (3, 'r')
+
+statement ok
+CREATE INDEX t_a ON t(a)
+
+statement ok
+CREATE VIEW tv AS SELECT a FROM t WHERE a > 1
+
+statement ok
+CREATE VIEW tq AS SELECT t.a, t.b FROM t WHERE t.a < 3
+
+statement ok
+CREATE VIEW tx AS SELECT z.b FROM t z WHERE z.a = 3
+
+statement ok
+ALTER TABLE t RENAME TO u
+
+statement error
+SELECT * FROM t
+
+query IT rowsort
+SELECT a, b FROM u
+----
+1
+p
+2
+q
+3
+r
+
+query I rowsort
+SELECT a FROM tv
+----
+2
+3
+
+query IT rowsort
+SELECT a, b FROM tq
+----
+1
+p
+2
+q
+
+query T rowsort
+SELECT b FROM tx
+----
+r
+
+statement ok
+INSERT INTO u VALUES (4, 's')
+
+query I rowsort
+SELECT a FROM tv
+----
+2
+3
+4
+
+query I rowsort
+SELECT a FROM u WHERE a = 4
+----
+4
+
+# a name taken, a relation not there, a kind not its own
+statement error
+ALTER TABLE u RENAME TO tv
+
+statement error
+ALTER TABLE nope RENAME TO other
+
+statement ok
+ALTER TABLE IF EXISTS nope RENAME TO other
+
+statement error
+ALTER VIEW u RENAME TO w
+
+statement error
+ALTER VIEW t_a RENAME TO w
+
+# ALTER INDEX, as ALTER TABLE, renames any relation
+statement ok
+ALTER INDEX tq RENAME TO tq2
+
+statement ok
+ALTER TABLE tq2 RENAME TO tq
+
+statement ok
+ALTER VIEW tv RENAME TO tw
+
+statement error
+SELECT * FROM tv
+
+query I rowsort
+SELECT a FROM tw
+----
+2
+3
+4
+
+statement ok
+CREATE VIEW tww AS SELECT a FROM tw WHERE a < 4
+
+statement ok
+ALTER VIEW tw RENAME TO tv2
+
+query I rowsort
+SELECT a FROM tww
+----
+2
+3
+
+statement ok
+ALTER INDEX t_a RENAME TO u_a
+
+statement error
+DROP INDEX t_a
+
+statement ok
+DROP INDEX u_a
+
+# ALTER TABLE renames a view too
+statement ok
+ALTER TABLE tv2 RENAME TO tv3
+
+query I rowsort
+SELECT a FROM tv3
+----
+2
+3
+4
+
+# a rename in a transaction rolled back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE u RENAME TO w
+
+query I rowsort
+SELECT a FROM w WHERE a < 3
+----
+1
+2
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT * FROM w
+
+query I rowsort
+SELECT a FROM tq
+----
+1
+2
+
+# a unique key renamed with its index, then a conflict on it
+statement ok
+CREATE UNIQUE INDEX u_b ON u(b)
+
+statement ok
+ALTER INDEX u_b RENAME TO u_bb
+
+statement error
+INSERT INTO u VALUES (9, 'p')
+
+statement ok
+INSERT INTO u VALUES (9, 'z') ON CONFLICT (b) DO NOTHING
+
+statement ok
+INSERT INTO u VALUES (10, 'z') ON CONFLICT (b) DO NOTHING
+
+query I rowsort
+SELECT a FROM u WHERE b = 'z'
+----
+9
+
+statement ok
+DROP TABLE u CASCADE
+
+statement error
+SELECT * FROM tq
+
+statement error
+SELECT * FROM tww
+

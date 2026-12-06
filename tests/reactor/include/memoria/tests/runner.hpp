@@ -239,6 +239,19 @@ class MultiProcessRunner: public std::enable_shared_from_this<MultiProcessRunner
     size_t failures_{};
     std::map<size_t, TaskHead> heads_;
 
+    // A worker slot is settled when its process has greeted the server or has
+    // exited. The server accepts connections until the tests are done and every
+    // slot is settled: a worker that connects after the last task was taken is
+    // still accepted and told to terminate, instead of waiting for a task while
+    // the server waits for it to exit.
+    std::vector<bool> greeted_;
+    std::vector<bool> exited_;
+    bool tests_done_{};
+
+    bool all_workers_settled() const;
+    // Wakes the accept loop once the tests are done and every slot is settled.
+    void wake_if_settled();
+
     YAML::Node config_;
     std::filesystem::path config_path_;
     std::filesystem::path output_dir_;

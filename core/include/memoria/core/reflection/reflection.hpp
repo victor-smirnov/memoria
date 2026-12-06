@@ -41,6 +41,14 @@ UID256 compute_full_type_hash_normalized(U8StringView normalized);
 // container type with runtime parameters is made from.
 Expected<U8String> type_declaration_text(U8StringView type_decl);
 
+// Both forms of a declaration (normalize_type_declaration's and
+// type_declaration_text's) from one parse, cached per thread by the text.
+struct TypeDeclarationForms {
+    U8String normalized;
+    U8String text;
+};
+Expected<TypeDeclarationForms> type_declaration_forms(U8StringView type_decl);
+
 // A container type's declaration from an instance of it, and the instance
 // from the declaration: the C++ type's name, and a default instance. A type
 // with runtime parameters (the key type of Map<WritKey, V>) spells them as

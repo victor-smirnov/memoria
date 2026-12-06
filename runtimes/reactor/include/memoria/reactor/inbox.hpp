@@ -39,12 +39,14 @@
 //
 // Each CPU has a wake word (WakeWord) for idle sleep. A sender looks at it
 // after it publishes and wakes the receiver if the receiver said it is going
-// to sleep. The event loop does not sleep yet; the contract is in place for
-// when it does.
+// to sleep. An idle event loop sleeps in epoll (docs/reactor-queues.md, "Idle
+// sleep"); a wake-up writes the CPU's eventfd there.
 
 #include <memoria/core/config.hpp>
 #include <memoria/core/memory/heaps.hpp>
 #include <memoria/reactor/message/message.hpp>
+
+#include <sys/eventfd.h>
 
 #include <atomic>
 #include <cstddef>
@@ -95,8 +97,16 @@ bool senders_fence() noexcept;
 class WakeWord {
     alignas(64) std::atomic<uint32_t> sleeping_{0};
     std::atomic<uint64_t> wakeups_{0};
+    // The eventfd in the CPU's epoll set that ends the event loop's sleep
+    // (-1 before the reactor sets it).
+    std::atomic<int> fd_{-1};
 
 public:
+    // The reactor, before its event loop starts.
+    void set_fd(int fd) noexcept {
+        fd_.store(fd, std::memory_order_release);
+    }
+
     void prepare_sleep() noexcept
     {
         sleeping_.store(1, std::memory_order_relaxed);
@@ -137,11 +147,16 @@ public:
         return wakeups_.load(std::memory_order_relaxed);
     }
 
-private:
+    // Ends the sleep the word announces, if one is announced: the event
+    // loop's in epoll (the eventfd) or sleep_until_woken()'s (the futex).
+    // Any thread; the waker of a parked fiber scheduler calls it directly.
     [[gnu::noinline]] void wake() noexcept
     {
         if (sleeping_.exchange(0, std::memory_order_release) != 0) {
             wakeups_.fetch_add(1, std::memory_order_relaxed);
+            if (int fd = fd_.load(std::memory_order_acquire); fd >= 0) {
+                (void)::eventfd_write(fd, 1);
+            }
             sleeping_.notify_all();
         }
     }

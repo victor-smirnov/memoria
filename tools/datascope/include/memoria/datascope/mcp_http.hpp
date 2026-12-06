@@ -30,7 +30,7 @@
 // the result, is required on every later request (missing: 400, unknown or
 // expired: 404), and the session has a datascope Session of its own.
 //
-// Threads: the server runs on one reactor CPU; the datascope work (SQLite,
+// Threads: the server runs on one reactor CPU; the datascope work (SQL,
 // store reads, Session construction and destruction) runs on one worker thread
 // that is not a reactor thread, in arrival order. A handler's fiber waits on a
 // fibers::promise that the worker sets, so a long query blocks no fiber but its

@@ -1,0 +1,34 @@
+oid  schema  name    kind   table_name  clustered  has_ctrs
+---  ------  ------  -----  ----------  ---------  --------
+  6  public  kv      table  NULL                1         1
+  7  public  log     table  NULL                0         1
+  8  public  log_at  index  public.log          0         1
+  9  public  kv_ok   view   NULL                0         0
+ 10  public  docs    table  NULL                1         1
+(5 rows)
+tbl   ordinal  name   type              not_null
+----  -------  -----  ----------------  --------
+docs        1  id     integer                  1
+docs        2  body   text                     0
+kv          1  id     integer                  1
+kv          2  name   text                     1
+kv          3  price  numeric(10,2)            0
+kv          4  ok     boolean                  0
+log         1  at     date                     0
+log         2  msg    text                     0
+log         3  n      double precision         0
+log         4  tag    text                     0
+(10 rows)
+tbl  rid  row
+---  ---  ----------------------------------------------------------
+kv     1  {"id":1,"name":"one","price":1.50,"ok":true}
+kv     2  {"id":2,"name":"two \"quoted\"","price":null,"ok":false}
+kv     3  {"id":3,"name":"tab\tand\nnewline","price":3.25,"ok":null}
+log    1  {"at":"2026-12-05","msg":"start","n":0.5,"tag":"x"}
+log    2  {"at":null,"msg":null,"n":null,"tag":"x"}
+log    3  {"at":"2026-12-06","msg":"stop","n":"Infinity","tag":"x"}
+(6 rows)
+name  bytes
+----  -----
+docs  30018
+(1 row)

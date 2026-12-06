@@ -391,7 +391,8 @@ with no call per entry. Ranges are put in batches of `api_batch_entries` (1024 i
 profile).
 
 Operations: `append(c, src)`, `prepend(c, src)`, `insert(c, pos, src)` (containers without
-keys), `upsert(c, src)` (keyed, entry by entry, any order), `build(snapshot, Name(), id, src)`
+keys), `upsert(c, src)` (keyed, entry by entry, any order), `upsert_sorted(c, src)` (keyed,
+a sorted source in runs, 7.4), `build(snapshot, Name(), id, src)`
 (create, then append).
 
 Laws: `entries(append(c, s)) == entries(c) ++ s`; `prepend`: `s ++ entries(c)`; `insert`:
@@ -405,6 +406,27 @@ after many batches. Sources stay with the exceptions of L0 (`fill` returns `bool
 
 Multimap's sources: a key with a range of values, the structure stream generated (section 5,
 "Multimap: groups").
+
+### 7.4 A sorted source merged (2026-12-05)
+
+`upsert_sorted(c, src)`: a forward source of a set or a map, its keys strictly increasing,
+merged in one pass (the SQL engine's C7, C15: an index's keys, sorted, go in as a batch).
+The source is cut at the container's keys: from a key `k` the container has not, the run is
+the source's keys before the container's next key (`find(k)`'s), inserted as one batch
+(`insert(k, ...)`, or `append` when there is no next key); a run of one key is an `upsert`.
+A key the container has is kept (set) or its value replaced (map). Returns the keys
+inserted. Multimaps are not taken (a key's run of values merged is another operation).
+
+Laws (`tests/unit/ctr_sources_test.cpp`): `entries(upsert_sorted(c, s))` is
+`upsert(c, s)`'s, which is `set_union(entries(c), s)` by keys with the source's values;
+the count returned is `|keys(s) \ keys(c)|`; a source out of order is refused with
+`INVALID_ARGUMENT`, the runs before the refused one stay (as `upsert`'s keys before a
+refused one).
+
+Costs: a run is a `find` and a batch insert (about five descents and the leaves' inserts,
+F5's batch insert); a key alone two descents, where `upsert` is one. A sorted batch of
+`m` keys into `n` costs `O(r log n + m)` for `r` runs; for keys scattered one a run,
+`upsert(c, src)` is the cheaper.
 
 
 ## 8. L5: composition

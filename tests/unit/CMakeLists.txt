@@ -23,12 +23,18 @@ target_include_directories(MemoriaStoreFixture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR
 set_target_properties(MemoriaStoreFixture PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
 target_link_libraries(MemoriaStoreFixture PUBLIC AppInit Stores Containers)
 
+if (NOT TARGET MemoriaPgWire)
+  list(REMOVE_ITEM UNIT_TEST_SOURCES pgwire_test.cpp)
+endif()
 add_executable(memoria_unit_tests)
 target_sources(memoria_unit_tests PRIVATE ${UNIT_TEST_SOURCES})
 set_target_properties(memoria_unit_tests PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
 target_link_libraries(memoria_unit_tests PRIVATE AppInit Stores Containers ReactorLib FibersLib Catch2::Catch2WithMain)   # AppInit: store_inspect_test; ReactorLib: uid_text_test (IPv4)
-target_link_libraries(memoria_unit_tests PRIVATE DatascopeLib MemoriaStoreFixture)   # introspect_test, datascope_test, store_relations_test
+target_link_libraries(memoria_unit_tests PRIVATE DatascopeLib MemoriaStoreFixture MemoriaTables MemoriaSql IntrospectSqlite)   # introspect_test, datascope_test, store_relations_test, tables_test, datalog_test
 target_compile_definitions(memoria_unit_tests PRIVATE MEMORIA_UNIT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+if (TARGET MemoriaPgWire)
+  target_link_libraries(memoria_unit_tests PRIVATE MemoriaPgWire)   # pgwire_test
+endif()
 
 # A child process for the death tests of assertion_scope_test.cpp.
 add_executable(memoria_assert_helper assert_helper.cpp)

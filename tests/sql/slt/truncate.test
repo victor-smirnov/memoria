@@ -1,0 +1,74 @@
+# TRUNCATE (docs/sql-engine-design.md 6.6): the rows gone, the indexes
+# emptied, in a transaction undone by ROLLBACK. The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE a(id integer PRIMARY KEY, v text UNIQUE, w integer)
+
+statement ok
+CREATE INDEX a_w ON a(w)
+
+statement ok
+CREATE TABLE b(x integer)
+
+statement ok
+INSERT INTO a SELECT g, 'v' || g, g % 5 FROM generate_series(1, 300) g
+
+statement ok
+INSERT INTO b VALUES (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE a
+
+query I nosort
+SELECT count(*) FROM a
+----
+0
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT count(*), sum(id) FROM a WHERE w = 3
+----
+60
+9030
+
+statement ok
+TRUNCATE TABLE a, b
+
+query II nosort
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)
+----
+0
+0
+
+statement ok
+INSERT INTO a VALUES (1, 'v1', 3), (2, 'v2', 3)
+
+query IT nosort
+SELECT id, v FROM a WHERE w = 3 ORDER BY id
+----
+1
+v1
+2
+v2
+
+statement error
+INSERT INTO a VALUES (3, 'v1', 0)
+
+query I nosort
+SELECT id FROM a WHERE v = 'v2'
+----
+2
+
+statement error
+TRUNCATE nosuch
+
+statement error
+TRUNCATE b, nosuch
+

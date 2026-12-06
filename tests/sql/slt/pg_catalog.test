@@ -1,0 +1,277 @@
+# pg_catalog's and information_schema's relations (docs/sql-tables-design.md,
+# T7, T-c4): the catalog as relations, PostgreSQL's names and columns. The
+# records read the user's schemas only (PostgreSQL's own relations are not
+# ours). The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE app.emp(id integer PRIMARY KEY, name varchar(40) NOT NULL, salary numeric(10,2), dept integer, UNIQUE (name))
+
+statement ok
+CREATE TABLE dept(id bigint, title text, budget double precision, opened date)
+
+statement ok
+CREATE INDEX dept_title ON dept(title)
+
+statement ok
+CREATE VIEW app.rich AS SELECT name, salary FROM app.emp WHERE salary > 100
+
+query T rowsort
+SELECT nspname FROM pg_namespace WHERE nspname IN ('public', 'app', 'pg_catalog', 'information_schema')
+----
+app
+information_schema
+pg_catalog
+public
+
+query TTT rowsort
+SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname IN ('public', 'app')
+----
+app
+emp
+r
+app
+emp_name_key
+i
+app
+emp_pkey
+i
+app
+rich
+v
+public
+dept
+r
+public
+dept_title
+i
+
+query TI rowsort
+SELECT relname, relnatts FROM pg_class WHERE relname IN ('emp', 'dept', 'rich')
+----
+dept
+4
+emp
+4
+rich
+2
+
+query TIT nosort
+SELECT a.attname, a.attnum, a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+WHERE c.relname = 'emp' AND a.attnum > 0 ORDER BY a.attnum
+----
+id
+1
+t
+name
+2
+t
+salary
+3
+f
+dept
+4
+f
+
+query TTT rowsort
+SELECT schemaname, tablename, hasindexes FROM pg_tables WHERE schemaname IN ('public', 'app')
+----
+app
+emp
+t
+public
+dept
+t
+
+query TT rowsort
+SELECT schemaname, viewname FROM pg_views WHERE schemaname IN ('public', 'app')
+----
+app
+rich
+
+query TTTT rowsort
+SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname IN ('public', 'app')
+----
+app
+emp
+emp_name_key
+CREATE UNIQUE INDEX emp_name_key ON app.emp USING btree (name)
+app
+emp
+emp_pkey
+CREATE UNIQUE INDEX emp_pkey ON app.emp USING btree (id)
+public
+dept
+dept_title
+CREATE INDEX dept_title ON public.dept USING btree (title)
+
+query T rowsort
+SELECT schema_name FROM information_schema.schemata WHERE schema_name IN ('public', 'app')
+----
+app
+public
+
+query TTT rowsort
+SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema IN ('public', 'app')
+----
+app
+emp
+BASE TABLE
+app
+rich
+VIEW
+public
+dept
+BASE TABLE
+
+query TIITTIII nosort
+SELECT table_name, ordinal_position, CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END, column_name, data_type,
+       character_maximum_length, numeric_precision, numeric_scale
+FROM information_schema.columns WHERE table_schema IN ('public', 'app') ORDER BY table_name, ordinal_position
+----
+dept
+1
+1
+id
+bigint
+NULL
+64
+0
+dept
+2
+1
+title
+text
+NULL
+NULL
+NULL
+dept
+3
+1
+budget
+double precision
+NULL
+53
+NULL
+dept
+4
+1
+opened
+date
+NULL
+NULL
+NULL
+emp
+1
+0
+id
+integer
+NULL
+32
+0
+emp
+2
+0
+name
+character varying
+40
+NULL
+NULL
+emp
+3
+1
+salary
+numeric
+NULL
+10
+2
+emp
+4
+1
+dept
+integer
+NULL
+32
+0
+rich
+1
+1
+name
+character varying
+40
+NULL
+NULL
+rich
+2
+1
+salary
+numeric
+NULL
+10
+2
+
+query TT rowsort
+SELECT table_schema, table_name FROM information_schema.views WHERE table_schema IN ('public', 'app')
+----
+app
+rich
+
+# the catalog as it is: after DDL, and by the search path
+statement ok
+ALTER TABLE dept RENAME TO division
+
+statement ok
+DROP VIEW app.rich
+
+query TT rowsort
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('public', 'app')
+----
+app
+emp
+public
+division
+
+statement ok
+SET search_path TO information_schema
+
+query T rowsort
+SELECT table_name FROM tables WHERE table_schema = 'app'
+----
+emp
+
+statement ok
+RESET search_path
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE app.tmp(x integer)
+
+query T rowsort
+SELECT tablename FROM pg_tables WHERE schemaname = 'app'
+----
+emp
+tmp
+
+statement ok
+ROLLBACK
+
+query T rowsort
+SELECT tablename FROM pg_tables WHERE schemaname = 'app'
+----
+emp
+
+# joined to user tables, filtered, aggregated
+query TI rowsort
+SELECT table_schema, count(*) FROM information_schema.columns WHERE table_schema IN ('public', 'app') GROUP BY table_schema
+----
+app
+4
+public
+4
+

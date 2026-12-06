@@ -1,6 +1,6 @@
 # Reactor queues
 
-Status: steps 1 to 5 done; 2026-11-27.
+Status: steps 1 to 5 done; 2026-11-27. Step 6, idle sleep: done 2026-12-06 (below, "Idle sleep"; the busy-path A/B still to run).
 
 How work and memory travel between CPUs in the reactor, and what the event loop reads on each
 iteration. Steps 3 and 4 replaced the single bounded MPMC inbox per CPU (`SmpBase::inboxes_`,
@@ -59,9 +59,9 @@ As built (step 3, `runtimes/reactor/include/memoria/reactor/inbox.hpp`):
   `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)` (the asymmetric fence Seastar uses). The
   receiver's side: set the word, process barrier, look at all its rings and its kind 2 queue
   once more, and sleep on a futex only if they are empty (`Reactor::sleep_until_woken()`).
-  Where membarrier cannot be registered, senders use a full fence instead. The event loop
-  does not sleep yet: idle sleep is a later task, and until then the word is never set by the
-  loop and costs a sender one load of a line that does not change.
+  Where membarrier cannot be registered, senders use a full fence instead. The event loop's
+  own sleep (step 6, "Idle sleep") is in epoll: a wake-up also writes the CPU's eventfd. While a
+  CPU is awake the word costs a sender one load of a line that does not change.
 - **Traffic.** Replies to messages, function calls on another CPU, remote frees of memory and
   the releases of CPU-owned pointers.
 
@@ -291,10 +291,101 @@ Each iteration, in this order (as built):
 6. Run the fiber scheduler.
 7. Flush: push the lists for shared queues, retry the overflow lists, hand the batched remote
    frees over, publish every ring written to this iteration.
+8. Idle accounting: an iteration that ran nothing counts; after `idle_spin` of them the loop
+   sleeps in epoll until something wakes it ("Idle sleep").
 
 The draft had the flush before the scheduler; it is now last, so that what the fibers sent in
 this iteration goes out in the same iteration. The order is a starting point; the HTTP server's
 latency numbers may change it.
+
+
+## Idle sleep
+
+Step 6, accepted 2026-12-06. Until it, an idle reactor spun: every iteration polled epoll with
+a zero timeout every 32 iterations, read its rings and yielded, so a server with nothing to do
+(msqld) kept each of its CPUs at 100%. A reactor now sleeps when it has been idle for a while,
+and everything that gives it work wakes it.
+
+**Idle.** An iteration is idle when it ran no message (matrix, kind 2), no I/O event, no
+event-loop task, no shared-queue task and switched to no fiber. The loop counts idle
+iterations; it reads the clock every 64 of them, and after `idle_spin` of idle time (200 us by
+default, `--idle-spin` in microseconds; -1: never sleep) it tries to sleep. The spin keeps the
+latency of a busy reactor what it was: a reactor that gets work every few microseconds never
+sleeps.
+
+**Going to sleep** (on the reactor's thread):
+
+1. Announce: set the CPU's wake word, mark the CPU asleep in each shared queue it subscribes to
+   (a per-CPU flag and the queue's count of sleepers), and tell the fiber scheduler it is
+   parked (under its remote mutex, as its own idle wait does).
+2. The process barrier (`membarrier`, as `prepare_sleep()` has it), so that every sender's
+   publish before this point is visible below and every sender after it sees the word.
+3. Look once more: the matrix and the kind 2 queue, the shared queues, the scheduler's remote
+   queue and ready queue, the event-loop tasks, this CPU's own overflow lists (a send that
+   found a ring full is retried by the loop: such a CPU does not sleep). Anything there: undo
+   1 and go on.
+4. Sleep in `epoll_pwait2` on the reactor's epoll set with the timeout of the scheduler's
+   earliest timer (none: no timeout). The epoll set holds a wake `eventfd` of the CPU beside
+   the sockets, the timerfds and the AIO eventfd, so I/O, a reactor timer and a wake-up all end
+   the sleep.
+5. Undo 1, count the sleep, and go on with the loop.
+
+**Waking.** A wake-up clears the word and writes the CPU's eventfd (and still notifies the futex
+for `sleep_until_woken()`):
+
+- a reactor that published to the CPU's rings: as built, `wake_if_sleeping()` at its flush;
+- a thread that is not a reactor, after its push to the kind 2 queue (new: the push is a CAS,
+  a full barrier, so the read of the word needs no fence);
+- a fiber woken from another thread (`Scheduler::resume_remote()`): the scheduler calls the
+  reactor's waker when it is parked;
+- a producer of a shared queue, after it pushed cells: if the queue's count of sleepers is not
+  0 it wakes the subscribers marked asleep (one load on the common path, as the word);
+- I/O and reactor timers through epoll; fiber timers by the timeout.
+
+Remote frees from threads that are not reactors do not wake a CPU; it takes them when it wakes.
+
+**Costs.** A busy loop pays the idle accounting (a compare per iteration, a clock read every 64
+idle iterations); a sender to a ring pays nothing new; a thread's send to the kind 2 queue
+pays one load; a shared queue's push one load. The probes are `reactor_bench` (one CPU, the
+loop's iteration in a round trip) and `cross_cpu_bench --cases small` under callgrind, before
+and after; and the CPU time of an idle `msqld` over 10 s, and the latency of a `run_at()` to a
+sleeping CPU.
+
+**Tests** (`tests/reactor/queues`, scenario `idle`): a reactor left idle sleeps (its sleeps are
+counted) and uses next to no CPU time; it wakes for a message from a reactor, from a plain
+thread, for a fiber resumed from a plain thread, for a fiber's `sleep_for`, for a socket's
+data, for a shared-queue task submitted from a plain thread; each with a watchdog.
+
+**As built (2026-12-06).** `Reactor::idle_iteration()` and `try_idle_sleep()`
+(runtimes/reactor/reactor/reactor.cpp), `IOPoller::wait()` (`epoll_pwait2`) and the wake eventfd,
+`WakeWord::set_fd()`, `Scheduler::park()` / `unpark()` / `next_deadline()`,
+`SharedQueue::announce_sleep()` / `end_sleep()` / `wake_sleepers()`, `Application::idle_spin()`
+(`--idle-spin`). The kind 2 queue's senders already called `wake_if_sleeping()`. Met on the way:
+
+- The AIO eventfd was in the epoll set with `EPOLLOUT`: an eventfd is always writable, so every
+  poll returned it. It is `EPOLLIN` now. Client sockets and pipes were level-triggered with
+  `EPOLLOUT`, an event in every poll while they are writable: they are edge-triggered now, as a
+  server's connections were (their reads and writes try the call first and wait only on EAGAIN).
+  A listening socket stays level-triggered (it is not writable).
+- `epoll_pwait` was called with an empty signal mask: for the call, every signal was unblocked in
+  the reactor's thread. Programs that block SIGINT and SIGTERM there and take them with
+  `sigtimedwait` (msqld, datascope) were killed by the default action once the thread slept in
+  epoll (datascope's SIGTERM test). The thread's mask stays now (`epoll_wait`, a null mask).
+- An iteration is idle when no fiber switch happened (the old accounting counted up to two
+  switches, one ready fiber, as idle).
+- The existing scenario `wake` drives the word by hand and counts its wake-ups; it runs with
+  `--idle-spin -1`.
+
+Measured: an idle msqld (`--threads 1`, 2 threads) used 10.0 s of CPU in 10 s before, 0.02 s
+after (0.04 s with `--threads 4`); in the `idle` scenario CPU 1 uses 0.23 ms of CPU time in 300
+ms idle; a `run_at()` round trip to a CPU asleep in epoll is 17 to 26 us (1 to 2 us to one awake);
+`sleep_for(50 ms)` on a sleeping CPU returns after 50 ms. The idle scenario passed 50 runs in a
+row, and under ThreadSanitizer (idle, mixed, pool, requests; the shared queues' pool4, subscribe,
+close). The full ctest takes 216 s against 236 s before (fewer threads spin beside the tests).
+Not yet measured: the busy-path costs above (`reactor_bench`, `cross_cpu_bench`) before and after
+on a quiet machine; the A/B was built (HEAD before the change, the same release options) but the
+machine was loaded (load average 35 to 45, another build) and the user asked to commit without
+it. A run to do: both binaries in turn, gated on load, as "Steps 3 and 4, measured".
 
 
 ## Measurement first
@@ -718,3 +809,5 @@ dependencies, and they no longer built. Their results stay in this document.
 5. Shared MPMC queues and subscription: `register_queue` / `MessageQueue` replaced by kind 3,
    a batch-claim ring with subscribed reactors, and a test worker pool. Done, see kind 3 and
    "Step 5, measured".
+6. Idle sleep: a reactor idle for `idle_spin` sleeps in epoll; every sender wakes it. See
+   "Idle sleep".

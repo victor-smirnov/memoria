@@ -32,9 +32,16 @@ set_tests_properties(reactor_memory_test PROPERTIES TIMEOUT 300 LABELS "unit")
 # Each scenario is its own test, with a watchdog inside and a timeout here.
 add_executable(reactor_queues_test queues/reactor_queues_test.cpp)
 target_link_libraries(reactor_queues_test PRIVATE ReactorLib)
-foreach(scenario pair fanin ring4 ring8 requests requests8 pool wake mixed)
+# "wake" drives the wake word by hand and counts its wake-ups: the event
+# loop's own idle sleep is off there (--idle-spin -1). "idle" is the event
+# loop's sleep and everything that ends it.
+foreach(scenario pair fanin ring4 ring8 requests requests8 pool wake mixed idle)
+  set(idle_args)
+  if (scenario STREQUAL "wake")
+    set(idle_args --idle-spin -1)
+  endif()
   add_test(NAME reactor_queues_test_${scenario}
-           COMMAND reactor_queues_test --threads 8 --scenario ${scenario})
+           COMMAND reactor_queues_test --threads 8 ${idle_args} --scenario ${scenario})
   set_tests_properties(reactor_queues_test_${scenario} PROPERTIES TIMEOUT 120 LABELS "unit")
 endforeach()
 

@@ -128,8 +128,13 @@ is an intrusive FIFO list. The operations are:
   a static string kept for introspection ("mutex", "join", "socket io").
 - `resume(ctx)`: makes a blocked context ready. Only the scheduler's own thread may call it.
 - `resume_remote(ctx)`: thread-safe. It pushes the context onto a mutex-protected remote queue and
-  wakes the scheduler's thread if it is idle. The owner thread moves the remote queue into the
-  ready queue at each scheduling point.
+  wakes the scheduler's thread if it is idle, or calls the waker of a parked scheduler (below).
+  The owner thread moves the remote queue into the ready queue at each scheduling point.
+- `park(waker, arg)` / `unpark()`, `next_deadline()`: for an event loop that sleeps itself
+  instead of the scheduler's idle step (the reactor sleeps in epoll, docs/reactor-queues.md,
+  "Idle sleep"). `park()` fails if a context is ready or a remote wakeup is queued; until
+  `unpark()`, `resume_remote()` calls `waker(arg)` under the remote mutex. `next_deadline()` is
+  the earliest timer, the sleep's timeout.
 - `suspend_until(deadline, reason)`: `suspend()` with a timeout. Timers live in a
   deadline-ordered multimap that the scheduler checks at each scheduling point. A context that
   times out is taken out of the wait queue it was in, so the primitives need no timeout cleanup.

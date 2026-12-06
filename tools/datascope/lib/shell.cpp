@@ -177,7 +177,7 @@ int run_shell(Session& s, std::istream& in, std::ostream& out, std::ostream& err
         }
         buffer += line;
         buffer += '\n';
-        if (introspect::sqlite::is_complete(buffer)) {
+        if (is_complete(buffer)) {
             if (!run_sql(s, buffer, opts.format, out, err)) failures++;
             buffer.clear();
         }

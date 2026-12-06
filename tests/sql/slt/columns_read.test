@@ -1,0 +1,206 @@
+# A table's scan decodes only the columns the query reads (the binder marks them
+# as it resolves names, *, USING and NATURAL). Queries that read columns in each
+# of those ways; the results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id integer PRIMARY KEY, a integer, b text, c float8, d date)
+
+statement ok
+CREATE TABLE u(id integer, a integer, e text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x', 1.5, '2020-01-01'), (2, 20, 'y', NULL, '2021-06-30'), (3, NULL, 'z', 3.25, NULL), (4, 10, NULL, -1, '1999-12-31')
+
+statement ok
+INSERT INTO u VALUES (1, 10, 'p'), (2, 30, 'q'), (5, 10, 'r'), (3, NULL, NULL)
+
+query ITRT rowsort
+SELECT * FROM t WHERE id > 1
+----
+2
+20
+0.000
+NULL
+2021-06-30
+3
+NULL
+0.000
+3.25
+NULL
+4
+10
+NULL
+-1
+1999-12-31
+
+query IT rowsort
+SELECT t.*, u.e FROM t JOIN u USING (id)
+----
+1
+10
+x
+1.5
+2020-01-01
+p
+2
+20
+y
+NULL
+2021-06-30
+q
+3
+NULL
+z
+3.25
+NULL
+NULL
+
+query IIT rowsort
+SELECT id, a, e FROM t NATURAL JOIN u
+----
+1
+10
+p
+
+query IITT rowsort
+SELECT * FROM t JOIN u USING (id, a)
+----
+1
+10
+x
+1.5
+2020-01-01
+p
+
+query I rowsort
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a AND u.e > t.b)
+----
+
+query IT rowsort
+SELECT id, (SELECT max(e) FROM u WHERE u.id <= t.id) FROM t
+----
+1
+p
+2
+q
+3
+q
+4
+q
+
+query I nosort
+SELECT id FROM t ORDER BY c DESC NULLS LAST, b
+----
+3
+1
+4
+2
+
+query IR rowsort
+SELECT a, sum(c) FROM t GROUP BY a
+----
+10
+0.500
+20
+NULL
+NULL
+3.250
+
+query II rowsort
+SELECT id, rank() OVER (ORDER BY d) FROM t
+----
+1
+2
+2
+3
+3
+4
+4
+1
+
+statement ok
+CREATE VIEW v AS SELECT id, b, d FROM t WHERE a = 10
+
+query IT rowsort
+SELECT id, d FROM v
+----
+1
+2020-01-01
+4
+1999-12-31
+
+query I nosort
+SELECT count(*) FROM t
+----
+4
+
+query IT rowsort
+SELECT x.id, y.b FROM t x JOIN t y ON y.a = x.a AND y.id <> x.id
+----
+1
+NULL
+4
+x
+
+query I rowsort
+SELECT id FROM t WHERE b IS NULL OR c IS NULL OR d IS NULL OR a IS NULL
+----
+2
+3
+4
+
+query ITRT rowsort
+SELECT * FROM t EXCEPT SELECT * FROM t WHERE a = 10
+----
+2
+20
+0.000
+NULL
+2021-06-30
+3
+NULL
+0.000
+3.25
+NULL
+
+statement ok
+INSERT INTO u SELECT id, a, b FROM t WHERE c > 0
+
+query IIT rowsort
+SELECT * FROM u
+----
+1
+10
+p
+1
+10
+x
+2
+30
+q
+3
+NULL
+NULL
+3
+NULL
+z
+5
+10
+r
+
+statement ok
+UPDATE t SET b = (SELECT e FROM u WHERE u.id = t.id LIMIT 1) WHERE a = 10
+
+query IT rowsort
+SELECT id, b FROM t
+----
+1
+p
+2
+y
+3
+z
+4
+NULL
+

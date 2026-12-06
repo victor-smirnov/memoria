@@ -17,8 +17,15 @@
 # compares stdout with EXPECTED (-DUPDATE=1 rewrites it). The store is removed afterwards, also on failure.
 
 file(REMOVE ${STORE} ${STORE}-lock)
+# A SQL database (SQL_SCRIPT): made by msql running the script on it.
+if (DEFINED SQL_SCRIPT)
+  set(make_cmd ${MAKE_STORE} --db ${STORE} -v ON_ERROR_STOP=1 -f ${SQL_SCRIPT})
+else()
+  set(make_cmd ${MAKE_STORE} ${KIND} ${STORE})
+endif()
 execute_process(
-  COMMAND ${MAKE_STORE} ${KIND} ${STORE}
+  COMMAND ${make_cmd}
+  OUTPUT_QUIET
   RESULT_VARIABLE rc
   ERROR_VARIABLE errors
 )

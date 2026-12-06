@@ -51,6 +51,20 @@ struct Boolean   {};
 struct Uid256    {};
 struct Uid64     {};
 
+// Bytes (SQL's bytea): ordered bytewise, then by length. Its Writ form is an
+// ArrayU8; its dense form (DatatypeOps) the varint of its length and its bytes.
+struct Binary    {};
+
+// A span of time as SQL's interval: months, days and microseconds, ordered and
+// equal by the span (a month as 30 days), as PostgreSQL's: '1 mon' = '30 days'.
+// A Writ user datatype of 16 bytes: {int64 us; int32 days; int32 months}.
+struct Interval  {};
+
+// A row id: the key of a Multimap<RowId, Value>, a heap of rows whose ids the
+// container gives (docs/sql-tables-design.md, T2, C20). As a value: uint64_t,
+// 0 for no row.
+struct RowId     {};
+
 // TODO: May be datatypes, but
 // should not have unprefixed aliases
 struct UID64CowBlockID {};
@@ -150,6 +164,15 @@ struct TypeHash<Uid256>: UInt64Value<40> {};
 
 template <>
 struct TypeHash<Uid64>: UInt64Value<42> {};
+
+template <>
+struct TypeHash<Binary>: UInt64Value<46> {};
+
+template <>
+struct TypeHash<Interval>: UInt64Value<47> {};
+
+template <>
+struct TypeHash<RowId>: UInt64Value<48> {};
 
 
 template <>

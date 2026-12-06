@@ -1,0 +1,138 @@
+# Large values (docs/sql-tables-design.md, T6, T-g): text and bytea of 1 KB,
+# 10 KB, 1 MB, in heap and clustered tables; read whole and by ranges,
+# updated, deleted, truncated, rolled back. The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE TABLE h(n integer, s text, b bytea)
+
+statement ok
+INSERT INTO h SELECT k, repeat(chr(96 + k), size), decode(repeat(lpad(to_hex(k), 2, '0'), size), 'hex')
+FROM (VALUES (1, 1000), (2, 10000), (3, 1048576), (4, 10)) v(k, size)
+
+query IIIT nosort
+SELECT n, length(s), octet_length(b), md5(s) FROM h ORDER BY n
+----
+1
+1000
+1000
+cabe45dcc9ae5b66ba86600cca6b8ba8
+2
+10000
+10000
+87a422b20375462191075984914557a3
+3
+1048576
+1048576
+95d674ce4178cc3ef807606ecb8ec0f5
+4
+10
+10
+a9e49c7aefe022f0a8540361cce7575c
+
+query TT nosort
+SELECT substr(s, 1048570, 10), encode(substring(b, 524288, 3), 'hex') FROM h WHERE n = 3
+----
+ccccccc
+030303
+
+query I nosort
+SELECT count(*) FROM h WHERE s LIKE 'bb%' AND n > 1
+----
+1
+
+query II nosort
+SELECT sum(n), count(*) FROM h
+----
+10
+4
+
+# several large values in a row
+statement ok
+CREATE TABLE m(id integer PRIMARY KEY, a text, b text, c text, d bytea)
+
+statement ok
+INSERT INTO m VALUES (1, repeat('a', 3000), repeat('b', 300), repeat('c', 5000), '\xdeadbeef'),
+                     (2, NULL, repeat('y', 2500), '', decode(repeat('ff', 4000), 'hex'))
+
+query IIIII nosort
+SELECT id, length(a), length(b), length(c), octet_length(d) FROM m ORDER BY id
+----
+1
+3000
+300
+5000
+4
+2
+NULL
+2500
+0
+4000
+
+# updates: the large value replaced, another kept
+statement ok
+UPDATE m SET a = a || 'z', c = 'small' WHERE id = 1
+
+query IITT nosort
+SELECT length(a), length(c), substr(a, 2999, 3), c FROM m WHERE id = 1
+----
+3001
+5
+aaz
+small
+
+statement ok
+UPDATE m SET id = 10 WHERE id = 2
+
+query II nosort
+SELECT id, length(b) FROM m ORDER BY id
+----
+1
+300
+10
+2500
+
+statement ok
+DELETE FROM m WHERE id = 10
+
+query I nosort
+SELECT count(*) FROM m
+----
+1
+
+statement ok
+UPDATE h SET s = s || '!' WHERE n = 3
+
+query IT nosort
+SELECT length(s), substr(s, 1048575) FROM h WHERE n = 3
+----
+1048577
+cc!
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM h
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT sum(length(s)) FROM h
+----
+1059587
+
+statement ok
+TRUNCATE h
+
+statement ok
+INSERT INTO h VALUES (5, repeat('q', 100000), NULL)
+
+query II nosort
+SELECT n, length(s) FROM h
+----
+5
+100000
+

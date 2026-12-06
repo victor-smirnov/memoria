@@ -403,12 +403,17 @@ void return_process_budget(size_t bytes) noexcept;
 // The calling thread's heap: the one it frees locally into and takes
 // local_allocate() from, and the one malloc uses (Routing::MALLOC; null
 // otherwise).
-extern constinit thread_local CpuHeap* tls_heap [[gnu::tls_model("initial-exec")]];
-extern constinit thread_local CpuHeap* tls_malloc_heap [[gnu::tls_model("initial-exec")]];
+//
+// The thread-locals have the default TLS model: a program's link relaxes
+// their accesses to local-exec, and libmsql.so, which a process loads with
+// dlopen (docs/sql-capi-design.md, F1), can have no initial-exec TLS (glibc
+// keeps little static TLS for dlopen).
+extern constinit thread_local CpuHeap* tls_heap;
+extern constinit thread_local CpuHeap* tls_malloc_heap;
 
 // Set while the calling thread reports a limit overrun: the allocations of
 // the report itself are not held to the limits.
-extern constinit thread_local bool tls_reporting [[gnu::tls_model("initial-exec")]];
+extern constinit thread_local bool tls_reporting;
 
 inline constexpr uint32_t NO_OWNER = ~uint32_t{};
 

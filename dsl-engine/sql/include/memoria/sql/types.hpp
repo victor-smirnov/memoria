@@ -1,0 +1,148 @@
+// Copyright 2026 Ralph Montague
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// SQL's types of stage Q3 (docs/sql-engine-design.md, 6.1), PostgreSQL's.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace memoria::sql {
+
+enum class TypeId: uint8_t {
+    unknown,   // an untyped literal ('...' or NULL) the binder has not resolved
+    boolean,
+    int2,
+    int4,
+    int8,
+    float4,
+    float8,
+    numeric,
+    text,
+    varchar,
+    bpchar,
+    ubigint,   // an unsigned 64-bit integer: Datalog's `unsigned` (5.5), not SQL's
+    // R5 (6.5): memoria/sql/datetime.hpp
+    date,          // i: days from 2000-01-01
+    time,          // i: microseconds from midnight
+    timestamp,     // i: microseconds from 2000-01-01 00:00:00
+    timestamptz,   // i: as timestamp, in UTC
+    interval,      // iv: months, days, microseconds
+    bytea,         // s: the bytes
+    // docs/sql-pg-compat-design.md
+    array,         // s: memoria/sql/array.hpp's bytes; SqlType::elem the element's type
+    record,        // s: a record's fields (P2)
+    oid,           // i: an unsigned 32-bit object identifier (P4)
+    name,          // s: an identifier, at most 63 bytes (P4)
+    // P4: an oid shown as the object's name. s: the OID's 4 bytes
+    // (little-endian), then the name (empty: unknown, shown as the number);
+    // made where a statement runs (the catalog's lookup), compared as the OID.
+    regclass,
+    regproc,
+    regtype,
+    regnamespace,
+};
+
+// The four in a row: one range check (compare's and hash's default branch).
+constexpr bool is_reg(TypeId t) noexcept
+{
+    return uint8_t(uint8_t(t) - uint8_t(TypeId::regclass)) <= uint8_t(TypeId::regnamespace) - uint8_t(TypeId::regclass);
+}
+static_assert(uint8_t(TypeId::regnamespace) - uint8_t(TypeId::regclass) == 3);
+
+struct SqlType {
+    TypeId id{TypeId::unknown};
+    // An array's element type (unknown otherwise). Before `mod`: the type
+    // stays 8 bytes, a register (sql_bench's scans and groups pay for 12).
+    TypeId elem{TypeId::unknown};
+    // varchar(n), char(n): n; numeric(p, s): p << 16 | s; -1 none. An
+    // array's: its elements'.
+    int32_t mod{-1};
+
+    constexpr SqlType() noexcept = default;
+    constexpr SqlType(TypeId t, int32_t m = -1, TypeId e = TypeId::unknown) noexcept: id(t), elem(e), mod(m) {}
+
+    static constexpr SqlType array_of(SqlType e) noexcept { return SqlType{TypeId::array, e.mod, e.id}; }
+    constexpr SqlType element() const noexcept { return SqlType{elem, mod}; }
+
+    constexpr bool operator==(const SqlType&) const noexcept = default;
+};
+static_assert(sizeof(SqlType) == 8);
+
+constexpr bool is_integer(TypeId t) noexcept { return t == TypeId::int2 || t == TypeId::int4 || t == TypeId::int8; }
+constexpr bool is_float(TypeId t) noexcept { return t == TypeId::float4 || t == TypeId::float8; }
+constexpr bool is_numeric_category(TypeId t) noexcept { return is_integer(t) || is_float(t) || t == TypeId::numeric; }
+constexpr bool is_string(TypeId t) noexcept
+{
+    return t == TypeId::text || t == TypeId::varchar || t == TypeId::bpchar || t == TypeId::name;
+}
+// A value whose bytes are in Value::s (copied when a value is kept).
+constexpr bool has_bytes(TypeId t) noexcept
+{
+    return is_string(t) || t == TypeId::bytea || t == TypeId::array || t == TypeId::record || t == TypeId::unknown
+        || is_reg(t);
+}
+// Dates, times and timestamps: an int64 in Value::i.
+constexpr bool is_datetime(TypeId t) noexcept
+{
+    return t == TypeId::date || t == TypeId::time || t == TypeId::timestamp || t == TypeId::timestamptz;
+}
+
+// PostgreSQL's name of the type: "integer", "character varying(10)", ...
+std::string type_name(SqlType t);
+// PostgreSQL's OID of the type (pg_type; docs/msql-design.md M4): 705 (unknown)
+// for a type PostgreSQL has not.
+uint32_t pg_type_oid(TypeId t) noexcept;
+// An array's too.
+uint32_t pg_type_oid(SqlType t) noexcept;
+// The type's typlen: its size in bytes, -1 variable.
+int16_t pg_type_len(TypeId t) noexcept;
+// A name as SQL text: quoted unless a plain lower-case identifier.
+std::string sql_ident(std::string_view name);
+
+// A type named in SQL ("int", "INTEGER", "varchar", "double precision", ...),
+// its modifiers given apart; nullopt when unknown.
+std::optional<SqlType> type_of_name(std::string_view name, int32_t m1 = -1, int32_t m2 = -1);
+
+// A reg type's value: the OID and the name.
+uint32_t reg_oid(std::string_view bytes) noexcept;
+std::string_view reg_name(std::string_view bytes) noexcept;
+std::string make_reg(uint32_t oid, std::string_view name);
+
+// PostgreSQL's functions the catalog names (pg_type.typinput, regproc): the
+// types' input functions, PostgreSQL's OIDs and names.
+struct PgProc {
+    uint32_t oid;
+    std::string_view name;
+};
+std::span<const PgProc> pg_procs() noexcept;
+// The type's input function (array_in for an array).
+PgProc pg_type_input(SqlType t) noexcept;
+// A type of the engine by PostgreSQL's OID (an array's too).
+std::optional<SqlType> type_of_oid(uint32_t oid) noexcept;
+
+// The type both sides of an arithmetic or a comparison take (PostgreSQL's
+// numeric promotion: int2 < int4 < int8 < numeric < float4 < float8; an
+// unknown literal takes the other side's type; strings to text); nullopt when
+// the two do not meet.
+std::optional<SqlType> common_type(SqlType a, SqlType b);
+
+// Dates and timestamps meet in the wider: date < timestamp < timestamptz.
+std::optional<TypeId> datetime_common(TypeId a, TypeId b);
+
+}

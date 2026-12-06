@@ -1,0 +1,38 @@
+# Copyright 2026 Ralph Montague
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The differential tests against PostgreSQL (docs/sql-testing-plan.md, V1),
+# label `pgdiff`: each inputs/<name>.sql runs through psql against msqld and
+# against a temporary PostgreSQL cluster; a unit that differs and is not listed
+# in expected/<name>.sql.diffs fails, as one listed that is now equal. They
+# need psql and PostgreSQL's server binaries (initdb, pg_ctl).
+
+if (NOT TARGET msqld)
+  return()
+endif()
+find_program(PGDIFF_PYTHON python3)
+find_program(PGDIFF_PSQL psql)
+file(GLOB PGDIFF_PGBINS /usr/lib/postgresql/*/bin/initdb)
+if (NOT PGDIFF_PYTHON OR NOT PGDIFF_PSQL OR NOT PGDIFF_PGBINS)
+  message(STATUS "pgdiff: not run (it needs python3, psql and PostgreSQL's initdb)")
+  return()
+endif()
+file(GLOB PGDIFF_INPUTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/inputs/*.sql)
+foreach(input ${PGDIFF_INPUTS})
+  get_filename_component(name ${input} NAME_WE)
+  add_test(NAME pgdiff.${name}
+    COMMAND ${PGDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/pgdiff.py --msqld $<TARGET_FILE:msqld> --psql ${PGDIFF_PSQL}
+            --expect ${CMAKE_CURRENT_SOURCE_DIR}/expected ${input})
+  set_tests_properties(pgdiff.${name} PROPERTIES LABELS pgdiff TIMEOUT 600)
+endforeach()

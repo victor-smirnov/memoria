@@ -1,0 +1,19 @@
+// The CEP benchmark's rule set (docs/sql-engine-design.md, 8.2, I6): alerts over
+// transactions in a sliding window. The same rules in Drools: drools/alerts.drl.
+// tx: the window's events (inserted as they come, deleted when they expire);
+// trusted: a static list.
+
+.decl tx(id: number, acct: number, amount: number, ts: number)
+.decl trusted(acct: number)
+
+// A large transaction.
+.decl big(id: number, acct: number)
+big(id, acct) :- tx(id, acct, a, _), a >= 900.
+
+// Two transactions of an account within 5 seconds.
+.decl rapid(acct: number, id1: number, id2: number)
+rapid(acct, id1, id2) :- tx(id1, acct, _, t1), tx(id2, acct, _, t2), id1 < id2, t2 - t1 <= 5.
+
+// A large transaction that closes a rapid pair, of an account not trusted.
+.decl alert(acct: number, id: number)
+alert(acct, id) :- big(id, acct), rapid(acct, _, id), !trusted(acct).

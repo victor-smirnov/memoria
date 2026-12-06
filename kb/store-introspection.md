@@ -3,7 +3,7 @@
   id: "store-introspection",
   title: "Looking inside a store: snapshots, containers, nodes and their checks",
   status: "works",
-  reviewed: "2026-12-04",
+  reviewed: "2026-12-05",
 
   problem: "See what a Memoria store holds and whether it is sound, without writing to it: branches, snapshots, containers with their sizes and heights, node by node, and the findings of every check.",
   forces: ["read-only: the store may be live or damaged", "questions that change from one debugging session to the next", "an agent asks, not only a person"],
@@ -23,10 +23,10 @@
   ],
 
   anchors: {
-    "tools.datascope.command_line": "fc29b59a54547045",
+    "tools.datascope.command_line": "ac5193bde45fa032",
     "tools.datascope.store_relations": "f97170777f852571"
   },
-  stamped_at: "78ce15fc0",
+  stamped_at: "fff87ef30",
   docs: ["docs/datascope-design.md", "tools/datascope/README.md"],
   examples: ["kb/examples/store-introspection/query_store.cpp"],
   related: ["versioned-kv", "embedded-ordered-store"]

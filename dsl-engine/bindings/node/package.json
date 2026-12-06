@@ -1,0 +1,10 @@
+{
+  "name": "memoria-sql",
+  "version": "0.1.0",
+  "description": "Memoria's SQL engine in the process, and node-postgres for its server: one query API",
+  "main": "index.js",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=18" },
+  "peerDependencies": { "pg": ">=8" },
+  "peerDependenciesMeta": { "pg": { "optional": true } }
+}

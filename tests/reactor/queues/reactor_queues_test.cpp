@@ -29,6 +29,13 @@
 
 #include <memoria/reactor/application.hpp>
 #include <memoria/reactor/reactor.hpp>
+#include <memoria/reactor/socket.hpp>
+#include <memoria/fibers/future.hpp>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -527,6 +534,176 @@ void wake_sleeping()
 }
 
 
+// The event loop's idle sleep (docs/reactor-queues.md, "Idle sleep"): CPU 1,
+// left idle, sleeps and uses next to no CPU time; each kind of work wakes it
+// from the sleep: a reactor's message, a plain thread's message, a fiber
+// resumed from a plain thread, a fiber's sleep_for, a socket's connection
+// and data, a shared queue's task from a plain thread.
+// True once `cpu` has announced a sleep and still has it a little later
+// (past its last look at the queues: asleep in epoll).
+bool wait_asleep(int cpu)
+{
+    for (int c = 0; c < 10'000; c++) {
+        if (engine().cpu_sleeping(cpu)) {
+            engine().sleep_for(std::chrono::milliseconds(2));
+            if (engine().cpu_sleeping(cpu)) {
+                return true;
+            }
+        }
+        else {
+            engine().sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return false;
+}
+
+uint64_t idle_sleeps(int cpu)
+{
+    return engine().run_at(cpu, [] { return engine().idle_sleeps(); });
+}
+
+double thread_cpu_ms(int cpu)
+{
+    return engine().run_at(cpu, [] {
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) / 1e6;
+    });
+}
+
+// Waits (polling from this fiber) until `flag` is set; false after 10 s.
+bool wait_flag(const std::atomic<bool>& flag)
+{
+    for (int c = 0; c < 10'000 && !flag.load(); c++) {
+        engine().sleep_for(std::chrono::milliseconds(1));
+    }
+    return flag.load();
+}
+
+void idle_sleep()
+{
+    std::string name = "idle sleep";
+    Watchdog watchdog(name, LIMIT);
+
+    // Left idle, it sleeps, and its thread uses next to no CPU time.
+    uint64_t s0 = idle_sleeps(1);
+    double cpu0 = thread_cpu_ms(1);
+    engine().sleep_for(std::chrono::milliseconds(300));
+    double cpu1 = thread_cpu_ms(1);
+    uint64_t s1 = idle_sleeps(1);
+    check(s1 > s0, name + ": CPU 1 slept " + std::to_string(s1 - s0) + " times in 300 ms");
+    check(cpu1 - cpu0 < 30.0, name + ": CPU 1 used " + std::to_string(cpu1 - cpu0) + " ms of CPU time in 300 ms idle");
+
+    // A reactor's message.
+    uint64_t before = idle_sleeps(1);
+    check(wait_asleep(1), name + ": CPU 1 asleep before a reactor's message");
+    auto t0 = std::chrono::steady_clock::now();
+    bool ran = engine().run_at(1, [] { return true; });
+    auto rt_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(ran, name + ": a reactor's message woke CPU 1 (round trip " + std::to_string(rt_us) + " us)");
+
+    // A plain thread's message.
+    check(wait_asleep(1), name + ": CPU 1 asleep before a plain thread's message");
+    std::atomic<bool> got{false};
+    std::thread([&got] {
+        app().send_message(1, make_one_way_lambda_message(1, [&got] { got.store(true); }));
+    }).join();
+    check(wait_flag(got), name + ": a plain thread's message woke CPU 1");
+
+    // A fiber of CPU 1 resumed from a plain thread.
+    auto promise = std::make_shared<fibers::promise<int>>();
+    std::atomic<bool> resumed{false};
+    engine().run_at_v(1, [promise, &resumed] {
+        engine().in_fiber([promise, &resumed] {
+            auto f = promise->get_future();
+            auto v = f.get();
+            resumed.store(v.has_value() && *v == 42);
+        }).detach();
+    });
+    check(wait_asleep(1), name + ": CPU 1 asleep with a fiber waiting on a promise");
+    std::thread([promise] { promise->set_value(42); }).join();
+    check(wait_flag(resumed), name + ": a fiber resumed from a plain thread woke CPU 1");
+
+    // A fiber's sleep_for: the timer ends the sleep on time.
+    uint64_t sleeps_before_timer = idle_sleeps(1);
+    auto slept_ms = engine().run_at(1, [] {
+        auto t = std::chrono::steady_clock::now();
+        engine().sleep_for(std::chrono::milliseconds(50));
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+    });
+    uint64_t sleeps_after_timer = idle_sleeps(1);
+    check(slept_ms >= 50 && slept_ms < 80 && sleeps_after_timer > sleeps_before_timer,
+          name + ": sleep_for(50 ms) on a sleeping CPU took " + std::to_string(slept_ms) + " ms, " +
+          std::to_string(sleeps_after_timer - sleeps_before_timer) + " sleeps");
+
+    // A socket: a connection, then data, from a plain thread.
+    std::atomic<bool> read_byte{false};
+    uint16_t port = engine().run_at(1, [&read_byte]() -> uint16_t {
+        auto created = ServerSocket::create(IPAddress(127, 0, 0, 1), 0);
+        if (!created) {
+            return 0;
+        }
+        auto server = std::make_shared<ServerSocket>(std::move(*created));
+        if (!server->listen()) {
+            return 0;
+        }
+        uint16_t p = server->port();
+        engine().in_fiber([server, &read_byte] {
+            auto data = server->accept();
+            if (!data) {
+                return;
+            }
+            auto conn = ServerSocketConnection::create(std::move(*data));
+            if (!conn) {
+                return;
+            }
+            uint8_t b = 0;
+            auto in = conn->input();
+            if (in.read_fully(&b, 1) && b == 7) {
+                read_byte.store(true);
+            }
+            (void)conn->close();
+            (void)server->close();
+        }).detach();
+        return p;
+    });
+    check(port != 0, name + ": CPU 1 listens");
+    check(wait_asleep(1), name + ": CPU 1 asleep in accept()");
+    std::thread([port] {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));   // CPU 1 sleeps in read()
+            uint8_t b = 7;
+            (void)!::write(fd, &b, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ::close(fd);
+    }).join();
+    check(wait_flag(read_byte), name + ": a connection and its data woke CPU 1");
+
+    // A shared queue's task from a plain thread, to CPU 1 alone subscribed.
+    auto q = engine().make_shared_queue(SharedQueueOptions{});
+    check(q.has_value(), name + ": a shared queue");
+    if (q) {
+        engine().subscribe(*q, {1});
+        check(wait_asleep(1), name + ": CPU 1 asleep, subscribed to a shared queue");
+        std::atomic<bool> task_ran{false};
+        std::thread([&q, &task_ran] {
+            (void)submit_task(**q, [&task_ran] { task_ran.store(true); });
+        }).join();
+        check(wait_flag(task_ran), name + ": a shared queue's task from a plain thread woke CPU 1");
+        engine().unsubscribe(*q, {1});
+    }
+
+    uint64_t after = idle_sleeps(1);
+    check(after > before + 4, name + ": CPU 1 slept " + std::to_string(after - before) + " times between the wake-ups");
+}
+
+
 // Reactors (over the matrix) and threads that are not reactors (over the
 // CPU's queue for them) send to CPU 1 at once, far past both limits. No
 // message is lost and each sender's run in the order sent.
@@ -633,6 +810,7 @@ const Scenario scenarios[] = {
     {"pool", 3, thread_pool_blocked},
     {"wake", 3, wake_sleeping},
     {"mixed", 6, mixed_senders},
+    {"idle", 3, idle_sleep},
 };
 
 }

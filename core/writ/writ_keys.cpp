@@ -15,7 +15,9 @@
 #include <memoria/core/tools/writ_keys.hpp>
 #include <memoria/core/tools/writ_documents.hpp>
 
+#include <logos/writ/arena_string.hpp>
 #include <logos/writ/clone.hpp>
+#include <logos/writ/object_array.hpp>
 #include <logos/writ/datatype.hpp>
 #include <logos/writ/document.hpp>
 #include <logos/writ/semantics.hpp>
@@ -25,6 +27,8 @@
 #include <charconv>
 #include <cstring>
 #include <new>
+#include <optional>
+#include <string_view>
 
 namespace memoria {
 
@@ -41,8 +45,86 @@ AnyVal writ_key_value(WritKeyView key) noexcept
     return reinterpret_cast<const DocumentHeader*>(key.data())->root;
 }
 
+namespace {
+
+// An element writ_order orders as an integer: a pod of an integer code, or an
+// I64 (semantics.cpp's num_of; integers of one kind order by value).
+bool writ_int(logos::writ::AnyVal v, int64_t& out) noexcept
+{
+    namespace tc = logos::writ::tc;
+    if (v.is_pod()) {
+        const uint64_t c = v.pod_code();
+        if (c == tc::WA_I56 || c == tc::WT_I8 || c == tc::WT_U8 || c == tc::WT_I16 || c == tc::WT_I24 ||
+            c == tc::WT_U16 || c == tc::WT_U24) {
+            out = v.as_i56();
+            return true;
+        }
+        return false;
+    }
+    if (v.is_ref()) {
+        const uint8_t* p = v.resolve();
+        if (logos::writ::TypeTag::read_before(p).type_code() == tc::I64) {
+            std::memcpy(&out, p, sizeof(out));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool writ_str(logos::writ::AnyVal v, std::string_view& out) noexcept
+{
+    if (v.is_ref()) {
+        const uint8_t* p = v.resolve();
+        if (logos::writ::TypeTag::read_before(p).type_code() == logos::writ::tc::STRING) {
+            out = reinterpret_cast<const logos::writ::ArenaString*>(p)->view();
+            return true;
+        }
+    }
+    return false;
+}
+
+}
+
+// Element by element: integers and strings compared here, other elements by
+// writ_order (tests/unit/writ_key_test.cpp checks the two agree).
+std::optional<int> writ_tuple_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept
+{
+    namespace lw = logos::writ;
+    if (!a.is_ref() || !b.is_ref()) return std::nullopt;
+    const uint8_t* pa = a.resolve();
+    const uint8_t* pb = b.resolve();
+    if (lw::TypeTag::read_before(pa).type_code() != lw::tc::ARRAY ||
+        lw::TypeTag::read_before(pb).type_code() != lw::tc::ARRAY) {
+        return std::nullopt;
+    }
+    const auto* xa = reinterpret_cast<const lw::ObjectArray*>(pa);
+    const auto* xb = reinterpret_cast<const lw::ObjectArray*>(pb);
+    const uint64_t la = xa->size(), lb = xb->size(), n = la < lb ? la : lb;
+    for (uint64_t i = 0; i < n; i++) {
+        const lw::AnyVal ea = xa->get(i), eb = xb->get(i);
+        int64_t x, y;
+        std::string_view sx, sy;
+        if (writ_int(ea, x) && writ_int(eb, y)) {
+            if (x != y) return x < y ? -1 : 1;
+        }
+        else if (writ_str(ea, sx) && writ_str(eb, sy)) {
+            const int r = sx.compare(sy);
+            if (r != 0) return r < 0 ? -1 : 1;
+        }
+        else if (!(ea.is_null() && eb.is_null())) {
+            auto r = lw::writ_order(ea, eb);
+            if (!r || *r != 0) return r;
+        }
+    }
+    if (la != lb) return la < lb ? -1 : 1;
+    return 0;
+}
+
 int WritKeyView::compare(const WritKeyView& other) const noexcept
 {
+    if (auto order = writ_tuple_order(writ_key_value(*this), writ_key_value(other))) {
+        return *order;
+    }
     if (auto order = logos::writ::writ_order(writ_key_value(*this), writ_key_value(other))) {
         return *order;
     }
@@ -163,6 +245,38 @@ Expected<void> writ_key_check(const DatatypeDescr& type, WritKeyView key)
         return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: the key {} is not a value of {}", key, type.name);
     }
     return {};
+}
+
+Expected<WritKeyBuilder> WritKeyBuilder::make(size_t capacity)
+{
+    LOGOS_TRY(auto doc, logos::writ::WritCtr::make(capacity, logos::writ::ArenaMode::GrowableSingleChunk));
+    const size_t empty = doc.arena().checkpoint();
+    return WritKeyBuilder(std::move(doc), empty);
+}
+
+Expected<logos::writ::Arena*> WritKeyBuilder::start(size_t bytes)
+{
+    doc_.set_root(AnyVal{});
+    doc_.arena().rollback(empty_);
+    LOGOS_TRY_VOID(doc_.arena().reserve(bytes));
+    return &doc_.arena();
+}
+
+Expected<WritKeyView> WritKeyBuilder::finish(const DatatypeDescr& type, AnyVal value)
+{
+    if (!type.has(DTCap::ORDERED)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: {} is not an ordered datatype", type.name);
+    }
+    if (!dt_holds(type, value)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKeyBuilder: the value is not a value of {}", type.name);
+    }
+    doc_.set_root(value);
+    auto& arena = doc_.arena();
+    if (arena.chunk_count() != 1) [[unlikely]] {
+        return make_error(ErrorCode::INTERNAL, "WritKeyBuilder: the document is in {} chunks", arena.chunk_count());
+    }
+    LOGOS_TRY_VOID(arena.pad_to_word());
+    return WritKeyView(reinterpret_cast<const uint64_t*>(doc_.blob_data()), doc_.blob_size() / sizeof(uint64_t));
 }
 
 }

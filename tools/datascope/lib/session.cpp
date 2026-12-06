@@ -16,6 +16,9 @@
 
 #ifdef MEMORIA_DATASCOPE_STORES
 #include <memoria/introspect/store/relations.hpp>
+#ifdef MEMORIA_DATASCOPE_ENGINE
+#include <memoria/datascope/sql_tables.hpp>
+#endif
 #endif
 
 namespace memoria::datascope {
@@ -30,11 +33,15 @@ std::string_view stores_not_available() noexcept {
 }
 
 Session::Session(const SessionOptions& opts): snapshot_cache_(opts.snapshot_cache) {
-    db_ = std::make_unique<introspect::sqlite::Database>();
+    db_ = std::make_unique<SqlDatabase>();
 #ifdef MEMORIA_DATASCOPE_STORES
     if (opts.stores) {
         registry_ = std::make_shared<introspect::store::Registry>();
-        db_->add(introspect::store::make_store_catalog(registry_));
+        auto c = introspect::store::make_store_catalog(registry_);
+#ifdef MEMORIA_DATASCOPE_ENGINE
+        add_sql_table_relations(c, registry_);
+#endif
+        db_->add(c);
     }
 #endif
     if (opts.demo) {

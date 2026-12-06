@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -82,14 +83,24 @@ IOPoller::IOPoller(int cpu, IOBuffer& buffer):
     
     assert_ok(event_fd_, "Can't initialize file EVENTFD subsystem");
     
-    epoll_event ev0;
-    ev0.events = EPOLLIN | EPOLLOUT ;//| EPOLLET; ; //
+    // Readable when AIO completes. Not EPOLLOUT: an eventfd is always
+    // writable, and the event would end every idle sleep at once.
+    epoll_event ev0 = tools::make_zeroed<epoll_event>();
+    ev0.events = EPOLLIN;
     ev0.data.ptr = &event_fd_;
     
     assert_ok(
         epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, event_fd_, &ev0),
         "Can't configure EPOLLFD"
     );
+
+    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert_ok(wake_fd_, "Can't create the reactor's wake-up eventfd");
+
+    epoll_event ev1 = tools::make_zeroed<epoll_event>();
+    ev1.events = EPOLLIN;
+    ev1.data.ptr = &wake_fd_;
+    assert_ok(epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev1), "Can't add the wake-up eventfd to the epoll set");
 }
 
 IOPoller::~IOPoller() 
@@ -100,6 +111,8 @@ IOPoller::~IOPoller()
     }
     
     ::close(event_fd_);
+    (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, wake_fd_, nullptr);
+    ::close(wake_fd_);
     
     if (io_destroy(aio_context_) < 0) {
         tools::report_perror(SBuf() << "Can't stop watching file AIO events");
@@ -115,36 +128,72 @@ void IOPoller::poll(int timeout)
     {
         epoll_event eevents[BATCH_SIZE];
         
-        sigset_t sigmask = tools::make_zeroed<sigset_t>();
-        
+        // The thread's signal mask stays: programs block SIGINT and SIGTERM
+        // in the reactors' threads and take them with sigtimedwait (an empty
+        // mask here would let their default action end the process).
         int max_events = std::min(buffer_capacity, (int)BATCH_SIZE);
-        int epoll_result = epoll_pwait(epoll_fd_, eevents, max_events, timeout, &sigmask);
+        int epoll_result = epoll_wait(epoll_fd_, eevents, max_events, timeout);
         
-        if (epoll_result >= 0)
-        {
-            for (int c = 0; c < epoll_result; c++)
-            {
-                if (eevents[c].data.ptr == &event_fd_)
-                {
-                    if (read_eventfd()) {
-                        poll_file_events(buffer_capacity, epoll_result - 1); // FIXME take timerfd into account too!!!
-                    }
-                }
-                else if (eevents[c].data.ptr)
-                {
-                    if (eevents[c].data.ptr) {
-                        EPollIOMessage* msg = reinterpret_cast<EPollIOMessage*>(eevents[c].data.ptr);
-                        msg->on_receive(eevents[c]);
-                        buffer_.push_front(msg);
-                    }
-                }
-            }
+        if (epoll_result >= 0) {
+            dispatch(eevents, epoll_result, buffer_capacity);
         }
         else if (errno != EINTR) {
             std::cout << "epoll_pwait failed: " << epoll_result << ": " << strerror(errno) << std::endl;
             std::terminate();
         }
     }
+}
+
+int IOPoller::wait(int64_t timeout_ns)
+{
+    int buffer_capacity = buffer_.capacity_i();
+    if (buffer_capacity <= 0) {
+        return 0;
+    }
+    epoll_event eevents[BATCH_SIZE];
+    timespec ts{};
+    if (timeout_ns >= 0) {
+        ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000);
+        ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000);
+    }
+    int max_events = std::min(buffer_capacity, (int)BATCH_SIZE);
+    // The thread's signal mask stays, as in poll().
+    int n = epoll_pwait2(epoll_fd_, eevents, max_events, timeout_ns >= 0 ? &ts : nullptr, nullptr);
+    if (n < 0) {
+        if (errno != EINTR) {
+            std::cout << "epoll_pwait2 failed: " << strerror(errno) << std::endl;
+            std::terminate();
+        }
+        return 0;
+    }
+    return dispatch(eevents, n, buffer_capacity);
+}
+
+int IOPoller::dispatch(const epoll_event* eevents, int n, int buffer_capacity)
+{
+    int events = 0;
+    for (int c = 0; c < n; c++)
+    {
+        if (eevents[c].data.ptr == &wake_fd_) {
+            eventfd_t value;
+            (void)::eventfd_read(wake_fd_, &value);
+        }
+        else if (eevents[c].data.ptr == &event_fd_)
+        {
+            events++;
+            if (read_eventfd()) {
+                poll_file_events(buffer_capacity, n - 1); // FIXME take timerfd into account too!!!
+            }
+        }
+        else if (eevents[c].data.ptr)
+        {
+            events++;
+            EPollIOMessage* msg = reinterpret_cast<EPollIOMessage*>(eevents[c].data.ptr);
+            msg->on_receive(eevents[c]);
+            buffer_.push_front(msg);
+        }
+    }
+    return events;
 }
 
 void IOPoller::poll_file_events(int buffer_capacity, int other_events)
@@ -154,7 +203,12 @@ void IOPoller::poll_file_events(int buffer_capacity, int other_events)
     int max_events = std::min(buffer_capacity - other_events, (int)BATCH_SIZE);
     
     timespec timeout{0, 0};
-    int e_num = io_getevents(aio_context_, 1, max_events, events, &timeout);
+    int e_num;
+    // A signal handled by the process interrupts the call (libaio returns
+    // -EINTR, not -1 with errno): asked again.
+    do {
+        e_num = io_getevents(aio_context_, 1, max_events, events, &timeout);
+    } while (e_num == -EINTR);
     
     if (e_num >= 0)
     {

@@ -66,6 +66,15 @@ public:
 template <>
 struct TypeHash<WritKey>: UInt64Value<44> {};
 
+// A tuple of ordered values, the type of a composite key (docs/sql-engine-design.md,
+// 12.1, C10): a Writ array whose elements are ordered values (no maps), ordered
+// element by element (writ_order: null first, a prefix before its extensions).
+// A catalog datatype only: a container keys it as a `WritKey`.
+struct WritTuple {};
+
+template <>
+struct TypeHash<WritTuple>: UInt64Value<45> {};
+
 // A key's image: `size` words at `data`, not owned.
 class WritKeyView {
     const uint64_t* data_{};

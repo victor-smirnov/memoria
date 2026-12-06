@@ -68,9 +68,8 @@ public:
 
     // ErrorCode::PARSE_ERROR when `str` is not a datatype declaration.
     static Expected<TypeSignature> make_normalized(U8StringView str) {
-        LOGOS_TRY(U8String name, normalize_type_declaration(str));
-        LOGOS_TRY(U8String declaration, type_declaration_text(str));
-        return TypeSignature(std::move(name), std::move(declaration));
+        LOGOS_TRY(auto forms, type_declaration_forms(str));
+        return TypeSignature(std::move(forms.normalized), std::move(forms.text));
     }
 };
 
@@ -84,18 +83,18 @@ TypeSignature make_datatype_signature(T obj)
     return value_or_terminate(TypeSignature::make_normalized(name));
 }
 
+// Made once a type (the name is demangled, C19).
 template<typename T>
 TypeSignature make_datatype_signature()
 {
-    auto name = TypeNameFactory<T>::name();
-    return value_or_terminate(TypeSignature::make_normalized(name));
+    static const TypeSignature signature = value_or_terminate(TypeSignature::make_normalized(TypeNameFactory<T>::name()));
+    return signature;
 }
 
 template<typename T>
 U8String make_datatype_signature_string()
 {
-    auto name = TypeNameFactory<T>::name();
-    return value_or_terminate(normalize_type_declaration(name));
+    return make_datatype_signature<T>().name();
 }
 
 }

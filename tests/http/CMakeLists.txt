@@ -112,6 +112,11 @@ foreach(name ${HTTP_TESTS})
   set_tests_properties(http.${name} PROPERTIES TIMEOUT 120 LABELS "http")
 endforeach()
 
+# Disabled (2026-12-05, the user's request): its count of budget yields depends
+# on how far the client runs ahead of the server, and fails on a loaded machine
+# (6 yields against the 10 it asks). Run by hand: `http_tests h2_fairness_budget`.
+set_tests_properties(http.h2_fairness_budget PROPERTIES DISABLED TRUE)
+
 # The list above and the tests in the sources are the same.
 add_test(NAME http.all_listed
   COMMAND ${CMAKE_COMMAND} -DHTTP_TESTS_BIN=$<TARGET_FILE:http_tests> "-DHTTP_TESTS=${HTTP_TESTS}"

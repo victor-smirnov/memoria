@@ -1,0 +1,184 @@
+# Clustered tables (docs/sql-tables-design.md, T1, T-f): a table of an integer
+# primary key keeps its rows by the key, no index for it. Keys moved by
+# UPDATE, negative and extreme keys, ON CONFLICT, rows larger than a leaf,
+# TRUNCATE, ROLLBACK, secondary indexes. The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE TABLE c(id bigint PRIMARY KEY, g integer, s text)
+
+statement ok
+INSERT INTO c VALUES (-9223372036854775808, 1, 'min'), (9223372036854775807, 2, 'max'), (0, 3, 'zero'), (-1, 4, 'neg')
+
+query IIT nosort
+SELECT * FROM c ORDER BY id
+----
+-9223372036854775808
+1
+min
+-1
+4
+neg
+0
+3
+zero
+9223372036854775807
+2
+max
+
+query T nosort
+SELECT s FROM c WHERE id = -9223372036854775808
+----
+min
+
+query I nosort
+SELECT count(*) FROM c WHERE id >= -1 AND id < 1
+----
+2
+
+statement error
+INSERT INTO c VALUES (0, 9, 'dup')
+
+statement ok
+DELETE FROM c
+
+statement ok
+INSERT INTO c SELECT i, i % 10, 'r' || i FROM generate_series(1, 5000) i
+
+statement ok
+CREATE INDEX c_g ON c(g)
+
+# every key moved onto the one before's (PostgreSQL refuses id + 1: its
+# unique checks are a row at a time, in the heap's order)
+statement ok
+UPDATE c SET id = id - 1
+
+query III nosort
+SELECT count(*), min(id), max(id) FROM c
+----
+5000
+0
+4999
+
+query T nosort
+SELECT s FROM c WHERE id = 2
+----
+r3
+
+query I nosort
+SELECT count(*) FROM c WHERE g = 3
+----
+500
+
+query I nosort
+SELECT sum(id) FROM c WHERE g = 3
+----
+1248500
+
+statement error
+UPDATE c SET id = 4999 WHERE id = 4998
+
+statement ok
+UPDATE c SET id = -id WHERE g = 0
+
+query II nosort
+SELECT count(*), max(id) FROM c WHERE id < 0
+----
+500
+-9
+
+query T nosort
+SELECT s FROM c WHERE id = -4999
+----
+r5000
+
+# ON CONFLICT: the key changed by DO UPDATE
+statement ok
+INSERT INTO c VALUES (2, 0, 'x') ON CONFLICT (id) DO UPDATE SET id = 100000, s = excluded.s
+
+query IT nosort
+SELECT id, s FROM c WHERE id IN (2, 100000) ORDER BY id
+----
+100000
+x
+
+statement ok
+INSERT INTO c VALUES (2, 0, 'again') ON CONFLICT (id) DO NOTHING
+
+query T nosort
+SELECT s FROM c WHERE id = 2
+----
+again
+
+# rows larger than a leaf
+statement ok
+CREATE TABLE w(id integer PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO w SELECT i, repeat(chr(96 + i), 20000 * i) FROM generate_series(1, 4) i
+
+query II nosort
+SELECT id, length(s) FROM w ORDER BY id DESC
+----
+4
+80000
+3
+60000
+2
+40000
+1
+20000
+
+statement ok
+UPDATE w SET id = id * 10, s = s || '!' WHERE id > 2
+
+query II nosort
+SELECT id, length(s) FROM w WHERE id >= 3 ORDER BY id
+----
+30
+60001
+40
+80001
+
+# transactions
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE w
+
+statement ok
+INSERT INTO w VALUES (7, 'seven')
+
+query IT nosort
+SELECT * FROM w
+----
+7
+seven
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM w
+----
+4
+
+# keys of every integer type; inserted out of order
+statement ok
+CREATE TABLE s2(k smallint PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO s2 VALUES (5, 'e'), (-32768, 'min'), (32767, 'max'), (1, 'a')
+
+query IT nosort
+SELECT * FROM s2 WHERE k > 0 ORDER BY k
+----
+1
+a
+5
+e
+32767
+max
+

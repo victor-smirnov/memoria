@@ -29,6 +29,8 @@
 #include <memoria/profiles/impl/cow_profile.hpp>
 
 #include <logos/writ/document.hpp>
+#include <logos/writ/object_array.hpp>
+#include <logos/writ/semantics.hpp>
 #include <logos/writ/type_codes.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -39,6 +41,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <random>
 #include <vector>
 
 using namespace memoria;
@@ -659,4 +662,98 @@ TEST_CASE("writ keys: a Multimap's keys removed by position", "[writ-key]")
     auto snp2 = store->master()->branch();
     auto mm2 = find<KeyMultimap>(snp2, ctr_id(1));
     CHECK(mm2->size() == 90);
+}
+
+// C16 (docs/sql-engine-design.md, 12.1): an image's root read in place, its
+// objects where they are, whether the image is 8-aligned or copied to be.
+TEST_CASE("writ documents: an image read in place", "[writ-key]")
+{
+    Values v;
+    auto* arr = ok(writ::ObjectArray::create(v.doc.arena(), 3));
+    REQUIRE(arr->push_back(v.i(-7), v.doc.arena()));
+    REQUIRE(arr->push_back(v.s("a string of some length"), v.doc.arena()));
+    REQUIRE(arr->push_back(v.d(2.5), v.doc.arena()));
+    writ::AnyVal root;
+    root.set_ref(arr);
+    v.doc.set_root(root);
+
+    auto image = ok(writ_image(v.doc));
+    const auto bytes = writ_image_bytes(image);
+    REQUIRE(bytes.size() % sizeof(uint64_t) == 0);
+    std::vector<uint64_t> words(bytes.size() / sizeof(uint64_t));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+
+    auto check = [&](std::span<const uint64_t> image_words) {
+        std::vector<uint64_t> buffer;
+        const auto aligned = writ_image_aligned(image_words, buffer);
+        CHECK(reinterpret_cast<uintptr_t>(aligned.data()) % 8 == 0);
+        const writ::AnyVal r = writ_image_root(aligned);
+        CHECK(writ::writ_equal(r, root));
+    };
+    check(words);
+
+    // Misaligned: the words one byte on.
+    std::vector<uint8_t> raw(bytes.size() + 1);
+    std::memcpy(raw.data() + 1, bytes.data(), bytes.size());
+    check({reinterpret_cast<const uint64_t*>(raw.data() + 1), words.size()});
+
+    CHECK(writ_image_root({}).is_null());
+}
+
+// WritKeyView::compare's tuple path (integers and strings compared in place)
+// orders as writ_order: random tuples of every class of element.
+TEST_CASE("writ keys: tuples compare as writ_order", "[writ-key]")
+{
+    Values v;
+    std::mt19937_64 rng(12345);
+    auto element = [&](auto& self, int depth) -> writ::AnyVal {
+        switch (rng() % (depth > 1 ? 9 : 10)) {
+            case 0: return writ::AnyVal{};
+            case 1: return v.i(int64_t(rng() % 7) - 3);
+            case 2: return v.i(int64_t(rng() % 3) + (int64_t(1) << 60));      // an I64, not a pod
+            case 3: return v.u(uint64_t(rng() % 3) + (uint64_t(1) << 63));
+            case 4: return v.d(double(int64_t(rng() % 7) - 3) / 2);
+            case 5: return v.s(std::string(rng() % 3, char('a' + rng() % 3)));
+            case 6: return v.b(rng() % 2);
+            case 7: return v.i(-int64_t(rng() % 3) - (int64_t(1) << 60));
+            case 8: return v.s(std::string(1, char('a' + rng() % 2)) + "xyz");
+            default: {
+                auto* arr = ok(writ::ObjectArray::create(v.doc.arena(), 3));
+                const size_t n = rng() % 3;
+                for (size_t c = 0; c < n; c++) {
+                    REQUIRE(arr->push_back(self(self, depth + 1), v.doc.arena()));
+                }
+                writ::AnyVal a;
+                a.set_ref(arr);
+                return a;
+            }
+        }
+    };
+    auto tuple = [&] {
+        auto* arr = ok(writ::ObjectArray::create(v.doc.arena(), 4));
+        const size_t n = rng() % 4;
+        for (size_t c = 0; c < n; c++) {
+            REQUIRE(arr->push_back(element(element, 1), v.doc.arena()));
+        }
+        writ::AnyVal a;
+        a.set_ref(arr);
+        return a;
+    };
+    const auto& type = datatype_of<WritTuple>();
+    std::vector<std::pair<writ::AnyVal, WritKeyImage>> keys;
+    for (int c = 0; c < 400; c++) {
+        auto t = tuple();
+        keys.emplace_back(t, key(type, t));
+    }
+    size_t compared = 0;
+    for (const auto& [a, ka]: keys) {
+        for (const auto& [b, kb]: keys) {
+            auto o = writ::writ_order(a, b);
+            REQUIRE(o.has_value());
+            const int c = ka.view().compare(kb.view());
+            REQUIRE(c == *o);
+            compared++;
+        }
+    }
+    CHECK(compared == 160000);
 }

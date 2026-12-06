@@ -1,0 +1,493 @@
+# V4: the differences known (docs/sql-testing-plan.md, findings F46-F56): "CLIENT KEY  -- finding".
+# tests/values/run.py fails on a difference not listed here, and on a line listed that is now the same.
+psycopg-text #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #109 interval in  -- F46 infinite interval
+psycopg-text #109 interval out  -- F46 infinite interval
+psycopg-text #109 interval back  -- F46 infinite interval
+psycopg-text #113 integer[] in  -- F49 arrays of more dimensions
+psycopg-text #113 integer[] out  -- F49 arrays of more dimensions
+psycopg-text #113 integer[] back  -- F49 arrays of more dimensions
+psycopg-text #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-text #130 uuid in  -- F50 uuid, json, jsonb
+psycopg-text #130 uuid out  -- F50 uuid, json, jsonb
+psycopg-text #130 uuid back  -- F50 uuid, json, jsonb
+psycopg-text uuid oid  -- F50 uuid, json, jsonb
+psycopg-text #131 json in  -- F50 uuid, json, jsonb
+psycopg-text #131 json out  -- F50 uuid, json, jsonb
+psycopg-text #131 json back  -- F50 uuid, json, jsonb
+psycopg-text json oid  -- F50 uuid, json, jsonb
+psycopg-text #132 jsonb in  -- F50 uuid, json, jsonb
+psycopg-text #132 jsonb out  -- F50 uuid, json, jsonb
+psycopg-text #132 jsonb back  -- F50 uuid, json, jsonb
+psycopg-text jsonb oid  -- F50 uuid, json, jsonb
+psycopg-text uuid create  -- F50 uuid, json, jsonb
+psycopg-text json create  -- F50 uuid, json, jsonb
+psycopg-text jsonb create  -- F50 uuid, json, jsonb
+psycopg-binary #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #109 interval in  -- F46 infinite interval
+psycopg-binary #109 interval out  -- F46 infinite interval
+psycopg-binary #113 integer[] in  -- F49 arrays of more dimensions
+psycopg-binary #113 integer[] out  -- F49 arrays of more dimensions
+psycopg-binary #113 integer[] back  -- F49 arrays of more dimensions
+psycopg-binary #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-binary #130 uuid in  -- F50 uuid, json, jsonb
+psycopg-binary #130 uuid out  -- F50 uuid, json, jsonb
+psycopg-binary #130 uuid back  -- F50 uuid, json, jsonb
+psycopg-binary uuid oid  -- F50 uuid, json, jsonb
+psycopg-binary #131 json in  -- F50 uuid, json, jsonb
+psycopg-binary #131 json out  -- F50 uuid, json, jsonb
+psycopg-binary #131 json back  -- F50 uuid, json, jsonb
+psycopg-binary json oid  -- F50 uuid, json, jsonb
+psycopg-binary #132 jsonb in  -- F50 uuid, json, jsonb
+psycopg-binary #132 jsonb out  -- F50 uuid, json, jsonb
+psycopg-binary #132 jsonb back  -- F50 uuid, json, jsonb
+psycopg-binary jsonb oid  -- F50 uuid, json, jsonb
+psycopg-binary uuid create  -- F50 uuid, json, jsonb
+psycopg-binary json create  -- F50 uuid, json, jsonb
+psycopg-binary jsonb create  -- F50 uuid, json, jsonb
+psycopg-raw #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #109 interval in  -- F46 infinite interval
+psycopg-raw #109 interval out  -- F46 infinite interval
+psycopg-raw #109 interval back  -- F46 infinite interval
+psycopg-raw #113 integer[] in  -- F49 arrays of more dimensions
+psycopg-raw #113 integer[] out  -- F49 arrays of more dimensions
+psycopg-raw #113 integer[] back  -- F49 arrays of more dimensions
+psycopg-raw #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+psycopg-raw #130 uuid in  -- F50 uuid, json, jsonb
+psycopg-raw #130 uuid out  -- F50 uuid, json, jsonb
+psycopg-raw #130 uuid back  -- F50 uuid, json, jsonb
+psycopg-raw uuid oid  -- F50 uuid, json, jsonb
+psycopg-raw #131 json in  -- F50 uuid, json, jsonb
+psycopg-raw #131 json out  -- F50 uuid, json, jsonb
+psycopg-raw #131 json back  -- F50 uuid, json, jsonb
+psycopg-raw json oid  -- F50 uuid, json, jsonb
+psycopg-raw #132 jsonb in  -- F50 uuid, json, jsonb
+psycopg-raw #132 jsonb out  -- F50 uuid, json, jsonb
+psycopg-raw #132 jsonb back  -- F50 uuid, json, jsonb
+psycopg-raw jsonb oid  -- F50 uuid, json, jsonb
+psycopg-raw uuid create  -- F50 uuid, json, jsonb
+psycopg-raw json create  -- F50 uuid, json, jsonb
+psycopg-raw jsonb create  -- F50 uuid, json, jsonb
+asyncpg #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #109 interval in  -- F46 infinite interval
+asyncpg #109 interval out  -- F46 infinite interval
+asyncpg #113 integer[] in  -- F49 arrays of more dimensions
+asyncpg #113 integer[] out  -- F49 arrays of more dimensions
+asyncpg #113 integer[] back  -- F49 arrays of more dimensions
+asyncpg #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+asyncpg #130 uuid in  -- F50 uuid, json, jsonb
+asyncpg #130 uuid out  -- F50 uuid, json, jsonb
+asyncpg #130 uuid back  -- F50 uuid, json, jsonb
+asyncpg uuid oid  -- F50 uuid, json, jsonb
+asyncpg #131 json in  -- F50 uuid, json, jsonb
+asyncpg #131 json out  -- F50 uuid, json, jsonb
+asyncpg #131 json back  -- F50 uuid, json, jsonb
+asyncpg json oid  -- F50 uuid, json, jsonb
+asyncpg #132 jsonb in  -- F50 uuid, json, jsonb
+asyncpg #132 jsonb out  -- F50 uuid, json, jsonb
+asyncpg #132 jsonb back  -- F50 uuid, json, jsonb
+asyncpg jsonb oid  -- F50 uuid, json, jsonb
+asyncpg uuid create  -- F50 uuid, json, jsonb
+asyncpg json create  -- F50 uuid, json, jsonb
+asyncpg jsonb create  -- F50 uuid, json, jsonb
+python-package #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #109 interval in  -- F46 infinite interval
+python-package #109 interval out  -- F46 infinite interval
+python-package #109 interval back  -- F46 infinite interval
+python-package #113 integer[] in  -- F49 arrays of more dimensions
+python-package #113 integer[] out  -- F49 arrays of more dimensions
+python-package #113 integer[] back  -- F49 arrays of more dimensions
+python-package #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+python-package numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+python-package #130 uuid in  -- F50 uuid, json, jsonb
+python-package #130 uuid out  -- F50 uuid, json, jsonb
+python-package #130 uuid back  -- F50 uuid, json, jsonb
+python-package uuid oid  -- F50 uuid, json, jsonb
+python-package #131 json in  -- F50 uuid, json, jsonb
+python-package #131 json out  -- F50 uuid, json, jsonb
+python-package #131 json back  -- F50 uuid, json, jsonb
+python-package json oid  -- F50 uuid, json, jsonb
+python-package #132 jsonb in  -- F50 uuid, json, jsonb
+python-package #132 jsonb out  -- F50 uuid, json, jsonb
+python-package #132 jsonb back  -- F50 uuid, json, jsonb
+python-package jsonb oid  -- F50 uuid, json, jsonb
+python-package uuid create  -- F50 uuid, json, jsonb
+python-package json create  -- F50 uuid, json, jsonb
+python-package jsonb create  -- F50 uuid, json, jsonb
+capi #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+capi #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+capi #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+capi #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+capi #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+capi #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+capi #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+capi #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+capi #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+capi #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+capi #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+capi #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+capi #109 interval in  -- F46 infinite interval
+capi #109 interval out  -- F46 infinite interval
+capi #109 interval back  -- F46 infinite interval
+capi #113 integer[] in  -- F49 arrays of more dimensions
+capi #113 integer[] out  -- F49 arrays of more dimensions
+capi #113 integer[] back  -- F49 arrays of more dimensions
+capi #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+capi #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+capi #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+capi numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+capi #130 uuid in  -- F50 uuid, json, jsonb
+capi #130 uuid out  -- F50 uuid, json, jsonb
+capi #130 uuid back  -- F50 uuid, json, jsonb
+capi uuid oid  -- F50 uuid, json, jsonb
+capi #131 json in  -- F50 uuid, json, jsonb
+capi #131 json out  -- F50 uuid, json, jsonb
+capi #131 json back  -- F50 uuid, json, jsonb
+capi json oid  -- F50 uuid, json, jsonb
+capi #132 jsonb in  -- F50 uuid, json, jsonb
+capi #132 jsonb out  -- F50 uuid, json, jsonb
+capi #132 jsonb back  -- F50 uuid, json, jsonb
+capi jsonb oid  -- F50 uuid, json, jsonb
+capi uuid create  -- F50 uuid, json, jsonb
+capi json create  -- F50 uuid, json, jsonb
+capi jsonb create  -- F50 uuid, json, jsonb
+node-pg #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #109 interval in  -- F46 infinite interval
+node-pg #109 interval out  -- F46 infinite interval
+node-pg #109 interval back  -- F46 infinite interval
+node-pg #113 integer[] in  -- F49 arrays of more dimensions
+node-pg #113 integer[] out  -- F49 arrays of more dimensions
+node-pg #113 integer[] back  -- F49 arrays of more dimensions
+node-pg #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+node-pg #130 uuid in  -- F50 uuid, json, jsonb
+node-pg #130 uuid out  -- F50 uuid, json, jsonb
+node-pg #130 uuid back  -- F50 uuid, json, jsonb
+node-pg uuid oid  -- F50 uuid, json, jsonb
+node-pg #131 json in  -- F50 uuid, json, jsonb
+node-pg #131 json out  -- F50 uuid, json, jsonb
+node-pg #131 json back  -- F50 uuid, json, jsonb
+node-pg json oid  -- F50 uuid, json, jsonb
+node-pg #132 jsonb in  -- F50 uuid, json, jsonb
+node-pg #132 jsonb out  -- F50 uuid, json, jsonb
+node-pg #132 jsonb back  -- F50 uuid, json, jsonb
+node-pg jsonb oid  -- F50 uuid, json, jsonb
+node-pg uuid create  -- F50 uuid, json, jsonb
+node-pg json create  -- F50 uuid, json, jsonb
+node-pg jsonb create  -- F50 uuid, json, jsonb
+node-package #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #109 interval in  -- F46 infinite interval
+node-package #109 interval out  -- F46 infinite interval
+node-package #109 interval back  -- F46 infinite interval
+node-package #113 integer[] in  -- F49 arrays of more dimensions
+node-package #113 integer[] out  -- F49 arrays of more dimensions
+node-package #113 integer[] back  -- F49 arrays of more dimensions
+node-package #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+node-package numeric[] oid  -- F48 numeric past 38 digits, NaN, Infinity
+node-package #130 uuid in  -- F50 uuid, json, jsonb
+node-package #130 uuid out  -- F50 uuid, json, jsonb
+node-package #130 uuid back  -- F50 uuid, json, jsonb
+node-package uuid oid  -- F50 uuid, json, jsonb
+node-package #131 json in  -- F50 uuid, json, jsonb
+node-package #131 json out  -- F50 uuid, json, jsonb
+node-package #131 json back  -- F50 uuid, json, jsonb
+node-package json oid  -- F50 uuid, json, jsonb
+node-package #132 jsonb in  -- F50 uuid, json, jsonb
+node-package #132 jsonb out  -- F50 uuid, json, jsonb
+node-package #132 jsonb back  -- F50 uuid, json, jsonb
+node-package jsonb oid  -- F50 uuid, json, jsonb
+node-package uuid create  -- F50 uuid, json, jsonb
+node-package json create  -- F50 uuid, json, jsonb
+node-package jsonb create  -- F50 uuid, json, jsonb
+pgjdbc #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #41 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #42 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #43 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #44 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #109 interval in  -- F46 infinite interval
+pgjdbc #109 interval out  -- F46 infinite interval
+pgjdbc #109 interval str  -- F46 infinite interval
+pgjdbc #109 interval back  -- F46 infinite interval
+pgjdbc #113 integer[] in  -- F49 arrays of more dimensions
+pgjdbc #113 integer[] out  -- F49 arrays of more dimensions
+pgjdbc #113 integer[] str  -- F49 arrays of more dimensions
+pgjdbc #113 integer[] back  -- F49 arrays of more dimensions
+pgjdbc #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+pgjdbc #130 uuid in  -- F50 uuid, json, jsonb
+pgjdbc #130 uuid out  -- F50 uuid, json, jsonb
+pgjdbc #130 uuid str  -- F50 uuid, json, jsonb
+pgjdbc uuid jdbc  -- F50 uuid, json, jsonb
+pgjdbc #130 uuid back  -- F50 uuid, json, jsonb
+pgjdbc #131 json in  -- F50 uuid, json, jsonb
+pgjdbc #131 json out  -- F50 uuid, json, jsonb
+pgjdbc #131 json str  -- F50 uuid, json, jsonb
+pgjdbc json jdbc  -- F50 uuid, json, jsonb
+pgjdbc #131 json back  -- F50 uuid, json, jsonb
+pgjdbc #132 jsonb in  -- F50 uuid, json, jsonb
+pgjdbc #132 jsonb out  -- F50 uuid, json, jsonb
+pgjdbc #132 jsonb str  -- F50 uuid, json, jsonb
+pgjdbc jsonb jdbc  -- F50 uuid, json, jsonb
+pgjdbc #132 jsonb back  -- F50 uuid, json, jsonb
+pgjdbc uuid create  -- F50 uuid, json, jsonb
+pgjdbc json create  -- F50 uuid, json, jsonb
+pgjdbc jsonb create  -- F50 uuid, json, jsonb
+java-package #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #41 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #42 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #43 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #44 numeric str  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #100 interval out  -- F56 Java package: interval as String
+java-package #101 interval out  -- F56 Java package: interval as String
+java-package #102 interval out  -- F56 Java package: interval as String
+java-package #103 interval out  -- F56 Java package: interval as String
+java-package #104 interval out  -- F56 Java package: interval as String
+java-package #105 interval out  -- F56 Java package: interval as String
+java-package #106 interval out  -- F56 Java package: interval as String
+java-package #107 interval out  -- F56 Java package: interval as String
+java-package #108 interval out  -- F56 Java package: interval as String
+java-package #109 interval in  -- F56 Java package: interval as String
+java-package #109 interval out  -- F56 Java package: interval as String
+java-package #109 interval str  -- F56 Java package: interval as String
+java-package #109 interval back  -- F56 Java package: interval as String
+java-package #113 integer[] in  -- F49 arrays of more dimensions
+java-package #113 integer[] out  -- F49 arrays of more dimensions
+java-package #113 integer[] str  -- F49 arrays of more dimensions
+java-package #113 integer[] back  -- F49 arrays of more dimensions
+java-package #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+java-package #129 interval[] out  -- F56 Java package: interval as String
+java-package #130 uuid in  -- F50 uuid, json, jsonb
+java-package #130 uuid out  -- F50 uuid, json, jsonb
+java-package #130 uuid str  -- F50 uuid, json, jsonb
+java-package uuid jdbc  -- F50 uuid, json, jsonb
+java-package #130 uuid back  -- F50 uuid, json, jsonb
+java-package #131 json in  -- F50 uuid, json, jsonb
+java-package #131 json out  -- F50 uuid, json, jsonb
+java-package #131 json str  -- F50 uuid, json, jsonb
+java-package json jdbc  -- F50 uuid, json, jsonb
+java-package #131 json back  -- F50 uuid, json, jsonb
+java-package #132 jsonb in  -- F50 uuid, json, jsonb
+java-package #132 jsonb out  -- F50 uuid, json, jsonb
+java-package #132 jsonb str  -- F50 uuid, json, jsonb
+java-package jsonb jdbc  -- F50 uuid, json, jsonb
+java-package #132 jsonb back  -- F50 uuid, json, jsonb
+java-package uuid create  -- F50 uuid, json, jsonb
+java-package json create  -- F50 uuid, json, jsonb
+java-package jsonb create  -- F50 uuid, json, jsonb
+psql #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psql #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psql #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psql #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psql #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psql #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psql #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psql #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psql #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psql #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+psql #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+psql #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+psql #109 interval in  -- F46 infinite interval
+psql #109 interval out  -- F46 infinite interval
+psql #109 interval back  -- F46 infinite interval
+psql #113 integer[] in  -- F49 arrays of more dimensions
+psql #113 integer[] out  -- F49 arrays of more dimensions
+psql #113 integer[] back  -- F49 arrays of more dimensions
+psql #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+psql #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+psql #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+psql uuid create  -- F50 uuid, json, jsonb
+psql #130 uuid in  -- F50 uuid, json, jsonb
+psql #130 uuid out  -- F50 uuid, json, jsonb
+psql #130 uuid back  -- F50 uuid, json, jsonb
+psql json create  -- F50 uuid, json, jsonb
+psql #131 json in  -- F50 uuid, json, jsonb
+psql #131 json out  -- F50 uuid, json, jsonb
+psql #131 json back  -- F50 uuid, json, jsonb
+psql jsonb create  -- F50 uuid, json, jsonb
+psql #132 jsonb in  -- F50 uuid, json, jsonb
+psql #132 jsonb out  -- F50 uuid, json, jsonb
+psql #132 jsonb back  -- F50 uuid, json, jsonb
+msql #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql #109 interval in  -- F46 infinite interval
+msql #109 interval out  -- F46 infinite interval
+msql #109 interval back  -- F46 infinite interval
+msql #113 integer[] in  -- F49 arrays of more dimensions
+msql #113 integer[] out  -- F49 arrays of more dimensions
+msql #113 integer[] back  -- F49 arrays of more dimensions
+msql #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+msql #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+msql #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+msql uuid create  -- F50 uuid, json, jsonb
+msql #130 uuid in  -- F50 uuid, json, jsonb
+msql #130 uuid out  -- F50 uuid, json, jsonb
+msql #130 uuid back  -- F50 uuid, json, jsonb
+msql json create  -- F50 uuid, json, jsonb
+msql #131 json in  -- F50 uuid, json, jsonb
+msql #131 json out  -- F50 uuid, json, jsonb
+msql #131 json back  -- F50 uuid, json, jsonb
+msql jsonb create  -- F50 uuid, json, jsonb
+msql #132 jsonb in  -- F50 uuid, json, jsonb
+msql #132 jsonb out  -- F50 uuid, json, jsonb
+msql #132 jsonb back  -- F50 uuid, json, jsonb
+msql-embedded #41 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #41 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #41 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #42 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #42 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #42 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #43 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #43 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #43 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #44 numeric in  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #44 numeric out  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #44 numeric back  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #109 interval in  -- F46 infinite interval
+msql-embedded #109 interval out  -- F46 infinite interval
+msql-embedded #109 interval back  -- F46 infinite interval
+msql-embedded #113 integer[] in  -- F49 arrays of more dimensions
+msql-embedded #113 integer[] out  -- F49 arrays of more dimensions
+msql-embedded #113 integer[] back  -- F49 arrays of more dimensions
+msql-embedded #119 numeric[] in  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #119 numeric[] out  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded #119 numeric[] back  -- F48 numeric past 38 digits, NaN, Infinity
+msql-embedded uuid create  -- F50 uuid, json, jsonb
+msql-embedded #130 uuid in  -- F50 uuid, json, jsonb
+msql-embedded #130 uuid out  -- F50 uuid, json, jsonb
+msql-embedded #130 uuid back  -- F50 uuid, json, jsonb
+msql-embedded json create  -- F50 uuid, json, jsonb
+msql-embedded #131 json in  -- F50 uuid, json, jsonb
+msql-embedded #131 json out  -- F50 uuid, json, jsonb
+msql-embedded #131 json back  -- F50 uuid, json, jsonb
+msql-embedded jsonb create  -- F50 uuid, json, jsonb
+msql-embedded #132 jsonb in  -- F50 uuid, json, jsonb
+msql-embedded #132 jsonb out  -- F50 uuid, json, jsonb
+msql-embedded #132 jsonb back  -- F50 uuid, json, jsonb

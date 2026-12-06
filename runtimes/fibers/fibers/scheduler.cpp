@@ -369,6 +369,36 @@ void Scheduler::resume_remote(FiberContext* ctx)
     if (idle_) {
         remote_cv_.notify_one();
     }
+    else if (parked_) {
+        parked_waker_(parked_arg_);
+    }
+}
+
+bool Scheduler::park(Waker waker, void* arg) noexcept
+{
+    assert_owner();
+    std::lock_guard<std::mutex> lock(remote_mutex_);
+    if (!remote_.empty() || !ready_.empty()) {
+        return false;
+    }
+    parked_waker_ = waker;
+    parked_arg_ = arg;
+    parked_ = true;
+    return true;
+}
+
+void Scheduler::unpark() noexcept
+{
+    std::lock_guard<std::mutex> lock(remote_mutex_);
+    parked_ = false;
+}
+
+std::optional<std::chrono::steady_clock::time_point> Scheduler::next_deadline() const noexcept
+{
+    if (timers_.empty()) {
+        return std::nullopt;
+    }
+    return timers_.begin()->first;
 }
 
 void Scheduler::wake(FiberContext* ctx)

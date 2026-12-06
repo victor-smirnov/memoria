@@ -210,7 +210,7 @@ struct RemoteBatches {
     uint32_t* dirty;        // [cpus]: CPUs whose list may not be empty
 };
 
-constinit thread_local RemoteBatches* tls_batches [[gnu::tls_model("initial-exec")]] = nullptr;
+constinit thread_local RemoteBatches* tls_batches = nullptr;   // the default TLS model: cpu_heap.hpp
 
 // Offers one list to the sender; true if it took the list.
 bool send_batch(RemoteBatches* batches, uint32_t owner) noexcept

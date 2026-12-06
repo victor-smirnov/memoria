@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace memoria {
 
@@ -51,5 +52,15 @@ Expected<void> writ_check_image(std::span<const uint8_t> image);
 
 // A checked image loaded into a document of its own (a copy).
 Expected<logos::writ::WritCtr> writ_load_image(std::span<const uint8_t> image);
+
+// The root of an image read in place (C16 of docs/sql-engine-design.md): no
+// document made, its objects read where they are (an image's references are
+// relative). Valid while the image's words are. `image` is 8-aligned (a
+// container's leaf may not be: writ_image_aligned) and a checked image (as a
+// container's documents are, checked when written); null when empty.
+logos::writ::AnyVal writ_image_root(std::span<const uint64_t> image) noexcept;
+
+// `image` 8-aligned: itself when it is, else copied into `buffer`.
+std::span<const uint64_t> writ_image_aligned(std::span<const uint64_t> image, std::vector<uint64_t>& buffer);
 
 }

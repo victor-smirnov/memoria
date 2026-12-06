@@ -193,7 +193,7 @@ TEST_CASE("datascope.shell", "[datascope]") {
           "    {start, count}  cost 10, rows 10\n"
           "{\"last\":1}\n");
     auto e = err.str();
-    CHECK(e.find("no such table: nope") != std::string::npos);
+    CHECK((e.find("no such table: nope") != std::string::npos || e.find("relation \"nope\" does not exist") != std::string::npos));
     CHECK(e.find("not available") != std::string::npos);
     CHECK(e.find("expected <name>=<path>") != std::string::npos);
     CHECK(e.find("unknown command .bogus") != std::string::npos);
@@ -403,7 +403,7 @@ TEST_CASE("datascope.mcp_tools", "[datascope]") {
     CHECK(rec.get("rows")->at(0)->at(0)->as_i64() == 50);
 
     // Statements without rows, and the last statement's result.
-    auto multi = parse_ok(Rpc::text(rpc.tool("query", R"({"sql":"CREATE TEMP TABLE k(x); INSERT INTO k VALUES (1), (2); SELECT sum(x) AS s FROM k"})")), d);
+    auto multi = parse_ok(Rpc::text(rpc.tool("query", R"({"sql":"CREATE TEMP TABLE k(x integer); INSERT INTO k VALUES (1), (2); SELECT sum(x) AS s FROM k"})")), d);
     CHECK(multi.get("columns")->at(0)->as_str() == "s");
     CHECK(multi.get("rows")->at(0)->at(0)->as_i64() == 3);
 
@@ -443,7 +443,7 @@ TEST_CASE("datascope.mcp_serve_streams", "[datascope]") {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\r\n"
         "\n"
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"query\",\"arguments\":{\"sql\":\"SELECT count(*) FROM tnodes\"}}}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"query\",\"arguments\":{\"sql\":\"SELECT count(*) AS n FROM tnodes\"}}}\n"
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}");
     std::ostringstream out;
     server.serve(in, out);
@@ -452,6 +452,6 @@ TEST_CASE("datascope.mcp_serve_streams", "[datascope]") {
     for (std::string l; std::getline(res, l);) lines.push_back(l);
     REQUIRE(lines.size() == 3);
     CHECK(lines[0].find("\"protocolVersion\":\"2025-11-25\"") != std::string::npos);
-    CHECK(lines[1] == R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"columns\":[\"count(*)\"],\"rows\":[[10]],\"row_count\":1,\"truncated\":false}"}],"isError":false}})");
+    CHECK(lines[1] == R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"columns\":[\"n\"],\"rows\":[[10]],\"row_count\":1,\"truncated\":false}"}],"isError":false}})");
     CHECK(lines[2] == R"({"jsonrpc":"2.0","id":3,"result":{}})");
 }

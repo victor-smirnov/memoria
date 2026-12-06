@@ -56,3 +56,15 @@ FOREACH(MEMORIA_TARGET ${MEMORIA_SANDBOX_CLASSIC})
   )
 ENDFOREACH(MEMORIA_TARGET)
 
+
+# The psql demo (examples/sql/psql-demo): msqld with PostgreSQL's psql, its
+# transcript compared with expected.txt. It needs psql.
+if (BUILD_TESTS AND TARGET msqld)
+  find_program(MEMORIA_DEMO_PSQL psql)
+  if (MEMORIA_DEMO_PSQL)
+    add_test(NAME example.psql_demo
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/sql/psql-demo/demo.sh --msqld $<TARGET_FILE:msqld> --psql ${MEMORIA_DEMO_PSQL}
+              --dir ${CMAKE_CURRENT_BINARY_DIR}/psql-demo --expect ${CMAKE_CURRENT_SOURCE_DIR}/sql/psql-demo/expected.txt)
+    set_tests_properties(example.psql_demo PROPERTIES LABELS examples TIMEOUT 120)
+  endif()
+endif()

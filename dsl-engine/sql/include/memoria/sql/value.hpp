@@ -1,0 +1,99 @@
+// Copyright 2026 Ralph Montague
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// A SQL value in the executor (docs/sql-engine-design.md, 6.1): a type, a
+// null flag and the value in its physical form. A string's bytes live
+// elsewhere (a batch's value table, a statement's text pool): a Value is a
+// view, copied into storage where it is kept.
+
+#pragma once
+
+#include <memoria/sql/datetime.hpp>
+#include <memoria/sql/numeric.hpp>
+#include <memoria/sql/types.hpp>
+
+#include <memoria/core/error.hpp>
+
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace memoria::sql {
+
+// Strings made while a statement runs (a concatenation, a cast's text).
+class TextPool {
+public:
+    std::string_view keep(std::string s)
+    {
+        return std::string_view(texts_.emplace_back(std::move(s)));
+    }
+    void clear() noexcept { texts_.clear(); }
+    size_t size() const noexcept { return texts_.size(); }
+
+private:
+    std::deque<std::string> texts_;
+};
+
+struct Value {
+    TypeId type{TypeId::unknown};
+    bool null{true};
+    union {
+        bool b;
+        int64_t i;
+        double f;
+        Numeric n;
+        Interval iv;   // over n's coefficient: rows keep an interval as a numeric's cells
+    };
+    std::string_view s;
+
+    Value() noexcept: n{} {}
+
+    static Value null_of(TypeId t) noexcept { Value v; v.type = t; return v; }
+    static Value of_bool(bool x) noexcept { Value v; v.type = TypeId::boolean; v.null = false; v.b = x; return v; }
+    static Value of_int(TypeId t, int64_t x) noexcept { Value v; v.type = t; v.null = false; v.i = x; return v; }
+    static Value of_float(TypeId t, double x) noexcept { Value v; v.type = t; v.null = false; v.f = x; return v; }
+    static Value of_numeric(Numeric x) noexcept { Value v; v.type = TypeId::numeric; v.null = false; v.n = x; return v; }
+    static Value of_text(TypeId t, std::string_view x) noexcept { Value v; v.type = t; v.null = false; v.s = x; return v; }
+    static Value of_interval(Interval x) noexcept { Value v; v.type = TypeId::interval; v.null = false; v.iv = x; return v; }
+};
+
+// PostgreSQL's text of a value (float8out, numeric_out, boolout: t/f); nullopt
+// for NULL.
+std::optional<std::string> format(const Value& v);
+
+// The order of two non-null values of one type (text: bytes, the C
+// collation; float: NaN after everything, as PostgreSQL).
+int compare(const Value& a, const Value& b) noexcept;
+// Equal values of one type hash equal (1.0 = 1.00, -0.0 = 0.0, char(n)'s pads).
+uint64_t hash(const Value& v) noexcept;
+// Equality of grouping and DISTINCT: nulls equal each other.
+bool same(const Value& a, const Value& b) noexcept;
+
+// A value converted to a type, PostgreSQL's cast: `assignment` is the
+// conversion into a column (varchar(n)'s overlong value an error), not an
+// explicit CAST (which truncates).
+Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment = false);
+
+// A typed value from its text (the input function of the type).
+Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool);
+
+// PostgreSQL's integer range checks.
+Expected<int64_t> check_range(TypeId t, int64_t v);
+
+// A time's fraction rounded to `mod` digits (time(p), timestamp(p)); mod < 0: as it is.
+int64_t round_time(int64_t us, int32_t mod) noexcept;
+
+}

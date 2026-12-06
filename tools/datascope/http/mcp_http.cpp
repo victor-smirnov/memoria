@@ -48,7 +48,7 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 // The thread that runs every datascope call, in the order the calls are posted.
-// It is not a reactor thread, so the store and SQLite code runs as it does in
+// It is not a reactor thread, so the store and SQL code runs as it does in
 // the stdio mode, and a slow call blocks only the fibers that wait for it.
 class Worker {
     std::mutex mutex_;

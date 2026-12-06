@@ -1,0 +1,197 @@
+# Heap tables of dense rows (docs/sql-tables-design.md, T5, T-d): every stored
+# type read back as written, bytea as bytes, rows larger than a leaf, updates,
+# deletes and TRUNCATE. The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE TABLE t(b boolean, i2 smallint, i4 integer, i8 bigint, r real, d double precision, n numeric(20,4),
+               s text, v varchar(10), c char(3), dt date, tm time, ts timestamp, iv interval, by bytea)
+
+statement ok
+INSERT INTO t VALUES (true, -32768, 2147483647, -9223372036854775808, 1.5, -0.25, 1234567890123456.7891,
+                      'text', 'varchar', 'ab', '2026-12-05', '13:14:15', '2026-12-05 13:14:15.123456',
+                      '1 year 2 mons 3 days 04:05:06.789', '\x00ff10')
+
+statement ok
+INSERT INTO t VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO t(i4, s) VALUES (7, '')
+
+query TIIIRRRTTTTTTTT rowsort
+SELECT * FROM t
+----
+NULL
+NULL
+7
+NULL
+NULL
+NULL
+NULL
+(empty)
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+t
+-32768
+2147483647
+-9223372036854775808
+1.500
+-0.250
+1234567890123456.750
+text
+varchar
+ab 
+2026-12-05
+13:14:15
+2026-12-05 13:14:15.123456
+1 year 2 mons 3 days 04:05:06.789
+\x00ff10
+
+query IT nosort
+SELECT octet_length(by), encode(by, 'hex') FROM t WHERE by IS NOT NULL
+----
+3
+00ff10
+
+# bytes of every value, a row of each
+statement ok
+CREATE TABLE bin(id integer, v bytea)
+
+statement ok
+INSERT INTO bin SELECT i, decode(lpad(to_hex(i), 2, '0'), 'hex') FROM generate_series(0, 255) i
+
+query II nosort
+SELECT count(*), sum(get_byte(v, 0)) FROM bin
+----
+256
+32640
+
+query I nosort
+SELECT count(*) FROM bin WHERE get_byte(v, 0) = id
+----
+256
+
+# rows larger than a leaf
+statement ok
+CREATE TABLE big(id integer, s text, b bytea)
+
+statement ok
+INSERT INTO big SELECT i, repeat(chr(97 + i), 10000 * i), decode(repeat('ab', 5000 * i), 'hex') FROM generate_series(1, 5) i
+
+query III nosort
+SELECT id, length(s), octet_length(b) FROM big ORDER BY id
+----
+1
+10000
+5000
+2
+20000
+10000
+3
+30000
+15000
+4
+40000
+20000
+5
+50000
+25000
+
+query TT nosort
+SELECT substr(s, 29998, 5), encode(substring(b, 14999, 2), 'hex') FROM big WHERE id = 3
+----
+ddd
+abab
+
+statement ok
+UPDATE big SET s = s || 'z', b = b || '\x01'::bytea WHERE id % 2 = 1
+
+query III nosort
+SELECT id, length(s), octet_length(b) FROM big ORDER BY id
+----
+1
+10001
+5001
+2
+20000
+10000
+3
+30001
+15001
+4
+40000
+20000
+5
+50001
+25001
+
+statement ok
+DELETE FROM big WHERE id = 3
+
+query I nosort
+SELECT sum(length(s)) FROM big
+----
+120002
+
+# many rows: updates, deletes, truncate, and rows after it
+statement ok
+CREATE TABLE m(id integer PRIMARY KEY, g integer, s text)
+
+statement ok
+INSERT INTO m SELECT i, i % 10, 'row' || i FROM generate_series(1, 20000) i
+
+statement ok
+UPDATE m SET s = s || '!' WHERE g = 3
+
+statement ok
+DELETE FROM m WHERE g = 7
+
+query III nosort
+SELECT count(*), sum(id), sum(length(s)) FROM m
+----
+18000
+180006000
+136005
+
+query T nosort
+SELECT s FROM m WHERE id = 12343
+----
+row12343!
+
+statement ok
+TRUNCATE m
+
+query I nosort
+SELECT count(*) FROM m
+----
+0
+
+statement ok
+INSERT INTO m VALUES (1, 1, 'again')
+
+query IT nosort
+SELECT id, s FROM m
+----
+1
+again
+

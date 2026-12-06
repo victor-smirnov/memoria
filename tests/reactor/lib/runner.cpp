@@ -780,6 +780,8 @@ void MultiProcessRunner::start()
     }
 
     worker_processes_.resize(workers_num_);
+    greeted_.assign(workers_num_, false);
+    exited_.assign(workers_num_, false);
 
     for (size_t c = 0; c < workers_num_; c++) {
         worker_processes_[c] = create_worker(c);
@@ -873,6 +875,23 @@ std::shared_ptr<WorkerProcess> MultiProcessRunner::create_worker(size_t num)
     return proc;
 }
 
+bool MultiProcessRunner::all_workers_settled() const
+{
+    for (size_t c = 0; c < greeted_.size(); c++) {
+        if (!greeted_[c] && !exited_[c]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void MultiProcessRunner::wake_if_settled()
+{
+    if (tests_done_ && all_workers_settled()) {
+        ping_socket();
+    }
+}
+
 void MultiProcessRunner::on_worker_exit(size_t num, reactor::Process::Status status, int32_t exit_code, int32_t signal)
 {
     bool abnormal = status != reactor::Process::Status::EXITED || exit_code != 0;
@@ -910,7 +929,13 @@ void MultiProcessRunner::on_worker_exit(size_t num, reactor::Process::Status sta
         // The new process gets the listener too, so a second crash on the
         // same worker slot is also seen.
         worker_processes_[num] = create_worker(num);
+        greeted_[num] = false;
+        exited_[num] = false;
         fibers_.push_back(std::make_pair(format_u8("Process Watcher {}", num), worker_processes_[num]->start()));
+    }
+    else {
+        exited_[num] = true;
+        wake_if_settled();
     }
 }
 
@@ -1170,7 +1195,7 @@ void MultiProcessRunner::handle_connections()
 
     bool do_finish = false;
 
-    while (processed + crashes_ < total_tests)
+    while (processed + crashes_ < total_tests || !all_workers_settled())
     {
         fibers::fiber ff = reactor::in_fiber([&](SocketConnectionData&& conn_data) {
 
@@ -1182,16 +1207,24 @@ void MultiProcessRunner::handle_connections()
                 BinaryInputStream input  = conn.input();
                 BinaryOutputStream output = conn.output();
 
-                while (tests.size() || heads_.count(worker_num) > 0)
+                // The first message is read whatever is left: a worker's greeting
+                // (it is told to terminate below), or a ping's.
+                while (worker_num == -1ull || tests.size() || heads_.count(worker_num) > 0)
                 {
                     // FIXME: Handle exceptions here!
                     auto msg = read_message(input);
                     U8String code = value_or_throw(msg.str("code"));
 
+                    if (code == "NONE") {
+                        break;   // a ping: it only wakes the accept loop
+                    }
+
                     if (code == "GREETING")
                     {
                         worker_num = value_or_throw(msg.i64("worker_id"));
                         worker_process = worker_processes_.at(worker_num);
+                        greeted_.at(worker_num) = true;
+                        wake_if_settled();
                     }
                     else if (code == "GET_TASK")
                     {
@@ -1246,6 +1279,7 @@ void MultiProcessRunner::handle_connections()
                 }
 
                 if (processed + crashes_ >= total_tests) {
+                    tests_done_ = true;
                     if (!do_finish) {
                         do_finish = true;
                         for (size_t c = 0; c < 3; c++) {

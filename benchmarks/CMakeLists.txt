@@ -79,3 +79,23 @@ add_executable(frames_write_bench)
 target_link_libraries(frames_write_bench PRIVATE AppInit Stores Containers)
 target_sources(frames_write_bench PRIVATE frames_write_bench.cpp)
 set_target_properties(frames_write_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
+# Batches as Writ documents against Q2's words (docs/sql-engine-design.md, 5.4).
+add_executable(batch_bench)
+target_link_libraries(batch_bench PRIVATE MemoriaEE)
+target_sources(batch_bench PRIVATE batch_bench.cpp)
+
+add_executable(sql_bench)
+target_link_libraries(sql_bench PRIVATE MemoriaSql)
+target_sources(sql_bench PRIVATE sql_bench.cpp)
+
+add_executable(datalog_bench)
+target_link_libraries(datalog_bench PRIVATE MemoriaSql)
+target_sources(datalog_bench PRIVATE datalog_bench.cpp)
+
+# The CEP benchmark (docs/sql-engine-design.md, 8.2, I6): alerts.dl stepped per
+# event; the Drools side is cep/drools.
+add_executable(cep_bench)
+target_link_libraries(cep_bench PRIVATE MemoriaSql)
+target_sources(cep_bench PRIVATE cep_bench.cpp)
+target_compile_definitions(cep_bench PRIVATE MEMORIA_CEP_RULES="${CMAKE_CURRENT_SOURCE_DIR}/cep/alerts.dl")

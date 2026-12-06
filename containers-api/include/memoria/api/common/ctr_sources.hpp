@@ -43,6 +43,8 @@
 //   append(c, src), prepend(c, src)  at the end, at the start
 //   insert(c, pos, src)              at a position (vectors)
 //   upsert(c, src)                   entry by entry, in any order (keyed)
+//   upsert_sorted(c, src)            a source sorted by key, in runs between
+//                                    the container's keys (keyed; C7)
 //   build(snapshot, Name(), id, src) a new container of the entries
 //
 // in batches of the API profile's batch_entries. A keyed container keeps
@@ -495,6 +497,95 @@ struct upsert_fn {
     }
 };
 inline constexpr upsert_fn upsert{};
+
+// A source sorted by key (strictly increasing), merged in one pass (C7,
+// docs/ctr-api-design.md, 7.4): the source is cut into runs at the
+// container's keys, and a run of keys the container has not, between two of
+// its keys, is one batch insert (insert(before, ...) or append); a run of
+// one key is an upsert. A key the container has: of a set kept, of a map its
+// value replaced. Returns the number of keys inserted. Costs: a run, a find
+// and the batch's own descents (about 5); a key alone, 2 (find, upsert) where
+// upsert alone is 1: for a few keys scattered over a large container,
+// upsert(c, src) is cheaper. A source out of order is refused as append's
+// (INVALID_ARGUMENT); the runs before the refused one stay.
+struct upsert_sorted_fn {
+    template <typename C, typename S>
+        requires SourceFor<std::remove_reference_t<S>, detail::CtrT<C>> && std::ranges::forward_range<S> &&
+                 Keyed<detail::CtrT<C>> && (!GroupInput<detail::CtrT<C>>) && detail::Writable<C>
+    auto operator()(C& c, S&& src) const
+    {
+        using CtrT = detail::CtrT<C>;
+        using K = CtrKeyT<CtrT>;
+        using P = CtrProfileT<CtrT>;
+        using View = DTViewT<K>;
+        using Buffer = CtrBufferT<CtrT>;
+        using Size = detail::SizeOf<CtrT>;
+        auto& ctr = detail::ctr_of(c);
+        const size_t n = profiles::api_batch_entries<P>;
+
+        auto key_of = [](const auto& e) -> View {
+            if constexpr (KeyValueInput<CtrT>) {
+                return View(dt_input<K, P>(std::get<0>(e)));
+            }
+            else {
+                return View(dt_input<K, P>(e));
+            }
+        };
+
+        Size inserted{};
+        auto it = std::ranges::begin(src);
+        const auto end = std::ranges::end(src);
+        while (it != end) {
+            const View key = key_of(*it);
+            auto at = ctr.find(key);
+            if (at->is_found(key)) {
+                if constexpr (KeyValueInput<CtrT>) {
+                    ctr.upsert_key(key, dt_input<CtrValueT<CtrT>, P>(std::get<1>(*it)));
+                }
+                ++it;
+                continue;
+            }
+            // The container's key after the run (owned: the insertion changes the leaf).
+            Optional<DTValue<K>> upper;
+            if (!at->is_after_end()) {
+                upper = DTValue<K>(dt_view<K>(at->current_key()));
+            }
+            at.reset();
+            auto in_run = [&](const auto& e) { return !upper || key_of(e) < dt_view<K>(*upper); };
+
+            auto next = std::ranges::next(it);
+            if (next == end || !in_run(*next)) {
+                if constexpr (KeyValueInput<CtrT>) {
+                    ctr.upsert_key(key, dt_input<CtrValueT<CtrT>, P>(std::get<1>(*it)));
+                }
+                else {
+                    ctr.upsert(key);
+                }
+                inserted++;
+                it = next;
+                continue;
+            }
+
+            // The key the run starts with, owned: `it` moves on as the batch is filled.
+            const DTValue<K> first(key);
+            CtrBatchInputFn<Buffer> producer = [&](Buffer& b) {
+                for (size_t k = 0; k < n && it != end && in_run(*it); k++, ++it) {
+                    detail::put<CtrT>(b, *it);
+                    inserted++;
+                }
+                return it == end || !in_run(*it);
+            };
+            if (upper) {
+                ctr.insert(dt_view<K>(first), std::move(producer));
+            }
+            else {
+                ctr.append(std::move(producer));
+            }
+        }
+        return inserted;
+    }
+};
+inline constexpr upsert_sorted_fn upsert_sorted{};
 
 // A new container of the source's entries: create(snapshot, name, id) and
 // append.

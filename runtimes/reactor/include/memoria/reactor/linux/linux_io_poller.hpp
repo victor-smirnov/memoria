@@ -26,6 +26,10 @@
 
 #include <linux/aio_abi.h>
 
+#include <cstdint>
+
+struct epoll_event;
+
 
 namespace memoria {
 namespace reactor {
@@ -43,6 +47,8 @@ class IOPoller {
     
     int epoll_fd_{};
     int event_fd_{};
+    // Written by a wake-up of the CPU (WakeWord): ends wait().
+    int wake_fd_{};
     
     aio_context_t aio_context_{};
 
@@ -55,15 +61,22 @@ public:
     ~IOPoller();
     
     void poll(int timeout);
+
+    // Sleeps until an event of the epoll set, a wake-up (wake_fd()), or
+    // `timeout_ns` (negative: none). The events go to the buffer as poll()'s
+    // do. Returns the events (the wake-up's not counted).
+    int wait(int64_t timeout_ns);
     
     int epoll_fd() const {return epoll_fd_;}
     int event_fd() const {return event_fd_;}
+    int wake_fd() const {return wake_fd_;}
 
     
     aio_context_t aio_context() const {return aio_context_;}
 
 private:
     void poll_file_events(int buffer_capacity, int other_events);
+    int dispatch(const ::epoll_event* events, int n, int buffer_capacity);
     
     ssize_t read_eventfd();
 };

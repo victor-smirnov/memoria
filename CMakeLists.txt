@@ -27,6 +27,15 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MemoriaToolchain.cmake)
 
 project (Memoria VERSION 0.1.0)
 
+# The SQL engine's C API is a shared library holding the engine's static
+# libraries (docs/sql-capi-design.md, F1): everything is position-independent.
+# Without semantic interposition, calls inside a library stay direct and
+# inlinable; executables link the same objects.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(-fno-semantic-interposition)
+endif()
+
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
@@ -267,6 +276,7 @@ add_library(RuntimeApi STATIC)
 add_library(ReactorLib STATIC)
 
 add_subdirectory(runtimes)
+memoria_msqld_target()   # dsl-engine/CMakeLists.txt: msqld needs runtimes/http
 
 add_subdirectory(app_init)
 
@@ -292,6 +302,15 @@ if (BUILD_TESTS)
   add_subdirectory(tests/model)
   add_subdirectory(tests/proto)
   add_subdirectory(tests/rides)
+  add_subdirectory(tests/datalog)
+  add_subdirectory(tests/sql)
+  add_subdirectory(tests/msql)
+  add_subdirectory(tests/msqld)
+  add_subdirectory(tests/drivers)
+  add_subdirectory(tests/pgdiff)
+  add_subdirectory(tests/capi)
+  add_subdirectory(tests/bindings)
+  add_subdirectory(tests/values)
 
   if (BUILD_TESTS_HRPC)
     add_subdirectory(tests/hrpc)

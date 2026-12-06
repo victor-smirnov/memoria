@@ -42,6 +42,9 @@ protected:
     bool op_closed_{false};
     bool data_closed_{false};
 
+    // Edge-triggered (`events` has EPOLLET): a pipe's write end is writable
+    // nearly always; reads and writes try the call first and wait only on
+    // EAGAIN.
     PipeEnd(Error& err, IOHandle handle, uint32_t events, const char* id):
         handle_(handle),
         fiber_io_message_(engine().cpu(), id)
@@ -117,7 +120,7 @@ class PipeInputStreamImpl final: public IPipeInputStream, PipeEnd {
     friend struct memoria::Construct;
 
     PipeInputStreamImpl(Error& err, IOHandle handle):
-        PipeEnd(err, handle, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP, "::input")
+        PipeEnd(err, handle, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET, "::input")
     {}
 
 public:
@@ -166,7 +169,7 @@ class PipeOutputStreamImpl final: public IPipeOutputStream, PipeEnd {
     friend struct memoria::Construct;
 
     PipeOutputStreamImpl(Error& err, IOHandle handle):
-        PipeEnd(err, handle, EPOLLOUT | EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP, "::output")
+        PipeEnd(err, handle, EPOLLOUT | EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET, "::output")
     {}
 
 public:

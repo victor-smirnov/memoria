@@ -130,6 +130,7 @@ inline constexpr info core_instances[] = {
     ^^Map<WritKey, WritDoc>,
     ^^Set<WritKey>,
     ^^Multimap<WritKey, UBigInt>,
+    ^^Multimap<RowId, UTinyInt>,
 };
 
 // One instance: a core instance, or a service container that a profile's

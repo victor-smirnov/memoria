@@ -1,0 +1,135 @@
+# The values of V4 (docs/sql-testing-plan.md): a column's type, then a SQL
+# expression of a value (a literal mostly), separated by a tab. '#' lines and
+# empty ones are skipped. tests/values/run.py writes each through every client.
+boolean	true
+boolean	false
+boolean	'yes'
+boolean	NULL
+smallint	0
+smallint	32767
+smallint	-32768
+integer	2147483647
+integer	-2147483648
+bigint	9223372036854775807
+bigint	-9223372036854775808
+real	0
+real	'-0'
+real	0.1
+real	1.5
+real	3.4028235e38
+real	1.4e-45
+real	1.17549435e-38
+real	'NaN'
+real	'Infinity'
+real	'-Infinity'
+double precision	0
+double precision	'-0'
+double precision	0.1
+double precision	1e15
+double precision	1e16
+double precision	123456789012345678
+double precision	1.7976931348623157e308
+double precision	5e-324
+double precision	2.2250738585072014e-308
+double precision	'NaN'
+double precision	'Infinity'
+double precision	'-Infinity'
+numeric	0
+numeric	-0.0
+numeric	1.10
+numeric	0.000001
+numeric	1e-20
+numeric	-1.5
+numeric	12345678901234567890123456789.123456789
+numeric	1e100
+numeric	'NaN'
+numeric	'Infinity'
+numeric	'-Infinity'
+numeric(10,2)	1.005
+numeric(10,2)	99999999.99
+numeric(10,2)	-0.5
+numeric(10,2)	0
+text	''
+text	'a'
+text	'ünïcödé'
+text	'日本語'
+text	'😀'
+text	'a' || chr(10) || 'b' || chr(9) || 'c'
+text	E'tab\there'
+text	'back\slash'
+text	'quote''s "double"'
+text	repeat('ab', 50000)
+varchar(5)	'abc'
+varchar(5)	'abcde   '
+varchar(5)	''
+char(3)	'a'
+char(3)	'abc'
+char(3)	''
+char(3)	'é'
+bytea	''::bytea
+bytea	'\x00ff'
+bytea	'abc'::bytea
+bytea	'\x5c'
+bytea	decode(repeat('00ff', 50000), 'hex')
+date	'2000-01-01'
+date	'1970-01-01'
+date	'2024-02-29'
+date	'0001-01-01'
+date	'0001-12-31 BC'
+date	'4713-01-01 BC'
+date	'5874897-12-31'
+date	'infinity'
+date	'-infinity'
+time	'00:00'
+time	'12:34:56.5'
+time	'23:59:59.999999'
+time	'24:00:00'
+timestamp	'2000-01-01 00:00'
+timestamp	'1970-01-01 00:00'
+timestamp	'1900-01-01 00:00:00.000001'
+timestamp	'2026-12-06 12:00:00.123456'
+timestamp	'0001-01-01 00:00'
+timestamp	'4713-01-01 00:00 BC'
+timestamp	'294276-12-31 23:59:59.999999'
+timestamp	'infinity'
+timestamp	'-infinity'
+timestamptz	'2000-01-01 00:00+00'
+timestamptz	'2026-06-01 12:00+03'
+timestamptz	'1970-01-01 00:00:00.5+00'
+timestamptz	'0001-01-01 00:00+00'
+timestamptz	'4713-01-01 00:00+00 BC'
+timestamptz	'infinity'
+timestamptz	'-infinity'
+interval	'0'
+interval	'1 year 2 months 3 days 04:05:06.789'
+interval	'-1 day'
+interval	'1 day -1 second'
+interval	'1 mon'
+interval	'23:59:59.999999'
+interval	'-00:00:00.000001'
+interval	'178000000 years'
+interval	'-178000000 years'
+interval	'infinity'
+integer[]	'{}'
+integer[]	'{1,NULL,3}'
+integer[]	ARRAY[2147483647, -2147483648]
+integer[]	'{{1,2},{3,4}}'
+bigint[]	'{9223372036854775807}'
+smallint[]	'{1,2}'
+boolean[]	'{t,f,NULL}'
+real[]	'{1.5,NaN}'
+double precision[]	'{NaN,Infinity,-Infinity,-0,0.1}'
+numeric[]	'{1.10,NaN,1e-20}'
+text[]	'{"a,b","\"q\"",NULL,"NULL","",x}'
+text[]	ARRAY['日本', 'back\slash', ' sp ']
+varchar[]	'{a,b}'
+char(2)[]	'{a,bc}'
+bytea[]	ARRAY['\x00ff'::bytea, NULL]
+date[]	'{2000-01-01,infinity,0001-12-31 BC}'
+time[]	'{00:00,24:00}'
+timestamp[]	'{"2000-01-01 00:00",-infinity}'
+timestamptz[]	'{"2026-06-01 12:00+03"}'
+interval[]	'{"1 day","-1 mon"}'
+uuid	'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+json	'{"a": [1, 2.50, null]}'
+jsonb	'{"a": [1, 2.50, null]}'

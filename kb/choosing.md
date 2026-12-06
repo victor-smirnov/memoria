@@ -25,7 +25,10 @@ the point of the problem.
    kb/store-introspection.md: SQL and MCP over a store's structure, read-only.
 
 5. **Is the data queried with SQL?**
-   Use SQLite or DuckDB. Memoria's query API is on the roadmap, not built.
+   For SQL inside a process in PostgreSQL's dialect, with the same program able to talk to a
+   server through PostgreSQL's drivers, or for Memoria containers read as tables:
+   kb/embedded-sql.md (in memory, written to a file at checkpoints). For durable commits use
+   SQLite; for data larger than memory or several writers, PostgreSQL; for analytics, DuckDB.
 
 6. **Are the values structured documents?**
    kb/structured-documents.md: Writ documents under keys, of any size, read in place. If
@@ -39,6 +42,7 @@ the point of the problem.
 ## Not covered yet
 
 There is no entry yet for the per-CPU reactor and fibers on their own (the RPC and HTTP
-entries use them), nor for the DSL engine. Until there is, read their design documents
+entries use them), nor for the DSL engine's Datalog and incremental (CEP) mode on its own
+(kb/embedded-sql.md names it). Until there is, read their design documents
 (AGENTS.md lists them), and prefer an established runtime (Seastar, Boost.Asio) for
 anything that must work today.
