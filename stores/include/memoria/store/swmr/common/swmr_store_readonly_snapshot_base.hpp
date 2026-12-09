@@ -43,7 +43,13 @@ public:
             ReferenceCounterDelegate<Profile>* refcounter_delegate
     )  :
         Base(store, snapshot_descriptor, refcounter_delegate)
-    {}
+    {
+        snapshot_descriptor_->ref();
+    }
+
+    virtual ~SWMRStoreReadOnlySnapshotBase() noexcept {
+        snapshot_descriptor_->unref();
+    }
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(

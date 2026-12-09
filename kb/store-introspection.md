@@ -3,7 +3,7 @@
   id: "store-introspection",
   title: "Looking inside a store: snapshots, containers, nodes and their checks",
   status: "works",
-  reviewed: "2026-12-05",
+  reviewed: "2026-12-07",
 
   problem: "See what a Memoria store holds and whether it is sound, without writing to it: branches, snapshots, containers with their sizes and heights, node by node, and the findings of every check.",
   forces: ["read-only: the store may be live or damaged", "questions that change from one debugging session to the next", "an agent asks, not only a person"],
@@ -23,10 +23,10 @@
   ],
 
   anchors: {
-    "tools.datascope.command_line": "ac5193bde45fa032",
+    "tools.datascope.command_line": "63d1a6b13b583355",
     "tools.datascope.store_relations": "f97170777f852571"
   },
-  stamped_at: "fff87ef30",
+  stamped_at: "965f4cb9a",
   docs: ["docs/datascope-design.md", "tools/datascope/README.md"],
   examples: ["kb/examples/store-introspection/query_store.cpp"],
   related: ["versioned-kv", "embedded-ordered-store"]
@@ -35,7 +35,7 @@
 
 # Looking inside a store
 
-`datascope` (built as `build/<preset>/tools/datascope/datascope`) opens memory, SWMR and LMDB
+`datascope` (built as `build/<preset>/tools/datascope/datascope`) opens memory, SWMR, OLTP and LMDB
 store files for inspection and answers SQL over relations of their structure: `stores`,
 `branches`, `snapshots`, `containers`, `checks`, `edges`, `objects`, and the node relations
 below them (tools/datascope/README.md). It never writes to a store; an SWMR store being

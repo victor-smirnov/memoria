@@ -101,6 +101,14 @@ IOPoller::IOPoller(int cpu, IOBuffer& buffer):
     ev1.events = EPOLLIN;
     ev1.data.ptr = &wake_fd_;
     assert_ok(epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev1), "Can't add the wake-up eventfd to the epoll set");
+
+    if (auto ring = io::IoRing::make(256)) {
+        ring_ = std::move(*ring);
+        epoll_event ev2 = tools::make_zeroed<epoll_event>();
+        ev2.events = EPOLLIN;
+        ev2.data.ptr = ring_.get();
+        assert_ok(epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, ring_->event_fd(), &ev2), "Can't add the io_uring's eventfd to the epoll set");
+    }
 }
 
 IOPoller::~IOPoller() 
@@ -113,6 +121,10 @@ IOPoller::~IOPoller()
     ::close(event_fd_);
     (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, wake_fd_, nullptr);
     ::close(wake_fd_);
+    if (ring_) {
+        (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, ring_->event_fd(), nullptr);
+        ring_.reset();
+    }
     
     if (io_destroy(aio_context_) < 0) {
         tools::report_perror(SBuf() << "Can't stop watching file AIO events");
@@ -178,11 +190,23 @@ int IOPoller::dispatch(const epoll_event* eevents, int n, int buffer_capacity)
             eventfd_t value;
             (void)::eventfd_read(wake_fd_, &value);
         }
+        else if (ring_ && eevents[c].data.ptr == ring_.get())
+        {
+            // Completions resume the fibers waiting for them.
+            events++;
+            ring_->drain_event_fd();
+            ring_->reap(false);
+        }
         else if (eevents[c].data.ptr == &event_fd_)
         {
             events++;
-            if (read_eventfd()) {
-                poll_file_events(buffer_capacity, n - 1); // FIXME take timerfd into account too!!!
+            if (uint64_t completed = read_eventfd()) {
+                int taken = poll_file_events(buffer_capacity, n - 1);
+                // What the buffer had no room for: counted again, so the
+                // eventfd stays readable for it.
+                if (static_cast<uint64_t>(taken) < completed) {
+                    (void)::eventfd_write(event_fd_, completed - static_cast<uint64_t>(taken));
+                }
             }
         }
         else if (eevents[c].data.ptr)
@@ -196,11 +220,14 @@ int IOPoller::dispatch(const epoll_event* eevents, int n, int buffer_capacity)
     return events;
 }
 
-void IOPoller::poll_file_events(int buffer_capacity, int other_events)
+int IOPoller::poll_file_events(int buffer_capacity, int other_events)
 {
     struct io_event events[BATCH_SIZE];
 
     int max_events = std::min(buffer_capacity - other_events, (int)BATCH_SIZE);
+    if (max_events <= 0) {
+        return 0;
+    }
     
     timespec timeout{0, 0};
     int e_num;
@@ -219,6 +246,7 @@ void IOPoller::poll_file_events(int buffer_capacity, int other_events)
             msg->report(&events[c]);
             buffer_.push_front(msg);
         }
+        return e_num;
     }
     else {
         std::cout << "io_getevents failed: " << e_num << std::endl;
@@ -226,24 +254,19 @@ void IOPoller::poll_file_events(int buffer_capacity, int other_events)
     }
 }
     
-ssize_t IOPoller::read_eventfd() 
+uint64_t IOPoller::read_eventfd()
 {
-    return true;//for now
-    
-    /*char data[8];
-    ssize_t res = ::read(event_fd_, data, sizeof(data));
-    
-    if (res == 8) {
-        return true;
+    // Level-triggered: a counter never read kept every epoll_wait returning
+    // at once after the first AIO completion.
+    eventfd_t value{};
+    if (::eventfd_read(event_fd_, &value) == 0) {
+        return value;
     }
-    else if (errno == EAGAIN) {
-        return false;
+    if (errno == EAGAIN) {
+        return 0;
     }
-    else {
-        tools::report_perror(tools::SBuf() << "Can't read counters form eventfd. Aborting. ");
-        std::terminate();
-    }*/
+    tools::report_perror(SBuf() << "Can't read the AIO eventfd's counter. Aborting. ");
+    std::terminate();
 }
 
-    
 }}

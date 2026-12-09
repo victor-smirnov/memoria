@@ -66,6 +66,19 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
 
     virtual Expected<SharedBlockConstPtr> getBlock(const BlockID& id) = 0;
 
+    // A hint that getBlock(id) follows soon (readahead, docs/io-stack-design.md
+    // I3 R2): a store that reads blocks from a device may start loading it.
+    // Never fails; the default does nothing.
+    virtual void prefetch(const BlockID& id) noexcept { (void)id; }
+    // Several at once: a store may read adjacent ones together.
+    virtual void prefetch(std::span<const BlockID> ids) noexcept {
+        for (const BlockID& id: ids) {
+            prefetch(id);
+        }
+    }
+    // Whether prefetch() does anything: a walk asks before it collects ids.
+    virtual bool reads_ahead() const noexcept { return false; }
+
     virtual Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) = 0;
     virtual Expected<SharedBlockPtr> cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) = 0;
 
@@ -75,6 +88,13 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
     // createBlock() and cloneBlock() of the mutation do not fail for lack of
     // space. What it means per store is documented with each store.
     virtual Expected<void> reserve_blocks(const CtrID& ctr_id, uint64_t blocks, int32_t block_size) = 0;
+
+    // The same for a removal. A store may keep room that only removals use
+    // (an insert refused for space leaves room for removals that make it):
+    // SWMR does (docs/error-model.md, "Failed mutations and space").
+    virtual Expected<void> reserve_blocks_to_free(const CtrID& ctr_id, uint64_t blocks, int32_t block_size) {
+        return reserve_blocks(ctr_id, blocks, block_size);
+    }
 
     // False for a store that has nothing to reserve (no fixed capacity):
     // mutations then call reserve_blocks() with no blocks, which only checks
@@ -122,6 +142,14 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
     virtual void walkContainers(ContainerWalker<Profile>* walker, const char* allocator_descr = nullptr) = 0;
 
     virtual bool drop_ctr(const CtrID& ctr_id) = 0;
+
+    // Whether a container may reference `ctr_id` (set_ctr_reference()):
+    // a store refuses the IDs of its own system containers, which a drop of
+    // the referencing container would drop. INVALID_ARGUMENT if not.
+    virtual Expected<void> check_ctr_reference(const CtrID& ctr_id) {
+        (void)ctr_id;
+        return {};
+    }
 
     virtual U8String ctr_type_name(const CtrID& ctr_id) = 0;
 
@@ -223,7 +251,17 @@ struct ICowStore: IStoreBase<Profile> {
 
     virtual Expected<void> check_updates_allowed() = 0;
 
+    // False: the store counts no references of a node's children when the
+    // node is copied (docs/oltp-store-design.md, P3).
     virtual bool cow_has_counters() const {return true;}
+
+    // The children of the node `block_id` went to another node (a copy, a
+    // resize, a merge); the B-tree drops its reference to `block_id` next. A
+    // store that counts no children's references then frees the node alone,
+    // not its subtree. Counting stores ignore it.
+    virtual void content_moved_from(const BlockID& block_id) noexcept {
+        (void)block_id;
+    }
 };
 
 

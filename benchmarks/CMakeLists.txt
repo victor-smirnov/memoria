@@ -36,6 +36,17 @@ target_link_libraries(block_read_bench PRIVATE AppInit Stores Containers)
 target_sources(block_read_bench PRIVATE block_read_bench.cpp)
 set_target_properties(block_read_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
 
+# The SWMR store's I/O costs on a real disk (docs/swmr-aio-design.md, S6).
+add_executable(swmr_io_bench)
+target_link_libraries(swmr_io_bench PRIVATE AppInit Stores Containers)
+target_sources(swmr_io_bench PRIVATE swmr_io_bench.cpp)
+set_target_properties(swmr_io_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
+add_executable(io_queue_bench)
+target_link_libraries(io_queue_bench PRIVATE Stores)
+target_sources(io_queue_bench PRIVATE io_queue_bench.cpp)
+set_target_properties(io_queue_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
 add_executable(hrpc_bench)
 target_link_libraries(hrpc_bench PRIVATE ReactorLib RuntimeApi)
 target_sources(hrpc_bench PRIVATE hrpc_bench.cpp)

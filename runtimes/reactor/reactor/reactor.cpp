@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <optional>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/application.hpp>
 #include <memoria/core/tools/time.hpp>
@@ -78,6 +79,11 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
         .default_stack_size = FIBER_STACK_SIZE,
         .stack_cache_size = 8
     });
+    // The thread's file I/O goes to its ring (docs/swmr-aio-design.md, S5).
+    std::optional<io::IoRing::Binding> ring_binding;
+    if (io::IoRing* ring = io_poller_.ring()) {
+        ring_binding.emplace(*ring);
+    }
     // A wake-up of this CPU (WakeWord) ends the event loop's sleep in epoll.
     smp_->wake_word(cpu_).set_fd(io_poller_.wake_fd());
     {

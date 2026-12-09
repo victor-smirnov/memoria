@@ -512,6 +512,7 @@ Expected<bool> bt::LeafWCommonPart<Ctx>::ctr_try_merge_leaf_nodes(this MyType& s
         LOGOS_TRY_VOID(self.ctr_update_path(tgt_path, 0));
 
         LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(src));
+        self.ctr_content_moved_from(src->id());
 
         LOGOS_TRY_VOID(self.ctr_remove_merged_node(src->id()));
 

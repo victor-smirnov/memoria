@@ -4,7 +4,8 @@ Memoria runs its I/O and request handling on fibers: user-space threads with the
 switched cooperatively on one OS thread. Until now the fibers came from Boost.Fiber on top of
 Boost.Context, and a second runtime (Boost.Asio with a Boost.Fiber round-robin adapter) lived
 beside the reactor. This note describes the replacement: a small fiber library owned by Memoria,
-used by the reactor and nothing else. It targets Linux, C++23 and x86-64. AArch64 is left out until it is needed (see Context switch).
+used by the reactor and by the SWMR store's cache, I/O queue and locks (docs/swmr-aio-design.md,
+S5). It targets Linux, C++23 and x86-64. AArch64 is left out until it is needed (see Context switch).
 
 The library is `runtimes/fibers` (CMake target `FibersLib`, namespace `memoria::fibers`). It sits
 in `runtimes` because it is a runtime facility, like the reactor: the core library and the
@@ -158,6 +159,11 @@ All primitives queue waiters in FIFO order and wake them in that order.
   `notify_all`, with `fibers::mutex`.
 - `promise<T>` / `future<T>`, `promise<void>`, and `async(fn, args...)` that runs `fn` in a new
   fiber and returns its future.
+- `recursive_mutex`: a mutex its owning context may lock again (the SWMR store's writer and
+  history locks, held across I/O that suspends); FIFO hand-off as `mutex`'s.
+- `wait_list`: contexts waiting for a state to change, without a mutex (fibers of one thread
+  switch only where they block, so a state checked then waited on can't change in between);
+  the one who changes it calls `notify_all()`.
 - `barrier`: cyclic, `wait()` returns true in exactly one fiber per generation.
 - `latch`: `count_down`, `wait`, `try_wait`, `arrive_and_wait`, as in `std::latch`.
 

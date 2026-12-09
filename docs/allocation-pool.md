@@ -67,6 +67,15 @@ has the derivation):
   (`allocation_map_leaf_cost()`).
 - `R`: the reserve, `R = U + L` (`allocation_pool_reserve()`).
 
+U and L depend on the heights only, and a height changes only with a new root. The snapshot
+counts the new roots of each map (`set_root_legacy()`) and computes U and L again when a
+count has changed (2026-12-07). Computed at every allocation, they read the heights through
+the roots: 7% of a commit's instructions. `commit <kind> /dev/shm/... 1500 100 yes mb=2`,
+the program, before -> after: CowLite 3,580,616,343 -> 3,341,183,358 (-6.7%), OLTP
+3,367,463,817 -> 3,131,194,777 (-7.0%), Cow 7,821,671,356 -> 7,399,851,224 (-5.4%). A
+check that compared the counted L with a fresh one at every call passed the store tests
+and the pool tests with an 8 GiB store (`MEMORIA_POOL_STORE_MB=8192`).
+
 The map's nodes and the BlockMap's nodes are 4 KiB, so system allocations are at level 0. A
 request of level k > 0 comes from a container with larger nodes and is ordinary.
 
@@ -164,6 +173,28 @@ pool. The blocks of every snapshot in the consistency point's history are never 
 the next one (the postponed lists above), so the lost commits cannot have overwritten them. This
 covers the snapshots evicted after the consistency point, which its history still lists.
 
+A rollback after a prepare() that wrote a consistency point (2026-12-07). The header is on
+disk, and rollback() forgets the snapshot: the blocks it took are free again in the pool, the
+store's last consistency point in memory is the one before, and that is the one the allocator
+protects. On disk the rolled-back one would open after a crash, over blocks the next commits
+reuse (found by `cow_blockmap_test.cpp`, "small cache": a corrupt tree in all three kinds).
+rollback() now makes its header slot unusable (`invalidate_header_slot()`: zeros, written with
+FUA and flushed) before it releases the writer lock, so a crash opens the consistency point
+before it, as the allocator assumes. The crash gate (`swmr_crash_test.cpp`) runs a prepared
+and rolled-back consistency point, with a crash at every operation, the invalidating write
+included; without the invalidation it fails. The next consistency point writes that slot again. A rollback after a
+prepare() without a consistency point wrote no header and needs nothing. prepare() also holds
+the blocks it frees in the cache instead of forgetting them (docs/raw-device-design.md, R6): a
+rollback keeps their snapshots.
+
+ConsistencyPoint::AUTO (`should_make_consistency_point()`) makes one when the commits since
+the last reach `cp_snapshot_threshold` (10,000), the blocks allocated since reach
+`cp_allocation_threshold` (100 MiB in 4 KiB blocks), or `cp_timeout` (1 s; negative: never)
+has passed. The allocations counted were only the new blocks (`createBlock()`), not the
+copies of an update, so a store of updates never reached the threshold; since 2026-12-07
+`allocate_block_or_throw()` counts every block a snapshot takes. The laws are in
+`swmr_cp_policy_test.cpp` (each threshold alone, read from crash images).
+
 ## Bugs these checks found
 
 - A commit without a consistency point left the deferred list in the old head, which nothing
@@ -224,4 +255,5 @@ covers the snapshots evicted after the consistency point, which its history stil
   store this ends in `OUT_OF_SPACE` while the map still has a few free blocks; it is not a
   corruption, and the tests keep the data below a sixteenth of the store (the crash tests below a
   quarter).
-- The BlockMap of the Cow store never removes entries, so it grows with every block ever made.
+- The BlockMap of the Cow store never removed entries, so it grew with every block ever made.
+  Fixed by docs/cow-block-ids.md, B6.

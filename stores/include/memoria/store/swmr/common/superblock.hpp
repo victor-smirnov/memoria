@@ -17,13 +17,19 @@
 
 #pragma once
 
+#include <memoria/core/tools/writ_documents.hpp>
 #include <memoria/profiles/common/common.hpp>
+
+#include <cstddef>
+#include <cstring>
+#include <span>
 #include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 #include <memoria/core/strings/format.hpp>
 #include <memoria/core/packed/tools/packed_allocator.hpp>
+#include <memoria/api/store/swmr_store_api.hpp>
 
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/writ_bridge.hpp>
@@ -46,11 +52,21 @@ enum class SWMRStoreStatus {
     UNCLEAN, CLEAN
 };
 
+
 template <typename Profile>
 class SWMRSuperblock {
 public:
     static constexpr uint64_t PROFILE_HASH = TypeHash<Profile>::Value;
-    static constexpr uint64_t VERSION = 1;
+    // 2 (2026-12-06): the check word, docs/swmr-aio-design.md A5.
+    // 3 (2026-12-06): two block counter areas, one per header slot (A10).
+    // 4 (2026-12-07): the reclamation mode and the eviction queue's chain
+    // (docs/oltp-store-design.md, P10).
+    // 5 (2026-12-07): file_size is the store's size, which grows; the retired
+    // counters run (docs/swmr-file-growth-design.md, G1, G4).
+    // 6 (2026-12-07): Cow's block IDs from a counter, block_id_base and
+    // next_block_id (docs/cow-block-ids.md, B4).
+    // Older files are refused (no migration).
+    static constexpr uint64_t VERSION = 6;
 
     // b18ba23f-fb6d-4c70-a2c5-f759a3c38b5a
     static constexpr UUID MAGICK1 = UUID(8091963556349774769ull, 6524523591532791202ull);
@@ -74,11 +90,18 @@ private:
     UUID magick2_;
     uint64_t profile_hash_;
     uint64_t version_;
+    // A header slot's check word: an FNV-1a hash of its 4096 bytes with this
+    // field zero (seal()). A torn slot fails it, and the other slot stands.
+    uint64_t check_word_;
 
-    char magic_buffer_[512];
+    // 440 bytes: with the check word, the retired counters run and the block
+    // ID counter the superblock stays within its 4 KiB.
+    char magic_buffer_[440];
     SequenceID sequence_id_;
     SequenceID consistency_point_sequence_id_;
     SnapshotID snapshot_id_;
+    // The store's size as this snapshot sees it: the positions its allocation
+    // map covers. The file may be larger (docs/swmr-file-growth-design.md, G1).
     uint64_t file_size_;
     uint64_t superblock_file_pos_;
     uint64_t superblock_size_;
@@ -92,7 +115,27 @@ private:
     BlockID blockmap_root_id_;
 
     SWMRStoreStatus store_status_;
-    AllocationPoolData<220> allocation_pool_data_;
+
+    SWMRReclamation reclamation_;
+    // QUEUE: the eviction queue's entries a consistency point left
+    // unreleased, in the counters area of its header slot (the position of
+    // the first block, the number of entries).
+    uint64_t evc_queue_file_pos_;
+    uint64_t evc_queue_size_;
+
+    // A counters run a growth replaced (docs/swmr-file-growth-design.md, G4):
+    // allocated until the prepare() of consistency point
+    // retired_counters_cp_ frees it. Zero blocks: none.
+    uint64_t retired_counters_pos_;
+    uint64_t retired_counters_blocks_;
+    uint64_t retired_counters_cp_;
+
+    // Cow (docs/cow-block-ids.md, B1): a block's ID is the base with atom 0
+    // replaced by the counter. Store-wide: a snapshot takes them from the head.
+    UID256 block_id_base_;
+    uint64_t next_block_id_;
+
+    AllocationPoolData<216> allocation_pool_data_;
 
     uint8_t metadata_[METADATA_SIZE];
 
@@ -102,6 +145,17 @@ public:
     static constexpr size_t alc_pool_data_capacity() {
         return decltype(allocation_pool_data_)::capacity();
     }
+
+    // Cow's next block ID (docs/cow-block-ids.md, B1).
+    UID256 make_block_id() noexcept
+    {
+        UID256 id = block_id_base_;
+        id.set_atom(0, next_block_id_++);
+        id.set_type(UID256::Type::TYPE1);
+        return id;
+    }
+    const UID256& block_id_base() const noexcept { return block_id_base_; }
+    uint64_t next_block_id() const noexcept { return next_block_id_; }
 
     BlockID& history_root_id()    {return history_root_id_;}
     BlockID& directory_root_id()  {return directory_root_id_;}
@@ -130,6 +184,7 @@ public:
     }
 
     const char* magic_buffer() const  {return magic_buffer_;}
+    static constexpr size_t magic_buffer_size()  {return sizeof(magic_buffer_);}
     char* magic_buffer()  {return magic_buffer_;}
 
     const UUID& magick1() const  {
@@ -187,6 +242,27 @@ public:
     void set_global_block_counters_blocks(uint64_t blocks)  {global_block_counters_blocks_ = blocks;}
 
 
+    SWMRReclamation reclamation() const  {return reclamation_;}
+    void set_reclamation(SWMRReclamation value)  {reclamation_ = value;}
+    bool is_queue_reclamation() const  {return reclamation_ == SWMRReclamation::QUEUE;}
+
+    uint64_t retired_counters_pos() const  {return retired_counters_pos_;}
+    uint64_t retired_counters_blocks() const  {return retired_counters_blocks_;}
+    uint64_t retired_counters_cp() const  {return retired_counters_cp_;}
+    bool has_retired_counters() const  {return retired_counters_blocks_ > 0;}
+    void set_retired_counters(uint64_t pos, uint64_t blocks, uint64_t cp)  {
+        retired_counters_pos_ = pos;
+        retired_counters_blocks_ = blocks;
+        retired_counters_cp_ = cp;
+    }
+
+    uint64_t evc_queue_file_pos() const  {return evc_queue_file_pos_;}
+    uint64_t evc_queue_size() const  {return evc_queue_size_;}
+    void set_evc_queue(uint64_t file_pos, uint64_t size)  {
+        evc_queue_file_pos_ = file_pos;
+        evc_queue_size_ = size;
+    }
+
     SWMRStoreStatus status() const  {return store_status_;}
 
     bool is_clean() const  {return store_status_ == SWMRStoreStatus::CLEAN;}
@@ -194,6 +270,10 @@ public:
 
     void set_clean_status()  {
         store_status_ = SWMRStoreStatus::CLEAN;
+    }
+
+    void set_unclean_status()  {
+        store_status_ = SWMRStoreStatus::UNCLEAN;
     }
 
     bool match_magick() const  {
@@ -206,6 +286,34 @@ public:
 
     bool match_version() const  {
         return version_ == VERSION;
+    }
+
+    static constexpr size_t SLOT_SIZE = 4096;
+
+    static uint64_t slot_hash(std::span<const uint8_t> slot) noexcept
+    {
+        constexpr size_t at = offsetof(SWMRSuperblock, check_word_);
+        uint64_t h = 14695981039346656037ull;
+        for (size_t c = 0; c < SLOT_SIZE; c++) {
+            uint8_t byte = (c >= at && c < at + sizeof(uint64_t)) ? 0 : slot[c];
+            h = (h ^ byte) * 1099511628211ull;
+        }
+        return h;
+    }
+
+    // Sets the check word of a header slot's bytes.
+    static void seal(std::span<uint8_t> slot) noexcept
+    {
+        uint64_t h = slot_hash(slot);
+        std::memcpy(slot.data() + offsetof(SWMRSuperblock, check_word_), &h, sizeof(h));
+    }
+
+    // Whether a header slot's bytes carry their check word.
+    static bool sealed(std::span<const uint8_t> slot) noexcept
+    {
+        uint64_t stored;
+        std::memcpy(&stored, slot.data() + offsetof(SWMRSuperblock, check_word_), sizeof(stored));
+        return stored == slot_hash(slot);
     }
 
 
@@ -240,6 +348,7 @@ public:
         magick2_ = MAGICK2;
         profile_hash_ = PROFILE_HASH;
         version_ = VERSION;
+        check_word_ = 0;
 
         std::memset(magic_buffer_, 0, sizeof(magic_buffer_));
 
@@ -261,6 +370,17 @@ public:
         blockmap_root_id_  = BlockID{};
 
         store_status_ = SWMRStoreStatus::UNCLEAN;
+
+        reclamation_ = SWMRReclamation::COUNTERS;
+        evc_queue_file_pos_ = 0;
+        evc_queue_size_ = 0;
+
+        retired_counters_pos_ = 0;
+        retired_counters_blocks_ = 0;
+        retired_counters_cp_ = 0;
+
+        block_id_base_ = UID256::make_random();
+        next_block_id_ = 1;
 
         allocation_pool_data_.reset();
 
@@ -291,6 +411,7 @@ public:
         magick2_ = other.magick2_;
         profile_hash_ = other.profile_hash_;
         version_ = other.version_;
+        check_word_ = 0;
 
         history_root_id_   = other.history_root_id_;
         directory_root_id_ = parent.directory_root_id_;
@@ -314,9 +435,51 @@ public:
         // them again.
         store_status_        = SWMRStoreStatus::UNCLEAN;
 
+        reclamation_ = other.reclamation_;
+        evc_queue_file_pos_ = other.evc_queue_file_pos_;
+        evc_queue_size_ = other.evc_queue_size_;
+
+        retired_counters_pos_ = other.retired_counters_pos_;
+        retired_counters_blocks_ = other.retired_counters_blocks_;
+        retired_counters_cp_ = other.retired_counters_cp_;
+
+        block_id_base_ = other.block_id_base_;
+        next_block_id_ = other.next_block_id_;
+
         allocation_pool_data_ = other.allocation_pool_data_;
 
         init_metadata(meta);
+    }
+
+    // Loaded data: the block IDs it names are of a type IDs have (a damaged
+    // superblock's type byte panicked deep in a descent). Empty if they are,
+    // or what is wrong.
+    std::string id_problem() const
+    {
+        auto bad = [](const auto& id) {
+            if constexpr (requires { id.type(); }) {
+                return static_cast<uint64_t>(id.type()) > static_cast<uint64_t>(UID256::Type::TYPE3);
+            }
+            else {
+                return false;
+            }
+        };
+        const std::pair<const char*, const BlockID*> ids[] = {
+            {"history root", &history_root_id_}, {"directory root", &directory_root_id_},
+            {"allocator root", &allocator_root_id_}, {"BlockMap root", &blockmap_root_id_},
+        };
+        for (const auto& [name, id]: ids) {
+            if (bad(*id)) {
+                return fmt::format("the {} ID {} is of no ID type", name, *id);
+            }
+        }
+        if (bad(snapshot_id_)) {
+            return fmt::format("the snapshot ID is of no ID type");
+        }
+        if (bad(block_id_base_)) {
+            return fmt::format("the block ID base is of no ID type");
+        }
+        return {};
     }
 
     // A copy of the metadata document.
@@ -324,8 +487,17 @@ public:
     {
         uint64_t length;
         std::memcpy(&length, metadata_, sizeof(length));
-        if (MMA_UNLIKELY(length == 0 || sizeof(length) + length > METADATA_SIZE)) {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid superblock metadata length: {}", length).do_throw();
+        // Loaded data: the sum sizeof(length) + length wrapped for lengths
+        // near 2^64.
+        if (MMA_UNLIKELY(length == 0 || length > METADATA_SIZE - sizeof(length))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "Invalid superblock metadata length: {}", length));
+        }
+        // Loaded data, not sealed in a snapshot's superblock: the image's
+        // structure is checked before a view reads it (a damaged reference
+        // crashed the history's load).
+        if (auto checked = writ_check_image(std::span<const uint8_t>(metadata_ + sizeof(length), length)); !checked) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "Invalid superblock metadata: {}",
+                                   checked.error().message()));
         }
         return writ_ok(logos::writ::WritCtr::from_bytes(metadata_ + sizeof(length), length), "superblock metadata");
     }
@@ -337,8 +509,8 @@ public:
     void build_superblock_description()
     {
         return set_description(
-            "MEMORIA SWMR MAPPED STORE. VERSION:{}; SnapshotID:{}, SeqID:{}, CPSeqID:{}, SBFilePos:{}, FileSize:{}, Status:{}, Counters:{}, CounterAt:{}, Profile:{}",
-            version_, snapshot_id_, sequence_id_,
+            "MEMORIA {} MAPPED STORE. VERSION:{}; SnapshotID:{}, SeqID:{}, CPSeqID:{}, SBFilePos:{}, FileSize:{}, Status:{}, Counters:{}, CounterAt:{}, Profile:{}",
+            (is_queue_reclamation() ? "OLTP" : "SWMR"), version_, snapshot_id_, sequence_id_,
             consistency_point_sequence_id_, superblock_file_pos_,
             file_size_, (is_clean() ? "CLEAN" : "UNCLEAN"), global_block_counters_size_,
                     global_block_counters_file_pos_,

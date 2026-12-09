@@ -95,6 +95,7 @@ std::string file_name(fx::Kind k) {
         case fx::Kind::swmr_cowlite: return "cowlite.mma";
         case fx::Kind::lmdb: return "store.lmdb";
         case fx::Kind::memory: return "store.mms";
+        case fx::Kind::oltp: return "store.oltp";
     }
     return "store";
 }
@@ -684,4 +685,46 @@ TEST_CASE("store_relations.datascope_session_shell_and_mcp", "[datascope][store]
     CHECK_FALSE(close_err);
     CHECK(tool("close_store", R"({"name":"m"})").second);
     CHECK(tool("dump_block", R"({"store":"c","block_id":"1"})").second);
+}
+
+// An OLTP store (docs/oltp-store-design.md): one branch, the head only (no
+// history container), no block counters; the header slots say QUEUE and
+// where the eviction queue is.
+TEST_CASE("store_relations.oltp_store", "[datascope][store]") {
+    TempDir dir;
+    auto b = build(fx::Kind::oltp, dir);
+    Env env;
+    env.open("s", b.path);
+
+    auto st = env.sql("SELECT kind, profile, block_size, clean, needs_recovery, has_block_counters FROM stores");
+    REQUIRE(st.size() == 1);
+    CHECK(st[0] == std::vector<Value>{Value("oltp"), Value("CowLiteProfile"), Value(4096), Value(1), Value(0), Value(0)});
+
+    auto head = text(b.store.committed.back().id);
+    CHECK(env.texts("SELECT snapshot_id FROM snapshots WHERE store_id = 's'") == std::set<std::string>{head});
+    CHECK(env.sql("SELECT name, head_snapshot_id FROM branches WHERE store_id = 's'") == Rows{{Value("main"), Value(head)}});
+
+    std::map<std::string, std::int64_t> sizes;
+    for (auto& r: env.sql("SELECT ctr_id, size, error FROM containers WHERE store_id = 's' AND system_kind IS NULL")) {
+        sizes[r[0].to_display()] = *r[1].as_integer();
+        CHECK(r[2].is_null());
+    }
+    std::map<std::string, std::int64_t> expected;
+    for (auto& [id, n]: b.store.committed.back().sizes) expected[store::to_text(id)] = static_cast<std::int64_t>(n);
+    CHECK(sizes == expected);
+    CHECK(env.one("SELECT count(*) FROM containers WHERE system_kind = 'history'").as_integer() == 0);
+
+    auto hdr = env.sql("SELECT valid, status, reclamation, eviction_queue_size > 0, description FROM superblocks "
+                       "WHERE role = 'header' ORDER BY cp_sequence_id DESC");
+    REQUIRE(hdr.size() == 2);
+    CHECK(hdr[0][0] == Value(1));
+    CHECK(hdr[0][1] == Value("CLEAN"));
+    CHECK(hdr[0][2] == Value("QUEUE"));
+    // The commits before close() queued what they replaced.
+    CHECK(hdr[0][3] == Value(1));
+    CHECK(hdr[0][4].to_display().starts_with("MEMORIA OLTP MAPPED STORE"));
+
+    // The nodes of the head read, and the store checks clean.
+    CHECK(*env.one("SELECT count(*) FROM nodes WHERE store_id = 's' AND snapshot_id = " + q(head)).as_integer() > 3);
+    CHECK(env.sql("SELECT * FROM checks WHERE store_id = 's'").empty());
 }

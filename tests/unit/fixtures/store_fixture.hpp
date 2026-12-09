@@ -30,6 +30,8 @@
 // Memory store: root; s1 = a, b (master); s2 = a += 500 (master); f1 from s1 = b +=
 // 100 (branch feature); s3 from s2 = c 200 (master); f2 from f1 = c 300 (feature).
 // LMDB: one committed state, a (3500) and b (10).
+// OLTP: as LMDB, the head (one linear branch, no history); b += 40 after
+// it, uncommitted to a consistency point but made one by close().
 
 #include <memoria/profiles/core_api/core_api_profile.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
@@ -45,10 +47,11 @@ namespace memoria::fixture {
 using CtrID = ApiProfileCtrID<CoreApiProfile>;
 using SnapshotID = ApiProfileSnapshotID<CoreApiProfile>;
 
-enum class Kind { swmr_cow, swmr_cowlite, lmdb, memory };
+enum class Kind { swmr_cow, swmr_cowlite, lmdb, memory, oltp };
 
 // The names introspect::store::to_string(StoreKind) gives.
 const char* kind_name(Kind k);
+// The kinds with their own history (oltp, the head only, has its own test).
 std::vector<Kind> all_kinds();
 
 CtrID ctr_a();

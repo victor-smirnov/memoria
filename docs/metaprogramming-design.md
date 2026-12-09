@@ -90,7 +90,7 @@ inline constexpr ProfileDesc cow_lite {
     .block_guid = ^^UID64,
     .block_id   = ^^CowBlockID<UID64>,
     .store      = { .interface = ^^ICowStore, .pointers = PointerFamily::cow },
-    .stores     = { "swmr_lite_mapped", "swmr_lite_raw", "oltp" },
+    .stores     = { "swmr_lite_file", "swmr_lite_raw", "oltp" },
 };
 ```
 
@@ -683,7 +683,7 @@ Branch `meta/step2-profiles`, 2026-11-28.
   `MEMORIA_*_PROFILE`, the `#ifdef`s in `stores/static_core_stores_init.cpp` and
   `tests/golden/golden_dump_main.cpp` (they need the enabled profiles from a header CMake
   writes), and the store partial specializations on `CowProfileT<>` and `CowLiteProfileT<>`
-  (the SWMR mapped and OLTP snapshots: they pick a store implementation, the store's choice
+  (the SWMR block and OLTP snapshots: they pick a store implementation, the store's choice
   rather than the profile's; a slot for the block ID scheme could select them when the
   registry also lists stores).
 - **MBT** still parses `codegen_memoria.hpp` with libclang 21, which has no reflection. In that

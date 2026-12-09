@@ -44,6 +44,7 @@
 #include <expected>
 #include <source_location>
 #include <stacktrace>
+#include <cerrno>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -222,7 +223,9 @@ template <typename... Args>
     std::string message = fmt::format(format.fmt, std::forward<Args>(args)...);
     message += ": ";
     message += detail::errno_text(errno_value);
-    return Unexpected(detail::new_error(ErrorCode::IO, std::move(message), format.location, Error{}));
+    // No room on the medium is OUT_OF_SPACE, not a failed device.
+    const ErrorCode code = errno_value == ENOSPC || errno_value == EDQUOT ? ErrorCode::OUT_OF_SPACE : ErrorCode::IO;
+    return Unexpected(detail::new_error(code, std::move(message), format.location, Error{}));
 }
 
 // Wraps `cause` in one more level of the chain. The new error has the cause's

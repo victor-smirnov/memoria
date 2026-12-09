@@ -20,6 +20,8 @@
 #include "../message/message.hpp"
 #include "../ring_buffer.hpp"
 
+#include <memoria/core/io/io_ring.hpp>
+
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -52,6 +54,11 @@ class IOPoller {
     
     aio_context_t aio_context_{};
 
+    // The thread's io_uring (docs/swmr-aio-design.md, S5 D3): its eventfd is
+    // in the epoll set, its completions are delivered in dispatch(). Null
+    // where the kernel refuses one (file I/O is synchronous there).
+    std::unique_ptr<io::IoRing> ring_;
+
     const int cpu_;
     IOBuffer& buffer_;
 
@@ -74,11 +81,14 @@ public:
     
     aio_context_t aio_context() const {return aio_context_;}
 
+    io::IoRing* ring() noexcept {return ring_.get();}
+
 private:
-    void poll_file_events(int buffer_capacity, int other_events);
+    int poll_file_events(int buffer_capacity, int other_events);
     int dispatch(const ::epoll_event* events, int n, int buffer_capacity);
     
-    ssize_t read_eventfd();
+    // The AIO completions the eventfd counted, its counter cleared.
+    uint64_t read_eventfd();
 };
     
 }}

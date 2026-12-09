@@ -104,3 +104,12 @@ TEST_CASE("catch_as_error() turns exceptions into errors", "[error][adapter]")
 
     CHECK_THROWS_AS(catch_as_error([] { throw std::bad_alloc(); }), std::bad_alloc);
 }
+
+// ER1, L6: no room on the medium is OUT_OF_SPACE; other errnos are IO.
+TEST_CASE("make_io_error: ENOSPC and EDQUOT are OUT_OF_SPACE", "[unit]")
+{
+    auto full = [](int err) -> memoria::Expected<void> { return memoria::make_io_error(err, "a write of {} bytes", 4096); };
+    CHECK(memoria::error_code(full(ENOSPC).error()) == memoria::ErrorCode::OUT_OF_SPACE);
+    CHECK(memoria::error_code(full(EDQUOT).error()) == memoria::ErrorCode::OUT_OF_SPACE);
+    CHECK(memoria::error_code(full(EIO).error()) == memoria::ErrorCode::IO);
+}

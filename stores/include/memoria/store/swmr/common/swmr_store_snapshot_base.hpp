@@ -152,6 +152,15 @@ protected:
     bool writable_{false};
 
 public:
+    // The store this snapshot belongs to (imports check it).
+    const Store* owning_store() const noexcept { return store_.get(); }
+
+    // Whether its blocks are the store's for good, so another snapshot may
+    // share its trees (an import): a read-only snapshot's are; a writer's
+    // only once committed (rolled back or failed, its blocks were given
+    // back).
+    virtual bool is_committed_source() const noexcept { return true; }
+
     using Base::getBlock;
 
     SWMRStoreSnapshotBase(
@@ -200,7 +209,7 @@ public:
             return instance_pool.put_new_instance(ctr_id, std::move(instance));
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Container instance {} is already registered", ctr_id).do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT, "Container {} is already open in this snapshot", ctr_id));
         }
     }
 
@@ -285,6 +294,37 @@ public:
     CtrSizeT allocation_map_size() {
         init_allocator_ctr();
         return allocation_map_ctr_->size();
+    }
+
+    // Cow (docs/cow-block-ids.md, B6): fn(id) for every ID of this
+    // snapshot's BlockMap. Stores without a BlockMap have none.
+    virtual void for_each_mapped_block_id(const std::function<void (const BlockID&)>&) {}
+
+    // The runs free in this snapshot's allocation map of at least
+    // `min_blocks` 4 KiB blocks, [begin, end), sorted and merged
+    // (docs/raw-device-design.md, R3).
+    std::vector<std::pair<uint64_t, uint64_t>> free_runs(uint64_t min_blocks)
+    {
+        init_allocator_ctr();
+        std::vector<std::pair<uint64_t, uint64_t>> extents;
+        allocation_map_ctr_->scan([&](Span<AllocationMetadataT> span) {
+            for (const auto& alc: span) {
+                extents.emplace_back(alc.position(), alc.limit());
+            }
+            return true;
+        });
+        std::sort(extents.begin(), extents.end());
+        std::vector<std::pair<uint64_t, uint64_t>> runs;
+        for (const auto& e: extents) {
+            if (!runs.empty() && runs.back().second == e.first) {
+                runs.back().second = e.second;
+            }
+            else {
+                runs.push_back(e);
+            }
+        }
+        std::erase_if(runs, [&](const auto& r) { return r.second - r.first < min_blocks; });
+        return runs;
     }
 
     virtual ObjectPools& object_pools() const  {
@@ -380,8 +420,10 @@ public:
         MEMORIA_MAKE_GENERIC_ERROR("newId() is not implemented for ReadOnly snapshots").do_throw();
     }
 
+    // The descriptor's copy: reading the superblock is a cache lookup and a
+    // pin (S6: 280 instructions, called thousands of times per commit).
     virtual SnapshotID snaphsot_Id() const  {
-        return get_superblock()->snapshot_id();
+        return snapshot_descriptor_->snapshot_id();
     }
 
     // memory pool allocator
@@ -397,9 +439,8 @@ public:
         return false;
     }
 
-    virtual void flush_open_containers() {
-        MEMORIA_MAKE_GENERIC_ERROR("flush_open_containers() is not implemented for ReadOnly commits");
-    }
+    // A read-only snapshot's containers have nothing to flush.
+    virtual void flush_open_containers() {}
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id)
@@ -466,9 +507,12 @@ public:
         enter(DirectoryCtrID);
         directory_ctr_->check(consumer);
 
-        enter(HistoryCtrID);
+        // A QUEUE store has no history container.
         init_history_ctr();
-        history_ctr_->check(consumer);
+        if (history_ctr_) {
+            enter(HistoryCtrID);
+            history_ctr_->check(consumer);
+        }
 
         enter(AllocationMapCtrID);
         init_allocator_ctr();
@@ -586,7 +630,7 @@ public:
     //=================================== R/O Commit Stuff ===========================
 
     virtual SnapshotID snapshot_id()  {
-        return get_superblock()->snapshot_id();
+        return snapshot_descriptor_->snapshot_id();
     }
 
     virtual bool is_committed() const  {
@@ -631,6 +675,11 @@ public:
     virtual Optional<U8String> ctr_type_name_for(const CtrID& name)
     {
         auto root_id = get_root_id_legacy(name);
+        // Not in the directory: no type (an unset ID was loaded: "BlockId is
+        // null", a Cow BlockMap miss, CowLite's header read as a node).
+        if (!root_id.is_set()) {
+            return Optional<U8String>{};
+        }
         auto block = get_block_legacy(root_id);
 
         if (block)
@@ -806,6 +855,14 @@ public:
     CtrSharedPtr<ICtrApi<CtrName, ApiProfileT>> internal_find_by_root_typed(const BlockID& root_block_id)
     {
         auto ref = from_root_id(root_block_id);
+        // Loaded data: a superblock's root may be a real block of another
+        // container (a damaged ID); called through CtrName's interface it
+        // crashed.
+        using CtrApiT = ICtrApi<CtrName, ApiProfileT>;
+        if (MMA_UNLIKELY(!ref || !dynamic_cast<CtrApiT*>(ref.get()))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "The root {} is not of a container of the expected type", root_block_id));
+        }
         ref->internal_detouch_from_store();
         return memoria_static_pointer_cast<ICtrApi<CtrName, ApiProfileT>>(std::move(ref));
     }
@@ -828,6 +885,9 @@ public:
     void for_each_history_entry(const std::function<void (const SnapshotID&, const SWMRSnapshotMetadata<ApiProfileT>&)>& fn)
     {
         init_history_ctr();
+        if (!history_ctr_) {
+            return;
+        }
         history_ctr_->for_each([&](auto snp_id, auto snp_metadata){
           fn(snp_id, snp_metadata);
         });
@@ -865,6 +925,9 @@ public:
 
     Optional<int64_t> find_root(const SnapshotID& snapshot_id) {
         init_history_ctr();
+        if (!history_ctr_) {
+            return Optional<int64_t>{};
+        }
         auto iter = history_ctr_->find(snapshot_id);
 
         if (iter->is_found(snapshot_id)) {
@@ -916,7 +979,7 @@ public:
 
     virtual ResolvedBlock resolve_block(const BlockID& block_id) = 0;
 
-    // Load-time validation of a block of the mapped file (docs/error-model.md):
+    // Load-time validation of a block of the store (docs/error-model.md):
     // the allocation at `at` (in 4K units) of `level` holds BASIC_BLOCK_SIZE <<
     // level bytes inside the file, and the block, validated by
     // validate_loaded_block(), must say the same. Throws the CORRUPT_DATA error
@@ -925,30 +988,65 @@ public:
     // An inspection open (SWMRParams::inspect()) reads blocks unvalidated: it
     // is how the inspector shows a corrupt node, and it validates each node it
     // shows itself; its reads run in introspection's AssertionScope.
-    void validate_mapped_block(uint64_t file_size, const BlockType* block, uint64_t at, int64_t level, const BlockID& block_id)
+    // Where a block is, checked before it is read (docs/error-model.md): its
+    // allocation level, and its extent inside the store (not in an
+    // inspection, which reads unvalidated).
+    void check_block_placement(uint64_t at, int64_t level, const BlockID& block_id)
     {
-        if (store_->read_only_) {
-            return;
-        }
-
         if (MMA_UNLIKELY(level < 0 || level >= ALLOCATION_MAP_LEVELS)) {
             throw_error(make_error(ErrorCode::CORRUPT_DATA,
                 "block {}: allocation level {} is out of range", block_id, level
             ));
         }
 
+        if (store_->read_only_ && !store_->validating_open_) {
+            return;
+        }
+
+        uint64_t file_size = store_->buffer_size();
         uint64_t size = static_cast<uint64_t>(BASIC_BLOCK_SIZE) << level;
+        // A block of level L is at a multiple of 2^L (the cache's create()
+        // panics on another; an unaligned resident block escaped its
+        // overlap scan). One AND and a compare.
+        if (MMA_UNLIKELY(at & ((uint64_t{1} << level) - 1))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "block {}: position {} (4K blocks) is not aligned to its level {}", block_id, at, level
+            ));
+        }
         if (MMA_UNLIKELY(at > file_size / BASIC_BLOCK_SIZE || at * BASIC_BLOCK_SIZE + size > file_size)) {
             throw_error(make_error(ErrorCode::CORRUPT_DATA,
                 "block {}: {} bytes at {} are outside of the file of {} bytes", block_id, size, at * BASIC_BLOCK_SIZE, file_size
             ));
         }
+    }
 
-        auto res = validate_loaded_block<Profile>(block, size, block_id);
-        if (MMA_UNLIKELY(!res)) {
-            throw_error(std::move(res.error()));
+    // A readahead's check of a placement (WB2): a level and an extent inside
+    // the store, else no prefetch (an ID's position past the store, or one
+    // whose byte offset wraps).
+    bool placement_in_store(uint64_t at, int64_t level) const noexcept
+    {
+        if (level < 0 || level >= ALLOCATION_MAP_LEVELS) {
+            return false;
+        }
+        try {
+            const uint64_t file_size = store_->buffer_size();   // closed: throws
+            const uint64_t size = static_cast<uint64_t>(BASIC_BLOCK_SIZE) << level;
+            return at <= file_size / BASIC_BLOCK_SIZE && at * BASIC_BLOCK_SIZE + size <= file_size;
+        }
+        catch (...) {
+            return false;
         }
     }
+
+    // Validation where a block enters memory: when the store's cache loads it.
+    Expected<void> validate_block_image(std::span<const uint8_t> bytes, const BlockID& block_id)
+    {
+        if (store_->read_only_ && !store_->validating_open_) {
+            return {};
+        }
+        return validate_loaded_block<Profile>(ptr_cast<const BlockType>(bytes.data()), bytes.size(), block_id);
+    }
+
     virtual AllocationMetadataT resolve_block_allocation(const BlockID& block_id) = 0;
 
     // The block interface of IStoreBase/ICowStore (docs/error-model.md).
@@ -1012,6 +1110,9 @@ public:
     void for_each_history_entry_batch(const std::function<void (Span<const SnapshotID>, Span<const SnapshotMetadataT>)>& fn)
     {
         init_history_ctr();
+        if (!history_ctr_) {
+            return;
+        }
         history_ctr_->for_each_chunk([&](auto snp_id_span, auto snp_metadata_span){
             fn(snp_id_span.storage(), snp_metadata_span.storage());
         });
@@ -1063,9 +1164,9 @@ public:
         auto sb = get_superblock();
         allocations.append(AllocationMetadataT::from_ln(0, 2, SUPERBLOCK_ALLOCATION_LEVEL));
 
-        {
-            uint64_t pos = sb->global_block_counters_file_pos() / BASIC_BLOCK_SIZE;
-            uint64_t len = sb->global_block_counters_blocks();
+        // The counters run, and the one a growth retired until it is freed
+        // (docs/swmr-file-growth-design.md, G4).
+        auto add_run = [&](uint64_t pos, uint64_t len) {
             constexpr uint64_t max_units = AllocationMetadataT::ALC_SIZE_MAX - 1;
             while (len > 0) {
                 uint64_t n = std::min(len, max_units);
@@ -1073,6 +1174,10 @@ public:
                 pos += n;
                 len -= n;
             }
+        };
+        add_run(sb->global_block_counters_file_pos() / BASIC_BLOCK_SIZE, sb->global_block_counters_blocks());
+        if (sb->has_retired_counters()) {
+            add_run(sb->retired_counters_pos() / BASIC_BLOCK_SIZE, sb->retired_counters_blocks());
         }
 
         AllocationPool<ApiProfileT, ALLOCATION_MAP_LEVELS> pool(Superblock::alc_pool_data_capacity());

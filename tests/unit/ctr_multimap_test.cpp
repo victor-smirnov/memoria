@@ -338,3 +338,25 @@ TEST_CASE("multimap: merges", "[ctr-multimap]")
     CHECK((ctr::set_intersection(a, b) | rng::to<Model>()) == inter);
     CHECK((ctr::set_difference(a, b) | rng::to<Model>()) == diff);
 }
+
+// remove_all(from, to) with `from` after `to`: an empty range, nothing
+// removed (the reversed iterators went to the removal of the leaves).
+TEST_CASE("multimap: remove_all() of a reversed key range", "[ctr-multimap]")
+{
+    auto store = create_memory_store();
+    auto snp = store->master()->branch();
+    auto mm = create(snp, MMap(), ctr_id(3));
+    const auto model = make_model(600);
+    fill_by_upserts(mm, model);
+    const auto expected = entries_of(model);
+    std::string res = "accepted";
+    try {
+        CHECK_FALSE(mm->remove_all(U8StringView(skey(500)), U8StringView(skey(100))));
+    }
+    catch (const std::exception& ex) { res = ex.what(); }
+    INFO(res);
+    CHECK(res == "accepted");
+    CHECK(entries_of(mm) == expected);
+    CHECK(mm->remove_all(U8StringView(skey(100)), U8StringView(skey(100))) == false);
+    CHECK(entries_of(mm) == expected);
+}

@@ -169,7 +169,7 @@ public:
     bool remove(this MyType& self, const KeyView& key)
     {
         value_or_throw(self.ctr_check_key(key));
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(key));
             if (ii->is_found(key))
             {
@@ -187,9 +187,15 @@ public:
     {
         value_or_throw(self.ctr_check_key(from));
         value_or_throw(self.ctr_check_key(to));
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
+
+            // [from, to) with `from` at or after `to`: no keys (the
+            // reversed iterators reached the leaves' removal and aborted).
+            if (ii->iter_global_position(0) >= jj->iter_global_position(0)) {
+                return false;
+            }
 
             LOGOS_TRY_VOID(self.ctr_remove_range(std::move(ii), std::move(jj)));
 
@@ -200,7 +206,7 @@ public:
     bool remove_from(this MyType& self, const KeyView& from)
     {
         value_or_throw(self.ctr_check_key(from));
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_map_find(from));
             LOGOS_TRY(auto jj, self.ctr_seek_key(self.size()));
 
@@ -227,7 +233,7 @@ public:
     bool remove_before(this MyType& self, const KeyView& to)
     {
         value_or_throw(self.ctr_check_key(to));
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto ii, self.ctr_seek_key(0));
             LOGOS_TRY(auto jj, self.ctr_map_find(to));
 

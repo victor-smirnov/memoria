@@ -108,7 +108,11 @@ public:
             make_generic_error("Can't set LMDB's maximal file size in the environment, error = {}", mdb_strerror(rc)).do_throw();
         }
 
-        if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_CREATE | MDB_NOTLS, 0664)) { //MDB_NOSYNC
+        // mdb_env_open() creates the file itself. MDB_CREATE is a flag of
+        // mdb_dbi_open(): here its value, 0x40000, is MDB_NOMETASYNC, and a
+        // commit's meta page would wait for the next commit's sync (a crash
+        // could lose the last commit).
+        if (int rc = mdb_env_open(mdb_env_, file_name_.data(), MDB_NOSUBDIR | MDB_NOTLS, 0664)) {
             mdb_env_close(mdb_env_);
             make_generic_error("Can't create LMDB database {}, error = {}", file_name_, mdb_strerror(rc)).do_throw();
         }

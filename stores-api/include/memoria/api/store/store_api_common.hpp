@@ -183,7 +183,9 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
 {
     auto type_name = alloc->ctr_type_name_for(ctr_id);
     if (type_name) {
-        return find<CtrName>(alloc, ctr_id);
+        // The read-only interface's find(): Profile is not deduced through a
+        // conversion of the pointer (this did not compile).
+        return find<CtrName>(memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(alloc), ctr_id);
     }
     else {
         return create<CtrName>(alloc, ctr_type_name, ctr_id);

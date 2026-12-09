@@ -115,7 +115,8 @@ public:
 
     void remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
-        return self.ctr_mutate([&]() -> Expected<void> {
+        self.check_remove_range(from, to);
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
             LOGOS_TRY_VOID(self.ctr_remove(from, to));
 
             return {};
@@ -123,7 +124,8 @@ public:
     }
 
     void remove_from(this MyType& self, CtrSizeT from) {
-        return self.ctr_mutate([&]() -> Expected<void> {
+        self.check_remove_range(from, self.size());
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
             LOGOS_TRY_VOID(self.ctr_remove_from(from));
 
             return {};
@@ -131,7 +133,8 @@ public:
     }
 
     void remove_up_to(this MyType& self, CtrSizeT pos) {
-        return self.ctr_mutate([&]() -> Expected<void> {
+        self.check_remove_range(0, pos);
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
             LOGOS_TRY_VOID(self.ctr_remove_up_to(pos));
 
             return {};

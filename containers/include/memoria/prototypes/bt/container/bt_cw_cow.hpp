@@ -61,6 +61,8 @@ struct MEMORIA_PART(bt::Access::write, bt::When::cow) CoWOpsWPart {
             LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level + 1));
 
             LOGOS_TRY(auto new_node, self.ctr_clone_block(path[level].as_immutable()));
+            // The copy has the node's children.
+            self.ctr_content_moved_from(path[level]->id());
 
             if (level + 1 < path_size)
             {
@@ -137,6 +139,7 @@ struct MEMORIA_PART(bt::Access::write, bt::When::cow) CoWOpsWPart {
         // set_root(), releases its.
         self.node_dispatcher().dispatch_1st_const(path[level], new_node, CopyDataToFn());
         LOGOS_TRY_VOID(self.ctr_cow_ref_children_after_merge(new_node.as_immutable()));
+        self.ctr_content_moved_from(path[level]->id());
 
         if (MMA_UNLIKELY(root))
         {
@@ -208,6 +211,12 @@ public:
 
         if (self.store().isActive())
         {
+            // A reference a store refuses (a system container's ID, set
+            // before references were checked) is refused here, before any
+            // referenced container is dropped.
+            self.for_each_ctr_reference([&](auto, auto ctr_id) {
+                value_or_throw(self.store().check_ctr_reference(ctr_id));
+            });
             self.for_each_ctr_reference([&](auto prop_name, auto ctr_id) {
                     self.store().drop_ctr(ctr_id);
             });
@@ -225,9 +234,13 @@ public:
     void cleanup(this MyType& self)
     {
         return self.ctr_mutate([&]() -> Expected<void> {
-            LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
+            // The old root's node size, as ctr_remove_all_nodes(): the root
+            // holds the metadata, which a node of the size for new nodes may
+            // have no room for (a root grown for properties panicked here).
+            LOGOS_TRY(auto root, self.ctr_get_root_node());
+            const int32_t root_size = root->header().memory_block_size();
 
-            LOGOS_TRY(TreeNodePtr new_root, self.ctr_create_node(0, true, true, metadata.memory_block_size()));
+            LOGOS_TRY(TreeNodePtr new_root, self.ctr_create_node(0, true, true, root_size));
 
             return self.set_root(new_root->id());
         });
@@ -272,6 +285,13 @@ public:
         }
 
         return {};
+    }
+
+    // The children of the node went to another node: a store that counts
+    // no children's references frees it alone (docs/oltp-store-design.md,
+    // P3).
+    void ctr_content_moved_from(this MyType& self, const BlockID& block_id) noexcept {
+        self.store().content_moved_from(block_id);
     }
 
     // References the children of a node whose content was copied into

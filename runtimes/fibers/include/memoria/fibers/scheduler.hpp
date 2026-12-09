@@ -145,6 +145,16 @@ public:
     bool park(Waker waker, void* arg) noexcept;
     void unpark() noexcept;
 
+    // An event source of the thread that the scheduler drives when no
+    // context is ready, before its idle wait: the io ring the thread's main
+    // context reaps (a main context blocked on a fiber primitive is the
+    // ring's only reaper: a fiber's I/O under it was never reaped). Returns
+    // true if it delivered something (contexts may be ready); `block`: it
+    // may wait for an event (no timer is due). Owner thread.
+    using IdleHook = bool (*)(bool block) noexcept;
+    void set_idle_hook(IdleHook hook) noexcept { idle_hook_ = hook; }
+    IdleHook idle_hook() const noexcept { return idle_hook_; }
+
     // The earliest deadline of a suspend_until(), if any. Owner thread.
     std::optional<std::chrono::steady_clock::time_point> next_deadline() const noexcept;
 
@@ -200,6 +210,7 @@ private:
     std::atomic<bool> remote_pending_{false};
     bool idle_{false};
     bool parked_{false};
+    IdleHook idle_hook_{};
     Waker parked_waker_{};
     void* parked_arg_{};
 

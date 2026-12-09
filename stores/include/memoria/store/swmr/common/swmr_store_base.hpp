@@ -33,6 +33,8 @@
 #include <logos/writ/stringify.hpp>
 
 #include <mutex>
+#include <deque>
+#include <bit>
 #include <unordered_set>
 #include <functional>
 
@@ -94,16 +96,22 @@ protected:
     static constexpr size_t  HEADER_SIZE = BASIC_BLOCK_SIZE * 2;
     static constexpr int32_t ALLOCATION_MAP_LEVELS    = ICtrApi<AllocationMap, ApiProfileT>::LEVELS;
     static constexpr int32_t ALLOCATION_MAP_SIZE_STEP = ICtrApi<AllocationMap, ApiProfileT>::ALLOCATION_SIZE * BASIC_BLOCK_SIZE;
+
+    // A counter block is 64 KiB, an allocation unit of level 4 (format 3; a
+    // top-level unit, 1 MiB, before): two areas of them (A10) fit a store of
+    // 2 MiB, and one holds the counters of ~6 MiB of a store.
+    static constexpr int32_t COUNTER_BLOCK_LEVEL = 4;
+    static constexpr size_t  COUNTER_BLOCK_SIZE  = BASIC_BLOCK_SIZE << COUNTER_BLOCK_LEVEL;
     static constexpr size_t  MB = 1024*1024;
 
     static_assert(sizeof(SWMRSuperblock<Profile>) <= 4096, "Check superblock size!");
 
     AllocationPool<ApiProfileT, ALLOCATION_MAP_LEVELS> allocation_pool_{SuperblockT::alc_pool_data_capacity()};
 
-    mutable std::recursive_mutex history_mutex_;
-    mutable std::recursive_mutex writer_mutex_;
+    mutable fibers::recursive_mutex history_mutex_;
+    mutable fibers::recursive_mutex writer_mutex_;
 
-    using LockGuard     = std::lock_guard<std::recursive_mutex>;
+    using LockGuard     = std::lock_guard<fibers::recursive_mutex>;
 
     HistoryTree<Profile> history_tree_;
 
@@ -116,8 +124,15 @@ protected:
     SWMRBlockCounters<Profile> block_counters_;
 
     // Inspection open (SWMRParams::inspect()): nothing may write to the
-    // store's buffer, and the buffer may be mapped read-only.
+    // store's device; it is opened read-only.
     bool read_only_{false};
+    // The open's own walks (history, BlockMap, counters) validate what they
+    // load even in an inspection (ST5 is about what is inspected after it):
+    // a damaged node crashed the open.
+    bool validating_open_{false};
+    // B14: a consistency point loaded at an open (or made by the init) has
+    // no start time; its timeout counts from the store's open.
+    int64_t opened_at_{getTimeInMillis()};
 
     // The header superblock was not clean when the store was opened.
     bool needs_recovery_{false};
@@ -139,8 +154,295 @@ protected:
     // See ISWMRStore::set_pool_refill_limit().
     uint64_t pool_refill_limit_{Base::NO_POOL_REFILL_LIMIT};
 
+    // Discards of free space (docs/raw-device-design.md, R3): the policy, the
+    // blocks freed since the last pass, and the runs the last pass found free
+    // (sorted [begin, end) in 4 KiB blocks): they are discarded already.
+    SWMRTrimPolicy trim_{};
+    uint64_t freed_since_trim_{};
+    std::vector<std::pair<uint64_t, uint64_t>> trimmed_;
+
+    // QUEUE reclamation (docs/oltp-store-design.md, P3): the eviction queue
+    // in commit order, the blocks commit S no longer reaches under S. They
+    // are freed once no live snapshot is older than S.
+    SWMRReclamation reclamation_{SWMRReclamation::COUNTERS};
+
+    struct EvictionEntry {
+        SequenceID sequence_id;
+        ArenaBuffer<AllocationMetadataT> blocks;
+        // O7, a young entry: the consistency point its blocks were born after.
+        SequenceID young_after{};
+    };
+    std::deque<EvictionEntry> evc_queue_;
+
+    // O7 (docs/oltp-store-design.md): the young entries, blocks no durable
+    // header reaches (born after the last consistency point), in commit
+    // order. They wait for the readers and the head only. A snapshot older
+    // than the last released one is no longer readable.
+    std::deque<EvictionEntry> evc_young_;
+    SequenceID young_released_through_{};
+    SequenceID young_releasing_through_{};
+    // O7: the blocks committed since the last consistency point, by raw
+    // allocation metadata. Empty after an open: every block is old then.
+    std::unordered_set<uint64_t> born_since_cp_;
+
+    // ConsistencyPoint::AUTO makes every commit a consistency point
+    // (IOLTPStore::set_async(false)).
+    bool sync_commits_{false};
+
+    // The bound of the store's growth in bytes, 0 for none
+    // (docs/swmr-file-growth-design.md, G2).
+    uint64_t max_file_size_{};
+
 public:
+    uint64_t max_file_size() const noexcept {
+        return max_file_size_;
+    }
+
+    void set_max_file_size(uint64_t bytes) noexcept {
+        max_file_size_ = bytes;
+    }
+
+    // The size the device can grow to at most (BlockDevice::max_size()).
+    virtual uint64_t device_max_size() const noexcept {
+        return ~uint64_t{0};
+    }
+
+    // The file grows to `new_size` bytes (a no-op if it is that large). A
+    // store whose device can't grow fails.
+    virtual Expected<void> grow_file(uint64_t new_size) {
+        return make_error(ErrorCode::UNSUPPORTED, "This store can't grow to {} bytes", new_size);
+    }
+
+    SWMRReclamation reclamation() const noexcept {
+        return reclamation_;
+    }
+
+    bool is_queue_mode() const noexcept {
+        return reclamation_ == SWMRReclamation::QUEUE;
+    }
+
+    // Before the store is initialized: the mode of a store being created.
+    void set_reclamation(SWMRReclamation mode) noexcept {
+        reclamation_ = mode;
+        has_block_counters_ = mode == SWMRReclamation::COUNTERS;
+    }
+
+    bool sync_commits() const noexcept {
+        return sync_commits_;
+    }
+
+    void set_sync_commits(bool value) noexcept {
+        sync_commits_ = value;
+    }
+
+    // The blocks of the eviction queue's first entries no live snapshot
+    // reaches: appended to `out`; the number of the entries. The writer
+    // removes them from the queue when it commits.
+    size_t collect_releasable_evictions(ArenaBuffer<AllocationMetadataT>& out)
+    {
+        SequenceID oldest;
+        {
+            LockGuard lock(history_mutex_);
+            oldest = history_tree_.oldest_live_sequence();
+        }
+
+        size_t entries = 0;
+        for (auto& entry: evc_queue_)
+        {
+            if (entry.sequence_id > oldest) {
+                break;
+            }
+            out.push_back(Span<const AllocationMetadataT>(entry.blocks.span()));
+            entries++;
+        }
+        return entries;
+    }
+
+    bool born_since_cp(const AllocationMetadataT& alc) const {
+        return born_since_cp_.count(alc.raw_data()) > 0;
+    }
+
+    // O7: the young entries no reader and not the head reaches; as
+    // collect_releasable_evictions().
+    size_t collect_releasable_young(ArenaBuffer<AllocationMetadataT>& out)
+    {
+        SequenceID head;
+        std::vector<SequenceID> in_use;
+        {
+            LockGuard lock(history_mutex_);
+            head = history_tree_.head_sequence();
+            history_tree_.for_each_in_use([&](SequenceID seq) { in_use.push_back(seq); });
+        }
+
+        // Entry S, young after C, is reached by the snapshots in [C + 1, S):
+        // released when the head and every reader are outside. Of this
+        // prepare only: a rolled-back one's mark must not reach a commit.
+        young_releasing_through_ = young_released_through_;
+        size_t entries = 0;
+        for (auto& entry: evc_young_)
+        {
+            bool held = entry.sequence_id > head;
+            for (SequenceID seq: in_use) {
+                held |= seq > entry.young_after && seq < entry.sequence_id;
+            }
+            if (held) {
+                break;
+            }
+            out.push_back(Span<const AllocationMetadataT>(entry.blocks.span()));
+            young_releasing_through_ = entry.sequence_id;
+            entries++;
+        }
+        return entries;
+    }
+
+    // The head's snapshot, with the store's internals.
+    SWMRReadOnlySnapshotPtr open_head_snapshot()
+    {
+        check_if_open();
+        CDescrPtr head;
+        {
+            LockGuard lock(history_mutex_);
+            head = history_tree_.head();
+        }
+        return do_open_readonly(head);
+    }
+
+    // The blocks waiting in the eviction queue.
+    uint64_t eviction_queue_blocks() const
+    {
+        uint64_t blocks = 0;
+        for (const auto& entry: evc_queue_) {
+            blocks += entry.blocks.size();
+        }
+        for (const auto& entry: evc_young_) {
+            blocks += entry.blocks.size();
+        }
+        return blocks;
+    }
+
     using Base::flush;
+
+    void set_trim(const SWMRTrimPolicy& policy) override {
+        LockGuard lock(writer_mutex_);
+        trim_ = policy;
+    }
+
+    uint64_t trim(uint64_t min_run) override
+    {
+        check_if_open();
+        throw_if_read_only();
+        LockGuard lock(writer_mutex_);
+        if (MMA_UNLIKELY(active_writer_)) {
+            throw_error(make_error(ErrorCode::CONFLICT, 
+                "trim() runs between transactions: a writer snapshot is active; commit or roll it back first"
+            ));
+        }
+        // The space free in memory may be reached by the consistency point
+        // on disk (refuse_writers()): nothing is discarded.
+        if (MMA_UNLIKELY(!writer_refusal_.empty())) {
+            throw_error(make_error(ErrorCode::CONFLICT, "The store takes no writers: {}", writer_refusal_));
+        }
+        return value_or_throw(trim_pass(min_run ? min_run : trim_.min_run));
+    }
+
+    // Whether the policy discards: AUTO asks the device.
+    bool trim_enabled() const {
+        return trim_.mode == SWMRTrimMode::ON || (trim_.mode == SWMRTrimMode::AUTO && trims_by_default());
+    }
+
+    // Blocks free in the map now, or born in the writer and removed by it:
+    // nothing reaches them, and their cached bytes are dropped, never written
+    // back (docs/raw-device-design.md, R6). The store reuses them at once, so
+    // this is no stronger than a reuse.
+    virtual void forget_blocks(Span<const AllocationMetadataT>) {}
+    virtual void hold_blocks(Span<const AllocationMetadataT>, bool) {}
+
+    // AUTO's answer: a raw partition trims, a file does not (R3).
+    virtual bool trims_by_default() const { return false; }
+
+    // Discards the runs ([begin, end) in 4 KiB blocks) and waits for them
+    // all (D4). The default device can't tell its medium: nothing.
+    virtual Expected<void> discard_runs(Span<const std::pair<uint64_t, uint64_t>>) { return {}; }
+
+    // A pass over the head's free runs of at least `min_run` bytes, the ones
+    // the last pass found not discarded again (D1-D4). The bytes discarded.
+    // The pass reads the head's allocation map: a read error is its result
+    // too, not an exception (a commit runs it after the snapshot is
+    // attached, where nothing may throw).
+    Expected<uint64_t> trim_pass(uint64_t min_run)
+    {
+        auto run = catch_as_error([&] { return trim_pass_unchecked(min_run); });
+        if (!run) {
+            return std::unexpected(std::move(run.error()));
+        }
+        return std::move(*run);
+    }
+
+    Expected<uint64_t> trim_pass_unchecked(uint64_t min_run)
+    {
+        CDescrPtr head;
+        {
+            LockGuard lock(history_mutex_);
+            head = history_tree_.head();
+        }
+        if (!head) {
+            return uint64_t{};
+        }
+        const uint64_t min_blocks = std::max<uint64_t>(1, div_up(min_run, BASIC_BLOCK_SIZE));
+
+        // Free in the head's map, or held by the pool (set in the map, but
+        // reached by nothing and written before it is read): D1.
+        auto runs = do_open_readonly(head)->free_runs(1);
+        allocation_pool_.for_each([&](const AllocationMetadataT& alc) {
+            runs.emplace_back(alc.position(), alc.limit());
+        });
+        std::sort(runs.begin(), runs.end());
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> merged;
+            for (const auto& r: runs) {
+                if (!merged.empty() && merged.back().second >= r.first) {
+                    merged.back().second = std::max(merged.back().second, r.second);
+                }
+                else {
+                    merged.push_back(r);
+                }
+            }
+            std::erase_if(merged, [&](const auto& r) { return r.second - r.first < min_blocks; });
+            runs = std::move(merged);
+        }
+
+
+        // What the last pass did not discard: each run less the last runs
+        // (both sorted and disjoint).
+        std::vector<std::pair<uint64_t, uint64_t>> todo;
+        uint64_t bytes{};
+        auto t = trimmed_.begin();
+        for (const auto& run: runs)
+        {
+            uint64_t from = run.first;
+            while (t != trimmed_.end() && t->second <= from) {
+                ++t;
+            }
+            for (auto u = t; u != trimmed_.end() && u->first < run.second; ++u) {
+                if (u->first > from) {
+                    todo.emplace_back(from, u->first);
+                }
+                from = std::max(from, u->second);
+            }
+            if (from < run.second) {
+                todo.emplace_back(from, run.second);
+            }
+        }
+        for (const auto& r: todo) {
+            bytes += (r.second - r.first) * BASIC_BLOCK_SIZE;
+        }
+        freed_since_trim_ = 0;
+        if (!todo.empty()) {
+            LOGOS_TRY_VOID(discard_runs(Span<const std::pair<uint64_t, uint64_t>>(todo.data(), todo.size())));
+        }
+        trimmed_ = std::move(runs);
+        return bytes;
+    }
 
     void set_pool_refill_limit(uint64_t extra_blocks) override {
         LockGuard lock(writer_mutex_);
@@ -154,10 +456,31 @@ public:
     SWMRStoreBase() {
         store_params_ = writ_ok(logos::writ::WritCtr::make(), "store parameters");
 
+        // ER3: a history entry's position (in 4K blocks) is past the header
+        // slots and inside the store (0 or 1 loaded a header slot as a
+        // snapshot's superblock; one past the file was the device's
+        // INVALID_ARGUMENT, a huge one wrapped).
         history_tree_.set_superblock_fn([&](uint64_t file_pos){
+            if (MMA_UNLIKELY(file_pos < HEADER_SIZE / BASIC_BLOCK_SIZE ||
+                             file_pos >= this->buffer_size() / BASIC_BLOCK_SIZE)) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "A history entry's superblock is at {} (4K blocks): outside of the store of {} bytes",
+                    file_pos, this->buffer_size()));
+            }
             return this->get_superblock(file_pos * BASIC_BLOCK_SIZE);
         });
         history_tree_.set_mutex(&history_mutex_);
+    }
+
+    // A writer's record of the blocks it allocates (born_), kept between
+    // writers: its capacity, not a heap allocation per writer.
+    ArenaBuffer<AllocationMetadataT> spare_born_;
+    ArenaBuffer<AllocationMetadataT> take_born_buffer() noexcept {
+        return std::move(spare_born_);
+    }
+    void return_born_buffer(ArenaBuffer<AllocationMetadataT>&& buffer) noexcept {
+        buffer.clear();
+        spare_born_ = std::move(buffer);
     }
 
     auto& allocation_pool()  {
@@ -231,8 +554,18 @@ public:
     virtual SWMRWritableSnapshotPtr do_create_writable_for_init(CDescrPtr snapshot_descr) = 0;
     virtual SharedPtr<SWMRStoreBase<Profile>> self_ptr()  = 0;
     virtual void store_superblock(SuperblockT* superblock, uint64_t sb_slot) = 0;
+
+    // A rollback after prepare() wrote a consistency point's header: the
+    // slot is made unusable (and flushed) before anything can reuse the
+    // rolled-back snapshot's blocks, so a crash opens the store at the
+    // consistency point before it, which the allocator still protects.
+    virtual void invalidate_header_slot(uint64_t sb_slot) = 0;
     virtual SharedSBPtr<SuperblockT> get_superblock(uint64_t file_pos) = 0;
+    // A private copy of a superblock: a header slot's bytes to be (A5).
+    virtual SharedSBPtr<SuperblockT> copy_superblock(const SuperblockT* superblock) = 0;
     virtual SharedSBPtr<CounterBlockT> get_counter_block(uint64_t file_pos) = 0;
+    // A counter block about to be written whole: not read first.
+    virtual SharedSBPtr<CounterBlockT> new_counter_block(uint64_t file_pos) = 0;
     virtual uint64_t buffer_size() = 0;
 
     virtual void do_flush() = 0;
@@ -376,19 +709,49 @@ public:
         }
         else
         {
-            LockGuard wlock(writer_mutex_);
-
+            // ST6: no writer's mutex (it is held from begin() to the commit:
+            // a reader fiber waited for the whole transaction). The checks
+            // run before the open and again after it, as the open may
+            // suspend on I/O while a writer prepares; once open, the reader
+            // is a use the writer sees.
             auto snapshot = [&]{
                 LockGuard rlock(history_mutex_);
                 return history_tree_.get(snapshot_id);
             }();
 
-            if (snapshot) {
-                return open_readonly(snapshot.get());
+            if (!snapshot) {
+                throw_error(make_error(ErrorCode::NOT_FOUND, "Can't find snapshot {}", snapshot_id));
             }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Can't find snapshot {}", snapshot_id).do_throw();
+
+            check_transient_readable(snapshot.get(), snapshot_id);
+            auto ro = open_readonly(snapshot.get());
+            check_transient_readable(snapshot.get(), snapshot_id);
+            return ro;
+        }
+    }
+
+    void check_transient_readable(const SnapshotDescriptorT* snapshot, const SnapshotID& snapshot_id)
+    {
+        if (is_queue_mode())
+        {
+            LockGuard rlock(history_mutex_);
+            // A prepared writer has released young entries through
+            // young_releasing_through_ (its commit makes it released).
+            if (snapshot->sequence_id() < history_tree_.oldest_live_sequence() ||
+                snapshot->sequence_id() < young_released_through_ ||
+                snapshot->sequence_id() < young_releasing_through_) {
+                throw_error(make_error(ErrorCode::CONFLICT, 
+                    "Snapshot {} is no longer readable: the OLTP store frees what only older snapshots reach",
+                    snapshot_id
+                ));
             }
+        }
+
+        // Evicted by a prepared writer: its blocks are free already (the
+        // commit removes it from the history).
+        if (snapshot->is_evicting()) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} is being evicted by the writer's commit", snapshot_id));
         }
     }
 
@@ -407,11 +770,11 @@ public:
                 return open_readonly(snapshot.get());
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested snapshot {} is not persistent", snapshot_id).do_throw();
+                throw_error(make_error(ErrorCode::CONFLICT, "Requested snapshot {} is not persistent", snapshot_id));
             }
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't find snapshot {}", snapshot_id).do_throw();
+            throw_error(make_error(ErrorCode::NOT_FOUND, "Can't find snapshot {}", snapshot_id));
         }
     }
 
@@ -432,7 +795,7 @@ public:
             return do_open_readonly(descr.get());
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Branch '{}' is not found", branch).do_throw();
+            throw_error(make_error(ErrorCode::NOT_FOUND, "Branch '{}' is not found", branch));
         }
     }
 
@@ -459,12 +822,12 @@ public:
     {
         check_if_open();
 
-        if (get_branch_head_read_sync(branch)) {
-            return branch_from(branch, branch);
+        if (MMA_UNLIKELY(is_queue_mode() && branch != U8StringView("main"))) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED,
+                "An OLTP store (QUEUE reclamation) has one branch, 'main': can't begin '{}'", branch));
         }
-        else {
-            return branch_from("main", branch);
-        }
+
+        return branch_from_impl(branch, branch, true);
     }
 
     CDescrPtr create_snapshot_descriptor(U8StringView branch_name)
@@ -483,28 +846,92 @@ public:
         return snapshot_descriptor;
     }
 
+    // A writer of branch_name from `from`: a branch that exists continues
+    // from its head only (another start would give it two heads), and an
+    // OLTP store has one branch.
+    // A snapshot's superblock holds its branch's name in its metadata
+    // (SWMRSuperblock::METADATA_SIZE, 1536 bytes, with the rest).
+    static constexpr size_t MAX_BRANCH_NAME_BYTES = 1024;
+
+    void check_branch_start(U8StringView branch_name, const CDescrPtr& from)
+    {
+        if (MMA_UNLIKELY(branch_name.size() > MAX_BRANCH_NAME_BYTES || branch_name.size() == 0)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "branch_from: a branch name is 1 to {} bytes; this one has {}",
+                MAX_BRANCH_NAME_BYTES, branch_name.size()));
+        }
+        CDescrPtr head;
+        {
+            LockGuard lock(history_mutex_);
+            if (auto h = history_tree_.get_branch_head(branch_name)) {
+                head = h.get();
+            }
+        }
+        if (MMA_UNLIKELY(is_queue_mode() && !(head && head == from))) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED, "This store (QUEUE reclamation) has one branch, 'main'"));
+        }
+        if (MMA_UNLIKELY(head && head != from)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "branch_from: branch '{}' exists; begin('{}') continues it", branch_name, branch_name));
+        }
+    }
+
     void check_no_writers()
     {
         if (MMA_UNLIKELY(active_writer_)) {
             writer_mutex_.unlock();
-            MEMORIA_MAKE_GENERIC_ERROR("Another writer snapshot is still active. Commit/rollback it first.").do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT, "Another writer snapshot is still active. Commit/rollback it first."));
+        }
+        if (MMA_UNLIKELY(!writer_refusal_.empty())) {
+            writer_mutex_.unlock();
+            throw_error(make_error(ErrorCode::CONFLICT, "The store takes no writers: {}", writer_refusal_));
         }
         active_writer_ = 1;
+    }
+
+    // A rolled-back consistency point's header could not be invalidated: on
+    // disk it may be the last one, and a commit now would reuse the blocks
+    // it reaches. No writer runs until the store is opened again (an open
+    // finds the consistency points as they are); readers go on.
+    void refuse_writers(std::string reason) noexcept {
+        writer_refusal_ = std::move(reason);
     }
 
     // Releases the writer lock taken by check_no_writers(). A writable
     // snapshot releases it when it is committed, rolled back or destroyed,
     // and the creation paths release it when creating the snapshot fails,
     // so a second release is a no-op.
+    std::string writer_refusal_;
+
     void unlock_writer()
     {
         if (active_writer_) {
             active_writer_ = 0;
+            writer_mutex_.adopt();
             writer_mutex_.unlock();
         }
     }
 
-    virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) override
+    // ST1: the writer lock is the writer snapshot's, not the fiber's that
+    // began it: prepare(), commit() and rollback() on another fiber (a
+    // writer handed over, or dropped there) take it over first (an unlock
+    // by a context that did not own it panicked).
+    void adopt_writer() noexcept
+    {
+        if (active_writer_) {
+            writer_mutex_.adopt();
+        }
+    }
+
+    virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) override {
+        return branch_from_impl(source, branch_name, false);
+    }
+
+    // or_main: begin(branch): the branch continued, or started from main's
+    // head when it has none. Decided under the writer's mutex (decided
+    // before, another fiber's writer that made or removed the branch
+    // meanwhile failed it with CONFLICT or NOT_FOUND).
+    WritableSnapshotPtr branch_from_impl(U8StringView source, U8StringView branch_name, bool or_main)
     {
         check_if_open();
         throw_if_read_only();
@@ -515,8 +942,12 @@ public:
 
         try {
             auto descr = get_branch_head_read_sync(source);
+            if (!descr && or_main) {
+                descr = get_branch_head_read_sync("main");
+            }
             if (descr)
             {
+                check_branch_start(branch_name, descr);
                 CDescrPtr snapshot_descriptor = create_snapshot_descriptor(branch_name);
 
                 SWMRWritableSnapshotPtr ptr = do_create_writable(
@@ -532,7 +963,7 @@ public:
                 return ptr;
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested branch '{}' does not exist", source).do_throw();
+                throw_error(make_error(ErrorCode::NOT_FOUND, "Requested branch '{}' does not exist", source));
             }
         }
         catch (...) {
@@ -557,6 +988,7 @@ public:
 
             if (descr)
             {
+                check_branch_start(branch_name, descr.get());
                 if (!descr.get()->is_transient())
                 {
                     CDescrPtr snapshot_descriptor = create_snapshot_descriptor(branch_name);
@@ -571,11 +1003,11 @@ public:
                     return ptr;
                 }
                 else {
-                    MEMORIA_MAKE_GENERIC_ERROR("Requested snapshot '{}' is not persistent", snapshot_id).do_throw();
+                    throw_error(make_error(ErrorCode::CONFLICT, "Requested snapshot '{}' is not persistent", snapshot_id));
                 }
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested snapshot '{}' does not exist", snapshot_id).do_throw();
+                throw_error(make_error(ErrorCode::NOT_FOUND, "Requested snapshot '{}' does not exist", snapshot_id));
             }
         }
         catch (...) {
@@ -633,7 +1065,14 @@ public:
             sb->inc_consistency_point_sequence_id();
             snapshot_descriptor->refresh_descriptor(sb.get());
 
-            if (cp == ConsistencyPoint::FULL)
+            if (is_queue_mode())
+            {
+                // No counters: the queue's entries left unreleased are all
+                // a restart needs besides the trees.
+                store_evictions(sb.get(), snapshot, sb->consistency_point_sequence_id() % 2);
+                sb->set_clean_status();
+            }
+            else if (cp == ConsistencyPoint::FULL)
             {
                 // The snapshot's own counter changes are applied to the
                 // store's counters only by do_commit(), and a rollback after
@@ -644,7 +1083,7 @@ public:
                     counters.apply(entry.first, entry.second.value);
                 }
 
-                store_counters(sb.get(), counters);
+                store_counters(sb.get(), counters, sb->consistency_point_sequence_id() % 2);
                 sb->set_clean_status();
             }
 
@@ -652,10 +1091,10 @@ public:
 
             flush_data();
 
+            // The slot gets the snapshot's superblock with the store's
+            // metadata: one write.
             auto sb_slot = sb->consistency_point_sequence_id() % 2;
-            store_superblock(sb.get(), sb_slot);
-
-            auto sb0 = get_superblock(sb_slot * BASIC_BLOCK_SIZE);
+            auto sb0 = copy_superblock(sb.get());
 
             sb0->set_metadata_doc(store_params_);
             store_superblock(sb0.get(), sb_slot);
@@ -667,14 +1106,73 @@ public:
         }
     }
 
+    // The runs the last trim pass discarded less what a commit wrote in
+    // them: a run reused and freed again is discarded again (it was
+    // skipped by every later pass). A run it touches is dropped whole.
+    void untrim(Span<const AllocationMetadataT> written)
+    {
+        if (trimmed_.empty() || written.size() == 0) {
+            return;
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(written.size());
+        for (const auto& alc: written) {
+            spans.emplace_back(alc.position(), alc.limit());
+        }
+        std::sort(spans.begin(), spans.end());
+        std::erase_if(trimmed_, [&](const auto& run) {
+            auto it = std::lower_bound(spans.begin(), spans.end(), std::make_pair(run.first, uint64_t{0}));
+            if (it != spans.end() && it->first < run.second) {
+                return true;
+            }
+            return it != spans.begin() && std::prev(it)->second > run.first;
+        });
+    }
+
     virtual void do_commit(
         CDescrPtr snapshot_descriptor,
         bool do_consistency_point,
         WritableSnapshotT* snapshot
     )
     {
-        for (const auto& entry: snapshot->counters()) {
-            block_counters_.apply(entry.first, entry.second.value);
+        untrim(snapshot->born().span());
+
+        if (is_queue_mode())
+        {
+            evc_queue_.erase(evc_queue_.begin(), evc_queue_.begin() + snapshot->evc_released());
+            if (snapshot->evc_queued().size() > 0) {
+                evc_queue_.push_back(EvictionEntry{
+                    snapshot->sequence_id(), std::move(snapshot->evc_queued())
+                });
+            }
+            if (snapshot->evc_young_released() > 0) {
+                evc_young_.erase(evc_young_.begin(), evc_young_.begin() + snapshot->evc_young_released());
+                young_released_through_ = std::max(young_released_through_, young_releasing_through_);
+            }
+            // A consistency point's blocks are reached by its header: none
+            // is young after it.
+            if (do_consistency_point) {
+                born_since_cp_.clear();
+            }
+            else {
+                for (const auto& alc: snapshot->born().span()) {
+                    born_since_cp_.insert(alc.raw_data());
+                }
+                // The young it released and queued are gone from the head.
+                for (const auto& alc: snapshot->evc_young_queued().span()) {
+                    born_since_cp_.erase(alc.raw_data());
+                }
+            }
+            if (snapshot->evc_young_queued().size() > 0) {
+                evc_young_.push_back(EvictionEntry{
+                    snapshot->sequence_id(), std::move(snapshot->evc_young_queued()), snapshot->young_after()
+                });
+            }
+        }
+        else {
+            for (const auto& entry: snapshot->counters()) {
+                block_counters_.apply(entry.first, entry.second.value);
+            }
         }
 
         {
@@ -686,6 +1184,9 @@ public:
             cleanup_eviction_queue();
 
             history_tree_.attach_snapshot(snapshot_descriptor, do_consistency_point);
+            if (is_queue_mode()) {
+                history_tree_.forget_consistency_point2();
+            }
 
             for (const auto& snapshot_id: snapshot->removing_snapshots())
             {
@@ -700,11 +1201,29 @@ public:
             }
         }
 
+        // A consistency point's header is durable (do_prepare()) and no
+        // writer runs until unlock_writer(): a pass may discard (D1, D4). A
+        // failed discard is a lost hint (D3).
+        freed_since_trim_ += snapshot->freed_blocks();
+        if (do_consistency_point && trim_enabled() &&
+            freed_since_trim_ * BASIC_BLOCK_SIZE >= trim_.after)
+        {
+            (void)trim_pass(trim_.min_run);
+        }
+
         unlock_writer();
     }
 
     virtual void do_rollback(CDescrPtr snapshot_descriptor)
     {
+        // What the rolled-back prepare marked is not evicted or released.
+        {
+            LockGuard lock(history_mutex_);
+            for (auto& descr: history_tree_.eviction_queue()) {
+                descr.set_evicting(false);
+            }
+        }
+        young_releasing_through_ = young_released_through_;
         unlock_writer();
     }
 
@@ -764,7 +1283,9 @@ public:
     Optional<SWMRSuperblockInfo<ApiProfileT>> superblock_info(uint64_t file_pos) override
     {
         check_if_open();
-        if (file_pos % BASIC_BLOCK_SIZE != 0 || file_pos + BASIC_BLOCK_SIZE > buffer_size()) {
+        // Without an addition (file_pos + 4096 wrapped near 2^64).
+        const uint64_t size = buffer_size();
+        if (file_pos % BASIC_BLOCK_SIZE != 0 || file_pos > size || size - file_pos < BASIC_BLOCK_SIZE) {
             return Optional<SWMRSuperblockInfo<ApiProfileT>>{};
         }
 
@@ -792,10 +1313,16 @@ public:
         info.counters_pos = sb->global_block_counters_file_pos();
         info.counters_size = sb->global_block_counters_size();
         info.counters_blocks = sb->global_block_counters_blocks();
+        info.reclamation = sb->is_queue_reclamation() ? "QUEUE" : "COUNTERS";
+        info.eviction_queue_pos = sb->evc_queue_file_pos();
+        info.eviction_queue_size = sb->evc_queue_size();
+        info.retired_counters_pos = sb->retired_counters_pos();
+        info.retired_counters_blocks = sb->retired_counters_blocks();
+        info.retired_counters_cp = sb->retired_counters_cp();
 
         const char* desc = sb->magic_buffer();
         size_t desc_len = 0;
-        while (desc_len < 512 && desc[desc_len]) {
+        while (desc_len < SuperblockT::magic_buffer_size() && desc[desc_len]) {
             desc_len++;
         }
         info.description = U8String(std::string(desc, desc_len));
@@ -829,9 +1356,11 @@ public:
         check_if_open();
         LockGuard lock(history_mutex_);
 
+        // The head's history container (as history_view() reads it): CP1's
+        // lacked the snapshots committed after it, and its flags were stale.
         std::unordered_map<SnapshotID, SWMRSnapshotMetadata<ApiProfileT>> metas;
-        if (auto cp = history_tree_.consistency_point1()) {
-            auto snp = do_open_readonly(cp);
+        if (auto head = history_tree_.head()) {
+            auto snp = do_open_readonly(head);
             snp->for_each_history_entry([&](const SnapshotID& id, const SWMRSnapshotMetadata<ApiProfileT>& meta) {
                 metas[id] = meta;
             });
@@ -867,13 +1396,24 @@ public:
         return result;
     }
 
+    // The writer's walk over the snapshots its prepare() marked evicting.
+    // They are collected under the history mutex and walked without it
+    // (ST6: the walk reads blocks; a reader's open() or a descriptor's
+    // release waited for it). An evicting descriptor stays in the queue
+    // until this writer's commit or rollback, and readers refuse it.
     void for_all_evicting_snapshots(std::function<void (SnapshotDescriptorT*)> fn)
     {
-        LockGuard lock(history_mutex_);
-        for (auto& descr: history_tree_.eviction_queue()) {
-            if (descr.is_evicting()) {
-                fn(&descr);
+        std::vector<SnapshotDescriptorT*> evicting;
+        {
+            LockGuard lock(history_mutex_);
+            for (auto& descr: history_tree_.eviction_queue()) {
+                if (descr.is_evicting()) {
+                    evicting.push_back(&descr);
+                }
             }
+        }
+        for (SnapshotDescriptorT* descr: evicting) {
+            fn(descr);
         }
     }
 
@@ -886,19 +1426,28 @@ public:
 
 protected:
 
-    std::vector<SWMRReadOnlySnapshotPtr> build_ordered_snapshots_list(){
-        std::vector<SWMRReadOnlySnapshotPtr> snapshot;
+    // The history's snapshots in sequence order, as descriptors: a walk
+    // over them (check(), B20; the counters' rebuild) opens one snapshot at
+    // a time (it opened them all at once: memory grew with the history, past
+    // the cache bound, by the system containers' pinned roots).
+    std::vector<CDescrPtr> ordered_snapshot_descriptors()
+    {
+        std::vector<CDescrPtr> descrs;
 
+        // QUEUE: a snapshot older than the oldest live one may have blocks
+        // freed and reused (it is evicted at the next commit).
+        const SequenceID oldest = is_queue_mode() ? history_tree_.oldest_live_sequence() : 0;
         history_tree_.traverse_tree_preorder([&](CDescrPtr descr){
-            auto ptr = do_open_readonly(descr);
-            snapshot.push_back(ptr);
+            if (descr->sequence_id() >= oldest) {
+                descrs.push_back(descr);
+            }
         });
 
-        std::sort(snapshot.begin(), snapshot.end(), [&](const auto& one, const auto& two) -> bool {
+        std::sort(descrs.begin(), descrs.end(), [&](const auto& one, const auto& two) -> bool {
             return one->sequence_id() < two->sequence_id();
         });
 
-        return snapshot;
+        return descrs;
     }
 
     Optional<SequenceID> do_check(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<ApiProfileT>& scope)
@@ -910,46 +1459,176 @@ protected:
 
         LockGuard lock(writer_mutex_);
 
-        allocations_ = make_lite_allocation_map();
+        try {
+            allocations_ = make_lite_allocation_map();
+        }
+        catch (const std::exception& ex) {
+            // The head's allocation map does not load (B20: a finding).
+            consumer(CheckSeverity::ERROR, format_u8(
+                "The store's allocation map does not load, nothing is checked: {}", ex.what()));
+            return Optional<SequenceID>{};
+        }
+        // Reset however the check ends (an error out of it kept the map).
+        struct ResetAllocations {
+            SWMRStoreBase* store;
+            ~ResetAllocations() noexcept {
+                if (store->allocations_) {
+                    try { store->allocations_->close(); } catch (...) {}
+                    store->allocations_.reset();
+                }
+            }
+        } reset_allocations{this};
 
-        auto snapshots = build_ordered_snapshots_list();
+        bool complete = true;
+        auto snapshots = ordered_snapshot_descriptors();
 
         if (snapshots.size() > 0)
         {
             SnapshotCheckState<Profile> check_state;
 
-            for (auto& snapshot: snapshots)
+            // B20: damage is a finding. A snapshot that does not open or
+            // whose walk fails (a node that does not load) is reported, the
+            // others are checked; the store-wide checks, which need every
+            // snapshot's blocks, are then skipped (they would report the
+            // unwalked blocks).
+            for (auto& descr: snapshots)
             {
-                snapshot->add_superblock(*allocations_.get());
-                if (scope) {
-                    SnapshotID snapshot_id = snapshot->snapshot_id();
-                    snapshot->check_scoped(consumer, [&](const Optional<CtrID>& ctr_id) {
-                        scope(snapshot_id, ctr_id);
-                    });
+                try {
+                    auto snapshot = do_open_readonly(descr);
+                    snapshot->add_superblock(*allocations_.get());
+                    if (scope) {
+                        SnapshotID snapshot_id = snapshot->snapshot_id();
+                        snapshot->check_scoped(consumer, [&](const Optional<CtrID>& ctr_id) {
+                            scope(snapshot_id, ctr_id);
+                        });
+                    }
+                    else {
+                        snapshot->check(consumer);
+                    }
+                    snapshot->build_block_refcounters(check_state.counters);
                 }
-                else {
-                    snapshot->check(consumer);
+                catch (const std::exception& ex) {
+                    complete = false;
+                    consumer(CheckSeverity::ERROR, format_u8(
+                        "Snapshot {}: the check stopped: {}", descr->snapshot_id(), ex.what()));
                 }
-                snapshot->build_block_refcounters(check_state.counters);
             }
 
             if (scope) {
                 scope(Optional<SnapshotID>{}, Optional<CtrID>{});
             }
 
+            if (!complete) {
+                consumer(CheckSeverity::ERROR, format_u8(
+                    "The block counters, dead IDs, the eviction queue and the allocations are not checked: "
+                    "a snapshot could not be walked"));
+                return snapshots.back()->sequence_id();
+            }
+
             if (has_block_counters_) {
                 check_refcounters(check_state.counters, consumer);
+                check_dead_block_ids(consumer);
+            }
+            if (is_queue_mode()) {
+                check_eviction_queue(consumer);
             }
             do_check_allocations(consumer);
 
             allocations_->close();
             allocations_.reset();
-            return snapshots[snapshots.size() - 1]->sequence_id();
+            return snapshots.back()->sequence_id();
         }
         else {
             allocations_->close();
             allocations_.reset();
             return Optional<SequenceID>{};
+        }
+    }
+
+    // QUEUE (docs/oltp-store-design.md, P3): a block the head reaches has
+    // one parent, and the eviction queue holds no block twice and none the
+    // head reaches (it would be freed under the head).
+    void check_eviction_queue(const CheckResultConsumerFn& consumer)
+    {
+        auto head = do_open_readonly(history_tree_.head());
+        SWMRBlockCounters<Profile> counters;
+        head->build_block_refcounters(counters);
+
+        std::unordered_set<uint64_t> reached;
+        counters.for_each([&](const BlockID& block_id, uint64_t refs) {
+            if (refs != 1) {
+                consumer(CheckSeverity::ERROR, format_u8(
+                    "Block {} of the head has {} parents in an OLTP store", block_id, refs
+                ));
+            }
+            reached.insert(head->resolve_block_allocation(block_id).raw_data());
+        });
+        {
+            auto head_sb = get_superblock(history_tree_.head()->superblock_ptr());
+            reached.insert(AllocationMetadataT::from_ln(
+                head_sb->superblock_file_pos() / BASIC_BLOCK_SIZE, 1,
+                std::countr_zero(head_sb->superblock_size() / BASIC_BLOCK_SIZE)
+            ).raw_data());
+        }
+
+        std::unordered_set<uint64_t> queued;
+        for (auto* q: {&evc_queue_, &evc_young_})
+        for (auto& entry: *q) {
+            for (const auto& alc: entry.blocks.span()) {
+                if (!queued.insert(alc.raw_data()).second) {
+                    consumer(CheckSeverity::ERROR, format_u8(
+                        "Block at {} (level {}) is in the eviction queue twice", alc.position(), alc.level()
+                    ));
+                }
+                if (reached.count(alc.raw_data())) {
+                    consumer(CheckSeverity::ERROR, format_u8(
+                        "Block at {} (level {}) is in the eviction queue under {} and the head reaches it",
+                        alc.position(), alc.level(), entry.sequence_id
+                    ));
+                }
+            }
+        }
+
+        // R-durable and O7 (docs/oltp-store-design.md): a block the last
+        // consistency point reaches, which a crash reopens, is reached by
+        // the head or waits in the queue of P3, never in the young entries:
+        // they are released before the next consistency point.
+        auto cp_descr = history_tree_.consistency_point1();
+        if (cp_descr && cp_descr != history_tree_.head())
+        {
+            std::unordered_set<uint64_t> young;
+            for (auto& entry: evc_young_) {
+                for (const auto& alc: entry.blocks.span()) {
+                    young.insert(alc.raw_data());
+                }
+            }
+            std::unordered_set<uint64_t> old;
+            for (auto& entry: evc_queue_) {
+                for (const auto& alc: entry.blocks.span()) {
+                    old.insert(alc.raw_data());
+                }
+            }
+            auto check_cp_block = [&](const AllocationMetadataT& alc) {
+                const uint64_t raw = alc.raw_data();
+                if (young.count(raw)) {
+                    consumer(CheckSeverity::ERROR, format_u8(
+                        "Block at {} (level {}) is reached by the last consistency point and is a young entry",
+                        alc.position(), alc.level()
+                    ));
+                }
+                else if (!reached.count(raw) && !old.count(raw)) {
+                    consumer(CheckSeverity::ERROR, format_u8(
+                        "Block at {} (level {}) is reached by the last consistency point, but neither the head "
+                        "reaches it nor the eviction queue holds it", alc.position(), alc.level()
+                    ));
+                }
+            };
+            auto cp = do_open_readonly(cp_descr);
+            SWMRBlockCounters<Profile> cp_counters;
+            cp->build_block_refcounters(cp_counters);
+            cp_counters.for_each([&](const BlockID& block_id, uint64_t) {
+                check_cp_block(cp->resolve_block_allocation(block_id));
+            });
         }
     }
 
@@ -1001,6 +1680,24 @@ protected:
     void do_check_allocations(const CheckResultConsumerFn& consumer)
     {
         auto ptr = do_open_readonly(history_tree_.head());
+
+        // The store's size (docs/swmr-file-growth-design.md, G1, G5): the
+        // head's map covers its file_size, which lies in the file.
+        {
+            auto sb = get_superblock(history_tree_.head()->superblock_ptr());
+            const uint64_t map_bytes = static_cast<uint64_t>(ptr->allocation_map_size()) * BASIC_BLOCK_SIZE;
+            if (map_bytes != sb->file_size()) {
+                consumer(CheckSeverity::ERROR, format_u8(
+                    "The allocation map covers {} bytes, the head's file_size is {}", map_bytes, sb->file_size()
+                ));
+            }
+            if (sb->file_size() > buffer_size()) {
+                consumer(CheckSeverity::ERROR, format_u8(
+                    "The head's file_size {} is past the file's end {}", sb->file_size(), buffer_size()
+                ));
+            }
+        }
+
         ptr->add_system_blocks(*allocations_.get());
 
         // The frees deferred to the next consistency point: no snapshot
@@ -1008,6 +1705,14 @@ protected:
         // then (docs/allocation-pool.md, "Frees").
         for (const auto& alc: history_tree_.head()->postponed_deallocations().span()) {
             allocations_->append(alc);
+        }
+
+        // QUEUE: the blocks waiting in the eviction queue, the young too.
+        for (auto* q: {&evc_queue_, &evc_young_})
+        for (auto& entry: *q) {
+            for (const auto& alc: entry.blocks.span()) {
+                allocations_->append(alc);
+            }
         }
 
         ptr->check_allocation_map(*allocations_.get(), consumer);
@@ -1042,7 +1747,7 @@ protected:
 
     void throw_if_read_only() {
         if (read_only_) {
-            MEMORIA_MAKE_GENERIC_ERROR("The store is in the read-only mode").do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT, "The store is in the read-only mode"));
         }
     }
 
@@ -1059,9 +1764,9 @@ protected:
         LockGuard lock(writer_mutex_);
 
         if (!has_block_counters_) {
-            MEMORIA_MAKE_GENERIC_ERROR(
+            throw_error(make_error(ErrorCode::CONFLICT, 
                 "Block counters are not available: the store needs recovery and was opened for inspection"
-            ).do_throw();
+            ));
         }
 
         BlockID id = cast_to<BlockID>(block_id);
@@ -1079,9 +1784,9 @@ protected:
     {
         check_if_open();
         if (!has_block_counters_) {
-            MEMORIA_MAKE_GENERIC_ERROR(
+            throw_error(make_error(ErrorCode::CONFLICT, 
                 "Block counters are not available: the store needs recovery and was opened for inspection"
-            ).do_throw();
+            ));
         }
 
         // The counters don't change in an inspection open; a writable open
@@ -1166,24 +1871,41 @@ protected:
 
 
 protected:
-    void store_counters(SuperblockT* superblock) {
-        store_counters(superblock, block_counters_);
+    // The block counters live in two areas back to back, one per header slot
+    // (format 3, docs/swmr-aio-design.md A10). A CLEAN header vouches for its
+    // slot's area, and a consistency point (or close()) writes only the area
+    // of the slot its header goes to: the area the other slot's header
+    // vouches for stays as it was, whatever a crash tears.
+    static uint64_t counters_area_pos(const SuperblockT* superblock, uint64_t sb_slot)
+    {
+        uint64_t area_blocks = superblock->global_block_counters_blocks() / 2;
+        return superblock->global_block_counters_file_pos() + sb_slot * area_blocks * BASIC_BLOCK_SIZE;
     }
 
-    void store_counters(SuperblockT* superblock, const SWMRBlockCounters<Profile>& block_counters)
+    void store_counters(SuperblockT* superblock, const SWMRBlockCounters<Profile>& block_counters, uint64_t sb_slot)
     {
-        uint64_t counters_block_pos = superblock->global_block_counters_file_pos();
-        uint64_t counter_block_size = BASIC_BLOCK_SIZE * 1 << (ALLOCATION_MAP_LEVELS - 1);
+        uint64_t counters_block_pos = counters_area_pos(superblock, sb_slot);
+        uint64_t counter_block_size = COUNTER_BLOCK_SIZE;
+        // The slot's area ends here: past it is the other slot's area (HS9),
+        // or past the run. The sizing keeps the counters inside; a store
+        // that breaks it fails the commit rather than tear the other area.
+        const uint64_t area_end = counters_block_pos +
+            superblock->global_block_counters_blocks() / 2 * BASIC_BLOCK_SIZE;
 
         SharedSBPtr<CounterBlockT> last;
         for (auto cntr_ii = block_counters.begin(); cntr_ii != block_counters.end();)
         {
+            if (MMA_UNLIKELY(counters_block_pos + counter_block_size > area_end)) {
+                throw_error(make_error(ErrorCode::INTERNAL,
+                    "The block counters ({}) do not fit their area of {} bytes",
+                    block_counters.size(), superblock->global_block_counters_blocks() / 2 * BASIC_BLOCK_SIZE));
+            }
             if (last) {
                 last->set_next_block_pos(counters_block_pos);
                 last.flush();
             }
 
-            auto blk = get_counter_block(counters_block_pos);
+            auto blk = new_counter_block(counters_block_pos);
             blk->init(counter_block_size);
 
             while (blk->available() && cntr_ii != block_counters.end())
@@ -1209,77 +1931,188 @@ protected:
 
 
 
+    // QUEUE: the entries of the eviction queue a consistency point leaves,
+    // the ones its snapshot did not release and its own, into the counters
+    // area of its header slot (as SWMR's counters, A10).
+    void store_evictions(SuperblockT* superblock, WritableSnapshotT* snapshot, uint64_t sb_slot)
+    {
+        const uint64_t start = counters_area_pos(superblock, sb_slot);
+        const uint64_t end = start + superblock->global_block_counters_blocks() / 2 * BASIC_BLOCK_SIZE;
+        uint64_t pos = start;
+        uint64_t size = 0;
+
+        SharedSBPtr<CounterBlockT> last;
+        SWMREvictionBlock* blk{};
+
+        auto add = [&](const AllocationMetadataT& alc) {
+            if (!blk || !blk->available())
+            {
+                if (MMA_UNLIKELY(pos + COUNTER_BLOCK_SIZE > end)) {
+                    MEMORIA_MAKE_GENERIC_ERROR(
+                        "The eviction queue does not fit its area of {} bytes", end - start
+                    ).do_throw();
+                }
+
+                auto next = new_counter_block(pos);
+                if (last) {
+                    blk->set_next_block_pos(pos);
+                    last.flush();
+                }
+                last = next;
+                blk = ptr_cast<SWMREvictionBlock>(next.get());
+                blk->init(COUNTER_BLOCK_SIZE);
+                pos += COUNTER_BLOCK_SIZE;
+            }
+            blk->add(alc.raw_data());
+            size++;
+        };
+
+        for (size_t c = snapshot->evc_released(); c < evc_queue_.size(); c++) {
+            for (const auto& alc: evc_queue_[c].blocks.span()) {
+                add(alc);
+            }
+        }
+        for (const auto& alc: snapshot->evc_queued().span()) {
+            add(alc);
+        }
+        // O7: the young entries a commit after the consistency point would
+        // release; after an open they are entries like the others.
+        for (size_t c = snapshot->evc_young_released(); c < evc_young_.size(); c++) {
+            for (const auto& alc: evc_young_[c].blocks.span()) {
+                add(alc);
+            }
+        }
+        for (const auto& alc: snapshot->evc_young_queued().span()) {
+            add(alc);
+        }
+
+        if (last) {
+            last.flush();
+        }
+
+        superblock->set_evc_queue(start, size);
+    }
+
+    // QUEUE: the entries the consistency point opened left. They are at or
+    // before it, so the first commit frees them.
+    void load_evictions(const SuperblockT* superblock)
+    {
+        EvictionEntry entry{superblock->sequence_id(), {}};
+
+        uint64_t pos = superblock->evc_queue_file_pos();
+        const uint64_t size = superblock->evc_queue_size();
+        const uint64_t slot = superblock->consistency_point_sequence_id() % 2;
+        for (uint64_t cnt = 0, visited = 0; cnt < size; visited++)
+        {
+            check_chain_block(superblock, slot, pos, visited, 1, 1, "An eviction queue");
+            auto blk0 = get_counter_block(pos);
+            const SWMREvictionBlock* blk = ptr_cast<const SWMREvictionBlock>(blk0.get());
+            check_chain_block(superblock, slot, pos, visited, blk->size(),
+                              std::min<uint64_t>(blk->capacity(), SWMREvictionBlock::capacity_for(COUNTER_BLOCK_SIZE)),
+                              "An eviction queue");
+            if (MMA_UNLIKELY(blk->size() > size - cnt)) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "Eviction queue block at {} has {} entries, {} are left of {}", pos, blk->size(), size - cnt, size
+                ));
+            }
+            for (uint64_t raw: blk->entries()) {
+                entry.blocks.push_back(AllocationMetadataT::from_raw(raw));
+            }
+            cnt += blk->size();
+            check_chain_forward(pos, blk->next_block_pos(), cnt < size, "An eviction queue");
+            pos = blk->next_block_pos();
+        }
+
+        evc_queue_.clear();
+        evc_young_.clear();
+        if (entry.blocks.size() > 0) {
+            evc_queue_.push_back(std::move(entry));
+        }
+    }
+
     virtual void prepare_to_close()
     {
         if (read_only_) {
             return;
         }
 
-        if (!this->active_writer_)
+        // Writers refused (refuse_writers()): nothing more is written; the
+        // store reopens at what is on disk, as after a crash.
+        if (!this->active_writer_ && writer_refusal_.empty())
         {
-            // Creating a system snapshot in a case,
-            // if last commit didn't create a consistency
-            // point.
-            flush(FlushType::DEFAULT);
-
-            CDescrPtr head_ptr = history_tree_.consistency_point1();
-            if (head_ptr)
+            // The store is left clean (its counters stored) by a consistency
+            // point of its own, FULL, in the other header slot: a crash that
+            // tears its header leaves the last one. (It rewrote the last
+            // consistency point's header in place, and a torn write lost
+            // that consistency point's commits.)
+            bool clean_history;
             {
-                auto sb_slot = head_ptr->consistency_point_sequence_id() % 2;
-                SharedSBPtr<SuperblockT> sb0 = get_superblock(sb_slot * BASIC_BLOCK_SIZE);
-                if (!sb0->is_clean())
-                {
-                    sb0->set_metadata_doc(store_params_);
-
-                    store_counters(sb0.get());
-
-                    flush_data();
-
-                    sb0->set_clean_status();
-                    sb0->build_superblock_description();
-                    store_superblock(sb0.get(), sb_slot);
-
-                    flush_header();
-                }
-
-                block_counters_.clear();
+                LockGuard rlock(history_mutex_);
+                clean_history = history_tree_.is_clean();
             }
+            bool clean_header = true;
+            if (CDescrPtr cp = history_tree_.consistency_point1()) {
+                auto sb_slot = cp->consistency_point_sequence_id() % 2;
+                clean_header = get_superblock(sb_slot * BASIC_BLOCK_SIZE)->is_clean();
+            }
+            if (!clean_history || !clean_header) {
+                auto snp = create_system_snapshot();
+                snp->commit(is_queue_mode() ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
+            }
+            block_counters_.clear();
         }
     }
 
 
+    // Why a header slot can't be used, or empty when it can: its magic,
+    // profile hash, format version and check word.
+    static U8String header_slot_problem(const SuperblockT* sb, const char* which)
+    {
+        if (!sb->match_magick()) {
+            return format_u8("{} SWMR store header magick number mismatch: {}, expected {};  {}, expected {}",
+                             which, sb->magick1(), SuperblockT::MAGICK1, sb->magick2(), SuperblockT::MAGICK2);
+        }
+        if (!sb->match_profile_hash()) {
+            return format_u8("{} SWMR store header profile hash mismatch: {}, expected {}",
+                             which, sb->profile_hash(), SuperblockT::PROFILE_HASH);
+        }
+        if (!sb->match_version()) {
+            return format_u8("{} SWMR store header has format version {}, this build reads version {} only "
+                             "(no migration: recreate the store)", which, sb->version(), SuperblockT::VERSION);
+        }
+        if (!SuperblockT::sealed(Span<const uint8_t>(ptr_cast<const uint8_t>(sb), SuperblockT::SLOT_SIZE))) {
+            return format_u8("{} SWMR store header fails its check word (a torn write)", which);
+        }
+        return U8String{};
+    }
+
     virtual void do_open_store()
     {
+        opened_at_ = getTimeInMillis();
+        validating_open_ = true;
+        struct EndValidation {
+            bool& flag;
+            ~EndValidation() noexcept { flag = false; }
+        } end_validation{validating_open_};
+
         SharedSBPtr<SuperblockT> sb0 = get_superblock(0);
         SharedSBPtr<SuperblockT> sb1 = get_superblock(BASIC_BLOCK_SIZE);
 
-        if (!sb0->match_magick()) {
-            MEMORIA_MAKE_GENERIC_ERROR("First SWMR store header magick number mismatch: {}, expected {};  {}, expected {}",
-                                       sb0->magick1(), SuperblockT::MAGICK1,
-                                       sb0->magick2(), SuperblockT::MAGICK2
-            ).do_throw();
+        // A slot that fails (a write torn by a crash) leaves the other one:
+        // the last consistency point but one, or the last.
+        U8String problem0 = header_slot_problem(sb0.get(), "First");
+        U8String problem1 = header_slot_problem(sb1.get(), "Second");
+        if (!problem0.is_empty() && !problem1.is_empty()) {
+            // B2: neither slot opens (damaged, or not a store of this kind).
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "{}; {}", problem0, problem1));
         }
-
-        if (!sb1->match_magick()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Second SWMR store header magick number mismatch: {}, expected {};  {}, expected {}",
-                                       sb1->magick1(), SuperblockT::MAGICK1,
-                                       sb1->magick2(), SuperblockT::MAGICK2
-            ).do_throw();
+        else if (!problem0.is_empty()) {
+            sb0 = sb1;
         }
-
-        if (!sb0->match_profile_hash()) {
-            MEMORIA_MAKE_GENERIC_ERROR("First SWMR store header profile hash mismatch: {}, expected {}",
-                                       sb0->profile_hash(),
-                                       SuperblockT::PROFILE_HASH
-            ).do_throw();
+        else if (!problem1.is_empty()) {
+            sb1 = sb0;
         }
-
-        if (!sb1->match_profile_hash()) {
-            MEMORIA_MAKE_GENERIC_ERROR("Second SWMR store header profile hash mismatch: {}, expected {}",
-                                       sb1->profile_hash(),
-                                       SuperblockT::PROFILE_HASH
-            ).do_throw();
-        }
+        const bool one_slot = !problem0.is_empty() || !problem1.is_empty();
 
         if (sb0->snapshot_id().is_null() && sb1->snapshot_id().is_null())
         {
@@ -1291,7 +2124,21 @@ protected:
 
             // the file was only partially initialized, continue
             // the process with full initialization.
+            set_reclamation(sb0->reclamation());
             return init_store();
+        }
+
+        // LY5 before any snapshot superblock is read: the header records the
+        // consistency point's file size (a cut below a superblock failed
+        // with the device's read error).
+        {
+            const auto& header = sb0->consistency_point_sequence_id() > sb1->consistency_point_sequence_id() ? sb0 : sb1;
+            if (header->file_size() > buffer_size()) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "The store's file is {} bytes, shorter than the {} bytes its last consistency point records: "
+                    "the file has been truncated or copied in part",
+                    buffer_size(), header->file_size()));
+            }
         }
 
         CDescrPtr consistency_point1_ptr;
@@ -1310,7 +2157,9 @@ protected:
 
             store_params_ = sb0->metadata_doc();
 
-            if (sb1->snapshot_id().is_set())
+            // QUEUE keeps CP1 only (HT5): the other slot's superblock may
+            // be in a block the queue released and a commit reused.
+            if (!one_slot && sb1->snapshot_id().is_set() && !main_sb->is_queue_reclamation())
             {
                 consistency_point2_ptr = history_tree_.new_snapshot_descriptor(
                             sb1->superblock_file_pos(),
@@ -1330,7 +2179,9 @@ protected:
 
             store_params_ = sb1->metadata_doc();
 
-            if (sb0->snapshot_id().is_set())
+            // QUEUE keeps CP1 only (HT5): the other slot's superblock may
+            // be in a block the queue released and a commit reused.
+            if (!one_slot && sb0->snapshot_id().is_set() && !main_sb->is_queue_reclamation())
             {
                 consistency_point2_ptr = history_tree_.new_snapshot_descriptor(
                             sb0->superblock_file_pos(),
@@ -1341,6 +2192,36 @@ protected:
         }
 
         auto cp1_sb = get_superblock(consistency_point1_ptr->superblock_ptr());
+
+        // The consistency point's blocks lie below its file_size: a file
+        // cut shorter (copied in part, truncated) has lost some of them, and
+        // a growth would fill them with zeros (G1, G5).
+        if (cp1_sb->file_size() > buffer_size()) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "The store's file is {} bytes, shorter than the {} bytes its last consistency point records: "
+                "the file has been truncated or copied in part",
+                buffer_size(), cp1_sb->file_size()));
+        }
+
+        if (main_sb->is_queue_reclamation())
+        {
+            // No history container and no counters: the consistency point,
+            // the queue it left and the pool.
+            set_reclamation(SWMRReclamation::QUEUE);
+            consistency_point1_ptr->set_branch("main");
+            history_tree_.load_consistency_point(consistency_point1_ptr.get());
+            load_evictions(main_sb.get());
+            needs_recovery_ = false;
+
+            if (!read_only_) {
+                allocation_pool_.load(
+                    cp1_sb->allocation_pool_data(),
+                    HEADER_SIZE / BASIC_BLOCK_SIZE,
+                    cp1_sb->file_size() / BASIC_BLOCK_SIZE
+                );
+            }
+            return;
+        }
 
         // Read snapshot history and
         // preload all transient snapshots into the
@@ -1366,6 +2247,8 @@ protected:
             has_block_counters_ = !needs_recovery_;
             if (has_block_counters_) {
                 read_block_counters(main_sb);
+                // check() compares them with the BlockMap (B6).
+                dead_block_ids_ = find_dead_block_ids();
             }
         }
         else {
@@ -1373,7 +2256,7 @@ protected:
             allocation_pool_.load(
                 cp1_sb->allocation_pool_data(),
                 HEADER_SIZE / BASIC_BLOCK_SIZE,
-                buffer_size() / BASIC_BLOCK_SIZE
+                cp1_sb->file_size() / BASIC_BLOCK_SIZE
             );
 
             if (main_sb->is_clean()) {
@@ -1382,34 +2265,143 @@ protected:
             else {
                 rebuild_block_counters();
             }
+            dead_block_ids_ = find_dead_block_ids();
+            dead_block_ids_added_last_ = 0;
+        }
+    }
+
+public:
+    // Cow (docs/cow-block-ids.md, B6): the IDs the head's BlockMap maps and
+    // no live block has. In memory only: an open finds them again.
+    const std::vector<BlockID>& dead_block_ids() const noexcept {
+        return dead_block_ids_;
+    }
+
+    // How many the last commit added (B9: a sweep removes at least twice as many).
+    size_t dead_block_ids_added_last() const noexcept {
+        return dead_block_ids_added_last_;
+    }
+
+    // A commit: how many of the smallest dead IDs it removed, and the ones
+    // its frees added. The list stays sorted (B9).
+    void commit_dead_block_ids(size_t swept, std::vector<BlockID>&& freed)
+    {
+        dead_block_ids_.erase(dead_block_ids_.begin(), dead_block_ids_.begin() + static_cast<ptrdiff_t>(swept));
+        std::sort(freed.begin(), freed.end());
+        const auto mid = static_cast<ptrdiff_t>(dead_block_ids_.size());
+        dead_block_ids_.insert(dead_block_ids_.end(), freed.begin(), freed.end());
+        std::inplace_merge(dead_block_ids_.begin(), dead_block_ids_.begin() + mid, dead_block_ids_.end());
+        dead_block_ids_added_last_ = freed.size();
+    }
+
+protected:
+    // Sorted (B9).
+    std::vector<BlockID> dead_block_ids_;
+    size_t dead_block_ids_added_last_{};
+
+    std::vector<BlockID> find_dead_block_ids()
+    {
+        std::vector<BlockID> dead;
+        if (history_tree_.head()) {
+            auto head = do_open_readonly(history_tree_.head());
+            head->for_each_mapped_block_id([&](const BlockID& id) {
+                if (!block_counters_.get(id)) {
+                    dead.push_back(id);
+                }
+            });
+        }
+        std::sort(dead.begin(), dead.end());
+        return dead;
+    }
+
+    // B6: the BlockMap maps the live blocks and the dead IDs the store keeps.
+    void check_dead_block_ids(const CheckResultConsumerFn& consumer)
+    {
+        auto found = find_dead_block_ids();
+        auto kept = dead_block_ids_;
+        std::sort(found.begin(), found.end());
+        std::sort(kept.begin(), kept.end());
+        if (found != kept) {
+            std::vector<BlockID> lost, extra;
+            std::set_difference(found.begin(), found.end(), kept.begin(), kept.end(), std::back_inserter(lost));
+            std::set_difference(kept.begin(), kept.end(), found.begin(), found.end(), std::back_inserter(extra));
+            consumer(CheckSeverity::ERROR, format_u8(
+                "The BlockMap has {} IDs of no live block the store does not know as dead, "
+                "and the store keeps {} dead IDs the BlockMap does not have",
+                lost.size(), extra.size()
+            ));
         }
     }
 
 
+    // Loaded data: a chain of counter (or eviction) blocks stays in its
+    // slot's area, block-aligned, each block visited once at most, and holds
+    // what its capacity allows (a damaged next position panicked on
+    // alignment, looped, or read past the block).
+    void check_chain_block(const SuperblockT* superblock, uint64_t slot, uint64_t pos, uint64_t visited,
+                           uint64_t size, uint64_t capacity, const char* what)
+    {
+        // The area is in 4K blocks; a chain block is COUNTER_BLOCK_SIZE.
+        const uint64_t area = counters_area_pos(superblock, slot);
+        const uint64_t area_bytes = superblock->global_block_counters_blocks() / 2 * BASIC_BLOCK_SIZE;
+        const uint64_t area_blocks = area_bytes / COUNTER_BLOCK_SIZE;
+        if (pos < area || (pos - area) % COUNTER_BLOCK_SIZE != 0 || pos - area + COUNTER_BLOCK_SIZE > area_bytes ||
+                pos + COUNTER_BLOCK_SIZE > buffer_size()) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "{} block at {} is outside of its area [{}, {} blocks)", what, pos, area, area_blocks));
+        }
+        if (visited >= area_blocks) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "{} blocks form a chain longer than their area", what));
+        }
+        if (size == 0 || size > capacity) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "{} block at {} has {} entries of {}", what, pos, size, capacity));
+        }
+    }
+
+    // CR2: a chain is written forward through its area: a next block at or
+    // before the current one is damage (a chain looping back to itself read
+    // a block twice, and the count still matched).
+    static void check_chain_forward(uint64_t pos, uint64_t next, bool more, const char* what)
+    {
+        if (more && next <= pos) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "{} block at {} names {} as the next: a chain goes forward", what, pos, next));
+        }
+    }
+
     void read_block_counters(SharedSBPtr<SuperblockT> head_sb)
     {
-        auto ctr_file_pos = head_sb->global_block_counters_file_pos();
+        // The header of consistency point N is in slot N % 2.
+        const uint64_t slot = head_sb->consistency_point_sequence_id() % 2;
+        auto ctr_file_pos = counters_area_pos(head_sb.get(), slot);
         auto size = head_sb->global_block_counters_size();
 
-        for (uint64_t cnt = 0; cnt < size;)
+        for (uint64_t cnt = 0, visited = 0; cnt < size; visited++)
         {
+            check_chain_block(head_sb.get(), slot, ctr_file_pos, visited, 1, 1, "A counters");
             auto blk = get_counter_block(ctr_file_pos);
+            check_chain_block(head_sb.get(), slot, ctr_file_pos, visited, blk->size(),
+                              std::min<uint64_t>(blk->capacity(), CounterBlockT::capacity_for(COUNTER_BLOCK_SIZE)), "A counters");
+            if (blk->size() > size - cnt) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "A counters block at {} has {} counters, {} are left of {}", ctr_file_pos, blk->size(), size - cnt, size));
+            }
 
             for (const auto& ctr_storage: blk->counters()) {
                 block_counters_.set(ctr_storage.block_id, ctr_storage.counter);
             }
 
             cnt += blk->size();
+            check_chain_forward(ctr_file_pos, blk->next_block_pos(), cnt < size, "A counters");
             ctr_file_pos = blk->next_block_pos();
         }
     }
 
     void rebuild_block_counters()
     {
-        auto snapshots = this->build_ordered_snapshots_list();
-
-        for (auto& snapshot: snapshots) {
-            snapshot->build_block_refcounters(block_counters_);
+        for (auto& descr: ordered_snapshot_descriptors()) {
+            do_open_readonly(descr)->build_block_refcounters(block_counters_);
         }
     }
 
@@ -1417,14 +2409,28 @@ protected:
 
     void init_store()
     {
+        // HS6, E23: an old store's slots are zeroed, durable, before either
+        // new one is written: a create that crashed after its first slot
+        // write opened the old store from the other slot (over a device
+        // whose blocks the create may have discarded).
+        invalidate_header_slot(0);
+        invalidate_header_slot(1);
+
         auto sb0 = get_superblock(0);
         auto sb1 = get_superblock(BASIC_BLOCK_SIZE);
 
         sb0->init(0, buffer_size(), SnapshotID{}, BASIC_BLOCK_SIZE, 0, 0, store_params_);
+        sb0->set_reclamation(reclamation_);
         sb0->build_superblock_description();
 
         sb1->init(BASIC_BLOCK_SIZE, buffer_size(), SnapshotID{}, BASIC_BLOCK_SIZE, 1, 1, store_params_);
+        sb1->set_reclamation(reclamation_);
         sb1->build_superblock_description();
+
+        // The slots are copies (block_swmr_store_base.hpp), written here
+        // (FUA writes).
+        store_superblock(sb0.get(), 0);
+        store_superblock(sb1.get(), 1);
 
         auto snapshot_descriptor_ptr = history_tree_.new_snapshot_descriptor("main");
 

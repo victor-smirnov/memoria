@@ -104,6 +104,7 @@ the test process first.
 | `MEMORIA_MODEL_CHECK_ROUND` | 0 | `model.rides.map.*`: also after each removal of round r - 1 (0: none) |
 | `MEMORIA_POOL_CHECK_EVERY` | 0 | the store's `check()` every N strict commits instead |
 | `MEMORIA_POOL_STORE_MB` | 256 | the SWMR store's size in the pool tests |
+| `MEMORIA_CACHE_KB` | 0 (256 MiB) | `model.store.swmr.*`, `model.store.oltp*`: the file stores' block cache; a small one writes blocks back before a consistency point, so the crash copies have them (20 seeds each of swmr.cow, .cowlite, .writers, oltp passed at 512 KiB, 2026-12-07) |
 
 A longer run for the occasional search:
 

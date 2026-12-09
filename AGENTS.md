@@ -40,6 +40,15 @@ ctest -R <regex>         # the change's own tests first
 Run the change's own tests first, then the full suite before a commit. The `proto` tests
 are the slow ones.
 
+Tests keep their files in `TMPDIR`, which ctest sets to `MEMORIA_TEST_TMPDIR` (a CMake cache
+variable, `/dev/shm` by default: the stores' `fdatasync` and FUA writes cost no disk
+flushes there). `MEMORIA_TEST_TMPDIR=<dir> ctest ...` runs them elsewhere, e.g. on a real
+disk.
+
+Tests that need a raw partition (`[partition]`) use `MEMORIA_TEST_PARTITION` (a CMake cache
+variable; default `/dev/disk/by-partlabel/memoria-raw-1` when it exists) and overwrite it;
+they skip without one. Benchmarks take `memoria-raw-2` and `-3`.
+
 **Golden snapshots** ([tests/golden](tests/golden/README.md)) hold type hashes, node
 layouts, the factory's `describe` output, the rides' lowering and MBT's outputs. A diff in
 them is a change of something on disk or generated: check that it is intended, then
@@ -98,6 +107,6 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | walks over trees | [docs/btfl-rides-design.md](docs/btfl-rides-design.md) |
 | packed structures, read path | [docs/packed-performance.md](docs/packed-performance.md), [docs/performance-round.md](docs/performance-round.md) |
 | errors | [docs/error-model.md](docs/error-model.md) |
-| stores | [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
+| stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
 | network | [docs/hrpc-transport.md](docs/hrpc-transport.md), [docs/hrpc-quic.md](docs/hrpc-quic.md), [docs/http-design.md](docs/http-design.md) |

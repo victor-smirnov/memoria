@@ -216,6 +216,15 @@ std::ostream& operator<<(std::ostream& out, const UID256& uuid)
     if (uuid.type() == Type::TYPE0) {
 
     }
+    else if (static_cast<UID256::AtomT>(uuid.type()) > static_cast<UID256::AtomT>(Type::TYPE3)) {
+        // Of no type: a damaged ID read from a store, printed in the error
+        // that reports it (it panicked here). The type and the raw atoms.
+        out << "?" << static_cast<UID256::AtomT>(uuid.type()) << "|" << std::hex;
+        for (size_t c = 0; c < UID256::NUM_ATOMS; c++) {
+            out << (c ? ":" : "") << uuid.atom(c);
+        }
+        out << std::dec;
+    }
     else {
         out << static_cast<UID256::AtomT>(uuid.type());
         out << "|";

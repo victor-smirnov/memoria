@@ -178,7 +178,7 @@ public:
     bool remove(this MyType& self, const KeyView& key)
     {
         value_or_throw(self.ctr_check_key(key));
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto iter, self.ctr_set_find(key));
 
             if (iter->is_found(key))

@@ -488,7 +488,8 @@ TEST_CASE("corrupt: a branch with no children", "[proto][corrupt]")
     CHECK(mentions(problems_of(f), "is corrupt"));
 }
 
-TEST_CASE("ops: an iterator whose prefixes are not its path's: an assertion names the operation", "[proto][ops]")
+// CORRUPT_DATA (ER3): a code bug, or branch sums damaged on the device.
+TEST_CASE("ops: an iterator whose prefixes are not its path's: an error names the operation", "[proto][ops]")
 {
     Fl f;
     f.grow(3);
@@ -498,14 +499,15 @@ TEST_CASE("ops: an iterator whose prefixes are not its path's: an assertion name
     prefix[1] += 1;
     ii->iter_set_leaf_prefix(prefix);
     ii->iter_prefix_source("a test");
-    AssertionScope scope;
+#ifndef NDEBUG
     try {
         ii->iter_check_prefix();
-        FAIL("no assertion");
+        FAIL("no error");
     }
-    catch (const AssertionFailure& ex) {
+    catch (const std::exception& ex) {
         CHECK(std::string(ex.what()).find("set by a test") != std::string::npos);
     }
+#endif
 }
 
 TEST_CASE("ops: paths shortened, a root node made at the root's size, a child that is not there", "[proto][ops]")

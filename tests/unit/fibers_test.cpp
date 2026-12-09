@@ -878,3 +878,94 @@ TEST_CASE("fibers: stack overflow hits the guard page", "[fibers]")
     CHECK(output.find("stack overflow in fiber") != std::string::npos);
     CHECK(output.find("'deep'") != std::string::npos);
 }
+
+TEST_CASE("fibers: recursive_mutex", "[fibers]")
+{
+    SECTION("fibers of one thread exclude each other across suspensions; the owner recurses")
+    {
+        recursive_mutex m;
+        int inside{};
+        int max_inside{};
+        std::vector<fiber> ff;
+        for (int c = 0; c < 10; c++) {
+            ff.emplace_back([&] {
+                for (int r = 0; r < 20; r++) {
+                    std::lock_guard l1(m);
+                    std::lock_guard l2(m);
+                    CHECK(m.held());
+                    inside++;
+                    max_inside = std::max(max_inside, inside);
+                    this_fiber::yield();    // a writer suspends on I/O holding it
+                    inside--;
+                }
+            });
+        }
+        for (auto& f: ff) {
+            REQUIRE_OK(f.join());
+        }
+        CHECK(max_inside == 1);
+        CHECK_FALSE(m.held());
+    }
+
+    SECTION("the main context holds it; a fiber waits; FIFO hand-off")
+    {
+        recursive_mutex m;
+        std::vector<int> order;
+        m.lock();
+        std::vector<fiber> ff;
+        for (int c = 0; c < 3; c++) {
+            ff.emplace_back([&, c] {
+                std::lock_guard l(m);
+                order.push_back(c);
+            });
+        }
+        this_fiber::yield();    // they queue on the mutex
+        CHECK(order.empty());
+        CHECK(m.try_lock());   // recursive for its owner
+        m.unlock();
+        m.unlock();
+        for (auto& f: ff) {
+            REQUIRE_OK(f.join());
+        }
+        CHECK(order == std::vector<int>{0, 1, 2});
+    }
+
+    SECTION("try_lock fails for another context")
+    {
+        recursive_mutex m;
+        m.lock();
+        bool other{true};
+        fiber f([&] { other = m.try_lock(); });
+        REQUIRE_OK(f.join());
+        CHECK_FALSE(other);
+        m.unlock();
+    }
+}
+
+TEST_CASE("fibers: wait_list", "[fibers]")
+{
+    // A ring of fibers, each waiting for its predecessor's turn.
+    constexpr int n = 20;
+    wait_list list;
+    int turn{0};
+    std::vector<int> order;
+    std::vector<fiber> ff;
+    for (int c = n - 1; c >= 0; c--) {
+        ff.emplace_back([&, c] {
+            while (turn != c) {
+                list.wait("turn");
+            }
+            order.push_back(c);
+            turn++;
+            list.notify_all();
+        });
+    }
+    for (auto& f: ff) {
+        REQUIRE_OK(f.join());
+    }
+    REQUIRE(order.size() == n);
+    for (int c = 0; c < n; c++) {
+        CHECK(order[c] == c);
+    }
+    CHECK(list.empty());
+}

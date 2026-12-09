@@ -73,18 +73,25 @@ public:
         if (value != 0)
         {
             auto ii = map_.find(block_id);
+            // The deltas are this process's own: a counter below zero is a
+            // broken invariant (a block freed more often than referenced),
+            // not an error to report (docs/error-model.md).
             if (ii != map_.end()) {
                 ii->second.value += value;
                 if (ii->second.value == 0)
-                {                                        
+                {
                     map_.erase(ii);
+                }
+                else if (MMA_UNLIKELY(ii->second.value < 0)) {
+                    panic("SWMRStore: the counter of block {} goes below zero: {} after {}",
+                          block_id, ii->second.value, value);
                 }
             }
             else if (value > 0) {
                 map_[block_id] = Counter{value};
             }
             else {
-                MEMORIA_MAKE_GENERIC_ERROR("Negative new counter value for block {} :: {}", block_id, value);
+                panic("SWMRStore: block {} has no counter, and a delta of {} is applied to it", block_id, value);
             }
         }
     }
@@ -105,7 +112,12 @@ public:
         return map_.size();
     }
 
+    // Loaded data: a counter that is not positive fails the open.
     void set(const BlockID& block_id, int64_t counter)  {
+        if (MMA_UNLIKELY(counter <= 0)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "SWMRStore: the stored counter of block {} is {}", block_id, counter));
+        }
         map_[block_id] = Counter{counter};
     }
 
@@ -239,5 +251,43 @@ public:
     }
 };
 
+
+
+// A QUEUE store's consistency point leaves the eviction queue's unreleased
+// entries in the counters area of its header slot (docs/oltp-store-design.md,
+// P3): blocks of a counter block's size and header, each entry the raw
+// allocation metadata of one block.
+class SWMREvictionBlock {
+    uint64_t next_block_pos_;
+    uint64_t size_;
+    uint64_t capacity_;
+    uint64_t entries_[1];
+public:
+    void init(int32_t block_size) noexcept
+    {
+        capacity_ = capacity_for(block_size);
+        size_ = 0;
+        next_block_pos_ = 0;
+    }
+
+    uint64_t size() const noexcept {return size_;}
+    uint64_t capacity() const noexcept {return capacity_;}
+    uint64_t available() const noexcept {return capacity_ - size_;}
+
+    uint64_t next_block_pos() const noexcept {return next_block_pos_;}
+    void set_next_block_pos(uint64_t val) noexcept {next_block_pos_ = val;}
+
+    Span<const uint64_t> entries() const noexcept {
+        return Span<const uint64_t>{entries_, size_};
+    }
+
+    void add(uint64_t raw_alc) noexcept {
+        entries_[size_++] = raw_alc;
+    }
+
+    static uint64_t capacity_for(int32_t block_size) noexcept {
+        return (block_size - offsetof(SWMREvictionBlock, entries_)) / sizeof(uint64_t);
+    }
+};
 
 }

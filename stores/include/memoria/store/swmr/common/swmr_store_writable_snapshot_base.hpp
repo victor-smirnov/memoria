@@ -127,6 +127,9 @@ protected:
     int32_t allocate_reserved_{};
     int32_t forbid_allocations_{};
     bool init_store_mode_{};
+    // grow_store() is running: no growth inside a growth.
+    bool growing_{};
+    uint64_t freed_blocks_{};      // see freed_blocks()
 
     bool allocator_map_cloned_{};
 
@@ -157,6 +160,29 @@ protected:
 
     ArenaBuffer<AllocationMetadataT> postponed_deallocations_;
 
+    // The blocks prepare() frees (R6, docs/raw-device-design.md): held out
+    // of its flush, forgotten by commit(), released by a rollback, which
+    // keeps their snapshots (their bytes may be in the cache only).
+    ArenaBuffer<AllocationMetadataT> forget_at_commit_;
+
+    void free_at_commit(Span<const AllocationMetadataT> extents)
+    {
+        forget_at_commit_.push_back(extents);
+        store_->hold_blocks(extents, true);
+    }
+
+    // Cow (docs/cow-block-ids.md, B6, B9): the IDs whose blocks this snapshot
+    // freed, and how many of the store's dead IDs (the smallest) it removed.
+    std::vector<BlockID> dead_ids_freed_;
+    size_t dead_ids_swept_{};
+
+    // Incremented when the BlockMap or the allocation map gets a new root
+    // (its height may change): the costs U and L are computed again.
+    uint64_t blockmap_root_version_{1};
+    uint64_t allocator_root_version_{1};
+    mutable uint64_t leaf_cost_versions_[2]{};
+    mutable uint64_t leaf_cost_{};
+
     RemovingBlocksConsumerFn removing_blocks_consumer_fn_{};
     CDescrPtr head_snapshot_descriptor_{};
 
@@ -176,6 +202,26 @@ protected:
 
     State state_{State::ACTIVE};
 
+public:
+    // ST4: a rolled-back writer's blocks are free (reused, trimmed): its
+    // containers' reads are refused (they read another writer's nodes, or
+    // reloaded one, marked it dirty and wrote it to free space).
+    void check_readable()
+    {
+        if (MMA_UNLIKELY(state_ == State::ROLLED_BACK)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} is rolled back: its containers can't be read", snapshot_id()));
+        }
+    }
+
+    // BC15: a block of this writer reloaded is changed in place again only
+    // while the writer changes anything (a committed writer kept as a
+    // reader rewrote blocks the durable consistency point reaches).
+    bool reloads_mutable() const noexcept {
+        return state_ == State::ACTIVE || state_ == State::PREPARED;
+    }
+protected:
+
     // The allocation pool belongs to the store and is shared by its writable
     // snapshots. Blocks this snapshot takes from the pool, or moves into it
     // from the allocation map, are owned by this snapshot's trees. A rollback
@@ -190,13 +236,40 @@ protected:
     CountersT counters_;
     CountersT* counters_ptr_ {&counters_};
 
+    // QUEUE reclamation (docs/oltp-store-design.md, P3). No counters: a
+    // block the head reaches has one parent, so its references are 1 (a
+    // committed block) or 0 (one born in this snapshot) plus what this
+    // snapshot added and dropped.
+    bool queue_mode_{};
+
+    struct QueueRefs {
+        int32_t delta{};
+        bool born{};
+        // content_moved_from(): its children went to another node.
+        bool moved{};
+    };
+    ska::flat_hash_map<BlockID, QueueRefs> queue_refs_;
+
+    // The committed blocks this snapshot no longer reaches, for the eviction
+    // queue under its sequence id, and the number of the queue's first
+    // entries its prepare released.
+    ArenaBuffer<AllocationMetadataT> evc_queued_;
+    size_t evc_released_{};
+    // O7 (docs/oltp-store-design.md): the committed blocks this snapshot
+    // frees that no durable header reaches, and the young entries released.
+    ArenaBuffer<AllocationMetadataT> evc_young_queued_;
+    size_t evc_young_released_{};
+    // The blocks this snapshot allocated: a rollback drops them from the
+    // cache (BC13; their dirty bytes were written back to free positions,
+    // over discards). QUEUE: at commit the store remembers them until the
+    // next consistency point (O7).
+    ArenaBuffer<AllocationMetadataT> born_;
+
     ska::flat_hash_set<U8String> removing_branches_;
     ska::flat_hash_set<SnapshotID> removing_snapshots_;
-
-    // It's used to accomodate branch removal to keep the number of
-    // times the branch node is traversed. If all children are
-    // removed, we can proceed proceed removing node's ancestors.
-    ska::flat_hash_map<SnapshotID, RWCounter> branch_removal_counters_;
+    // The containers drop_ctr() is dropping (their references are dropped
+    // with them; a cycle ends here).
+    ska::flat_hash_set<CtrID> dropping_ctrs_;
 
 public:
     using Base::check;
@@ -216,9 +289,11 @@ public:
         state_ = removing_blocks_consumer_fn_ ? State::COMMITTED : State::ACTIVE;
         allocation_pool_ = &store_->allocation_pool();
         this->writable_ = true;
+        queue_mode_ = store_->is_queue_mode();
 
         if (state_ == State::ACTIVE) {
             pool_checkpoint_ = *allocation_pool_;
+            born_ = store_->take_born_buffer();
         }
     }
 
@@ -258,6 +333,54 @@ public:
     auto& removing_snapshots()  {return removing_snapshots_;}
 
     CountersT& counters()  {return counters_;}
+
+    ArenaBuffer<AllocationMetadataT>& evc_queued() {return evc_queued_;}
+    size_t evc_released() const {return evc_released_;}
+    ArenaBuffer<AllocationMetadataT>& evc_young_queued() {return evc_young_queued_;}
+    size_t evc_young_released() const {return evc_young_released_;}
+    // The consistency point the young blocks were born after.
+    uint64_t young_after() const {
+        return consistency_point_snapshot_descriptor_ ? consistency_point_snapshot_descriptor_->sequence_id() : 0;
+    }
+
+    // QUEUE: a committed block goes to the young entries when the last
+    // consistency point's map has it free: no durable header reaches it (O7).
+    ArenaBuffer<AllocationMetadataT>& born() { return born_; }
+
+    // A committed block born after the last consistency point: no durable
+    // header reaches it (O7). The store knows the blocks committed since; a
+    // position the consistency point's map has allocated may hold a new
+    // block, so the map can't tell.
+    void queue_eviction(const AllocationMetadataT& alc)
+    {
+        if (store_->born_since_cp(alc)) {
+            evc_young_queued_.push_back(alc);
+        }
+        else {
+            evc_queued_.push_back(alc);
+        }
+    }
+
+    bool cow_has_counters() const override {
+        return !queue_mode_;
+    }
+
+    void content_moved_from(const BlockID& block_id) noexcept override {
+        if (queue_mode_) {
+            queue_refs_[block_id].moved = true;
+        }
+    }
+
+    // What a QUEUE store can't do: it has one linear branch and no history
+    // container, and no subtree has two parents.
+    void unsupported_in_queue_mode(const char* what) const
+    {
+        if (MMA_UNLIKELY(queue_mode_)) {
+            MEMORIA_MAKE_GENERIC_ERROR(
+                "An OLTP store (QUEUE reclamation) does not support {}", what
+            ).do_throw();
+        }
+    }
 
     // Block allocation and the pool reserve
     //
@@ -310,11 +433,26 @@ public:
         return 0;
     }
 
-    // L, see above.
+    // The BlockMap's share of a reservation of `blocks` new blocks: U each,
+    // unless the store updates the BlockMap in batches (Cow, B8).
+    virtual uint64_t blockmap_cost_for(uint64_t blocks) const {
+        return blocks * blockmap_update_cost();
+    }
+
+    // L, see above. Computed again when either map has a new root: the
+    // height is read through the root (7% of a commit's instructions when
+    // computed for every allocation).
     uint64_t allocation_map_leaf_cost() const
     {
-        uint64_t node_cost = node_blocks(*allocation_map_ctr_) + blockmap_update_cost();
-        return allocation_map_ctr_->tree_height() * node_cost;
+        if (MMA_UNLIKELY(leaf_cost_versions_[0] != allocator_root_version_ ||
+                         leaf_cost_versions_[1] != blockmap_root_version_))
+        {
+            uint64_t node_cost = node_blocks(*allocation_map_ctr_) + blockmap_update_cost();
+            leaf_cost_ = allocation_map_ctr_->tree_height() * node_cost;
+            leaf_cost_versions_[0] = allocator_root_version_;
+            leaf_cost_versions_[1] = blockmap_root_version_;
+        }
+        return leaf_cost_;
     }
 
     // R, see above.
@@ -402,6 +540,14 @@ public:
         if (MMA_UNLIKELY(init_store_mode_)) {
             awaiting_init_allocations_.push_back(alc);
         }
+        born_.push_back(alc);
+
+        // The allocation threshold of ConsistencyPoint::AUTO counts every
+        // block a snapshot takes: new ones and the copies of an update
+        // (only new ones were counted, so updates never reached it).
+        if (consistency_point_snapshot_descriptor_) {
+            consistency_point_snapshot_descriptor_->add_allocated(uint64_t{1} << level);
+        }
 
         return alc;
     }
@@ -422,6 +568,49 @@ public:
         ));
     }
 
+    // Cow (docs/cow-block-ids.md, B6): a block whose last reference is gone
+    // leaves its ID in the BlockMap, dead; the store removes them in batches.
+    virtual void note_dead_block_id(const BlockID&) {}
+    virtual void remove_dead_block_ids() {}
+    // Cow (B8): the flush point; the new IDs waiting go to the BlockMap.
+    virtual void flush_block_ids() {}
+    // Cow (B7): the committed snapshot's placements go to the store's cache.
+    virtual void publish_placements() {}
+
+    // A safe point before a BlockMap update that is not a new block's: the
+    // pool holds the reserve, and the update is paid from it (B6). An update
+    // larger than U (B8, B9) gives its budget: the pool then holds it and
+    // the next refill's leaf L.
+    // With `optional`, an update that may wait (a sweep, B9): no room for it
+    // returns false, and the snapshot goes on.
+    bool open_blockmap_update_window(uint64_t budget = 0, const char* name = "a BlockMap removal",
+                                     bool optional = false)
+    {
+        uint64_t reserve = allocation_pool_reserve();
+        allocation_pool_->set_reserve(reserve);
+        const uint64_t window = budget ? budget : blockmap_update_cost();
+        const uint64_t hold = std::max<uint64_t>(reserve, window + allocation_map_leaf_cost());
+        if (!allocation_pool_->can_allocate(0) || allocation_pool_->level0_total() < hold) {
+            uint64_t needed = std::max<uint64_t>(hold, allocation_pool_->level0_total()) + 1;
+            refill_allocation_pool(0, needed);
+            if ((!allocation_pool_->can_allocate(0) || allocation_pool_->level0_total() < hold) &&
+                    grow_store(needed)) {
+                allocation_pool_->set_reserve(allocation_pool_reserve());
+            }
+        }
+        if (!allocation_pool_->can_allocate(0) || allocation_pool_->level0_total() < window) {
+            if (optional) {
+                return false;
+            }
+            fail_snapshot(fmt::format(
+                "No free space for a BlockMap update. The pool holds {} blocks, the reserve is {}.",
+                allocation_pool_->level0_total(), allocation_pool_->reserve()
+            ));
+        }
+        open_system_window(window, name);
+        return true;
+    }
+
     // A safe point: no allocation map or BlockMap update is in progress.
     AllocationMetadataT allocate_ordinary_block(int32_t level)
     {
@@ -437,6 +626,9 @@ public:
                 uint64_t block = uint64_t{1} << level;
                 uint64_t needed = std::max<uint64_t>(reserve, allocation_pool_->level0_total()) + block;
                 refill_allocation_pool(level, needed);
+                if (!allocation_pool_->can_allocate(level) && grow_store(needed)) {
+                    allocation_pool_->set_reserve(allocation_pool_reserve());
+                }
             }
         }
 
@@ -462,13 +654,14 @@ public:
     // out of space). A failed snapshot can only be rolled back: its trees may
     // have been updated halfway. TEMPORARY: the store internals still throw;
     // getBlock()/createBlock() and the rest return it as an error.
-    [[noreturn]] void fail_snapshot(U8String message)
+    // Space, unless the cause says otherwise (a device's error).
+    [[noreturn]] void fail_snapshot(U8String message, ErrorCode code = ErrorCode::OUT_OF_SPACE)
     {
         if (state_ == State::ACTIVE) {
             state_ = State::FAILED;
         }
 
-        throw_error(make_error(ErrorCode::OUT_OF_SPACE, "Snapshot {} failed: {}", snapshot_id(), message));
+        throw_error(make_error(code, "Snapshot {} failed: {}", snapshot_id(), message));
     }
 
     void remove_all_blocks(CountersT* counters)
@@ -592,7 +785,11 @@ public:
 
         snapshot_descriptor_->set_superblock(sb_pos, sb.get());
 
-        do_ref_system_containers();
+        // QUEUE: the head's references of the roots pass to this snapshot,
+        // which replaces it.
+        if (!queue_mode_) {
+            do_ref_system_containers();
+        }
 
         init_idmap();
 
@@ -603,11 +800,13 @@ public:
                     AllocationMapCtrID
         );
 
-        internal_init_system_ctr<HistoryCtrType>(
-            history_ctr_,
-            sb->history_root_id(),
-            HistoryCtrID
-        );
+        if (!queue_mode_) {
+            internal_init_system_ctr<HistoryCtrType>(
+                history_ctr_,
+                sb->history_root_id(),
+                HistoryCtrID
+            );
+        }
 
         internal_init_system_ctr<DirectoryCtrType>(
             directory_ctr_,
@@ -617,12 +816,27 @@ public:
 
     }
 
+    // The store takes whole allocation-map steps of the device; the rest
+    // stays beyond its file_size (G1). A device that holds none is refused
+    // (it failed with bad_optional_access, or an assertion in the
+    // allocation map).
+    uint64_t initial_store_size()
+    {
+        const uint64_t device_size = get_memory_size();
+        const uint64_t step = Store::ALLOCATION_MAP_SIZE_STEP;
+        if (device_size < step) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "The store is too small: {} bytes, it needs at least {}", device_size, step));
+        }
+        return device_size / step * step;
+    }
+
     void init_store_snapshot()
     {
         init_store_mode_ = true;
 
         // FIXME: need to configure 'emergency' block allocation pool here.
-        uint64_t buffer_size = get_memory_size();
+        uint64_t buffer_size = initial_store_size();
 
         int64_t avaialble = buffer_size / BASIC_BLOCK_SIZE;
 
@@ -647,26 +861,38 @@ public:
         auto superblock = allocate_superblock(nullptr, nullptr, snapshot_id, buffer_size);
         uint64_t sb_pos = std::get<0>(superblock);
         auto sb = std::get<1>(superblock);
+        sb->set_reclamation(store_->reclamation());
 
         snapshot_descriptor_->set_superblock(sb_pos, sb.get());
 
         uint64_t total_blocks = buffer_size / BASIC_BLOCK_SIZE;
 
-        constexpr uint64_t ctr_blk_scale = (1 << (ALLOCATION_MAP_LEVELS - 1));
-        uint64_t counters_block_capacity = CounterBlockT::capacity_for(BASIC_BLOCK_SIZE * ctr_blk_scale);
-
-        uint64_t counters_blocks = div_up(total_blocks, counters_block_capacity) * ctr_blk_scale;
+        uint64_t counters_blocks = counters_run_blocks(total_blocks);
 
         // Counter blocks are written back to back from counters_file_pos
-        // (store_counters), so they take one contiguous run of top-level
-        // units. One level-0 block at a time gave runs with holes.
+        // (store_counters), so they take one contiguous run: one unit of the
+        // least level that holds them, or top-level units back to back (one
+        // level-0 block at a time gave runs with holes). The run is all
+        // counters', the areas its halves.
+        constexpr int32_t top_level = ALLOCATION_MAP_LEVELS - 1;
+        int32_t level = 0;
+        while (level < top_level && (uint64_t{1} << level) < counters_blocks) {
+            level++;
+        }
+        const uint64_t unit = uint64_t{1} << level;
+        const uint64_t units = div_up(counters_blocks, unit);
+        counters_blocks = units * unit;
+
         uint64_t counters_file_pos {};
         uint64_t counters_next_l0 {};
-        for (uint64_t c = 0; c < counters_blocks / ctr_blk_scale; c++)
+        for (uint64_t c = 0; c < units; c++)
         {
-            auto alc = allocation_pool_->allocate_one(ALLOCATION_MAP_LEVELS - 1);
+            auto alc = allocation_pool_->allocate_one(level);
             if (!alc) {
-                MEMORIA_MAKE_GENERIC_ERROR("Failure allocating counters block").do_throw();
+                MEMORIA_MAKE_GENERIC_ERROR(
+                    "No room for the block counters: {} blocks of {} in a store of {}",
+                    counters_blocks, BASIC_BLOCK_SIZE, total_blocks
+                ).do_throw();
             }
 
             if (c == 0) {
@@ -690,12 +916,13 @@ public:
 
         allocation_map_ctr_ = this->template internal_create_by_name_typed<AllocationMapCtrType>(AllocationMapCtrID);
 
-
-        internal_init_system_ctr<HistoryCtrType>(
-                    history_ctr_,
-                    sb->history_root_id(),
-                    HistoryCtrID
-        );
+        if (!queue_mode_) {
+            internal_init_system_ctr<HistoryCtrType>(
+                        history_ctr_,
+                        sb->history_root_id(),
+                        HistoryCtrID
+            );
+        }
 
         internal_init_system_ctr<DirectoryCtrType>(
                     directory_ctr_,
@@ -707,7 +934,7 @@ public:
 
     void finish_store_initialization()
     {
-        allocation_map_ctr_->expand(get_memory_size() / BASIC_BLOCK_SIZE);
+        allocation_map_ctr_->expand(initial_store_size() / BASIC_BLOCK_SIZE);
 
         // Every node of the allocation map was created in this snapshot and
         // is mutable, so marking the bits should copy nothing. Blocks that
@@ -766,6 +993,211 @@ public:
     void finish_snapshot_opening()
     {
 
+    }
+
+    // The blocks of a counters run for a store of `store_blocks` blocks: two
+    // areas, one per header slot (docs/swmr-aio-design.md A10). A
+    // consistency point stores the counters (QUEUE: the eviction queue) into
+    // its slot's area, never into the one the other slot's header vouches
+    // for.
+    static uint64_t counters_run_blocks(uint64_t store_blocks)
+    {
+        constexpr uint64_t ctr_blk_scale = uint64_t{1} << Store::COUNTER_BLOCK_LEVEL;
+        const uint64_t capacity = CounterBlockT::capacity_for(BASIC_BLOCK_SIZE * ctr_blk_scale);
+        return div_up(store_blocks, capacity) * ctr_blk_scale * 2;
+    }
+
+    // How many blocks a store may have for the counters run of `run_blocks`.
+    static uint64_t counters_run_capacity(uint64_t run_blocks)
+    {
+        constexpr uint64_t ctr_blk_scale = uint64_t{1} << Store::COUNTER_BLOCK_LEVEL;
+        const uint64_t capacity = CounterBlockT::capacity_for(BASIC_BLOCK_SIZE * ctr_blk_scale);
+        return run_blocks / 2 / ctr_blk_scale * capacity;
+    }
+
+    // The store grows (docs/swmr-file-growth-design.md, G2-G4): called where
+    // a refill found nothing, a safe point for allocation map updates. The
+    // file grows by a step, a counters run too small for the new size is
+    // replaced from the new range's start, the rest enters the pool, and the
+    // allocation map is expanded with the new range marked as the pool's.
+    // False when the store can't grow (its bound, its device): the caller
+    // fails as before. `needed_l0` is what the pool must hold (its callers'
+    // refill target): the new range gives the part the pool does not hold.
+    bool grow_store(uint64_t needed_l0)
+    {
+        if (init_store_mode_ || growing_) {
+            return false;
+        }
+
+        FlagScope growing(growing_);
+        UnboundedWindowScope window(*this);
+
+        constexpr int32_t top = ALLOCATION_MAP_LEVELS - 1;
+        constexpr uint64_t top_unit = uint64_t{1} << top;
+        const uint64_t map_step = Store::ALLOCATION_MAP_SIZE_STEP;
+        constexpr uint64_t MIN_STEP = uint64_t{16} << 20;
+        constexpr uint64_t MAX_STEP = uint64_t{1} << 30;
+
+        auto sb = get_superblock();
+        const uint64_t old_size = sb->file_size();
+        // E9: the shortfall, not the target (the pool's holdings were asked
+        // again as new space: a growth the bound allows was refused).
+        const uint64_t held = allocation_pool_->level0_total();
+        const uint64_t shortfall = needed_l0 > held ? needed_l0 - held : 0;
+        const uint64_t needed = (shortfall + top_unit) * BASIC_BLOCK_SIZE;
+
+        uint64_t step = std::clamp<uint64_t>(old_size / 4, MIN_STEP, MAX_STEP);
+        step = std::max(step, needed * 2);
+
+        // A counters run too small for the new size is replaced by one for
+        // twice the size, carved from the new range.
+        auto run_for = [&](uint64_t size) {
+            uint64_t blocks = counters_run_blocks(size / BASIC_BLOCK_SIZE * 2);
+            return div_up(blocks, top_unit) * top_unit;
+        };
+        // FG3: the run is planned for the step as it will be, rounded (the
+        // unrounded one fitted the run, the rounded file outgrew it).
+        step = div_up(step, map_step) * map_step;
+        uint64_t run_blocks = 0;
+        if ((old_size + step) / BASIC_BLOCK_SIZE > counters_run_capacity(sb->global_block_counters_blocks())) {
+            run_blocks = run_for(old_size + step);
+            step += run_blocks * BASIC_BLOCK_SIZE;
+            run_blocks = run_for(old_size + step);
+        }
+        step = div_up(step, map_step) * map_step;
+
+        // The bound: max_file_size(), and what the device can reach (a
+        // partition, a caller's region).
+        uint64_t bound = store_->max_file_size();
+        const uint64_t device_bound = store_->device_max_size() / map_step * map_step;
+        if (device_bound != ~uint64_t{0} / map_step * map_step && (bound == 0 || device_bound < bound)) {
+            bound = device_bound;
+        }
+        if (bound > 0 && old_size + step > bound) {
+            step = bound > old_size ? (bound - old_size) / map_step * map_step : 0;
+            // FG3: the run was planned for the unclamped step; the clamped
+            // one may need none (a planned run refused a growth the store
+            // could make), or a smaller one.
+            if (run_blocks > 0) {
+                if ((old_size + step) / BASIC_BLOCK_SIZE <= counters_run_capacity(sb->global_block_counters_blocks())) {
+                    run_blocks = 0;
+                }
+                else {
+                    run_blocks = std::min(run_blocks, run_for(old_size + step));
+                }
+            }
+        }
+
+        // While a retired run waits for its consistency point, the current
+        // run is replaced only if no header has read it yet: no consistency
+        // point since it was made. Otherwise the step stays within its
+        // capacity.
+        bool free_current = false;
+        if (run_blocks > 0 && sb->has_retired_counters())
+        {
+            if (sb->retired_counters_cp() == sb->consistency_point_sequence_id() + 2) {
+                free_current = true;
+            }
+            else {
+                uint64_t cap = counters_run_capacity(sb->global_block_counters_blocks()) * BASIC_BLOCK_SIZE;
+                cap = cap / map_step * map_step;
+                step = cap > old_size ? std::min(step, cap - old_size) : 0;
+                run_blocks = 0;
+            }
+        }
+
+        if (step < needed + run_blocks * BASIC_BLOCK_SIZE) {
+            return false;
+        }
+
+        const uint64_t new_size = old_size + step;
+        if (auto res = store_->grow_file(new_size); !res) {
+            // Nothing has changed yet: a device out of space is a store that
+            // can't grow (the caller reports OUT_OF_SPACE), not a failure.
+            if (res.error().code() == static_cast<uint64_t>(ErrorCode::OUT_OF_SPACE)) {
+                return false;
+            }
+            fail_snapshot(fmt::format("The store can't grow from {} to {} bytes: {}",
+                                      old_size, new_size, std::string(res.error().message())),
+                          static_cast<ErrorCode>(error_code(res.error())));
+        }
+
+        const uint64_t from = old_size / BASIC_BLOCK_SIZE;
+        const uint64_t to = new_size / BASIC_BLOCK_SIZE;
+        constexpr uint64_t max_units = AllocationMetadataT::ALC_SIZE_MAX - 1;
+
+        // What the map marks allocated: the new run, and what the pool takes.
+        ArenaBuffer<AllocationMetadataT> taken;
+        uint64_t pos = from;
+        for (uint64_t end = from + run_blocks; pos < end;) {
+            uint64_t units = std::min((end - pos) / top_unit, max_units);
+            taken.push_back(AllocationMetadataT::from_ln(pos, units, top));
+            pos += units * top_unit;
+        }
+
+        if (!allocation_pool_->has_room(top)) {
+            return_small_extents(allocation_map_leaf_cost());
+        }
+        while (pos < to)
+        {
+            uint64_t units = std::min((to - pos) / top_unit, max_units);
+            auto alc = AllocationMetadataT::from_ln(pos, units, top);
+            if (!allocation_pool_->add(alc)) {
+                break;  // the rest stays free in the map, for refills
+            }
+            taken.push_back(alc);
+            pos += units * top_unit;
+        }
+
+        allocation_map_ctr_->expand(to - from);
+        allocation_map_ctr_->setup_bits(taken.span(), true);
+
+        sb->set_file_size(new_size);
+
+        if (run_blocks > 0)
+        {
+            const uint64_t old_pos = sb->global_block_counters_file_pos() / BASIC_BLOCK_SIZE;
+            const uint64_t old_blocks = sb->global_block_counters_blocks();
+            if (free_current) {
+                ArenaBuffer<AllocationMetadataT> run;
+                for (uint64_t p = old_pos, left = old_blocks; left > 0;) {
+                    uint64_t n = std::min(left, max_units);
+                    run.push_back(AllocationMetadataT::from_ln(p, n, 0));
+                    p += n;
+                    left -= n;
+                }
+                allocation_map_ctr_->setup_bits(run.span(), false);
+            }
+            else {
+                // Consistency point c + 1 writes one area of the new run; once
+                // c + 2 has written the other, no header reads the old one.
+                sb->set_retired_counters(old_pos * BASIC_BLOCK_SIZE, old_blocks,
+                                         sb->consistency_point_sequence_id() + 2);
+            }
+            sb->set_global_block_counters_file_pos(from * BASIC_BLOCK_SIZE);
+            sb->set_global_block_counters_blocks(run_blocks);
+        }
+
+        return true;
+    }
+
+    // The retired counters run's extents, freed by consistency point
+    // retired_counters_cp (G4).
+    void free_retired_counters(Superblock* sb, ArenaBuffer<AllocationMetadataT>& frees)
+    {
+        if (do_consistency_point_ && sb->has_retired_counters() &&
+            sb->consistency_point_sequence_id() + 1 >= sb->retired_counters_cp())
+        {
+            constexpr uint64_t max_units = AllocationMetadataT::ALC_SIZE_MAX - 1;
+            uint64_t p = sb->retired_counters_pos() / BASIC_BLOCK_SIZE;
+            for (uint64_t left = sb->retired_counters_blocks(); left > 0;) {
+                uint64_t n = std::min(left, max_units);
+                frees.push_back(AllocationMetadataT::from_ln(p, n, 0));
+                p += n;
+                left -= n;
+            }
+            sb->set_retired_counters(0, 0, 0);
+        }
     }
 
     // Refills the pool from the allocation map with free blocks of the
@@ -854,6 +1286,7 @@ public:
 
         // The previous snapshot left this block in the pool, see prepare().
         AllocationMetadataT allocation = allocate_system_block(SUPERBLOCK_ALLOCATION_LEVEL);
+        born_.push_back(allocation);
 
         if (MMA_UNLIKELY(init_store_mode_)) {
             awaiting_init_allocations_.push_back(allocation);
@@ -929,6 +1362,10 @@ public:
             uint64_t before = allocation_pool_->level0_total();
             refill_allocation_pool(0, required);
 
+            if (allocation_pool_->level0_total() <= before && grow_store(required)) {
+                continue;
+            }
+
             if (allocation_pool_->level0_total() <= before) {
                 fail_snapshot(fmt::format(
                     "No free space for an allocation map update: it needs {} blocks, "
@@ -947,6 +1384,18 @@ public:
 
     // Copies the allocation map leaves of the allocations (touch_bits), so
     // that their bits can be changed later without allocating.
+    // The 4 KiB blocks this snapshot's map freed in prepare(): what a trim
+    // pass may find (docs/raw-device-design.md, R3).
+    uint64_t freed_blocks() const noexcept { return freed_blocks_; }
+
+    static uint64_t blocks_of(Span<const AllocationMetadataT> span) noexcept {
+        uint64_t n{};
+        for (const auto& alc: span) {
+            n += alc.size1();
+        }
+        return n;
+    }
+
     void touch_allocation_map(ArenaBuffer<AllocationMetadataT>& allocations)
     {
         allocations.sort();
@@ -1012,12 +1461,16 @@ public:
         {            
             // Mark blocks as free            
             allocation_map_ctr_->setup_bits(all_postponed_deallocations.span(), false);
+            freed_blocks_ += blocks_of(all_postponed_deallocations.span());
+            free_at_commit(Span<const AllocationMetadataT>(all_postponed_deallocations.span()));
         }
 
         // The list is cleared by commit(): a rollback after prepare() keeps
         // the entries of the snapshots before this one.
         if (consistency_point && head_snapshot_descriptor_) {
             allocation_map_ctr_->setup_bits(head_snapshot_descriptor_->postponed_deallocations().span(), false);
+            freed_blocks_ += blocks_of(head_snapshot_descriptor_->postponed_deallocations().span());
+            free_at_commit(Span<const AllocationMetadataT>(head_snapshot_descriptor_->postponed_deallocations().span()));
         }
     }
 
@@ -1035,17 +1488,51 @@ public:
 
     void register_allocation(const AllocationMetadataT&) {}
 
+    // The commit's own updates in L0 blocks: an insert into the history and
+    // into the directory, a copied path and a split of each node on it and
+    // a new root (2 H + 1 nodes each). Counted again after a directory
+    // update (set_root_legacy()); the history grows in prepare().
+    uint64_t commit_reserve_{~uint64_t{0}};
+    // The header slot prepare() wrote, or may have (rollback() invalidates it).
+    uint64_t prepared_header_slot_{};
+    bool header_at_risk_{false};
+    bool preparing_{false};
+
+    uint64_t commit_reserve_blocks()
+    {
+        if (MMA_UNLIKELY(commit_reserve_ == ~uint64_t{0})) {
+            auto path = [](const auto& ctr) -> uint64_t {
+                return ctr ? (2 * static_cast<uint64_t>(ctr->tree_height()) + 1) * node_blocks(*ctr) : 0;
+            };
+            commit_reserve_ = path(history_ctr_) + path(directory_ctr_);
+        }
+        return commit_reserve_;
+    }
+
+    // ST1: on another fiber than the one that began the writer, its lock
+    // is taken over (StoreBase::adopt_writer()). Only while this writer is
+    // the store's (open: not committed or rolled back).
+    void adopt_writer_lock() noexcept
+    {
+        if (is_open()) {
+            store_->adopt_writer();
+        }
+    }
+
     void prepare(ConsistencyPoint cp)
     {
+        adopt_writer_lock();
         if (MMA_UNLIKELY(!is_active())) {
-            MEMORIA_MAKE_GENERIC_ERROR(
+            throw_error(make_error(ErrorCode::CONFLICT, 
                 "Snapshot {} can't be prepared: {}", snapshot_id(), state_description()
-            ).do_throw();
+            ));
         }
+        store_->check_if_open();
 
         // A failure in the middle of prepare() leaves the snapshot's trees
         // updated halfway, and prepare() can't be repeated.
         try {
+            FlagScope preparing(preparing_);
             prepare_active_snapshot(cp);
         }
         catch (...) {
@@ -1063,7 +1550,11 @@ private:
             }
 
             if (cp == ConsistencyPoint::AUTO) {
-                do_consistency_point_ =
+                if (consistency_point_snapshot_descriptor_ &&
+                    consistency_point_snapshot_descriptor_->start_time() == 0) {
+                    consistency_point_snapshot_descriptor_->set_start_time(store_->opened_at_);
+                }
+                do_consistency_point_ = store_->sync_commits() ||
                         consistency_point_snapshot_descriptor_
                     ->should_make_consistency_point(snapshot_descriptor_);
             }
@@ -1076,6 +1567,12 @@ private:
             flush_open_containers();
 
             auto eviction_ops = store_->prepare_eviction(); // reader synchronous
+
+            // QUEUE: the snapshots evicted have no history entries and no
+            // blocks of their own to free (the queue has them).
+            if (queue_mode_) {
+                eviction_ops.clear();
+            }
 
             for (const auto& update_op: eviction_ops)
             {
@@ -1109,15 +1606,39 @@ private:
                 meta.set_parent_snapshot_id(parent_snapshot_id_);
             }
 
-            history_ctr_->upsert_key(sb->snapshot_id(), meta);
+            if (!queue_mode_) {
+                history_ctr_->upsert_key(sb->snapshot_id(), meta);
+            }
+
+            // Cow (B8, B9): the flush point, after the history's updates (their
+            // new IDs go in the batch, and the commit's reserve is priced so)
+            // and before the allocation map's.
+            remove_dead_block_ids();
+            flush_block_ids();
 
             // The history of the last consistency point still has the evicted
             // snapshots, and a crash restores it. Without a new consistency
             // point, a block the last one has allocated waits in the head's
             // deferred list for the next one; the others are free now.
             ArenaBuffer<AllocationMetadataT> evicting_blocks;
-            store_->for_all_evicting_snapshots([&](SnapshotDescriptorT* snapshot_descriptor){
+            if (queue_mode_)
+            {
+                // This snapshot replaces the head's superblock. The queue's
+                // entries no live snapshot reaches are freed now.
+                if (head_snapshot_descriptor_) {
+                    auto head_sb = get_superblock(head_snapshot_descriptor_->superblock_ptr());
+                    queue_eviction(AllocationMetadataT::from_ln(
+                        head_sb->superblock_file_pos() / BASIC_BLOCK_SIZE,
+                        1,
+                        CustomLog2(head_sb->superblock_size() / BASIC_BLOCK_SIZE)
+                    ));
+                }
+                evc_released_ = store_->collect_releasable_evictions(evicting_blocks);
+                evc_young_released_ = store_->collect_releasable_young(evicting_blocks);
+            }
+            else store_->for_all_evicting_snapshots([&](SnapshotDescriptorT* snapshot_descriptor){
                 auto snp = store_->do_open_writable(snapshot_descriptor, [&](const BlockID& id, const AllocationMetadataT& meta){
+                    note_dead_block_id(id);
                     if (!do_consistency_point_ && allocated_in_consistency_point(meta)) {
                         add_cp_postponed_deallocation(meta);
                     }
@@ -1127,6 +1648,8 @@ private:
                 }, true);
                 snp->remove_all_blocks(&counters_);
             });
+
+            free_retired_counters(sb.get(), evicting_blocks);
 
             // Also with no evicted blocks: its budget leaves the pool holding
             // R + L, see the assertion before the pool is stored.
@@ -1159,6 +1682,8 @@ private:
             // Now it's safe to actually mark blocks as free
             if (evicting_blocks.size()) {
                 allocation_map_ctr_->setup_bits(evicting_blocks.span(), false);
+                freed_blocks_ += blocks_of(evicting_blocks.span());
+                free_at_commit(Span<const AllocationMetadataT>(evicting_blocks.span()));
             }
 
             // touch_allocation_map() above runs even without evicted blocks,
@@ -1178,8 +1703,16 @@ private:
                 ).do_throw();
             }
 
+            // From here a consistency point's header may reach its slot, even
+            // if do_prepare() then fails (a write that lands and is reported
+            // failed): a rollback invalidates the slot. Kept here, as
+            // rollback() runs in the destructor too, where get_superblock(),
+            // a virtual of the derived class, can't be called.
+            if (do_consistency_point_) {
+                header_at_risk_ = true;
+                prepared_header_slot_ = (sb->consistency_point_sequence_id() + 1) % 2;
+            }
             store_->do_prepare(Base::snapshot_descriptor_, cp, do_consistency_point_, sb, this);
-
             state_ = State::PREPARED;
         }
     }
@@ -1188,15 +1721,21 @@ public:
 
     void commit(ConsistencyPoint cp)
     {
+        adopt_writer_lock();
         if (is_active()) {
             prepare(cp);
         }
 
         if (MMA_UNLIKELY(state_ != State::PREPARED)) {
-            MEMORIA_MAKE_GENERIC_ERROR(
+            throw_error(make_error(ErrorCode::CONFLICT, 
                 "Snapshot {} can't be committed: {}", snapshot_id(), state_description()
-            ).do_throw();
+            ));
         }
+        // E53: the store closed under a prepared writer: nothing it does
+        // now is the store's (its commit terminated in the noexcept part).
+        store_->check_if_open();
+
+        store_->forget_blocks(forget_at_commit_.span());
 
         // The deallocations deferred to a consistency point are done if this
         // snapshot made one, else they wait in the new head.
@@ -1210,7 +1749,15 @@ public:
         }
 
         store_->do_commit(Base::snapshot_descriptor_, do_consistency_point_, this);
+        // Attached: the snapshot is the head, and a rollback now would give
+        // its blocks away. What is left does not throw (out of memory
+        // terminates).
         state_ = State::COMMITTED;
+        store_->return_born_buffer(std::move(born_));
+        [&]() noexcept {
+            store_->commit_dead_block_ids(dead_ids_swept_, std::move(dead_ids_freed_));
+            publish_placements();
+        }();
     }
 
     // Discards the snapshot and releases the writer lock. If prepare() has
@@ -1218,11 +1765,28 @@ public:
     // this process forgets the snapshot: a reopened store starts from it.
     void rollback()
     {
+        adopt_writer_lock();
         if (MMA_UNLIKELY(!is_open())) {
-            MEMORIA_MAKE_GENERIC_ERROR(
+            throw_error(make_error(ErrorCode::CONFLICT, 
                 "Snapshot {} can't be rolled back: {}", snapshot_id(), state_description()
-            ).do_throw();
+            ));
         }
+
+        // prepare() wrote this snapshot's consistency point, or may have: on
+        // disk it is the last one, and the blocks it reaches are free again
+        // after this. (If the header did not land, the slot held the
+        // consistency point before the store's last one: losing it leaves
+        // the last one.)
+        const bool header_written = header_at_risk_;
+
+        store_->hold_blocks(forget_at_commit_.span(), false);
+        forget_at_commit_.clear();
+        // Nothing reaches what it created: not written back later.
+        store_->forget_blocks(born_.span());
+        // Some of them may have been written back before: off the trimmed
+        // runs, as at a commit.
+        store_->untrim(born_.span());
+        store_->return_born_buffer(std::move(born_));
 
         *allocation_pool_ = pool_checkpoint_;
         allocation_pool_->assert_invariants();
@@ -1230,6 +1794,24 @@ public:
             head_snapshot_descriptor_->truncate_postponed_deallocations(head_cp_deallocations_at_start_);
         }
         state_ = State::ROLLED_BACK;
+
+        // Before the writer lock is released: no commit reuses the blocks
+        // while the header can open. If the write fails, the device has
+        // failed, and the store is to be opened again (the rolled-back
+        // consistency point may be the one it opens; nothing has reused
+        // its blocks yet).
+        try {
+            if (header_written) {
+                store_->invalidate_header_slot(prepared_header_slot_);
+            }
+        }
+        catch (const std::exception& ex) {
+            store_->refuse_writers(fmt::format(
+                "the header of rolled-back snapshot {} could not be invalidated ({}); open the store again",
+                Base::snapshot_descriptor_->snapshot_id(), ex.what()));
+            store_->do_rollback(Base::snapshot_descriptor_);
+            throw;
+        }
         store_->do_rollback(Base::snapshot_descriptor_);
     }
 
@@ -1255,9 +1837,43 @@ public:
         return Base::snapshot_id();
     }
 
+    // The system containers' IDs are the store's (B18): a container made or
+    // imported under one put a BlockMap root into a CowLite superblock (an
+    // assertion), a history into a QUEUE store, a directory under the
+    // writer's own handle.
+    static void check_user_ctr_id(const CtrID& ctr_id, const char* what)
+    {
+        if (MMA_UNLIKELY(ctr_id == DirectoryCtrID || ctr_id == AllocationMapCtrID ||
+                         ctr_id == HistoryCtrID || ctr_id == BlockMapCtrID)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "{}: {} is a system container's ID", what, ctr_id));
+        }
+    }
+
+    Expected<void> check_ctr_reference(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ check_user_ctr_id(ctr_id, "set_ctr_reference"); });
+    }
+
+    // B5: a directory update for user container `name` (an import, a
+    // create) is the user's mutation: it reserves the directory's path with
+    // the commit's room. As the directory's own it reserved none: imports
+    // into a full store used up the room the commit and close() need, and a
+    // create refused in its directory update had allocated its root (a leak).
+    void reserve_directory_update(const CtrID& name)
+    {
+        if (!directory_ctr_) {
+            return;
+        }
+        const uint64_t height = static_cast<uint64_t>(directory_ctr_->tree_height());
+        reserve_blocks_legacy(name, 3 * height + 2,
+            static_cast<int32_t>(node_blocks(*directory_ctr_) * BASIC_BLOCK_SIZE));
+    }
+
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> create(const TypeSignature& decl, const CtrID& ctr_id)
     {
+        check_user_ctr_id(ctr_id, "create");
         checkIfConainersCreationAllowed();
+        reserve_directory_update(ctr_id);
         return this->create_ctr_instance(decl, ctr_id);
     }
 
@@ -1265,6 +1881,7 @@ public:
     {
         checkIfConainersCreationAllowed();
         auto ctr_id = createCtrName();
+        reserve_directory_update(ctr_id);
         return this->create_ctr_instance(decl, ctr_id);
     }
 
@@ -1280,11 +1897,31 @@ public:
 
     virtual bool drop_ctr(const CtrID& ctr_id)
     {
+        check_user_ctr_id(ctr_id, "drop_ctr");
         check_updates_allowed_legacy();
+        if (MMA_UNLIKELY(state_ != State::ACTIVE)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't drop containers: {}", snapshot_id(), state_description()
+            ));
+        }
+
+        // A drop drops the containers it references: one that references
+        // itself, or two that reference each other, recursed without end.
+        if (dropping_ctrs_.find(ctr_id) != dropping_ctrs_.end()) {
+            return true;
+        }
 
         auto ctr = this->find(ctr_id);
         if (ctr) {
-            ctr->drop();
+            dropping_ctrs_.insert(ctr_id);
+            try {
+                ctr->drop();
+            }
+            catch (...) {
+                dropping_ctrs_.erase(ctr_id);
+                throw;
+            }
+            dropping_ctrs_.erase(ctr_id);
             return true;
         }
         else {
@@ -1298,11 +1935,18 @@ public:
 
     CtrID clone_ctr(const CtrID& ctr_name, const CtrID& new_ctr_name)
     {
+        check_user_ctr_id(ctr_name, "clone_ctr");
+        unsupported_in_queue_mode("container clones (shared subtrees)");
+        check_updates_allowed_legacy();
+        if (MMA_UNLIKELY(state_ != State::ACTIVE)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't clone containers: {}", snapshot_id(), state_description()
+            ));
+        }
         auto root_id = this->get_root_id_legacy(ctr_name);
-        auto block = this->get_block_legacy(root_id);
-
-        if (block)
+        if (root_id.is_set())
         {
+            auto block = this->get_block_legacy(root_id);
             auto ctr_hash = block->ctr_type_hash();
             auto ctr_intf = ProfileMetadata<Profile>::local()->get_container_operations(ctr_hash);
 
@@ -1310,14 +1954,17 @@ public:
         }
         else {
             auto sb = get_superblock();
-            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} does not exist in snapshot {} ", ctr_name, sb->snapshot_id()).do_throw();
+            throw_error(make_error(ErrorCode::NOT_FOUND, "Container with name {} does not exist in snapshot {} ", ctr_name, sb->snapshot_id()));
         }
     }
 
 
     virtual void set_transient(bool transient)
     {
-        check_updates_allowed_legacy();
+        check_history_updates_allowed();
+        if (!transient) {
+            unsupported_in_queue_mode("persistent snapshots");
+        }
         snapshot_descriptor_->set_transient(transient);
     }
 
@@ -1325,6 +1972,7 @@ public:
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id) {
+        check_user_ctr_id(ctr_id, "find");
         return Base::find(ctr_id);
     }
 
@@ -1403,6 +2051,7 @@ public:
 
                 auto prev_id = sb->allocator_root_id();
                 sb->allocator_root_id() = root;
+                allocator_root_version_++;
 
                 if (prev_id.is_set())
                 {
@@ -1438,6 +2087,7 @@ public:
 
                 auto prev_id = sb->blockmap_root_id();
                 sb->blockmap_root_id() = root;
+                blockmap_root_version_++;
                 if (prev_id.is_set())
                 {
                     unref_ctr_root(prev_id);
@@ -1450,9 +2100,13 @@ public:
         else {
             if (root.is_set())
             {
+                // The directory first: refused (OUT_OF_SPACE), it has changed
+                // nothing, and the root keeps its count (RS1, CN1).
+                auto prev_id = directory_ctr_->replace_and_return(ctr_id, root);
+                // The directory may have grown a level: the commit's room is
+                // counted again (creates raised it within one snapshot).
+                commit_reserve_ = ~uint64_t{0};
                 ref_block_legacy(root);
-
-                auto prev_id = directory_ctr_->replace_and_return(ctr_id, root);         
                 if (prev_id)
                 {
                     unref_ctr_root(prev_id.value());
@@ -1469,6 +2123,18 @@ public:
     }
 
     void checkIfConainersCreationAllowed() {
+    }
+
+    // ST2: history changes (transient, snapshot and branch removal) only
+    // while ACTIVE: prepared, the history entry is written already; past
+    // it, the snapshot is the history's.
+    void check_history_updates_allowed()
+    {
+        if (MMA_UNLIKELY(state_ != State::ACTIVE)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be updated: {}", snapshot_id(), state_description()
+            ));
+        }
     }
 
     void check_updates_allowed_legacy()
@@ -1505,7 +2171,12 @@ public:
         return catch_as_error([&]{ return this->reserve_blocks_legacy(ctr_id, blocks, block_size); });
     }
 
-    void reserve_blocks_legacy(const CtrID& ctr_id, uint64_t blocks, int32_t block_size)
+    Expected<void> reserve_blocks_to_free(const CtrID& ctr_id, uint64_t blocks, int32_t block_size) override
+    {
+        return catch_as_error([&]{ return this->reserve_blocks_legacy(ctr_id, blocks, block_size, true); });
+    }
+
+    void reserve_blocks_legacy(const CtrID& ctr_id, uint64_t blocks, int32_t block_size, bool frees = false)
     {
         check_updates_allowed_legacy();
 
@@ -1526,7 +2197,22 @@ public:
         uint64_t reserve = allocation_pool_reserve();
         allocation_pool_->set_reserve(reserve);
 
-        uint64_t required = reserve + blocks * (node_l0 + blockmap_update_cost());
+        // A mutation of a data container leaves room for the commit's own
+        // updates (the history's and the directory's paths): a snapshot
+        // refused for space commits what it did (docs/error-model.md).
+        const uint64_t commit_blocks = (preparing_ || ctr_id == HistoryCtrID || ctr_id == DirectoryCtrID) ?
+                0 : commit_reserve_blocks();
+        // The commit's updates come before the flush point (B8): in the batch.
+        // A mutation that is not a removal leaves the room of removals: a
+        // store refused an insert for space commits what it did and then
+        // removes a range of the container (two of its paths: copy on write,
+        // a removal copies too) and commits that. The last insert that passed
+        // may have used its own path, the commit its own updates: the room
+        // is two paths and a commit more.
+        const bool room = !frees && commit_blocks > 0;
+        const uint64_t nodes = room ? 3 * blocks : blocks;          // at node_l0 each
+        const uint64_t system = room ? 2 * commit_blocks : commit_blocks;  // L0 blocks
+        uint64_t required = reserve + nodes * node_l0 + system + blockmap_cost_for(nodes + system);
 
         while (allocation_pool_->level0_total() < required || allocation_pool_->blocks_at(level) < blocks)
         {
@@ -1536,6 +2222,10 @@ public:
             uint64_t at_level = allocation_pool_->blocks_at(level);
             uint64_t needed = std::max<uint64_t>(required, before + (blocks > at_level ? (blocks - at_level) << level : 0));
             refill_allocation_pool(level, needed);
+
+            if (allocation_pool_->level0_total() <= before && had_room && grow_store(needed)) {
+                continue;
+            }
 
             if (allocation_pool_->level0_total() <= before)
             {
@@ -1590,6 +2280,11 @@ public:
 
     virtual void ref_block_legacy(const BlockID& block_id)
     {
+        if (queue_mode_) {
+            queue_refs_[block_id].delta++;
+            return;
+        }
+
         auto ii = counters_ptr_->find(block_id);
         if (ii != counters_ptr_->end()) {
             ii->second.inc();
@@ -1599,7 +2294,42 @@ public:
         }
     }
 
+    // QUEUE: a block whose references reach zero is freed; one whose
+    // content moved to another node alone, any other with its subtree.
+    void queue_unref_block(const BlockID& block_id)
+    {
+        auto& refs = queue_refs_[block_id];
+        refs.delta--;
+        const int32_t count = (refs.born ? 0 : 1) + refs.delta;
+        if (count > 0) {
+            return;
+        }
+        if (MMA_UNLIKELY(count < 0)) {
+            panic("Block {} of snapshot {} has {} references", block_id, snapshot_id(), count);
+        }
+
+        const bool moved = refs.moved;
+        queue_refs_.erase(block_id);
+
+        if (!moved)
+        {
+            auto block = this->get_block_legacy(block_id);
+            auto blk_intf = ProfileMetadata<Profile>::local()
+                    ->get_block_operations(block->ctr_type_hash(), block->block_type_hash());
+
+            blk_intf->for_each_child(block.block(), [&](const BlockID& child_id){
+                queue_unref_block(child_id);
+            });
+        }
+
+        remove_block(block_id);
+    }
+
     virtual void unref_block_legacy(const BlockID& block_id) {
+        if (queue_mode_) {
+            return queue_unref_block(block_id);
+        }
+
         return unref_block_legacy(block_id, [&](){
             auto block = this->get_block_legacy(block_id);
 
@@ -1671,6 +2401,29 @@ public:
 
         if (MMA_UNLIKELY((bool)removing_blocks_consumer_fn_)) {
             removing_blocks_consumer_fn_(id, block_alc);
+            return;
+        }
+
+        note_dead_block_id(id);
+
+        if (queue_mode_)
+        {
+            // A block the head has allocated waits in the eviction queue
+            // until no live snapshot reaches it; one born in this snapshot
+            // is free now.
+            auto head_status = head_allocation_map_ctr_
+                ? head_allocation_map_ctr_->get_allocation_status(block_alc.level(), block_alc.position())
+                : decltype(head_allocation_map_ctr_->get_allocation_status(0, 0)){};
+
+            if (head_status && head_status.value() != AllocationMapEntryStatus::FREE) {
+                queue_eviction(block_alc);
+            }
+            else {
+                store_->forget_blocks(Span<const AllocationMetadataT>(&block_alc, 1));
+                if (!allocation_pool_->add(block_alc)) {
+                    add_postponed_deallocation(block_alc);
+                }
+            }
         }
         else
         {
@@ -1687,7 +2440,9 @@ public:
                 {
                     // If the block is FREE in the HEAD snapshot, it is also FREE
                     // in the CONSISTENCY POINT snapshot. So we are just marking it FREE
-                    // in this snapshot. It's immediately reusable.
+                    // in this snapshot. It's immediately reusable, and its
+                    // cached bytes are dead (docs/raw-device-design.md, R6).
+                    store_->forget_blocks(Span<const AllocationMetadataT>(&block_alc, 1));
 
                     // Returning the block to the pool of available blocks
                     if (!allocation_pool_->add(block_alc)) {
@@ -1748,6 +2503,10 @@ public:
         new_block->snapshot_id() = snapshot_id();
         new_block->set_references(0);
 
+        if (queue_mode_) {
+            queue_refs_[new_block->id()] = QueueRefs{0, true, false};
+        }
+
         return SharedBlockPtr{shared};
     }
 
@@ -1773,12 +2532,12 @@ public:
 
         auto shared = allocate_block(position, initial_size, ctr_id == BlockMapCtrID);
 
-        if (consistency_point_snapshot_descriptor_) {
-            consistency_point_snapshot_descriptor_->add_allocated(scale_factor);
-        }
-
         BlockType* block = shared->get();
         block->snapshot_id() = snapshot_id();
+
+        if (queue_mode_) {
+            queue_refs_[block->id()] = QueueRefs{0, true, false};
+        }
 
         return shared;
     }
@@ -1792,55 +2551,162 @@ public:
         return ptr;
     }
 
-    void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
+    // OLTP copy_to() with compaction (docs/oltp-store-design.md, P9): the
+    // container `ctr_id` of another store's snapshot, its blocks allocated
+    // anew in the order of a walk by levels (a leaf scan of the copy reads
+    // forward), their children's ids resolved to the copies.
+    void import_compacted(SWMRStoreSnapshotBase<Profile>& src, const CtrID& ctr_id)
     {
         check_updates_allowed_legacy();
 
-        MyType* txn = memoria_dynamic_pointer_cast<MyType>(ptr).get();
+        BlockID root_id = src.get_root_id_legacy(ctr_id);
+        if (root_id.is_null()) {
+            MEMORIA_MAKE_GENERIC_ERROR("Container {} has no root to copy", ctr_id).do_throw();
+        }
 
-        auto root_id = this->get_root_id_legacy(name);
-        if (root_id)
+        std::vector<BlockID> order{root_id};
+        for (size_t c = 0; c < order.size(); c++)
         {
-            auto root_id = txn->get_root_id_legacy(name);
+            auto block = src.get_block_legacy(order[c]);
+            auto ops = ProfileMetadata<Profile>::local()
+                    ->get_block_operations(block->ctr_type_hash(), block->block_type_hash());
+            ops->for_each_child(block.block(), [&](const BlockID& child_id){
+                order.push_back(child_id);
+            });
+        }
 
-            if (root_id)
-            {
-                set_root_legacy(name, root_id);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snapshot_id()).do_throw();
-            }
+        // Two passes, no block held across them (BC4: a container larger
+        // than the cache is copied within its bound): the copies are made
+        // in `order` (their positions by levels) with the source's bytes,
+        // then each is got again (a block of this snapshot: mutable, dirty)
+        // and its child IDs resolved to the copies'.
+        ska::flat_hash_map<BlockID, BlockID> copies;
+        std::vector<BlockID> copy_ids;
+        copy_ids.reserve(order.size());
+        for (const BlockID& id: order)
+        {
+            auto block = src.get_block_legacy(id);
+            auto copy = create_block_legacy(block->memory_block_size(), ctr_id);
+            BlockType* bytes = copy.block();
+            const BlockID new_id = bytes->id();
+            std::memcpy(bytes, block.block(), block->memory_block_size());
+            bytes->id() = new_id;
+            bytes->snapshot_id() = snapshot_id();
+            copies[id] = new_id;
+            copy_ids.push_back(new_id);
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} already exists in snapshot {}", name, snapshot_id()).do_throw();
+
+        struct Resolver: IBlockOperations<Profile>::IDValueResolver {
+            const ska::flat_hash_map<BlockID, BlockID>& copies;
+            Resolver(const ska::flat_hash_map<BlockID, BlockID>& c): copies(c) {}
+
+            BlockID resolve_id(const BlockID& id) const override {
+                auto ii = copies.find(id);
+                if (MMA_UNLIKELY(ii == copies.end())) {
+                    MEMORIA_MAKE_GENERIC_ERROR(
+                        "A block of the container being copied refers to {}, not in the container", id
+                    ).do_throw();
+                }
+                return ii->second;
+            }
+        } resolver(copies);
+
+        for (const BlockID& id: copy_ids)
+        {
+            auto block = this->get_block_legacy(id);
+            if (MMA_UNLIKELY(!block.shared()->is_mutable())) {
+                MEMORIA_MAKE_GENERIC_ERROR("The copy {} is not this snapshot's block", id).do_throw();
+            }
+            BlockType* copy = const_cast<BlockType*>(block.block());
+            auto ops = ProfileMetadata<Profile>::local()
+                    ->get_block_operations(copy->ctr_type_hash(), copy->block_type_hash());
+            ops->cow_resolve_ids(copy, &resolver);
         }
+
+        set_root_legacy(ctr_id, copies[root_id]);
+    }
+
+    // A container of another snapshot of this store, its tree shared
+    // (set_root_legacy() counts the root's new reference): a new one here
+    // (import_new_ctr_from), or one replacing this snapshot's (import_ctr_from).
+    // Snapshots of another store, or a container open in this snapshot (its
+    // object holds the root it replaces), are refused.
+    void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
+    {
+        import_ctr(ptr, name, false);
     }
 
     void import_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
     {
-        check_updates_allowed_legacy();
-
-        MyType* txn = memoria_dynamic_pointer_cast<MyType>(ptr).get();
-
-        auto root_id = this->get_root_id_legacy(name);
-        if (root_id)
-        {
-            auto root_id = txn->get_root_id_legacy(name);
-            if (root_id)
-            {
-                set_root_legacy(name, root_id);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snapshot_id()).do_throw();
-            }
-        }
-        else {
-            return import_new_ctr_from(ptr, name);
-        }
+        import_ctr(ptr, name, true);
     }
 
+private:
+    bool is_committed_source() const noexcept override {
+        return state_ == State::COMMITTED;
+    }
+
+    void import_ctr(const ROStoreSnapshotPtr& ptr, const CtrID& name, bool replace)
+    {
+        check_user_ctr_id(name, "import");
+        unsupported_in_queue_mode("container imports (shared subtrees)");
+        check_updates_allowed_legacy();
+        if (MMA_UNLIKELY(state_ != State::ACTIVE)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be updated: {}", snapshot_id(), state_description()
+            ));
+        }
+
+        auto* source = dynamic_cast<SWMRStoreSnapshotBase<Profile>*>(ptr.get());
+        if (MMA_UNLIKELY(!source || source->owning_store() != store_.get())) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "import of container {}: the source is not a snapshot of this store", name
+            ));
+        }
+
+        if (MMA_UNLIKELY(!source->is_committed_source())) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "import of container {}: the source snapshot {} is not committed: its blocks are not the store's",
+                name, source->snapshot_id()
+            ));
+        }
+
+        auto source_root = source->get_root_id_legacy(name);
+        if (MMA_UNLIKELY(!source_root.is_set())) {
+            throw_error(make_error(ErrorCode::NOT_FOUND,
+                "import of container {}: snapshot {} has no such container", name, source->snapshot_id()
+            ));
+        }
+
+        if (this->get_root_id_legacy(name).is_set())
+        {
+            if (MMA_UNLIKELY(!replace)) {
+                throw_error(make_error(ErrorCode::CONFLICT,
+                    "import of container {}: snapshot {} already has it (import_ctr_from() replaces it)", name, snapshot_id()
+                ));
+            }
+            bool open = false;
+            this->instance_pool().for_each_open_ctr(this->self_ptr(), [&](const CtrID& id, auto) {
+                open = open || id == name;
+            });
+            if (MMA_UNLIKELY(open)) {
+                throw_error(make_error(ErrorCode::CONFLICT,
+                    "import of container {}: it is open in snapshot {}; release its objects first", name, snapshot_id()
+                ));
+            }
+        }
+
+        reserve_directory_update(name);
+
+        // A closed object of the container caches the replaced root.
+        this->instance_pool().remove(name);
+        set_root_legacy(name, source_root);
+    }
+
+public:
     bool update_snapshot_metadata(const SnapshotID& snapshot_id, std::function<void (SWMRSnapshotMetadata<ApiProfileT>&)> fn)
     {
+        unsupported_in_queue_mode("snapshot metadata (no history container)");
         bool exists = true;
         history_ctr_->with_value(snapshot_id, [&](const auto& value) {
             using ResultT = std::decay_t<decltype(value)>;
@@ -1870,68 +2736,139 @@ public:
     }
 
 
-    bool visit_snapshot(const SnapshotDescriptorT* descr)
+    // The branch of descr removed: by this writer, or before (its name has
+    // no head, or the head is of a new branch of that name: descr is not
+    // its ancestor). By the name alone, a removed branch's name used again
+    // kept the old branch's fork point for good.
+    bool branch_gone(const SnapshotDescriptorT* descr)
     {
-        auto ii = branch_removal_counters_.find(descr->snapshot_id());
-        if (ii != branch_removal_counters_.end())
-        {
-            if (ii->second.inc() < descr->children().size()) {
+        if (removing_branches_.find(descr->branch()) != removing_branches_.end()) {
+            return true;
+        }
+        auto head = store_->history_tree().get_branch_head(descr->branch());
+        for (const SnapshotDescriptorT* d = head.get(); d && d->sequence_id() >= descr->sequence_id(); d = d->parent()) {
+            if (d == descr) {
                 return false;
             }
-            else {
-                return true;
+        }
+        return true;
+    }
+
+    // The children that stay: not removed by this writer, not transient
+    // snapshots of a removed branch (they are evicted).
+    size_t staying_children(const SnapshotDescriptorT* descr)
+    {
+        size_t n = 0;
+        for (const auto& child: descr->children()) {
+            if (removing_snapshots_.find(child->snapshot_id()) != removing_snapshots_.end()) {
+                continue;
             }
+            if (child->is_transient() && branch_gone(child.get())) {
+                continue;
+            }
+            n++;
         }
-        else {
-            branch_removal_counters_.insert(std::make_pair(descr->snapshot_id(), RWCounter{1}));
-            return descr->children().size() <= 1;
-        }
+        return n;
+    }
+
+    // Whether a branch walk goes on past descr: no child of it stays (the
+    // child the walk came from is removed already; two branches removed
+    // that share a fork point free it, either order, one writer or two).
+    // B13: it counted the walked child once more ("at most one staying"):
+    // a fork point of one other branch was evicted with the branch.
+    bool visit_snapshot(const SnapshotDescriptorT* descr)
+    {
+        return staying_children(descr) == 0;
     }
 
     bool remove_branch(U8StringView branch_name)
     {
+        unsupported_in_queue_mode("branches");
+        check_history_updates_allowed();
+        // The store opens and begins on "main": without it nothing opens
+        // (and a reopen fails).
+        if (MMA_UNLIKELY(branch_name == U8StringView("main"))) {
+            throw_error(make_error(ErrorCode::CONFLICT, "remove_branch: branch 'main' can't be removed, the store opens on it"));
+        }
+        // The writer's snapshot becomes its branch's head when committed: the
+        // branch it removed came back with it (a reopen found it again).
+        if (MMA_UNLIKELY(branch_name == U8StringView(Base::snapshot_descriptor_->branch()))) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "remove_branch: branch '{}' is the writer's own; remove it from a writer on another branch",
+                branch_name));
+        }
         if (removing_branches_.find(branch_name) != removing_branches_.end()) {
            return true;
         }
 
         removing_branches_.insert(branch_name);
+        // A walk that fails halfway (a history update refused for space,
+        // the snapshot ACTIVE) forgets the branch's name: a retry walks again
+        // (it returned at once, and the snapshots the walk had not reached
+        // stayed, of no branch, for good). What the walk marked stays marked;
+        // the next walk passes it.
+        try {
+            return remove_branch_walk(branch_name);
+        }
+        catch (...) {
+            removing_branches_.erase(U8String(branch_name));
+            throw;
+        }
+    }
 
-        using LockGuard = std::lock_guard<std::recursive_mutex>;
+    bool remove_branch_walk(U8StringView branch_name)
+    {
+
+        using LockGuard = std::lock_guard<fibers::recursive_mutex>;
 
         LockGuard rlock(store_->history_mutex());
         auto head = store_->history_tree().get_branch_head(branch_name);
         if (head)
         {
             SnapshotDescriptorT* cd = head.get();
+            U8String walked = branch_name;
 
-            // Up to the snapshot the branch started from: the snapshots
-            // above it are another branch's (the walk took them before,
-            // when that branch had not moved on since: their persistent
-            // snapshots and head became transient, and past the root it
-            // dereferenced null).
-            //
-            // Each snapshot of the branch is marked as of a removed branch:
-            // they stay in the history until the next commit evicts them,
-            // and a crash before it restores that history, where the
-            // branch's head would be a head again (HistoryTree::load()).
-            while (cd && cd->branch() == branch_name && visit_snapshot(cd))
+            while (cd)
             {
-                if (!cd->is_transient()){
-                    remove_snapshot(cd->snapshot_id());
+                // Up to the snapshot the branch started from: the snapshots
+                // above it are another branch's (the walk took them before,
+                // when that branch had not moved on since: their persistent
+                // snapshots and head became transient, and past the root it
+                // dereferenced null).
+                //
+                // Each snapshot of the branch is marked as of a removed
+                // branch: they stay in the history until the next commit
+                // evicts them, and a crash before it restores that history,
+                // where the branch's head would be a head again
+                // (HistoryTree::load()).
+                while (cd && cd->branch() == walked && visit_snapshot(cd))
+                {
+                    if (!cd->is_transient()){
+                        remove_snapshot(cd->snapshot_id(), true);
+                    }
+                    set_removed_branch(cd->snapshot_id(), true);
+
+                    cd = cd->parent();
                 }
-                set_removed_branch(cd->snapshot_id(), true);
 
-                cd = cd->parent();
-            }
+                // The walk stops at a snapshot other branches started from:
+                // it and the branch's snapshots before it stay, for them.
+                // They are still of the removed branch: marked, a reopen
+                // does not make the last of them the branch's head again.
+                const bool at_fork = cd && cd->branch() == walked;
+                while (cd && cd->branch() == walked)
+                {
+                    set_removed_branch(cd->snapshot_id(), true);
+                    cd = cd->parent();
+                }
 
-            // The walk stops at a snapshot other branches started from: it
-            // and the branch's snapshots before it stay, for them. They are
-            // still of the removed branch: marked, a reopen does not make
-            // the last of them the branch's head again.
-            while (cd && cd->branch() == branch_name)
-            {
-                set_removed_branch(cd->snapshot_id(), true);
-                cd = cd->parent();
+                // The branch it started from, removed too (by this writer
+                // or before): its walk stopped at this fork point, for this
+                // branch, and goes on now.
+                if (at_fork || !cd || !branch_gone(cd)) {
+                    break;
+                }
+                walked = cd->branch();
             }
 
             return true;
@@ -1943,8 +2880,37 @@ public:
 
 
 
-    bool remove_snapshot(const SnapshotID& snapshot_id)
+    bool remove_snapshot(const SnapshotID& snapshot_id) {
+        return remove_snapshot(snapshot_id, false);
+    }
+
+    // of_branch: by remove_branch()'s walk, which may take the branch's head.
+    bool remove_snapshot(const SnapshotID& snapshot_id, bool of_branch)
     {
+        unsupported_in_queue_mode("snapshot removal");
+        check_history_updates_allowed();
+        // The history's root is never evicted (its children have no parent
+        // to go to): marked transient it was refused by open() and kept.
+        {
+            using LockGuard = std::lock_guard<fibers::recursive_mutex>;
+            LockGuard rlock(store_->history_mutex());
+            auto descr = store_->history_tree().get(snapshot_id);
+            if (MMA_UNLIKELY(descr && !descr->parent())) {
+                throw_error(make_error(ErrorCode::CONFLICT,
+                    "remove_snapshot: snapshot {} is the history's root; it can't be removed", snapshot_id));
+            }
+            // B13: another branch's head is held by that branch: marked
+            // transient it was never evicted (and stayed the head after a
+            // reopen). The head of the writer's own branch is replaced by
+            // its commit.
+            if (MMA_UNLIKELY(!of_branch && descr &&
+                    descr->branch() != Base::snapshot_descriptor_->branch() &&
+                    store_->history_tree().get_branch_head(descr->branch()).get() == descr.get())) {
+                throw_error(make_error(ErrorCode::CONFLICT,
+                    "remove_snapshot: snapshot {} is the head of branch '{}'; remove_branch() removes a branch",
+                    snapshot_id, descr->branch()));
+            }
+        }
         auto ii = removing_snapshots_.find(snapshot_id);
         if (ii == removing_snapshots_.end())
         {

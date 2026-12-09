@@ -53,6 +53,7 @@ int main(int argc, char** argv, char** envp)
             "Comma-separated suite groups to run, by the suite name up to the first '.' (Map, SSRleSeq, SWMRStores...)")
         ("config", po::value<std::string>(), "Path to config file, defaults to tests2.yaml")
         ("output", po::value<std::string>(), "Path to tests' output directory, defaults to tests2.out in the CWD")
+        ("keep-output", "Keep the output files of passed tests (workers remove them)")
         ("coverage",
             po::value<std::string>()->default_value("tiny"),
             "Test coverage type: smoke, tiny, small, medium, large, xlarge"

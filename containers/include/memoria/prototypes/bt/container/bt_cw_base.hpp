@@ -142,6 +142,13 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
     Expected<void> ctr_upsize_node_2x(this MyType& self, TreePathT& path, size_t level)
     {
         size_t memory_block_size = path[level]->header().memory_block_size();
+        // Past the store's largest block nothing can hold it (it asked the
+        // allocation map for a level it does not have).
+        if (MMA_UNLIKELY(memory_block_size * 2 > static_cast<size_t>(self.store().max_block_size()))) {
+            return make_error(ErrorCode::INVALID_ARGUMENT,
+                "Container {}: a node of {} bytes does not fit the store's largest block of {} bytes",
+                self.name(), memory_block_size * 2, self.store().max_block_size());
+        }
 
         LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
         return self.ctr_resize_block(path, level, memory_block_size * 2);
@@ -153,7 +160,14 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
 
         size_t used_memory_block_size = path[level]->used_memory_block_size();
 
-        size_t min_block_size = 8192;
+        // Not below the size of the container's new nodes: a root is the
+        // largest node of its tree (ctr_reserve_for_update() counts the
+        // nodes at its size), and a root of 8K over 64K leaves reserved an
+        // eighth of a split's blocks. Children made before a smaller size
+        // was set may still be larger.
+        LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
+        size_t min_block_size = std::max<size_t>(8192, metadata.memory_block_size() > 0 ?
+            static_cast<size_t>(metadata.memory_block_size()) : size_t{0});
 
         if (memory_block_size > min_block_size)
         {
@@ -171,8 +185,61 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
     }
 
 
+    // A property or reference entry larger than a quarter of the store's
+    // largest block: refused before anything changes (the root grew past
+    // the largest block, OUT_OF_SPACE, the snapshot failed).
+    void ctr_check_root_entry(this const MyType& self, const char* what, size_t bytes)
+    {
+        const size_t limit = static_cast<size_t>(self.store().max_block_size()) / 4;
+        if (MMA_UNLIKELY(bytes > limit)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Container {}: a {} of {} bytes; at most {} (a quarter of the store's largest block)",
+                self.name(), what, bytes, limit));
+        }
+    }
+
+    // B5 step 2: an entry that grows the root (ctr_upsize_node_2x() up to a
+    // root of S bytes allocates less than 2S) reserves 2 blocks of S before
+    // the mutation's own reservation; the two needs together are within the
+    // larger of the two reservations (each leaves room three times its
+    // allocations). Refused, nothing has changed and the snapshot stays
+    // ACTIVE (it failed it in a refill during the upsizes).
+    //
+    // B5 Pre: entries that overflow the largest root only together are
+    // refused here too, with nothing changed (the doubling stopped at the
+    // largest block halfway through the mutation and failed the snapshot).
+    // The estimate is an entry's bytes and an eighth more for the map's
+    // index; an entry within it that still does not fit fails the snapshot.
+    void ctr_reserve_root_growth(this const MyType& self, size_t bytes)
+    {
+        if (!self.root().is_set()) {
+            return;
+        }
+        auto root = value_or_throw(self.ctr_get_root_node());
+        const size_t size = root->header().memory_block_size();
+        const size_t need = root->used_memory_block_size() + bytes + bytes / 8 + 1024;
+        const size_t max_size = static_cast<size_t>(self.store().max_block_size());
+        if (MMA_UNLIKELY(need > max_size)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Container {}: its properties and references need a root of {} bytes; the store's largest block is {}",
+                self.name(), need, max_size));
+        }
+        if (!self.store().reserves_space()) {
+            return;
+        }
+        size_t target = size;
+        while (target < need && target * 2 <= max_size) {
+            target *= 2;
+        }
+        if (target > size) {
+            value_or_throw(self.store().reserve_blocks(self.name(), 2, static_cast<int32_t>(target)));
+        }
+    }
+
     void set_ctr_property(this MyType& self, U8StringView key, U8StringView value)
     {
+        self.ctr_check_root_entry("property", key.size() + value.size());
+        self.ctr_reserve_root_growth(key.size() + value.size());
         return self.ctr_mutate([&]{
             return self.ctr_set_ctr_property(key, value);
         });
@@ -239,6 +306,9 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
 
     void set_ctr_reference(this MyType& self, U8StringView key, const CtrID& value)
     {
+        self.ctr_check_root_entry("reference", key.size() + sizeof(CtrID));
+        value_or_throw(self.store().check_ctr_reference(value));
+        self.ctr_reserve_root_growth(key.size() + sizeof(CtrID));
         return self.ctr_mutate([&]{
             return self.ctr_set_ctr_reference(key, value);
         });
@@ -696,7 +766,9 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
         // Not in a store with blocks too small for its nodes.
         LOGOS_TRY_VOID(self.ctr_check_node_sizes(-1));
 
-        LOGOS_TRY_VOID(self.store().reserve_blocks(ctr_id, 1, -1));
+        // The root at its size (a type whose root is larger than 4K: a
+        // refill for it failed the snapshot).
+        LOGOS_TRY_VOID(self.store().reserve_blocks(ctr_id, 1, self.ctr_node_size(true, true, -1)));
         LOGOS_TRY(auto node, self.createRootLeaf());
 
         return self.set_root(node->id());

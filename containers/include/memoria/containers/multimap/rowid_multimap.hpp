@@ -372,7 +372,7 @@ struct MEMORIA_PART(bt::Access::write) WPart {
 
     bool remove(this MyType& self, Rid rid)
     {
-        return self.ctr_mutate([&]() -> Expected<bool> {
+        return self.ctr_mutate_freeing([&]() -> Expected<bool> {
             LOGOS_TRY(auto found, self.ctr_find_rid(rid));
             if (!found) {
                 return false;

@@ -15,7 +15,8 @@
 // limitations under the License.
 
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
-#include <memoria/store/swmr/lite_raw/swmr_lite_raw_store.hpp>
+#include <memoria/store/swmr/block/swmr_device_store.hpp>
+#include <memoria/store/swmr/device_swmr_store.hpp>
 
 namespace memoria {
 
@@ -23,9 +24,9 @@ using Profile = CowLiteProfile;
 using ApiProfileT = ApiProfile<Profile>;
 
 template struct ISWMRStore<ApiProfileT>;
-template class SWMRLiteRawStore<Profile>;
-template class MappedSWMRStoreWritableSnapshot<Profile>;
-template class MappedSWMRStoreReadOnlySnapshot<Profile>;
+template class DeviceSWMRStore<Profile>;
+template class BlockSWMRStoreWritableSnapshot<Profile>;
+template class BlockSWMRStoreReadOnlySnapshot<Profile>;
 template class SWMRStoreHistoryViewImpl<Profile>;
 
 namespace {
@@ -33,7 +34,7 @@ namespace {
 template <typename PP>
 struct Initializer {
     Initializer() {
-        SWMRLiteRawStore<Profile>::init_profile_metadata();
+        DeviceSWMRStore<Profile>::init_profile_metadata();
     }
 };
 
@@ -47,7 +48,7 @@ void InitLiteRawSWMRStore() {
 
 SharedPtr<ISWMRStore<ApiProfileT>> open_lite_raw_swmr_store(Span<uint8_t> buffer)
 {
-    auto ptr = MakeShared<SWMRLiteRawStore<Profile>>(buffer);
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(buffer);
 
     ptr->do_open_store();
 
@@ -56,7 +57,7 @@ SharedPtr<ISWMRStore<ApiProfileT>> open_lite_raw_swmr_store(Span<uint8_t> buffer
 
 SharedPtr<ISWMRStore<ApiProfileT>> inspect_lite_raw_swmr_store(Span<const uint8_t> buffer)
 {
-    auto ptr = MakeShared<SWMRLiteRawStore<Profile>>(buffer);
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(buffer);
 
     ptr->do_open_store();
 
@@ -65,15 +66,34 @@ SharedPtr<ISWMRStore<ApiProfileT>> inspect_lite_raw_swmr_store(Span<const uint8_
 
 SharedPtr<ISWMRStore<ApiProfileT>> create_lite_raw_swmr_store(Span<uint8_t> buffer)
 {
-    auto ptr = MakeShared<SWMRLiteRawStore<Profile>>(buffer);
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(buffer);
 
     ptr->init_store();
 
     return ptr;
 }
 
+namespace detail {
+
+SharedPtr<ISWMRStore<ApiProfileT>> create_lite_device_swmr_store(store::BlockDevicePtr device, SWMRReclamation reclamation)
+{
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(std::move(device));
+    ptr->set_reclamation(reclamation);
+    ptr->init_store();
+    return ptr;
+}
+
+SharedPtr<ISWMRStore<ApiProfileT>> open_lite_device_swmr_store(store::BlockDevicePtr device, bool inspect)
+{
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(std::move(device), inspect);
+    ptr->do_open_store();
+    return ptr;
+}
+
+}
+
 bool is_lite_raw_swmr_store(Span<uint8_t> buffer) {
-    return SWMRLiteRawStore<Profile>::is_my_block(buffer);
+    return DeviceSWMRStore<Profile>::is_my_block(buffer);
 }
 
 }

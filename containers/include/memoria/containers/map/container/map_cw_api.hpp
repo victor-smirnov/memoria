@@ -178,7 +178,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     {
       // Before the mutation: a refused key leaves the snapshot usable.
       value_or_throw(self.ctr_check_key(key));
-      return self.ctr_mutate([&]() -> Expected<bool> {
+      return self.ctr_mutate_freeing([&]() -> Expected<bool> {
         LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
         if (iter->is_found(key))
@@ -257,7 +257,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     Optional<OwnedValue> remove_and_return(this MyType& self, const KeyView& key)
     {
         value_or_throw(self.ctr_check_key(key));
-        return self.ctr_mutate([&]() -> Expected<Optional<OwnedValue>> {
+        return self.ctr_mutate_freeing([&]() -> Expected<Optional<OwnedValue>> {
 
             LOGOS_TRY(auto iter, self.ctr_map_find(key));
 
@@ -307,12 +307,14 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
         // The new value, owned: value_fn() may return a view of the leaf
         // the update changes (the value it got, or a part of it).
         Optional<DTValue<Value>> new_value;
+        const uint64_t mutations = self.mutations_;
         {
           auto fn_value = value_fn(iter->current_value());
           if (fn_value) {
             new_value = dt_value<Value>(fn_value.value());
           }
         }
+        self.ctr_check_unchanged_by(mutations, "with_value()");
         if (new_value) {
           value_or_throw(self.ctr_check_map_entry(key, dt_view<Value>(new_value.value())));
         }
@@ -326,7 +328,9 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
         });
       }
       else {
+        const uint64_t mutations = self.mutations_;
         auto value = value_fn(OptionalValue{});
+        self.ctr_check_unchanged_by(mutations, "with_value()");
         if (value) {
           value_or_throw(self.ctr_check_map_entry(key, value.value()));
           self.ctr_mutate([&]() -> Expected<void> {
@@ -338,19 +342,22 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     void remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
-        self.ctr_mutate([&]{
+        self.check_remove_range(from, to);
+        self.ctr_mutate_freeing([&]{
             return self.ctr_remove(from, to);
         }, 2);
     }
 
     void remove_from(this MyType& self, CtrSizeT from) {
-        self.ctr_mutate([&]{
+        self.check_remove_range(from, self.size());
+        self.ctr_mutate_freeing([&]{
             return self.ctr_remove_from(from);
         }, 2);
     }
 
     void remove_up_to(this MyType& self, CtrSizeT pos) {
-        self.ctr_mutate([&]{
+        self.check_remove_range(0, pos);
+        self.ctr_mutate_freeing([&]{
             return self.ctr_remove_up_to(pos);
         }, 2);
     }

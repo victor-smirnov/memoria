@@ -259,6 +259,9 @@ public:
         return allocator_.validate(static_cast<size_t>(block_size) - offset);
     }
 
+    // No tree is this tall: 2^64 entries need far fewer levels.
+    static constexpr int32_t MAX_LEVEL = 64;
+
     // Load-time validation of the node's header fields that the tree code
     // relies on: a leaf is at level 0 and a branch above it, and only the root
     // carries root metadata (the metadata slots of other nodes are empty).
@@ -268,6 +271,12 @@ public:
             return make_error(ErrorCode::CORRUPT_DATA,
                 "node: the header says {}, the block type is a {}", is_leaf() ? "leaf" : "branch", leaf_type ? "leaf" : "branch"
             );
+        }
+
+        // A tree's path is sized by its root's level: a damaged level (a
+        // negative one) failed an assertion in the descent.
+        if (level() < 0 || level() > MAX_LEVEL) {
+            return make_error(ErrorCode::CORRUPT_DATA, "node: level {} is out of [0, {}]", level(), MAX_LEVEL);
         }
 
         if (is_leaf() != (level() == 0)) {

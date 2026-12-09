@@ -142,6 +142,7 @@ std::string_view to_string(StoreKind k) noexcept {
     switch (k) {
         case StoreKind::swmr_cow: return "swmr-cow";
         case StoreKind::swmr_cowlite: return "swmr-cowlite";
+        case StoreKind::oltp: return "oltp";
         case StoreKind::lmdb: return "lmdb";
         case StoreKind::memory: return "memory";
     }
@@ -168,6 +169,7 @@ StoreKind detect_kind(const std::string& path) {
     init_memoria();
     U8String p(path);
     if (is_swmr_store(p)) return StoreKind::swmr_cow;
+    if (is_oltp_store(p)) return StoreKind::oltp;
     if (is_lite_swmr_store(p)) return StoreKind::swmr_cowlite;
     if (is_lmdb_store(p)) return StoreKind::lmdb;
     try {
@@ -215,7 +217,8 @@ InspectedStore::InspectedStore(std::string name, std::string path, StoreKind kin
 
     switch (kind_) {
         case StoreKind::swmr_cow:
-        case StoreKind::swmr_cowlite: load_swmr(); break;
+        case StoreKind::swmr_cowlite:
+        case StoreKind::oltp: load_swmr(); break;
         case StoreKind::lmdb: load_lmdb(); break;
         case StoreKind::memory: load_memory(); break;
     }
@@ -415,6 +418,7 @@ SnapshotPtr InspectedStore::do_open_snapshot(const SnapshotRecord& rec) {
     switch (kind_) {
         case StoreKind::swmr_cow:
         case StoreKind::swmr_cowlite:
+        case StoreKind::oltp:
             return std::make_shared<SWMRSnapshot>(rec.snapshot_id, handles_->swmr->open(value_or_throw(SnapshotUID::parse(rec.snapshot_id)), true), true);
         case StoreKind::lmdb:
             return std::make_shared<SWMRSnapshot>(rec.snapshot_id, handles_->lmdb->open(), false);

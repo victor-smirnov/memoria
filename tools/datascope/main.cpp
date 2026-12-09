@@ -67,7 +67,7 @@ constexpr std::string_view usage =
     "  --max-body-bytes=N             the largest request body (default 4194304)\n"
     "  --max-sessions=N               legacy (initialize) sessions at once (default 64)\n"
     "  --session-idle=S               seconds after which an unused session expires (default 3600)\n"
-    "Store kinds (detected from the file): swmr-cow, swmr-cowlite, lmdb (the data file), memory.\n";
+    "Store kinds (detected from the file): swmr-cow, swmr-cowlite, oltp, lmdb (the data file), memory.\n";
 
 std::optional<std::size_t> number(std::string_view s) {
     std::size_t v{};

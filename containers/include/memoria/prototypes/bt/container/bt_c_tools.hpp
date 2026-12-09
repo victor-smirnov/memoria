@@ -121,17 +121,62 @@ public:
     template <typename Fn>
     auto ctr_mutate(this MyType& self, Fn&& fn, size_t paths = 1) -> typename std::invoke_result_t<Fn>::value_type
     {
+        return self.ctr_mutate_as(false, std::forward<Fn>(fn), paths);
+    }
+
+    // A removal: it may spend the room a store keeps for removals
+    // (IStoreBase::reserve_blocks_to_free()), so that a store refused an
+    // insert for space can still remove.
+    template <typename Fn>
+    auto ctr_mutate_freeing(this MyType& self, Fn&& fn, size_t paths = 1) -> typename std::invoke_result_t<Fn>::value_type
+    {
+        return self.ctr_mutate_as(true, std::forward<Fn>(fn), paths);
+    }
+
+    template <typename Fn>
+    auto ctr_mutate_as(this MyType& self, bool frees, Fn&& fn, size_t paths) -> typename std::invoke_result_t<Fn>::value_type
+    {
         // Nothing has changed yet: out of space here leaves the snapshot
         // usable. A store with nothing to reserve still refuses a snapshot
         // that is not writable or has failed.
+        // B5 Pre: a dropped container (no root) is NOT_FOUND here, before
+        // anything changes (its mutation read a null block ID and failed the
+        // snapshot).
+        if (MMA_UNLIKELY(!self.root().is_set())) {
+            throw_error(make_error(ErrorCode::NOT_FOUND,
+                "container {}: it has no root (dropped in this snapshot)", self.name()));
+        }
+        if (MMA_UNLIKELY(self.mutating_)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "container {}: changed by a function it called mid-operation (a batch's producer, "
+                "a callback); change it after the operation returns", self.name()));
+        }
         if (self.store().reserves_space()) {
-            value_or_throw(self.ctr_reserve_for_update(paths));
+            value_or_throw(self.ctr_reserve_for_update(paths, frees));
         }
         else {
             value_or_throw(self.store().reserve_blocks(self.name(), 0, -1));
         }
 
+        self.mutations_++;
+        self.mutating_ = true;
+        struct Clear {
+            bool& flag;
+            ~Clear() noexcept { flag = false; }
+        } clear{self.mutating_};
         return self.mutation_value_or_throw(std::forward<Fn>(fn)());
+    }
+
+    // A user function the container called (`what`'s) changed it: the
+    // operation's iterators are stale. CONFLICT, before the operation
+    // changes anything itself.
+    void ctr_check_unchanged_by(this const MyType& self, uint64_t mutations, const char* what)
+    {
+        if (MMA_UNLIKELY(self.mutations_ != mutations)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "container {}: {}'s function changed the container; change it after the call returns",
+                self.name(), what));
+        }
     }
 
     // Space for an update of `paths` root-to-leaf paths of the tree before
@@ -141,7 +186,7 @@ public:
     // and a merge copies a sibling's path (H more): 3H + 2 blocks per path
     // and stream. The nodes are counted at the root's block size, which is
     // the largest a node of the tree has.
-    Expected<void> ctr_reserve_for_update(this const MyType& self, size_t paths = 1)
+    Expected<void> ctr_reserve_for_update(this const MyType& self, size_t paths = 1, bool frees = false)
     {
         if (!self.root().is_set()) {
             return {};
@@ -152,6 +197,9 @@ public:
         uint64_t streams = Ctx::layout::Streams;
         uint64_t blocks = paths * streams * (3 * height + 2);
 
+        if (frees) {
+            return self.store().reserve_blocks_to_free(self.name(), blocks, root->header().memory_block_size());
+        }
         return self.store().reserve_blocks(self.name(), blocks, root->header().memory_block_size());
     }
 

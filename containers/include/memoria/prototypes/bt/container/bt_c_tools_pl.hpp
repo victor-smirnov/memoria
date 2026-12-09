@@ -76,6 +76,55 @@ public:
 
 public:
 
+    // Leaves a walk to the next leaf asks the store to read ahead
+    // (docs/io-stack-design.md, I3 R2).
+    static constexpr size_t READAHEAD_LEAVES = 16;
+    // Windows of READAHEAD_LEAVES the read goes ahead of the walk: as many
+    // reads in flight, less one (the window being entered is resident).
+    static constexpr size_t READAHEAD_WINDOWS = 4;
+
+    // The walk at `level` enters child `idx` of its parent, path[level + 1].
+    // At every READAHEAD_LEAVES-th child: the next READAHEAD_WINDOWS windows
+    // of READAHEAD_LEAVES children are prefetched in one batch (a hint to the
+    // store; the windows prefetched the last time are resident or in flight,
+    // so one new window's read starts, as the kernel's asynchronous readahead,
+    // and several are in flight).
+    // At the leaf level the window goes on past the parent's last child into
+    // the next parent's first children (I3 R3): the next parent is read ahead
+    // by the level above, so getting it is a hit.
+    void ctr_read_ahead(this const MyType& self, const TreePathT& path, size_t level, size_t idx)
+    {
+        if (idx % READAHEAD_LEAVES != 0 || !self.store().reads_ahead()) {
+            return;
+        }
+        constexpr size_t WINDOW = READAHEAD_WINDOWS * READAHEAD_LEAVES;
+        const TreeNodeConstPtr& parent = path[level + 1];
+        const size_t size = self.ctr_get_node_size(parent, 0);
+        const size_t end = std::min(size, idx + 1 + WINDOW);
+        // One batch: the store reads adjacent leaves together.
+        using ChildID = decltype(self.ctr_get_child_id(parent, idx));
+        ChildID ids[WINDOW];
+        size_t n = 0;
+        for (size_t c = idx + 1; c < end; c++) {
+            ids[n++] = self.ctr_get_child_id(parent, c);
+        }
+        if (level == 0 && n < WINDOW && level + 2 < path.size()) {
+            const TreeNodeConstPtr& grand = path[level + 2];
+            const size_t pidx = self.ctr_get_child_idx_in_path(path, level + 1);
+            if (pidx + 1 < self.ctr_get_node_size(grand, 0)) {
+                if (auto next = self.ctr_get_node_child(grand, pidx + 1)) {
+                    const size_t nsize = std::min(self.ctr_get_node_size(*next, 0), WINDOW - n);
+                    for (size_t c = 0; c < nsize; c++) {
+                        ids[n++] = self.ctr_get_child_id(*next, c);
+                    }
+                }
+            }
+        }
+        if (n) {
+            self.store().prefetch(std::span<const ChildID>(ids, n));
+        }
+    }
+
     Expected<bool> ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level);
 
     // The next node at the level whose subtree has entries of stream S: the
@@ -159,6 +208,9 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, 
         size_t parent_idx = self.ctr_get_child_idx_in_path(path, level);
         if (parent_idx < size - 1)
         {
+            if (level <= 1) {
+                self.ctr_read_ahead(path, level, parent_idx + 1);
+            }
             LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx + 1, path[level]));
             path.set_child_idx_hint(level, parent_idx + 1);
             return true;
@@ -168,6 +220,9 @@ Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, 
 
             if (has_next_parent)
             {
+                if (level <= 1) {
+                    self.ctr_read_ahead(path, level, 0);
+                }
                 LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], 0, path[level]));
                 path.set_child_idx_hint(level, 0);
                 return true;

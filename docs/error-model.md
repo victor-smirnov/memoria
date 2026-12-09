@@ -70,8 +70,8 @@ block cache: `validate_loaded_block()` (`profiles/common/metadata.hpp`) checks t
 the block type is a known node type, and then the node's own validation (packed structures, the
 node header: a leaf at level 0, root metadata only on the root; a branch holds an entry per child in
 every stream and no null child ID; a leaf's substreams hold as many entries as their stream). The
-SWMR mapped stores validate on a cache miss (Cow) or once per block and snapshot (CowLite, which has
-no cache); LMDB when a block is read from the database; OLTP once per block and snapshot; the memory
+SWMR block stores validate on a cache miss (both profiles, through the block cache);
+LMDB when a block is read from the database; OLTP once per block and snapshot; the memory
 store when it loads a dump. Blocks a writable snapshot made itself are not validated. What joins two
 blocks is checked when the B-tree reads a child (`ctr_get_node_child()`: a node of the same
 container, one level down, not a root) and the root (`ctr_get_root_node()`).
@@ -96,14 +96,14 @@ does the fallible work first, then constructs the object from the results.
 part of it needs `this` or `shared_from_this()`:
 
 ```
-class MappedSWMRStore {
+class FileSWMRStore {
     friend struct memoria::Construct;
-    MappedSWMRStore(Error& err, U8String file, const SWMRParams& params);
+    FileSWMRStore(Error& err, U8String file, const SWMRParams& params);
 public:
     Expected<void> post_init();   // the part that needs shared_from_this()
 };
 
-LOGOS_TRY(auto store, make_shared_init<MappedSWMRStore>(file, params));
+LOGOS_TRY(auto store, make_shared_init<FileSWMRStore>(file, params));
 ```
 
 - The holder is an `Error`; it is empty when the constructor starts.
@@ -150,6 +150,15 @@ throws). What reservation means per store:
 - SWMR: the pool is refilled until it holds the reserve R plus `blocks * (B + U)` L0 blocks, with
   `blocks` of them at the node's level or above, so the mutation's allocations need no refill.
   The allocations of the allocation map and the BlockMap are paid from R and reserve nothing.
+  A mutation of a data container also keeps room for its snapshot's commit, C: an insert into the
+  history and into the directory (2H + 1 nodes of each), so a snapshot refused for space commits
+  what it did. A mutation that is not a removal (`ctr_mutate()`) keeps the room of removals as
+  well, two more of its paths and one more C: a store refused an insert commits, and then a
+  removal of a range of that container (`ctr_mutate_freeing()`, through
+  `IStoreBase::reserve_blocks_to_free()`, two paths) fits and commits. Copy on write makes a
+  removal cost space too; the room is what lets a full store be emptied. Removals from another,
+  taller container are not covered. (2026-12-08; tests "stores: a snapshot refused a mutation for
+  space commits what it did", "stores: a store refused an insert for space removes".)
   A pool full of extents before it holds the whole reservation leaves the rest to refills during
   the mutation. A refill that fails during a mutation fails the snapshot (`fail_snapshot()`,
   `OUT_OF_SPACE`).
@@ -165,6 +174,47 @@ throws). What reservation means per store:
 
 A batch (`append`, `insert` of many entries) creates leaves as it goes: the reservation covers a
 path, and running out of space later fails the snapshot.
+
+Snapshots that outlive their store's `close()` fail their reads with `CONFLICT` ("The store has
+been closed"); before 2026-12-08 they read through the detached device (a crash).
+`remove_branch("main")` is refused: the store opens and begins on it (before, the removal made the
+store unopenable). Container imports (`import_new_ctr_from`, `import_ctr_from`) take a container
+of another snapshot of the same store, its tree shared: a snapshot of another store, a container
+already present (`import_new_ctr_from`) or open in the snapshot are refused (before, an import
+cast the source to a writer's type and crashed, and the checks were inverted).
+
+A commit is past its point of no return once its snapshot is attached as the head: what follows
+(a trim pass, the dead-ID list, the placement cache) does not throw, and a trim pass's read error
+is a lost hint (before 2026-12-08 such an error rolled back a committed snapshot, giving its blocks
+away). A consistency point's header write that fails may still have landed: the rollback
+invalidates the slot whenever the header was attempted. If that invalidation fails, the store
+takes no writers until it is opened again (`CONFLICT` "The store takes no writers"); readers go
+on. A block counter going below zero, or missing for a negative delta, is a programming error
+(`panic`); a stored counter of zero or less is `CORRUPT_DATA`.
+
+A store file shorter than its last consistency point's `file_size` does not open
+(`CORRUPT_DATA`; before 2026-12-08 it opened, and a growth filled the lost blocks with zeros). A
+file size below one allocation-map step is rounded up to one step (it was rounded down to an
+empty file), and a `max_file_size` past what bytes can count is no bound (it wrapped). A writer
+can't remove its own branch (`CONFLICT`: the committed snapshot brought the branch back on a
+reopen). A snapshot a reader opens after it was queued for eviction (`open(id, true)`) stays until
+the reader is gone (before, OLTP's next commits gave its blocks away under the reader), and
+snapshots loaded at open are reclaimed when removed in the same session.
+
+Loaded data that is not sealed (snapshot superblocks, counter and eviction blocks, nodes) fails
+with `CORRUPT_DATA`, not a crash (round 5, 2026-12-08): a superblock's metadata document is
+checked as a Writ image before it is read, and its length without wrapping; its block IDs are of
+an ID type, a BlockMap root a BlockMap node's; a node's level lies in [0, 64]; a chain of counter
+or eviction blocks stays in its slot's area, aligned, each block once, with entries within its
+capacity (a size of 0 with the block as its own next looped forever). An ID of no type prints as
+`{?type|atoms}` (it panicked inside the error that reported it), and a position read as a block
+of another size than the cache holds there is `CORRUPT_DATA` (it panicked). An inspection open
+still reads blocks unvalidated, by design.
+
+Arguments are checked before the reservation too: a range removal (`remove(from, to)`,
+`remove_from`, `remove_up_to`) out of `[0, size()]`, or ending before it starts, is
+`INVALID_ARGUMENT` and leaves the snapshot usable (before 2026-12-08 such a range failed the
+snapshot, and `remove_up_to()` past the end or below 0 removed what it found).
 
 **A failing producer fails the batch, not the snapshot.** A batch's producer runs while the batch
 is inserted, so what it throws (a value its input buffer refuses, such as a Writ key not of the

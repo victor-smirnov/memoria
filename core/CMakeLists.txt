@@ -16,7 +16,7 @@
 
 add_library(Core STATIC)
 
-file(GLOB_RECURSE LIB_SOURCES lib/*.cpp lib/*.hpp lib/platforms/posix/*.cpp)
+file(GLOB_RECURSE LIB_SOURCES CONFIGURE_DEPENDS lib/*.cpp lib/*.hpp lib/platforms/posix/*.cpp)
 
 target_include_directories(Core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -29,6 +29,9 @@ target_link_libraries(Core PUBLIC fmt::fmt)
 # std::stacktrace lives in libstdc++exp (libstdc++ 14 and later).
 target_link_libraries(Core PUBLIC stdc++exp)
 target_link_libraries(Core PUBLIC ICU::i18n ICU::uc ICU::data)
+# io_uring (core/io/io_ring.hpp, docs/swmr-aio-design.md S5).
+find_library(MEMORIA_LIBURING NAMES liburing.a uring REQUIRED)
+target_link_libraries(Core PUBLIC ${MEMORIA_LIBURING})
 
 
 target_compile_definitions(Core PUBLIC  -DMMA_ICU_CXX_NS=icu)

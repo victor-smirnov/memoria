@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/fibers/mutex.hpp>
 #include <memoria/api/allocation_map/allocation_map_api.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/tools/optional.hpp>
@@ -190,6 +191,10 @@ public:
         t_start_ = val;
     }
 
+    int64_t start_time() const {
+        return t_start_;
+    }
+
     // A consistency point is made when any of the thresholds is reached.
     // A negative timeout disables the time threshold.
     bool should_make_consistency_point(const SharedPtrT& head)
@@ -260,13 +265,22 @@ public:
         allocation_map_snapshot_id_ = id;
     }
 
+    // Out of the tree: no parent, no children (the history's teardown; the
+    // caller keeps the descriptors alive meanwhile).
     void detach_from_tree()
     {
         if (parent_) {
-            parent_->children_.erase(this);
+            auto& siblings = parent_->children_;
+            for (auto ii = siblings.begin(); ii != siblings.end(); ++ii) {
+                if (ii->get() == this) {
+                    siblings.erase(ii);
+                    break;
+                }
+            }
+            parent_ = nullptr;
         }
 
-        for (SnapshotDescriptor* chl: children_) {
+        for (const auto& chl: children_) {
             chl->parent_ = nullptr;
         }
 
@@ -274,6 +288,7 @@ public:
     }
 
     const U8String& branch() const  {return branch_;}
+    void set_branch(U8StringView branch)  {branch_ = U8String(branch);}
 
     uint64_t superblock_ptr() const  {
         return superblock_ptr_;
@@ -336,7 +351,9 @@ public:
         uses_.fetch_sub(1);
     }
 
-    bool is_in_use()  {
+    // Readers use a snapshot: QUEUE reclamation keeps what it reaches
+    // (SWMRStoreReadOnlySnapshotBase counts them).
+    bool is_in_use() const  {
         return uses_.load() > 0;
     }
 
@@ -352,13 +369,20 @@ public:
         return children_;
     }
 
-    std::recursive_mutex* history_tree_mutex() const noexcept;
+    fibers::recursive_mutex* history_tree_mutex() const noexcept;
 
     bool is_read_only_openable() const  {
         return (!transient_) || references_ > 2;
     }
 
     void unlink_from_eviction_queue();
+
+    // Held by more than the history (its map and the parent's children): a
+    // reader opened it (open(id, true)) after it was queued for eviction.
+    // Its release queues it again (handle_descriptior_state()).
+    bool is_held_beyond_history() const {
+        return references_ > 2 || is_in_use();
+    }
 
 private:
 
@@ -398,7 +422,7 @@ template <typename Profile>
 inline void intrusive_ptr_add_ref(SnapshotDescriptor<Profile>* x) {
     auto* mutex = x->history_tree_mutex();
     if (mutex) {
-        std::lock_guard<std::recursive_mutex> lock(*mutex);
+        std::lock_guard<fibers::recursive_mutex> lock(*mutex);
         ++x->references_;
     }
     else {
@@ -410,7 +434,7 @@ template <typename Profile>
 inline void intrusive_ptr_release(SnapshotDescriptor<Profile>* x) noexcept {
     auto* mutex = x->history_tree_mutex();
     if (mutex) {
-        std::lock_guard<std::recursive_mutex> lock(*mutex);
+        std::lock_guard<fibers::recursive_mutex> lock(*mutex);
         --x->references_;
         x->handle_descriptior_state();
     }

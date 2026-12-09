@@ -55,7 +55,8 @@ using CtrID = ApiProfileCtrID<Profile>;
 using SnapshotUID = ApiProfileSnapshotID<Profile>;
 using CtrRef = CtrSharedPtr<CtrReferenceable<Profile>>;
 
-enum class StoreKind { swmr_cow, swmr_cowlite, lmdb, memory };
+// oltp: an SWMR store of CowLite with QUEUE reclamation (docs/oltp-store-design.md).
+enum class StoreKind { swmr_cow, swmr_cowlite, lmdb, memory, oltp };
 
 // "swmr-cow", "swmr-cowlite", "lmdb", "memory".
 std::string_view to_string(StoreKind k) noexcept;
@@ -180,7 +181,7 @@ public:
     const std::string& name() const noexcept { return name_; }
     const std::string& path() const noexcept { return path_; }
     StoreKind kind() const noexcept { return kind_; }
-    bool is_swmr() const noexcept { return kind_ == StoreKind::swmr_cow || kind_ == StoreKind::swmr_cowlite; }
+    bool is_swmr() const noexcept { return kind_ == StoreKind::swmr_cow || kind_ == StoreKind::swmr_cowlite || kind_ == StoreKind::oltp; }
     const std::string& profile() const noexcept { return profile_; }
     bool shared_lock() const noexcept { return opts_.shared_lock; }
 

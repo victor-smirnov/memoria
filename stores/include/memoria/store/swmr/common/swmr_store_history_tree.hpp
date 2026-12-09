@@ -82,7 +82,7 @@ private:
     // The store's history mutex. Snapshot descriptors take it to count
     // references (readers release theirs in their own threads) and to
     // queue themselves for eviction.
-    std::recursive_mutex* mutex_{};
+    fibers::recursive_mutex* mutex_{};
 
 public:
     HistoryTree()  :
@@ -96,6 +96,13 @@ public:
     {
         for (const auto& entry: snapshots_) {
             entry.second->set_new();
+        }
+        // The tree's links are cut first: a descriptor kept only by its
+        // parent's children was released from the parent's destructor,
+        // recursively, as deep as the history (a fiber's 1 MiB stack
+        // overflowed at 20,000 persistent snapshots). Now each one goes alone.
+        for (const auto& entry: snapshots_) {
+            entry.second->detach_from_tree();
         }
     }
 
@@ -119,11 +126,11 @@ public:
         return head_ == consistency_point1_ && consistency_point2_ != nullptr;
     }
 
-    void set_mutex(std::recursive_mutex* mutex) noexcept {
+    void set_mutex(fibers::recursive_mutex* mutex) noexcept {
         mutex_ = mutex;
     }
 
-    std::recursive_mutex* mutex() const noexcept {
+    fibers::recursive_mutex* mutex() const noexcept {
         return mutex_;
     }
 
@@ -249,6 +256,21 @@ public:
     {
         std::vector<SnapshotDescriptorT*> reparenting_set;
 
+        // A snapshot a reader opened after it was queued stays until the
+        // reader is gone (its release queues it again): evicted now, the
+        // reader read blocks given away.
+        for (auto ii = eviction_queue_.begin(); ii != eviction_queue_.end();) {
+            if (ii->is_held_beyond_history()) {
+                // A rolled-back prepare may have marked it: not evicted now,
+                // and the next reparenting must see it as staying.
+                ii->set_evicting(false);
+                ii = eviction_queue_.erase(ii);
+            }
+            else {
+                ++ii;
+            }
+        }
+
         for (SnapshotDescriptorT& descr: eviction_queue_) {
             descr.set_evicting(true);
         }
@@ -349,6 +371,58 @@ public:
         return CDescrPtr{};
     }
 
+
+    // QUEUE reclamation (docs/oltp-store-design.md, P3): the least sequence
+    // of a live snapshot, the head's, the last consistency point's or one a
+    // reader holds. Under the history mutex.
+    SequeceID oldest_live_sequence() const
+    {
+        SequeceID oldest = head_ ? head_->sequence_id() : 0;
+        if (consistency_point1_) {
+            oldest = std::min(oldest, consistency_point1_->sequence_id());
+        }
+        for (const auto& entry: snapshots_) {
+            if (entry.second->is_in_use()) {
+                oldest = std::min(oldest, entry.second->sequence_id());
+            }
+        }
+        return oldest;
+    }
+
+    // O7 (docs/oltp-store-design.md): the head's sequence and those of the
+    // snapshots readers use (the writer itself holds the consistency
+    // point's, for its allocation map). A young entry waits for those newer
+    // than the consistency point it was young against.
+    SequeceID head_sequence() const {
+        return head_ ? head_->sequence_id() : 0;
+    }
+
+    template <typename Fn>
+    void for_each_in_use(Fn&& fn) const
+    {
+        for (const auto& entry: snapshots_) {
+            if (entry.second->is_in_use()) {
+                fn(entry.second->sequence_id());
+            }
+        }
+    }
+
+    // QUEUE reclamation keeps no consistency point but the last: its blocks
+    // may be reused once a newer one is written, so the store can't roll
+    // back to it.
+    void forget_consistency_point2() {
+        consistency_point2_ = CDescrPtr{};
+    }
+
+    // A QUEUE store's history when it is opened: the consistency point only
+    // (it has no history container).
+    void load_consistency_point(CDescrPtr consistency_point)
+    {
+        consistency_point->set_attached();
+        snapshots_[consistency_point->snapshot_id()] = consistency_point;
+        branch_heads_[consistency_point->branch()] = consistency_point;
+        root_ = head_ = consistency_point1_ = consistency_point;
+    }
 
     void attach_snapshot(CDescrPtr descr, bool consistency_point)
     {
@@ -465,6 +539,13 @@ public:
         }
 
         parse_snapshot_tree();
+
+        // Loaded snapshots are in the history as attached ones are: one made
+        // transient later (removed, its reader gone) is queued for eviction
+        // in this session, not by the next open.
+        for (auto& [id, descr]: snapshots_) {
+            descr->set_attached();
+        }
     }
 
 
@@ -595,7 +676,7 @@ private:
 };
 
 template <typename Profile>
-inline std::recursive_mutex* SnapshotDescriptor<Profile>::history_tree_mutex() const noexcept {
+inline fibers::recursive_mutex* SnapshotDescriptor<Profile>::history_tree_mutex() const noexcept {
     return history_tree_ ? history_tree_->mutex() : nullptr;
 }
 

@@ -45,7 +45,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <thread>
+#include <memoria/fibers/fibers.hpp>
 #include <map>
 #include <set>
 #include <string>
@@ -75,10 +75,21 @@ Span<uint8_t> raw_buffer(const std::string& path)
     return Span<uint8_t>(ii->second.data(), ii->second.size());
 }
 
+// MEMORIA_CACHE_KB: the file stores' block cache (256 MiB by default). A
+// small one writes blocks back before a consistency point, so a crash copy
+// has the writes of commits after it.
+SWMRParams store_params(uint64_t mb) {
+    SWMRParams params = mb ? SWMRParams(mb) : SWMRParams();
+    if (uint64_t kb = env_u64("MEMORIA_CACHE_KB", 0)) {
+        params.cache_size(kb << 10);
+    }
+    return params;
+}
+
 StorePtr create_store(Kind k, const std::string& path, uint64_t mb) {
     switch (k) {
-        case Kind::cow: return create_swmr_store(path, SWMRParams(mb));
-        case Kind::cowlite: return create_lite_swmr_store(path, SWMRParams(mb));
+        case Kind::cow: return create_swmr_store(path, store_params(mb));
+        case Kind::cowlite: return create_lite_swmr_store(path, store_params(mb));
         case Kind::raw: {
             {
                 std::lock_guard<std::mutex> lock(raw_buffers_mutex);
@@ -92,8 +103,8 @@ StorePtr create_store(Kind k, const std::string& path, uint64_t mb) {
 
 StorePtr open_store(Kind k, const std::string& path) {
     switch (k) {
-        case Kind::cow: return open_swmr_store(path);
-        case Kind::cowlite: return open_lite_swmr_store(path);
+        case Kind::cow: return open_swmr_store(path, store_params(0));
+        case Kind::cowlite: return open_lite_swmr_store(path, store_params(0));
         case Kind::raw: return open_lite_raw_swmr_store(raw_buffer(path));
     }
     throw std::logic_error("store kind");
@@ -146,7 +157,7 @@ struct Held {
     Content content;
 };
 
-// What reader threads may open during concurrent(), and what they read
+// What reader fibers may open during concurrent(), and what they read
 // there: every snapshot the writer commits is here before its commit.
 struct ReaderShared {
     std::mutex mutex;
@@ -448,7 +459,7 @@ private:
         }
     }
 
-    // Reader threads open snapshots, persistent ones by id and the heads of
+    // Reader fibers open snapshots, persistent ones by id and the heads of
     // branches, and read them while this thread writes, removes snapshots
     // and branches, branches and holds: commits, evictions and the
     // history's updates race with the readers' opens, reads and releases.
@@ -475,7 +486,7 @@ private:
         std::atomic<bool> stop{false};
         std::string error;
         std::atomic<uint64_t> reads{0};
-        std::vector<std::thread> readers;
+        std::vector<fibers::fiber> readers;
         for (uint64_t t = 0; t < 3; t++) {
             uint64_t seed = rng(1ull << 62);
             readers.emplace_back([&, seed] {
@@ -488,6 +499,7 @@ private:
                         if (error.empty()) error = err;
                         return;
                     }
+                    fibers::this_fiber::yield();
                 }
             });
         }
@@ -504,6 +516,7 @@ private:
                 else if (r < 95) branch();
                 else remove_branch();
                 capture_durable();
+                fibers::this_fiber::yield();
             }
         }
         catch (...) {
@@ -513,16 +526,16 @@ private:
 
         // The readers read on a little after the last commit too.
         while (reads.load() < 3 && writer_error == nullptr) {
-            std::this_thread::yield();
+            fibers::this_fiber::yield();
         }
         stop = true;
-        for (auto& th: readers) th.join();
+        for (auto& th: readers) (void)th.join();
 
         if (writer_error) std::rethrow_exception(writer_error);
         if (!error.empty()) trace.fail(error);
     }
 
-    // One read of a reader thread: empty, or what is wrong.
+    // One read of a reader fiber: empty, or what is wrong.
     std::string read_once(ReaderShared& shared, Rng& r)
     {
         bool by_id;
@@ -701,7 +714,8 @@ void store_test(Kind kind, const std::string& test, uint64_t seed0)
     });
 }
 
-// Writers in several threads, each on its own branch: the store lets one
+// Writers in several fibers of one thread (docs/swmr-aio-design.md, S5 D0),
+// each on its own branch: the store lets one
 // writable snapshot be open at a time, so begin() waits for the other
 // writer's commit or rollback. Readers open the branches' heads meanwhile.
 // At the end every head has what its writer committed last, and the store
@@ -752,11 +766,11 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
         std::atomic<bool> stop{false};
         std::atomic<size_t> writers_left{Writers};
         std::vector<Content> last(Writers);
-        std::vector<std::thread> threads;
+        std::vector<fibers::fiber> fibers_;
 
         for (size_t t = 0; t < Writers; t++) {
             uint64_t seed = rng(1ull << 62);
-            threads.emplace_back([&, t, seed] {
+            fibers_.emplace_back([&, t, seed] {
                 Rng r(seed);
                 std::string branch = branches[t];
                 Content cur;
@@ -795,6 +809,7 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
 
                         if (r.coin(0.15)) {
                             snp->rollback();
+                            fibers::this_fiber::yield();
                             continue;
                         }
                         {
@@ -804,6 +819,7 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
                         uint64_t cp = r(3);
                         snp->commit(cp == 0 ? ConsistencyPoint::NO : cp == 1 ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
                         cur = std::move(next);
+                        fibers::this_fiber::yield();
                     }
                 }
                 catch (const std::exception& ex) {
@@ -816,7 +832,7 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
 
         for (size_t t = 0; t < 2; t++) {
             uint64_t seed = rng(1ull << 62);
-            threads.emplace_back([&, seed] {
+            fibers_.emplace_back([&, seed] {
                 Rng r(seed);
                 while (!stop.load() && error.empty()) {
                     std::string branch = branches[r(branches.size())];
@@ -838,6 +854,7 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
                             fail(err);
                             return;
                         }
+                        fibers::this_fiber::yield();
                     }
                     catch (const std::exception& ex) {
                         fail("a reader: the head of " + branch + ": " + ex.what());
@@ -848,10 +865,10 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
         }
 
         while (writers_left.load() > 0 && error.empty()) {
-            std::this_thread::yield();
+            fibers::this_fiber::yield();
         }
         stop = true;
-        for (auto& th: threads) th.join();
+        for (auto& th: fibers_) (void)th.join();
         if (!error.empty()) {
             store.reset();
             remove_store(kind, path);
@@ -1065,7 +1082,7 @@ TEST_CASE("model.regress.swmr_removed_branch_with_a_fork") {
 }
 
 // Readers open snapshots (persistent ones, and the head of main) and drop
-// them in their own threads while the writer commits:
+// them in their own fibers while the writer commits:
 // - a descriptor's reference count was not atomic, and the release that
 //   queues or unlinks it for eviction raced with the writer's eviction
 //   (SIGSEGV in unlink_from_eviction_queue(), "Zero refcounter for attached
@@ -1088,7 +1105,7 @@ TEST_CASE("model.regress.swmr_reader_descriptor_refs") {
 
             std::atomic<bool> stop{false};
             std::atomic<uint64_t> errors{0};
-            std::vector<std::thread> readers;
+            std::vector<fibers::fiber> readers;
             for (size_t t = 0; t < 4; t++) {
                 readers.emplace_back([&, t] {
                     size_t i = t;
@@ -1101,6 +1118,7 @@ TEST_CASE("model.regress.swmr_reader_descriptor_refs") {
                                 auto snp = store->open();
                             }
                             i++;
+                            fibers::this_fiber::yield();
                         }
                         catch (...) {
                             errors++;
@@ -1110,9 +1128,10 @@ TEST_CASE("model.regress.swmr_reader_descriptor_refs") {
             }
             for (int64_t c = 0; c < 2000; c++) {
                 commit_map(store, 1, c, c % 50 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                fibers::this_fiber::yield();
             }
             stop = true;
-            for (auto& th: readers) th.join();
+            for (auto& th: readers) (void)th.join();
             REQUIRE(errors.load() == 0);
 
             // A miscounted descriptor is evicted while still referenced, or

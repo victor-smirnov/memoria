@@ -98,6 +98,7 @@ std::string file_name(fx::Kind k) {
         case fx::Kind::swmr_cowlite: return "cowlite.mma";
         case fx::Kind::lmdb: return "store.lmdb";
         case fx::Kind::memory: return "store.mms";
+        case fx::Kind::oltp: return "store.oltp";
     }
     return "store";
 }

@@ -55,11 +55,18 @@ target_sources(tests-rr PRIVATE tests2.cpp ${SRCS})
 # suites, so that a change runs only the groups it can affect (ctest -L).
 # Each entry has its own output directory and a bounded number of workers,
 # since several of them run at once under ctest -j.
+# The output directory holds the suites' stores: in MEMORIA_TEST_TMPDIR (a
+# tmpfs, see the top-level CMakeLists.txt), one per build directory.
 function(memoria_tests_rr NAME SUITES LABELS)
+  if (MEMORIA_TEST_TMPDIR)
+    set(out "${MEMORIA_TEST_TMPDIR}/memoria-${MEMORIA_BUILD_TAG}/tests-rr.${NAME}.out")
+  else()
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/tests-rr.${NAME}.out")
+  endif()
   add_test(
     NAME tests-rr.${NAME}
     COMMAND tests-rr --coverage tiny --workers 4 --suites ${SUITES}
-            --output ${CMAKE_CURRENT_BINARY_DIR}/tests-rr.${NAME}.out
+            --output ${out}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
   set_tests_properties(tests-rr.${NAME} PROPERTIES TIMEOUT 1800 LABELS "${LABELS}")

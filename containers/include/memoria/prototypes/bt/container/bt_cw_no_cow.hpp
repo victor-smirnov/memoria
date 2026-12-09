@@ -172,9 +172,11 @@ struct MEMORIA_PART(bt::Access::write, bt::When::no_cow) NoCoWOpsWPart {
 
     void cleanup(this MyType& self)
     {
-        auto metadata = self.mutation_value_or_throw(self.ctr_get_root_metadata());
+        // The old root's node size: it holds the metadata (see bt_cw_cow.hpp).
+        auto old_root = self.mutation_value_or_throw(self.ctr_get_root_node());
+        const int32_t root_size = old_root->header().memory_block_size();
 
-        TreeNodePtr new_root = self.mutation_value_or_throw(self.ctr_create_node(0, true, true, metadata.memory_block_size()));
+        TreeNodePtr new_root = self.mutation_value_or_throw(self.ctr_create_node(0, true, true, root_size));
 
         // FIXME: This method must preserve root metadata and
         // delegate metadata cleanup to actual containers.
@@ -227,6 +229,9 @@ struct MEMORIA_PART(bt::Access::write, bt::When::no_cow) NoCoWOpsWPart {
     {
         return {};
     }
+
+    // No copies, no references: nothing to tell the store.
+    void ctr_content_moved_from(this MyType&, const BlockID&) noexcept {}
 
 };
 

@@ -232,7 +232,7 @@ constexpr ToolDef tools[] = {
      true},
     {"open_store", "Open a store",
      "Open a Memoria store file for inspection under a name, its store_id in every relation. The kind "
-     "(swmr-cow, swmr-cowlite, lmdb, memory) is detected from the file. The store is read as it is on "
+     "(swmr-cow, swmr-cowlite, oltp, lmdb, memory) is detected from the file. The store is read as it is on "
      "disk and never written. lock takes a shared lock on an SWMR store, which fails while a writer "
      "has it open; without it a live store can be inspected. Returns the store's name, path, kind and profile.",
      R"({"type":"object","properties":{"name":{"type":"string","description":"The store_id to use"},)"

@@ -332,15 +332,13 @@ void map_rides(StoreKind kind, const std::string& test, uint64_t seed0)
                     auto wrong = st->iter_leaf_prefix();
                     wrong[0] += 1;
                     st->iter_set_leaf_prefix(wrong);
+                    // CORRUPT_DATA: a code bug, or branch sums damaged on the device.
                     std::string message;
-                    {
-                        AssertionScope scope;
-                        try {
-                            (void)ch->chunk_offset();
-                        }
-                        catch (const AssertionFailure& f) {
-                            message = f.message();
-                        }
+                    try {
+                        (void)ch->chunk_offset();
+                    }
+                    catch (const std::exception& f) {
+                        message = f.what();
                     }
                     trace.expect(message.find("the iterator's prefixes, set by seek, are [" +
                                               std::to_string(fresh[0] + 1) + "], an uptree ride gives [" +

@@ -34,7 +34,9 @@ that has the block. For a memory store, quote the UID: it is the same in every p
 
 The name of a store is its `store_id` in every relation; several stores can be open at once. The
 kind is detected from the file: an SWMR store by the superblock magic numbers at offset 0 and the
-profile hash after them (`swmr-cow` for CowProfile, `swmr-cowlite` for CowLiteProfile), an LMDB
+profile hash after them (`swmr-cow` for CowProfile, `swmr-cowlite` for CowLiteProfile, `oltp`
+for an OLTP store: CowLiteProfile with an eviction queue instead of block counters, one branch,
+the head's snapshot only), an LMDB
 store by the meta page magic at offset 16 (`lmdb`; open the data file, the lock file is not
 needed), a memory store dump by its `MEMORIA` signature (`memory`).
 
@@ -153,7 +155,7 @@ What a block id and a block UID (`block_uid`, the UID in the block's header) nam
 |---|---|---|
 | memory | the block's address in memory (`COW<{2\|...\|0\|address}>`), assigned when the file is loaded: valid within one datascope session only | a new UID for every version of a block (copy-on-write gives the copy a new one), kept in the file: the same in every load. Quote this one across processes. |
 | swmr-cow | a new id for every version, the same in every open | copied to the new version on copy-on-write: one UID names all versions of a block across snapshots, so it is unique only within a snapshot |
-| swmr-cowlite | the block's position, the same in every open | as swmr-cow |
+| swmr-cowlite, oltp | the block's position, the same in every open | as swmr-cow |
 | lmdb | the block id | equal to the block id |
 
 Lookups by `block_uid` go through a per-snapshot UID index, built on the first such lookup by

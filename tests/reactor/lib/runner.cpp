@@ -1382,6 +1382,10 @@ fibers::fiber WorkerProcess::start()
     args.emplace_back("--coverage");
     args.emplace_back(get_test_coverage_str());
 
+    if (reactor::app().options().count("keep-output") > 0) {
+        args.emplace_back("--keep-output");
+    }
+
     // The workers read the tests' parameters from the runner's config, the
     // one failure.yaml names and config.yaml copies.
     std::filesystem::path config_path = get_tests_config_path();
@@ -1463,6 +1467,19 @@ void Worker::run()
             std::cerr << begin << std::endl;
 
             TestStatus status = run_single_test(test_path, seed);
+
+            // A passed test's files (stores of gigabytes, on a tmpfs by
+            // default: see the top-level CMakeLists.txt) are not needed: a
+            // test is reproduced from its seed. --keep-output keeps them.
+            if (status == TestStatus::PASSED && reactor::app().options().count("keep-output") == 0) {
+                U8String suite_name, test_name;
+                std::tie(suite_name, test_name) = TestsRegistry::split_path(test_path);
+                std::filesystem::path test_output_dir = get_tests_output_path();
+                test_output_dir.append(suite_name.to_u8().to_std_string());
+                test_output_dir.append(test_name.to_u8().to_std_string());
+                std::error_code ec;
+                std::filesystem::remove_all(test_output_dir, ec);
+            }
 
             std::string end = format_u8("{}status={}", end_marker(test_path), (int)status).to_std_string();
             reactor::engine().coutln("{}", end);

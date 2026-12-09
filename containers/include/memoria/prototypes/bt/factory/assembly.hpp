@@ -383,6 +383,13 @@ public:
         return make_datatype_signature<ContainerTypeName>().name();
     }
 
+    // Mutations of this container object: the count, and whether one runs
+    // (ctr_mutate_as()). A user function the container calls mid-operation
+    // (with_value()'s, a batch's producer) that changes the container is
+    // refused (CONFLICT): its iterators and the half-built tree went stale.
+    uint64_t mutations_{};
+    bool mutating_{};
+
     Expected<void> set_root(const BlockID& root)
     {
         root_ = root;
@@ -596,7 +603,7 @@ public:
 
         virtual CtrID clone_ctr(const CtrID& ctr_id, const CtrID& new_ctr_id, ROAllocatorPtr allocator) const
         {
-            MEMORIA_MAKE_GENERIC_ERROR("Clone operation is not supported for this container").do_throw();
+            throw_error(make_error(ErrorCode::UNSUPPORTED, "container {}: clone_ctr() is not supported for its type", ctr_id));
         }
 
         virtual CtrBlockDescription<ApiProfile<ProfileT>> describe_block1(const BlockID& block_id, ROAllocatorPtr allocator) const {

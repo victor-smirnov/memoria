@@ -67,6 +67,25 @@ struct MEMORIA_PART(bt::Access::write) RemoveBatchPart {
     // Removes the entries [from, to) of the container, by the positions
     // of the container's ctr_seek_entry(). A range with `from` after `to`
     // is an error (not a removal that fails inside the leaves).
+    // The range of a removal, [from, to), within [0, size()]. Checked before
+    // the mutation (ctr_mutate()): a wrong range changes nothing and leaves
+    // the snapshot usable.
+    Expected<void> ctr_check_remove_range(this const MyType& self, CtrSizeT from, CtrSizeT to)
+    {
+        if (MMA_UNLIKELY(from < 0 || from > to)) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "remove: the range [{}, {}) is not a range of positions", from, to);
+        }
+        LOGOS_TRY(auto size, self.ctr_size());
+        if (MMA_UNLIKELY(to > size)) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "remove: the range [{}, {}) ends past the container's end, {}", from, to, size);
+        }
+        return {};
+    }
+
+    void check_remove_range(this const MyType& self, CtrSizeT from, CtrSizeT to) {
+        value_or_throw(self.ctr_check_remove_range(from, to));
+    }
+
     Expected<void> ctr_remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
         if (from > to) {
@@ -455,6 +474,23 @@ template <typename Ctx>
 Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_nodes_from_start(this MyType& self, TreePathT& stop_path, const Position& stop_idx)
 {
 
+    // A removal up to the end of a leaf that has a next one starts there,
+    // at 0: emptied, the leaf would stay in the tree (an empty leaf's keys
+    // break the order of its parent's), as ctr_remove_entries() does.
+    if (!stop_idx.ltAny(self.ctr_get_leaf_sizes(stop_path.leaf())))
+    {
+        TreePathT next = stop_path;
+        LOGOS_TRY(auto has_next, self.ctr_get_next_node(next, 0));
+        if (has_next) {
+            stop_path = next;
+            return self.ctr_remove_nodes_from_start(stop_path, Position{});
+        }
+    }
+
+    // Copy on write: the path is changed from the leaf up (as
+    // ctr_remove_entries() copies its paths before ctr_remove_nodes()).
+    LOGOS_TRY_VOID(self.ctr_cow_clone_path(stop_path, 0));
+
     // The leaf may be split: the removed prefix ends a leaf of its own.
     Position from{};
     LOGOS_TRY_VOID(self.ctr_remove_leaf_range(stop_path, from, stop_idx));
@@ -498,6 +534,22 @@ template <typename Ctx>
 Expected<void> bt::RemoveBatchPart<Ctx>::ctr_remove_nodes_at_end(this MyType& self, TreePathT& start_path,
         Position& start_idx)
 {
+
+    // A removal from the start of a leaf that has a previous one starts at
+    // that one's end, as ctr_remove_entries() does: the leaf goes with the
+    // nodes after it instead of staying empty.
+    if (start_idx.eqAll(0))
+    {
+        TreePathT prev = start_path;
+        LOGOS_TRY(auto has_prev, self.ctr_get_prev_node(prev, 0));
+        if (has_prev) {
+            start_path = prev;
+            start_idx = self.ctr_get_leaf_sizes(start_path.leaf());
+        }
+    }
+
+    // Copy on write, as ctr_remove_nodes_from_start().
+    LOGOS_TRY_VOID(self.ctr_cow_clone_path(start_path, 0));
 
     auto node_sizes = self.ctr_get_leaf_sizes(start_path.leaf());
 

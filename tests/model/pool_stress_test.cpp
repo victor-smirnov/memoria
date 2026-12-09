@@ -70,12 +70,20 @@ const char* kind_name(Kind k) {
     return k == Kind::cow ? "cow" : "cowlite";
 }
 
+// The stress runs a store near full: it does not grow past its size
+// (docs/swmr-file-growth-design.md, G2). The bound is not kept in the file,
+// so every open of the run's stores gives it again.
+uint64_t g_store_mb = 0;
+
 StorePtr create_store(Kind k, const std::string& path, uint64_t mb) {
-    return k == Kind::cow ? create_swmr_store(path, SWMRParams(mb)) : create_lite_swmr_store(path, SWMRParams(mb));
+    g_store_mb = mb;
+    auto params = SWMRParams(mb).max_file_size(mb);
+    return k == Kind::cow ? create_swmr_store(path, params) : create_lite_swmr_store(path, params);
 }
 
 StorePtr open_store(Kind k, const std::string& path, bool inspect = false) {
     SWMRParams params;
+    params.max_file_size(g_store_mb);
     if (inspect) {
         params.inspect();
     }

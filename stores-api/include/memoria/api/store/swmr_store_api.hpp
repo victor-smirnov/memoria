@@ -29,6 +29,21 @@
 
 namespace memoria {
 
+// Discards of free space (docs/raw-device-design.md, R3). AUTO: on a raw
+// partition, not in a file (a hole in a file on ext4 makes the next write
+// there convert an extent again).
+enum class SWMRTrimMode: uint8_t { AUTO, ON, OFF };
+
+struct SWMRTrimPolicy {
+    SWMRTrimMode mode{SWMRTrimMode::AUTO};
+    // A pass discards the free runs of at least this many bytes...
+    uint64_t min_run{1ull << 20};
+    // ...at the end of a consistency point's commit, once this many bytes
+    // were freed since the last pass. 0: at every consistency point.
+    uint64_t after{64ull << 20};
+};
+
+
 // The system containers of an SWMR snapshot, by their ids. Their roots are in
 // the snapshot's superblock, not in the directory. A namespace of their own:
 // the LMDB store has a DirectoryCtrID of its own in namespace memoria.
@@ -196,6 +211,26 @@ enum class FlushType {
 };
 
 
+// The block cache of a store on a device (docs/io-stack-design.md, Q8).
+struct SWMRCacheStats {
+    uint64_t hits{};
+    uint64_t misses{};
+    uint64_t evictions{};
+    uint64_t write_backs{};     // by eviction
+    uint64_t write_back_batches{}; // their plugs (docs/io-stack-design.md, W3)
+    uint64_t flushed{};         // by consistency points
+    uint64_t background{};      // by the write-back controller
+    uint64_t prefetches{};      // readahead loads started
+    uint64_t prefetch_hits{};   // readahead blocks used
+    uint64_t resident_bytes{};
+    uint64_t dirty_bytes{};
+    // The device queue's: read transfers, the requests merged into others'
+    // transfers, the bytes read.
+    uint64_t read_transfers{};
+    uint64_t merged{};
+    uint64_t bytes_read{};
+};
+
 // Inspection of an SWMR store's own structures (docs/datascope-design.md,
 // "Store inspector"). Plain values; block ids are in their canonical text form,
 // empty when the id is not set.
@@ -221,6 +256,16 @@ struct SWMRSuperblockInfo {
     uint64_t counters_pos{};
     uint64_t counters_size{};   // number of counters
     uint64_t counters_blocks{};
+    // COUNTERS or QUEUE (docs/oltp-store-design.md); QUEUE: the eviction
+    // queue a consistency point left, its position and number of entries.
+    U8String reclamation;
+    uint64_t eviction_queue_pos{};
+    uint64_t eviction_queue_size{};
+    // The counters run a growth retired, freed at consistency point
+    // retired_counters_cp (docs/swmr-file-growth-design.md, G4); 0 blocks: none.
+    uint64_t retired_counters_pos{};
+    uint64_t retired_counters_blocks{};
+    uint64_t retired_counters_cp{};
     Optional<U8String> metadata;  // the metadata document as SDN text
     U8String metadata_error;      // why it could not be read, when metadata is empty
     U8String description;         // the text the store writes at the start of the block
@@ -239,8 +284,8 @@ struct SWMRSnapshotInfo {
     uint64_t superblock_pos{};    // file position of its superblock
     bool transient{};
     bool system{};
-    // From the history container's entry; the head consistency point may not
-    // have one yet.
+    // From the entry in the head's history container (a snapshot's entry is
+    // written when it is prepared).
     bool has_metadata{};
     uint64_t flags{};
     uint64_t timestamp{};
@@ -288,6 +333,14 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     // default) lets a refill fill the pool's slots. Not persistent.
     static constexpr uint64_t NO_POOL_REFILL_LIMIT = ~uint64_t{0};
     virtual void set_pool_refill_limit(uint64_t extra_blocks) = 0;
+
+    // Discards of free space (docs/raw-device-design.md, R3). set_trim()
+    // replaces the policy the store was opened with; trim() is a pass now,
+    // over the free runs of at least `min_run` bytes (0: the policy's), even
+    // when the policy is OFF, and returns the bytes discarded. A writer must
+    // not be active. Not persistent.
+    virtual void set_trim(const SWMRTrimPolicy& policy) = 0;
+    virtual uint64_t trim(uint64_t min_run = 0) = 0;
 
     virtual Optional<SnapshotID> parent(const SnapshotID& snapshot_id) = 0;
     virtual Optional<std::vector<SnapshotID>> children(const SnapshotID& snapshot_id) = 0;
@@ -345,6 +398,9 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     // The snapshot history in preorder, the root first.
     virtual std::vector<SWMRSnapshotInfo<Profile>> history_info() = 0;
 
+    // The block cache's counters; empty for a store without one (memory).
+    virtual Optional<SWMRCacheStats> cache_stats() { return {}; }
+
     // check() with every finding attributed, see StoreCheckScopeFn.
     virtual Optional<SequenceID> check_scoped(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<Profile>& scope) = 0;
 
@@ -360,10 +416,22 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
 };
 
 
+// How a store returns the blocks its commits no longer reach
+// (docs/oltp-store-design.md, P1). COUNTERS: SWMR's block counters, over a
+// branching history. QUEUE: the OLTP store's eviction queue, over one linear
+// branch, no counters; a store is created in one mode and keeps it.
+enum class SWMRReclamation: uint64_t {
+    COUNTERS = 0, QUEUE = 1
+};
+
 class SWMRParams {
     Optional<uint64_t> file_size_; // in MB
+    uint64_t cache_size_{256ull << 20};
     bool inspect_{false};
     bool shared_lock_{false};
+    SWMRReclamation reclamation_{SWMRReclamation::COUNTERS};
+    uint64_t max_file_size_{};  // in MB, 0: no bound
+    SWMRTrimPolicy trim_{};
 public:
     SWMRParams(uint64_t file_size) noexcept :
         file_size_(file_size)
@@ -374,13 +442,14 @@ public:
     {}
 
     // Inspection open: reads the store as it is on disk and never writes to
-    // it. The file is opened O_RDONLY and mapped PROT_READ, the store is
-    // never initialized, recovered or flushed, and close() writes nothing.
-    // Writable snapshots can't be started.
+    // it. The file is opened O_RDONLY, the store is never initialized,
+    // recovered or flushed, and close() writes nothing. Writable snapshots
+    // can't be started.
     //
     // By default no lock is taken, so a live writer is not disturbed; the
     // inspector then sees the writer's last consistency point at the time of
-    // the open. Blocks of that consistency point may be reused by the writer
+    // the open (what the writer has written to the file: its cache is its
+    // own, docs/swmr-aio-design.md A10). Blocks of that consistency point may be reused by the writer
     // later, so a long inspection of a live store can read inconsistent data.
     // With shared_lock, the open takes flock(LOCK_SH) and fails while a
     // writer holds the store.
@@ -392,6 +461,53 @@ public:
 
     const Optional<uint64_t>& file_size() const noexcept {
         return file_size_;
+    }
+
+    // The bound of the store's block cache, in bytes (docs/swmr-aio-design.md
+    // A3): blocks not pinned past it are evicted. 256 MiB by default; the
+    // environment variable MEMORIA_SWMR_CACHE_BOUND overrides it.
+    SWMRParams& cache_size(uint64_t bytes) noexcept {
+        cache_size_ = bytes;
+        return *this;
+    }
+
+    uint64_t cache_size() const noexcept {
+        return cache_size_;
+    }
+
+    // The reclamation mode of a store being created; an open takes the
+    // store's own.
+    SWMRParams& reclamation(SWMRReclamation mode) noexcept {
+        reclamation_ = mode;
+        return *this;
+    }
+
+    SWMRReclamation reclamation() const noexcept {
+        return reclamation_;
+    }
+
+    // A file store starts at file_size() and grows when it runs out of
+    // space, up to this bound in MB; 0, the default, is no bound
+    // (docs/swmr-file-growth-design.md, G2). Not kept in the file: an open
+    // gives it again.
+    SWMRParams& max_file_size(uint64_t mb) noexcept {
+        max_file_size_ = mb;
+        return *this;
+    }
+
+    uint64_t max_file_size() const noexcept {
+        return max_file_size_;
+    }
+
+    // The store's discards of free space (docs/raw-device-design.md, R3).
+    // Not kept in the file: an open gives it again.
+    SWMRParams& trim(const SWMRTrimPolicy& policy) noexcept {
+        trim_ = policy;
+        return *this;
+    }
+
+    const SWMRTrimPolicy& trim() const noexcept {
+        return trim_;
     }
 
     bool is_inspection() const noexcept {
@@ -452,23 +568,52 @@ bool is_lmdb_store(U8StringView path);
 
 
 
+// The OLTP store (docs/oltp-store-design.md): SWMRStore's code on one linear
+// branch with QUEUE reclamation, no block counters. open() reads the head,
+// begin() starts the writer.
 template <typename Profile>
 struct IOLTPStore: IBasicSWMRStore<Profile> {
     using Base = IBasicSWMRStore<Profile>;
 
-    using SnapshotID = int64_t;
-
     using typename Base::WritableSnapshotPtr;
     using typename Base::ReadOnlySnapshotPtr;
 
+    // Asynchronous (the default): a commit is durable at the next
+    // consistency point, made by the thresholds. Synchronous: every commit
+    // with ConsistencyPoint::AUTO is one.
     virtual void set_async(bool is_async) = 0;
+    virtual bool is_async() const = 0;
+
     virtual void copy_to(U8String path, bool with_compaction = true) = 0;
+
+    // A consistency point, if the head is not one.
     virtual void flush(bool force = true) = 0;
 
+    // A writer: fn() then commit; a throw rolls it back and is rethrown.
     virtual void modify(std::function<void (WritableSnapshotPtr)> fn) = 0;
 
+    // The thresholds of an asynchronous ConsistencyPoint::AUTO commit
+    // (SWMR's): it is a consistency point once, since the last one, this
+    // many commits were made, this many 4 KiB blocks were allocated, or this
+    // many milliseconds passed (negative: never). Each returns the old value.
+    virtual uint64_t set_cp_snapshot_threshold(uint64_t commits) = 0;
+    virtual uint64_t set_cp_allocation_threshold(uint64_t blocks) = 0;
+    virtual int64_t set_cp_timeout(int64_t ms) = 0;
+
+    // As ISWMRStore's (docs/raw-device-design.md, R3).
+    virtual void set_trim(const SWMRTrimPolicy& policy) = 0;
+    virtual uint64_t trim(uint64_t min_run = 0) = 0;
+
     virtual void close() = 0;
+
+    // The blocks commits no longer reach and a live snapshot (a reader's,
+    // the head's, the last consistency point's) may still reach.
+    virtual uint64_t eviction_queue_blocks() = 0;
 };
+
+SharedPtr<IOLTPStore<CoreApiProfile>> create_oltp_store(U8StringView path, const SWMRParams& params);
+SharedPtr<IOLTPStore<CoreApiProfile>> open_oltp_store(U8StringView path, const SWMRParams& params = SWMRParams());
+bool is_oltp_store(U8StringView path);
 
 
 

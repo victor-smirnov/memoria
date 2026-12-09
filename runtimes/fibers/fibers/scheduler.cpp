@@ -483,6 +483,10 @@ FiberContext* Scheduler::pick_next()
             return ready_.pop_front();
         }
 
+        if (idle_hook_ && idle_hook_(timers_.empty())) {
+            continue;
+        }
+
         idle_wait();
     }
 }

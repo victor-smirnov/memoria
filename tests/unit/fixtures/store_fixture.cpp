@@ -135,6 +135,35 @@ void build_lmdb(Store& out) {
     out.committed.push_back(Committed{ro->snapshot_id(), "", sizes(ro)});
 }
 
+void build_oltp(Store& out) {
+    auto store = create_oltp_store(out.path, SWMRParams(32));
+    {
+        auto snp = store->begin();
+        fill(snp, ctr_a(), "a", 0, 3000, true);
+        fill(snp, ctr_b(), "b", 0, 10, true);
+        label_a(snp);
+        snp->commit(ConsistencyPoint::YES);
+    }
+    {
+        auto snp = store->begin();
+        fill(snp, ctr_a(), "a", 3000, 3500, false);
+        snp->commit(ConsistencyPoint::YES);
+    }
+    {
+        auto snp = store->begin();
+        fill(snp, ctr_b(), "b", 10, 50, false);
+        snp->commit(ConsistencyPoint::NO);
+    }
+    store->close();
+
+    // close() made a consistency point, the only snapshot an open has.
+    store = open_oltp_store(out.path);
+    auto ro = store->open();
+    out.committed.push_back(Committed{ro->snapshot_id(), "main", sizes(ro)});
+    ro.reset();
+    store->close();
+}
+
 void build_memory(Store& out) {
     auto store = create_memory_store();
     auto done = [&](auto& snp, const std::string& branch) {
@@ -180,6 +209,7 @@ const char* kind_name(Kind k) {
         case Kind::swmr_cowlite: return "swmr-cowlite";
         case Kind::lmdb: return "lmdb";
         case Kind::memory: return "memory";
+        case Kind::oltp: return "oltp";
     }
     return "unknown";
 }
@@ -199,6 +229,7 @@ Store build(Kind kind, const std::string& path) {
         case Kind::swmr_cowlite: build_swmr(kind, out); break;
         case Kind::lmdb: build_lmdb(out); break;
         case Kind::memory: build_memory(out); break;
+        case Kind::oltp: build_oltp(out); break;
     }
     return out;
 }

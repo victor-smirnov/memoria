@@ -54,13 +54,13 @@ public:
 
     void testSWMRLiteOutOfSpace() {
         fill_until_out_of_space([](U8StringView file) {
-            return create_lite_swmr_store(file, OUT_OF_SPACE_STORE_MB);
+            return create_lite_swmr_store(file, SWMRParams(OUT_OF_SPACE_STORE_MB).max_file_size(OUT_OF_SPACE_STORE_MB));
         });
     }
 
     void testSWMRFullOutOfSpace() {
         fill_until_out_of_space([](U8StringView file) {
-            return create_swmr_store(file, OUT_OF_SPACE_STORE_MB);
+            return create_swmr_store(file, SWMRParams(OUT_OF_SPACE_STORE_MB).max_file_size(OUT_OF_SPACE_STORE_MB));
         });
     }
 

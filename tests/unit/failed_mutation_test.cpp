@@ -280,7 +280,7 @@ TEST_CASE("running out of space halfway through a batch fails the snapshot, and 
     store::init_memoria();
 
     {
-        auto st = create_swmr_store(path.string(), SWMRParams(2));
+        auto st = create_swmr_store(path.string(), SWMRParams(2).max_file_size(2));
         auto snp = st->begin();
         auto map = create(snp, MapT(), map_id());
         for (int64_t k = 0; k < 1000; k++) {
@@ -290,7 +290,7 @@ TEST_CASE("running out of space halfway through a batch fails the snapshot, and 
         st->close();
     }
 
-    auto st = open_swmr_store(path.string());
+    auto st = open_swmr_store(path.string(), SWMRParams().max_file_size(2));
     {
         auto snp = st->begin();
         auto map = find<MapT>(snp, map_id());
@@ -335,7 +335,7 @@ TEST_CASE("out of space is found before the mutation changes anything", "[failed
 
     int64_t committed = 0;
     {
-        auto st = create_swmr_store(path.string(), SWMRParams(2));
+        auto st = create_swmr_store(path.string(), SWMRParams(2).max_file_size(2));
         auto snp = st->begin();
         auto map = create(snp, MapT(), map_id());
 

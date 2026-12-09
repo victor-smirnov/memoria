@@ -391,9 +391,11 @@ public:
                 stored += (s ? ", " : "") + std::to_string(leaf_prefix_[s]);
                 rode += (s ? ", " : "") + std::to_string(fresh[s]);
             }
-            ::memoria::assertion_failed(__FILE__, __LINE__, "BlockIterState::iter_check_prefix", "stored prefixes == uptree prefixes",
-                ::memoria::format_u8("ASSERT FAILURE: the iterator's prefixes, set by {}, are [{}], an uptree ride gives [{}] "
-                                     "(leaf {}, {} levels)", prefix_source_, stored, rode, path_.leaf()->id(), path_.size()));
+            // A code bug, or branch sums damaged on the device (they pass the
+            // load validation): CORRUPT_DATA, not a panic (ER3).
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "the iterator's prefixes, set by {}, are [{}], an uptree ride gives [{}] "
+                "(leaf {}, {} levels)", prefix_source_, stored, rode, path_.leaf()->id(), path_.size()));
         }
 #endif
     }
