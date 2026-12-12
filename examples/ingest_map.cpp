@@ -27,22 +27,28 @@ static std::string vc_value(int64_t k) { return std::string(size_t(k % 23), 'x')
 static int ingest_varchar(int64_t n, int64_t chunk, int64_t step) {
     using DT = Map<Varchar, Varchar>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    auto ctr = create<DT>(snp, DT{});
-    int64_t next = 0;
+    // The time includes the commit; the container is read back from the
+    // committed snapshot.
     auto t0 = std::chrono::steady_clock::now();
-    ctr->append([&](auto& buf) {
-        int64_t end = std::min(n, next + chunk);
-        for (int64_t k = next; k < end; k++) {
-            std::string key = vc_key(k), value = vc_value(k);
-            buf.keys().append(U8StringView(key));
-            buf.values().append(U8StringView(value));
-        }
-        next = end;
-        return next >= n;
-    });
-    snp->commit();
+    ApiProfileCtrID<CoreApiProfile> ctr_id;
+    value_or_throw(store->write([&](auto& snp) {
+        auto ctr = create<DT>(snp, DT{});
+        ctr_id = ctr->name();
+        snp.set_as_master();
+        int64_t next = 0;
+        ctr->append([&](auto& buf) {
+            int64_t end = std::min(n, next + chunk);
+            for (int64_t k = next; k < end; k++) {
+                std::string key = vc_key(k), value = vc_value(k);
+                buf.keys().append(U8StringView(key));
+                buf.values().append(U8StringView(value));
+            }
+            next = end;
+            return next >= n;
+        });
+    }));
     double s = secs_since(t0);
+    auto ctr = find<DT>(store->master(), ctr_id);
     println("varchar batch append: n={} size={} {:.3f}s {:.1f} Mrows/s",
             n, ctr->size(), s, double(n) / s / 1e6);
     int64_t checked = 0;
@@ -71,21 +77,25 @@ int main(int argc, char** argv) {
 
     {
         auto store = create_memory_store();
-        auto snp = store->master()->branch();
-        auto ctr = create<DT>(snp, DT{});
-        int64_t next = 0;
         auto t0 = std::chrono::steady_clock::now();
-        ctr->append([&](auto& buf) {
-            int64_t end = std::min(n, next + chunk);
-            for (int64_t k = next; k < end; k++) {
-                buf.keys().append(k * 2);
-                buf.values().append(k);
-            }
-            next = end;
-            return next >= n;
-        });
-        snp->commit();
+        ApiProfileCtrID<CoreApiProfile> ctr_id;
+        value_or_throw(store->write([&](auto& snp) {
+            auto ctr = create<DT>(snp, DT{});
+            ctr_id = ctr->name();
+            snp.set_as_master();
+            int64_t next = 0;
+            ctr->append([&](auto& buf) {
+                int64_t end = std::min(n, next + chunk);
+                for (int64_t k = next; k < end; k++) {
+                    buf.keys().append(k * 2);
+                    buf.values().append(k);
+                }
+                next = end;
+                return next >= n;
+            });
+        }));
         double s = secs_since(t0);
+        auto ctr = find<DT>(store->master(), ctr_id);
         println("batch  append: n={} size={} {:.3f}s {:.1f} MB/s {:.1f} Mrows/s",
                 n, ctr->size(), s, mb / s, double(n) / s / 1e6);
         int64_t checked = 0;
@@ -102,12 +112,16 @@ int main(int argc, char** argv) {
     {
         int64_t m = n / 10;
         auto store = create_memory_store();
-        auto snp = store->master()->branch();
-        auto ctr = create<DT>(snp, DT{});
         auto t0 = std::chrono::steady_clock::now();
-        for (int64_t k = 0; k < m; k++) { ctr->upsert_key(k * 2, k); }
-        snp->commit();
+        ApiProfileCtrID<CoreApiProfile> ctr_id;
+        value_or_throw(store->write([&](auto& snp) {
+            auto ctr = create<DT>(snp, DT{});
+            ctr_id = ctr->name();
+            snp.set_as_master();
+            for (int64_t k = 0; k < m; k++) { ctr->upsert_key(k * 2, k); }
+        }));
         double s = secs_since(t0);
+        auto ctr = find<DT>(store->master(), ctr_id);
         println("per-row upsert: n={} size={} {:.3f}s {:.1f} MB/s {:.1f} Mrows/s",
                 m, ctr->size(), s, double(m) * 16.0 / (1024.0 * 1024.0) / s, double(m) / s / 1e6);
     }

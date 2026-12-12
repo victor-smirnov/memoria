@@ -40,7 +40,9 @@ class TimerImpl {
     friend struct memoria::Construct;
 
     int timer_fd_{-1};
-    TimerFn timer_fn_;
+    // Shared with the fibers that run it: the timer may be destroyed while
+    // one does (M-R4: the fiber called it through `this`).
+    std::shared_ptr<TimerFn> timer_fn_;
 
     TimerMessage epoll_message_;
 

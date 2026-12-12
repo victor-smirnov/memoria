@@ -33,7 +33,7 @@ profile CowProfile
   store.block_shared (type, derived) = memoria::PageShared<memoria::ICowStore<memoria::CowProfileT<> >, memoria::AbstractPage<memoria::CowBlockID<memoria::UID256>, memoria::UID256>, memoria::CowBlockID<memoria::UID256> >
   store.block_ptr (template, derived) = template<class PageT, class StoreT, class Shared_> class memoria::CowSharedBlockPtr
   implementation (text) = memoria/profiles/impl/cow_profile.hpp
-  service_containers (rules) = memoria::AllocationMap; memoria::Map<memoria::UID256, block_id>; memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::DataTypeFromProfile<api.tag> > >; memoria::Sequence<2>; memoria::Sequence<4>
+  service_containers (rules) = memoria::AllocationMap; memoria::Map<memoria::UID256, block_id>; memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::DataTypeFromProfile<api.tag> > >; memoria::Sequence<2>; memoria::Sequence<4>; memoria::Map<memoria::UID256, memoria::ChildRef<block_id> >
 profile CowLiteProfile
   name (text) = CowLiteProfile
   type_hash (number) = 348752398579234857
@@ -58,7 +58,7 @@ profile CowLiteProfile
   store.block_shared (type, derived) = memoria::PageShared<memoria::ICowStore<memoria::CowLiteProfileT<> >, memoria::AbstractPage<memoria::CowBlockID<memoria::UID64>, memoria::UID256>, memoria::CowBlockID<memoria::UID64> >
   store.block_ptr (template, derived) = template<class PageT, class StoreT, class Shared_> class memoria::CowSharedBlockPtr
   implementation (text) = memoria/profiles/impl/cow_lite_profile.hpp
-  service_containers (rules) = memoria::AllocationMap; memoria::Map<memoria::UID256, block_id>; memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::DataTypeFromProfile<api.tag> > >; memoria::Sequence<2>; memoria::Sequence<4>
+  service_containers (rules) = memoria::AllocationMap; memoria::Map<memoria::UID256, block_id>; memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::DataTypeFromProfile<api.tag> > >; memoria::Sequence<2>; memoria::Sequence<4>; memoria::Map<memoria::UID256, memoria::ChildRef<block_id> >
 profile NoCowProfile
   name (text) = NoCowProfile
   type_hash (number) = 6127387569382240222

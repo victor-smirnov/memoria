@@ -30,6 +30,7 @@
 // Handler fibers are bounded by the client's stream credit: MAX_STREAMS
 // grows by one only when a stream has closed and its handler has returned.
 
+#include <memoria/fibers/scheduler.hpp>
 #include "h3_connection.hpp"
 
 #include <memoria/reactor/reactor.hpp>
@@ -50,7 +51,8 @@ constexpr auto DRAIN_NOTICE_WAIT = 100ms;
 
 std::chrono::steady_clock::time_point after(std::chrono::milliseconds timeout) noexcept
 {
-    return timeout.count() > 0 ? std::chrono::steady_clock::now() + timeout
+    // Saturated (M-R7: milliseconds::max() overflowed into the past).
+    return timeout.count() > 0 ? fibers::detail::deadline_after(timeout)
                                : std::chrono::steady_clock::time_point::max();
 }
 

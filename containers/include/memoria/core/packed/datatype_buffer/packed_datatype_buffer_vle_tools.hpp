@@ -117,6 +117,8 @@ public:
     template <typename Metadata>
     Expected<void> validate(const Metadata& meta) const
     {
+        LOGOS_TRY_VOID(pkd_buf_->validate_raw_slot(offsets_block_num(), "PackedDataTypeBuffer", "an offsets block"));
+        LOGOS_TRY_VOID(pkd_buf_->validate_raw_slot(data_block_num(), "PackedDataTypeBuffer", "a data block"));
         size_t offsets_bytes = pkd_buf_->element_size(offsets_block_num());
         size_t size = meta.size();
         if (offsets_bytes / sizeof(DataSizeType) < size + 1) {

@@ -16,6 +16,7 @@
 // (datatypes/catalog.hpp, DatatypeOps; docs/sql-tables-design.md, T4).
 
 #include <memoria/core/datatypes/catalog.hpp>
+#include <memoria/core/tools/writ_datatypes.hpp>
 
 #include <logos/writ/arena_string.hpp>
 #include <logos/writ/fnv_hash.hpp>
@@ -212,7 +213,7 @@ int user_compare(const uint64_t* a, const uint64_t* b) noexcept
     const lw::UserDatatype& u = user_datatype<Hash>();
     const auto* x = reinterpret_cast<const uint8_t*>(a);
     const auto* y = reinterpret_cast<const uint8_t*>(b);
-    return sign_of(u.compare ? u.compare(x, y) : std::memcmp(x, y, u.size));
+    return sign_of(writ_udt::run_compare(u, x, u.size, y, u.size));
 }
 
 template <uint64_t Hash>

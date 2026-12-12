@@ -173,6 +173,24 @@ def split_units(text):
                 buf.append(rest)
                 i = k
             flush()
+            # COPY ... FROM stdin: psql reads its data from the script, the lines
+            # after the statement's up to "\." (docs/sql-copy-design.md).
+            if units and re.match(r"(?is)^\s*copy\b.*\bfrom\s+stdin\b", units[-1][1]):
+                j = text.find("\n", i)
+                j = n if j < 0 else j + 1
+                data = []
+                while j < n:
+                    e = text.find("\n", j)
+                    e = n if e < 0 else e
+                    ln = text[j:e]
+                    data.append(ln)
+                    j = e + 1
+                    if ln.rstrip("\r") == "\\.":
+                        break
+                line += text.count("\n", i, min(j, n))
+                units[-1] = (units[-1][0], units[-1][1] + "\n" + "\n".join(data))
+                i = min(j, n)
+                at_line_start = True
             continue
         if c == "\\" and "".join(buf).strip():
             # A meta-command ending a statement without ';' (\g, \gset, \gx, \crosstabview).
@@ -353,7 +371,9 @@ def classify(m, p, unit=""):
 
 def normalize(s):
     # psql's location prefix carries the script's line: "psql:<stdin>:12: ".
-    return re.sub(r"^psql:<stdin>:\d+: ", "", s, flags=re.M)
+    s = re.sub(r"^psql:<stdin>:\d+: ", "", s, flags=re.M)
+    # A NOTIFY's sender: its process ID is the server's own.
+    return re.sub(r"(received from server process with PID )\d+", r"\1N", s)
 
 
 def read_expected(path):
@@ -400,13 +420,15 @@ def main():
             if a.safe:
                 units = [(line, u) for line, u in units if safe_unit(u) is not None]
             script = marked(units, setup)
-            cwd = os.path.dirname(os.path.abspath(f))
+            # psql's working directory: an empty one of the run's per server, so
+            # a script's files (\\copy, \\!) are its own, not the inputs'.
+            mcwd, pcwd = tempfile.mkdtemp(dir=tmp), tempfile.mkdtemp(dir=tmp)
             ms = Msqld(a.msqld, role)
             try:
-                mout, mto = run_psql(a.psql, ms.env(), script, cwd, a.timeout)
+                mout, mto = run_psql(a.psql, ms.env(), script, mcwd, a.timeout)
             finally:
                 ms.stop()
-            pout, pto = run_psql(a.psql, pg.fresh(a.psql), script, cwd, a.timeout)
+            pout, pto = run_psql(a.psql, pg.fresh(a.psql), script, pcwd, a.timeout)
             mparts, pparts = split_output(normalize(mout)), split_output(normalize(pout))
             counts = {"equal": 0, "refused": 0, "different": 0}
             diffs = []

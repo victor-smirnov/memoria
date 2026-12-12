@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unordered_set>
 #include <memoria/core/error_adapters.hpp>
 #include <memoria/introspect/store/registry.hpp>
 
@@ -84,10 +85,26 @@ protected:
                 {swmr::HistoryCtrID, "history"},
                 {swmr::BlockMapCtrID, "blockmap"},
             };
-            for (auto& [id, kind]: sys)
-                if (snp_->find(id)) out.push_back(ContainerEntry{id, to_text(id), std::string(kind)});
+            // A system container that does not load is listed: its row has
+            // the error (Q-R20: a damaged allocation map failed every query
+            // that lists the snapshot's containers).
+            for (auto& [id, kind]: sys) {
+                bool listed = true;
+                try {
+                    listed = static_cast<bool>(snp_->find(id));
+                }
+                catch (...) {
+                }
+                if (listed) out.push_back(ContainerEntry{id, to_text(id), std::string(kind)});
+            }
         }
-        for (auto& id: snp_->container_names()) out.push_back(ContainerEntry{id, to_text(id), std::nullopt});
+        // A directory that does not read lists no user containers; the
+        // directory's own row (system_ only) has the error.
+        try {
+            for (auto& id: snp_->container_names()) out.push_back(ContainerEntry{id, to_text(id), std::nullopt});
+        }
+        catch (...) {
+        }
         return out;
     }
 
@@ -306,10 +323,14 @@ void InspectedStore::load_memory() {
     s = load_memory_store(U8String(path_));
     profile_ = std::string(profiles::profile_name<CowProfile>);     // the in-memory store's profile
 
+    // A snapshot once (M-R20, M-R10's open item: no visited set; the loader
+    // refuses a dump with a cycle since M-R18, this does not rely on it).
+    std::unordered_set<std::string> seen;
     std::vector<std::pair<SnapshotUID, std::optional<std::string>>> pending{{s->root_shaphot_id(), std::nullopt}};
     while (!pending.empty()) {
         auto [id, parent] = pending.back();
         pending.pop_back();
+        if (!seen.insert(to_text(id)).second) continue;
         SnapshotRecord r;
         r.snapshot_id = to_text(id);
         r.parent_id = parent;
@@ -328,6 +349,88 @@ void InspectedStore::load_memory() {
         if (auto m = s->master()) branches_.insert(branches_.begin(), BranchRecord{"master", to_text(m->uuid())});
 }
 
+void index_snapshot_tree(std::vector<SnapshotRecord>& snapshots, std::vector<std::size_t>& roots) {
+    std::vector<SnapshotRecord> in = std::move(snapshots);
+    snapshots.clear();
+    roots.clear();
+    std::unordered_map<std::string, std::size_t> pos;
+    for (std::size_t i = 0; i < in.size(); i++) pos[in[i].snapshot_id] = i;
+    std::vector<std::vector<std::size_t>> kids(in.size());
+    std::vector<std::size_t> parent(in.size(), in.size());
+    std::vector<std::size_t> rts;
+    for (std::size_t i = 0; i < in.size(); i++) {
+        auto p = in[i].parent_id ? pos.find(*in[i].parent_id) : pos.end();
+        if (p == pos.end()) rts.push_back(i);
+        else {
+            kids[p->second].push_back(i);
+            parent[i] = p->second;
+        }
+    }
+    auto less = [&](std::size_t a, std::size_t b) {
+        auto sa = in[a].sequence_id.value_or(0), sb = in[b].sequence_id.value_or(0);
+        if (sa != sb) return sa < sb;
+        return in[a].snapshot_id < in[b].snapshot_id;
+    };
+
+    // What the roots reach; the rest sits on cycles of parent links (or
+    // hangs from one). Each cycle is cut at its least member, which becomes a
+    // root (M-R10: they were indexed at 0, overwriting snapshot 0's children,
+    // or out of bounds when every snapshot was on a cycle).
+    std::vector<bool> reached(in.size());
+    auto reach = [&](std::size_t from) {
+        std::vector<std::size_t> st{from};
+        while (!st.empty()) {
+            auto i = st.back();
+            st.pop_back();
+            if (reached[i]) continue;
+            reached[i] = true;
+            for (auto c: kids[i]) st.push_back(c);
+        }
+    };
+    for (auto r: rts) reach(r);
+    for (;;) {
+        std::size_t cut = in.size();
+        for (std::size_t i = 0; i < in.size(); i++) {
+            if (!reached[i] && (cut == in.size() || less(i, cut))) cut = i;
+        }
+        if (cut == in.size()) break;
+        // The least unreached snapshot, whose parent chain leads into a
+        // cycle: walk up to the cycle and cut it at its least member.
+        std::vector<bool> seen(in.size());
+        std::size_t at = cut;
+        while (!seen[at]) { seen[at] = true; at = parent[at]; }
+        std::size_t least = at;
+        for (std::size_t i = parent[at]; i != at; i = parent[i]) if (less(i, least)) least = i;
+        auto& sib = kids[parent[least]];
+        sib.erase(std::find(sib.begin(), sib.end(), least));
+        parent[least] = in.size();
+        rts.push_back(least);
+        reach(least);
+    }
+
+    std::sort(rts.begin(), rts.end(), less);
+    for (auto& k: kids) std::sort(k.begin(), k.end(), less);
+
+    std::vector<std::size_t> new_index(in.size());
+    std::vector<std::pair<std::size_t, std::int64_t>> stack;
+    for (std::size_t k = rts.size(); k-- > 0;) stack.emplace_back(rts[k], static_cast<std::int64_t>(k));
+    while (!stack.empty()) {
+        auto [i, idx] = stack.back();
+        stack.pop_back();
+        new_index[i] = snapshots.size();
+        in[i].child_idx = idx;
+        snapshots.push_back(std::move(in[i]));
+        auto& ch = kids[i];
+        for (std::size_t k = ch.size(); k-- > 0;) stack.emplace_back(ch[k], static_cast<std::int64_t>(k));
+    }
+    for (std::size_t i = 0; i < in.size(); i++) {
+        auto& r = snapshots[new_index[i]];
+        r.children.clear();
+        for (auto c: kids[i]) r.children.push_back(new_index[c]);
+    }
+    for (auto r: rts) roots.push_back(new_index[r]);
+}
+
 void InspectedStore::index() {
     // Heads: every branch head, and for LMDB the one snapshot.
     for (auto& b: branches_)
@@ -337,46 +440,7 @@ void InspectedStore::index() {
                 if (!r.branch) r.branch = b.name;
             }
 
-    // Preorder, children by sequence id (by id where there is none).
-    std::vector<SnapshotRecord> in = std::move(snapshots_);
-    snapshots_.clear();
-    std::unordered_map<std::string, std::size_t> pos;
-    for (std::size_t i = 0; i < in.size(); i++) pos[in[i].snapshot_id] = i;
-    std::vector<std::vector<std::size_t>> kids(in.size());
-    std::vector<std::size_t> rts;
-    for (std::size_t i = 0; i < in.size(); i++) {
-        auto p = in[i].parent_id ? pos.find(*in[i].parent_id) : pos.end();
-        if (p == pos.end()) rts.push_back(i);
-        else kids[p->second].push_back(i);
-    }
-    auto order = [&](std::vector<std::size_t>& v) {
-        std::sort(v.begin(), v.end(), [&](std::size_t a, std::size_t b) {
-            auto sa = in[a].sequence_id.value_or(0), sb = in[b].sequence_id.value_or(0);
-            if (sa != sb) return sa < sb;
-            return in[a].snapshot_id < in[b].snapshot_id;
-        });
-    };
-    order(rts);
-    for (auto& k: kids) order(k);
-
-    std::vector<std::size_t> new_index(in.size());
-    std::vector<std::pair<std::size_t, std::int64_t>> stack;
-    for (std::size_t k = rts.size(); k-- > 0;) stack.emplace_back(rts[k], static_cast<std::int64_t>(k));
-    while (!stack.empty()) {
-        auto [i, idx] = stack.back();
-        stack.pop_back();
-        new_index[i] = snapshots_.size();
-        in[i].child_idx = idx;
-        snapshots_.push_back(in[i]);
-        auto& ch = kids[i];
-        for (std::size_t k = ch.size(); k-- > 0;) stack.emplace_back(ch[k], static_cast<std::int64_t>(k));
-    }
-    for (std::size_t i = 0; i < in.size(); i++) {
-        auto& r = snapshots_[new_index[i]];
-        r.children.clear();
-        for (auto c: kids[i]) r.children.push_back(new_index[c]);
-    }
-    for (auto r: rts) roots_.push_back(new_index[r]);
+    index_snapshot_tree(snapshots_, roots_);
     for (std::size_t i = 0; i < snapshots_.size(); i++) by_id_[snapshots_[i].snapshot_id] = i;
 }
 

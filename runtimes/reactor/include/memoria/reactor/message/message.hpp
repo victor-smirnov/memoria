@@ -112,7 +112,20 @@ public:
     // allocated on the sender's CPU, so the delete is a remote free when the
     // two CPUs differ.
     virtual void dispose() noexcept {}
-    
+
+    // A message that will never be processed: it was left in the queue of a
+    // CPU whose event loop ended, or dropped from an overflow list to such a
+    // CPU (M-R20, M-R14's open item: it was never disposed). A one-way
+    // message is disposed; a call's message is its sender's. A message whose
+    // work must happen anyway (a CPU task: a deletion) does it here, on the
+    // thread that finds it.
+    virtual void undelivered() noexcept
+    {
+        if (one_way_) {
+            dispose();
+        }
+    }
+
     virtual std::string describe() = 0;
 };
 

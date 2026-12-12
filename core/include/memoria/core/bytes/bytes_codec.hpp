@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,14 +45,21 @@ public:
         return ValuePtr(buffer + idx, length(buffer, idx, -1ull));
     }
 
+    // `limit` is the end of the buffer (one past its last byte): an encoding
+    // that does not fit before it has length 0 and decodes to nothing (M-R20:
+    // the limit was ignored, truncated input was read past its end).
     size_t length(const T* buffer, size_t idx, size_t limit) const
     {
+        const size_t header = size_codec_.length(buffer, idx, limit);
+        if (header == 0) {
+            return 0;
+        }
         int64_t len;
-        size_t pos = idx;
-
-        pos += size_codec_.decode(buffer, len, idx);
-
-        return pos - idx + len;
+        size_codec_.decode(buffer, len, idx);
+        if (len < 0 || static_cast<uint64_t>(len) > limit - idx - header) {
+            return 0;
+        }
+        return header + static_cast<size_t>(len);
     }
 
     size_t length(const V& value) const
@@ -62,6 +70,9 @@ public:
 
     size_t decode(const T* buffer, V& value, size_t idx, size_t limit) const
     {
+        if (length(buffer, idx, limit) == 0) {
+            return 0;
+        }
         return decode(buffer, value, idx);
     }
 

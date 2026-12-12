@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +18,6 @@
 
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/bitmap.hpp>
-#include <memoria/core/container/macros.hpp>
 
 namespace memoria {
 
@@ -52,7 +52,7 @@ size_t GetI64ValueLength(const T* buffer, size_t start)
     }
     else
     {
-        return (length >> 2) + 8;
+        return (length >> 2) + 1 + 8;
     }
 }
 
@@ -74,8 +74,10 @@ size_t EncodeI64(T* buffer, V value, size_t start)
     }
     else
     {
+        // The header holds len - 1: len is 7..64, and 64 << 2 did not fit
+        // in 8 bits (M-R15: values of 2^63 and more decoded as 0).
         V len   = Log2(value);
-        V v     = (len << 2) + 3;
+        V v     = ((len - 1) << 2) + 3;
 
         SetBits(buffer, start, v, 8);
         SetBits(buffer, start + 8, value, len);
@@ -101,7 +103,7 @@ size_t DecodeI64(const T* buffer, V& value, size_t start)
     }
     else
     {
-        V len = length >> 2;
+        V len = (length >> 2) + 1;
         value = GetBits(buffer, start + 8, len);
         return len + 8;
     }

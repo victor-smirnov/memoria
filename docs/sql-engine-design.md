@@ -450,6 +450,98 @@ semi-naive round count, negation, aggregates, functors). Left out, each a later 
 - `magic_samegen`: without the magic-set rewrite (an optimiser's, Q4) it derives some 10^8
   tuples. `.pragma` is accepted and ignored.
 
+### 5.2.1 The rest of Soufflé's surface (V7)
+
+Status: accepted, 2026-12-11 (docs/sql-testing-plan.md, V7). 37 of Soufflé 2.5's evaluation tests
+are left out (5.2's list). They go in by features, a stage each:
+
+- **V7.1 Components** (14 tests). `.comp C<T, ...> : B<...>, ... { items }`, `.init x = C<...>`,
+  `.override r`, the `overridable` qualifier, components defined inside components. Qualified
+  names `x.y.r` are allowed where a relation is named (atoms, `.input`/`.output`). The reader
+  expands them before analysis, as Soufflé's instantiation does:
+  - **Names.** An instance's relations are named with its path (`London.train.edge`; the output
+    file `London.train.edge.csv`). An instance declares its component's relations, its bases',
+    and its nested instances' (under their names). A name in an instance's clause, `.input` or
+    `.output` resolves to its own declared relation, else to the enclosing instance's, else to
+    the global one.
+  - **Inheritance and overrides.** An instance has its bases' clauses and its own.
+    `.override r` in a component drops the clauses of `r` that it inherits.
+  - **Type parameters.** They are replaced in declarations' types and in the arguments of
+    nested components.
+  - **Types.** A component's `.type`s are its instances', named as their relations are.
+
+  The C preprocessor's object-like `#define NAME text`, which Soufflé runs its programs
+  through, is replaced token by token outside strings. Other directives are an error.
+- **V7.2 Records** (11). `.type R = [a: T, ...]`, `[e, ...]`, `nil`, record patterns in atoms and
+  in `=`. A record is a number referring to an interned tuple (Soufflé's representation), kept
+  in the program's state (`DlState`); its fields' types come from the declared type. Output
+  writes it as `[a, b]`, recursively.
+- **V7.3 ADTs** (3). `.type T = A {x: T1} | B {}` and `$A(e)`: a branch and a record, written as
+  `$A(e)`; `.functor` declarations (user functors) are refused with a message.
+- **V7.4 eqrel** (3): an equivalence relation, as the reflexive, symmetric and transitive
+  closure of what is inserted (rules the reader adds).
+- **V7.5 choice-domain** (4): a relation's functional dependencies; a tuple whose key a tuple
+  already has is dropped, the first derived wins (Soufflé's; the order of derivation is the
+  engine's, so a test's expected output is compared where Soufflé's is order-free).
+- **V7.6 Subsumption** (1): `r(a) <= r(b) :- body`, the dominated tuple removed.
+- **V7.7 Floating-point functors** (`math`).
+- Left as stated in 5.2: `aggregate_witnesses` (a scoping difference) and `magic_samegen` (the
+  magic-set rewrite, Q4).
+
+Then random programs against Soufflé (~/sandbox/souffle) and the DBSP law over random updates.
+
+Progress:
+- 2026-12-11, V7.1: components and `#define` in the reader (lib/datalog.cpp). 12 tests added:
+  components, components1–3, comp-override1–3, empty_relations, magic_components, magic_dfa,
+  magic_dominance, magic_strategies (the corpus: 125 tests). components_generic
+  waits for records.
+- 2026-12-11, V7.2: records. The reader lowers them before analysis: a record in a positive
+  atom is a fresh variable whose fields `@rf(r, i)` reads (failing on nil), elsewhere
+  `@pack(f, ...)` interns one in the run's table (DlState, `0` nil, the first one 1); `v = [...]`
+  reads when the rest of the body binds v, else packs. Records are written and read as Soufflé
+  does (`[a, [b, nil]]`). A record is a reference into its engine's table, so the DBSP check
+  carries tuples with records between engines as text (`DatalogEngine::parse_tuple`,
+  `field_text`) and compares the relations' lines as sets. 12 tests added: count, rec_lists,
+  rec_lists2, rec_underscore, inline_records, magic_records4, unpacking, magic_string_substr,
+  aliases, inline_nqueens, subsumption (records only; it has no subsumptive clauses),
+  components_generic (the corpus: 137 tests).
+- 2026-12-11, V7.3: ADTs. A branch `B {f: T, ...}` is the record type `$B` of its tag (the
+  branch's index among the ADT's names, sorted, as Soufflé numbers them) and its fields; an ADT
+  whose branches have no fields (an enumeration) is its tag, so enumerations order as Soufflé's.
+  Constructors `$B(...)`, `$B` lower as records; values are written and read as `$B(f, ...)`.
+  2 tests added: adt-binary-constraint, adt-enum (the corpus: 139). issue2508 stays out: it
+  needs user functors (`.functor`, C++ loaded at run time).
+- 2026-12-11, V7.4: eqrel. A binary relation of one type; the reader adds the closure's rules
+  over it (`e(x, x) :- e(x, _)`, `e(y, x) :- e(x, y)`, `e(x, z) :- e(x, y), e(y, z)`), so it is
+  stored whole, quadratic in a class's size, where Soufflé keeps a union-find. A union-find
+  store is the optimisation if a program's classes grow large. 3 tests added: eqrel_inc,
+  eqrel_mod, eqrel_reachable (the corpus: 142).
+- 2026-12-11, V7.5: choice-domain. A relation's keys (an attribute, or a tuple of them); a tuple
+  whose values of a key another tuple already has does not go in, the first stays, as in
+  Soufflé (which one is first is the evaluation's order, so only properties of the choice are
+  tested). Not incremental: a step of a program with one is refused (a deletion would have to
+  choose again), and the DBSP check skips it. `mdatalog --expect` now also checks `.printsize`
+  against Soufflé's `<program>.out`, so the tests that only print sizes test something. 4 tests
+  added: choice_advisor, choice_colourable, choice_highest_mark, choice_total_order (the
+  corpus: 146).
+- 2026-12-11, V7.6 and V7.7 need nothing more: the `subsumption` test has no subsumptive
+  clauses (records were enough, V7.2), and `math` is disabled in Soufflé itself (its parser
+  takes no `sin(...)`; issue 298 in its tests' CMakeLists). Left out for good: issue2508
+  (`.functor`, C++ loaded at run time), aggregate_witnesses (the rule above), magic_samegen
+  (needs the magic-set rewrite).
+- 2026-12-11, random programs: tests/datalog/dldiff.py. A seed makes base facts and groups of
+  derived relations (stratified by construction: a group reads its own and lower groups'
+  positively, lower groups' through negation and aggregates) of numbers, unsigned, floats,
+  symbols and records, eqrel among them, with joins, constraints, arithmetic, bitwise and
+  string functors, `match`, count/sum/min/max/mean. Soufflé and mdatalog run it and the
+  outputs are compared; mdatalog checks the DBSP law on it. 1500 programs: one kind of
+  difference, a mean of floats in the DBSP check (the incremental run's rows in another
+  order, the sum's last bit). Decided: Datalog's float sums are exact (Shewchuk's partials,
+  correctly rounded), independent of the rows' order, which the incremental mode and the
+  parallel evaluation to come both change. Soufflé sums in its order, so its result can
+  differ in the last bit: dldiff compares floats to 1e-12 relative. ctest's `dldiff` runs 200
+  seeds (with `souffle` on the path).
+
 ### 5.3 The executor's memory model: batches as Writ documents
 
 Status: draft, 2026-12-04. It replaces Q2's words and `Store` (5.2) in Q3, and makes 3.7
@@ -1718,7 +1810,8 @@ Open, in the order they are taken:
    engine's heap scan moves to them. A key image checked once (the builder's) and not again
    by the container.
 2. **C11.** The catalog's `Decimal` is Writ's (a 64-bit coefficient and a scale); numeric's
-   is 128 bits (38 digits). Index keys no longer need it (numeric_key's text orders); a
+   is 128 bits (38 digits) or PostgreSQL's base-10000 digits (docs/sql-numeric-design.md,
+   2026-12-11). Index keys no longer need it (numeric_key's text orders); a
    numeric column's cells are still its text. A 128-bit coefficient is a Writ change
    (proposed to Logos as W5).
 3. **C13, C8.** A store's history policy and temporary containers: store work.

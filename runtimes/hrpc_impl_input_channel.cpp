@@ -48,7 +48,7 @@ Expected<void> HRPCInputChannelImpl::receive(Message&& msg, uint64_t size)
 void HRPCInputChannelImpl::consumed(uint64_t size)
 {
     consumed_bytes_ += size;
-    session_->channel_consumed(call_id_, channel_code_, side(), size);
+    session_->input_released(call_id_, channel_code_, side(), size);
 
     if (!session_->channel_windows()) {
         return;

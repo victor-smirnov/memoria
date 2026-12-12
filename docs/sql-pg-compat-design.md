@@ -232,7 +232,8 @@ engine's object's, a system object's PostgreSQL's):
   `session_user`, `current_role`, `user` unquoted are calls.
 - The session: `Ctx::session` (`Session`: show, set) reads and writes the settings where
   a statement runs: `current_setting(name[, missing_ok])`, `set_config(name, value,
-  is_local)` (is_local's undoing at the transaction's end is not had: as SET).
+  is_local)` (is_local: the transaction's, as SET LOCAL; outside a transaction block the
+  statement's. Until V8, 2026-12-11, it stayed as SET's).
   `current_database()` is the file's name without its extension, `memory` in memory.
 - Reg types: `regclass`, `regproc`, `regtype`, `regnamespace` (OIDs 2205, 24, 2206,
   4089; arrays 2210, 1008, 2211, 4090). A value's bytes are the OID's 4 then the name;
@@ -296,8 +297,8 @@ engine's object's, a system object's PostgreSQL's):
   a reader that splits `indkey`'s text at spaces does not read them), `"char"` as text.
   New: `pg_type` (the scalar types, their arrays, each table's and view's row type,
   `typtype` 'c', and its array), `pg_proc` (the types' input functions), `pg_index`,
-  `pg_constraint` (keys and CHECKs; NOT NULL is not a constraint row, as PostgreSQL
-  17's), `pg_attrdef`, `pg_am`, `pg_description` and `pg_range` (empty),
+  `pg_constraint` (keys, CHECKs and NOT NULLs: `<table>_<column>_not_null`, contype 'n',
+  as PostgreSQL 18's; `information_schema.table_constraints` lists them as CHECK), `pg_attrdef`, `pg_am`, `pg_description` and `pg_range` (empty),
   `pg_database`, `pg_settings` (the session's values: `SessionScope` around a
   catalog relation's open), `pg_roles`, `pg_user` (one role, OID 10, the session's
   user), `information_schema.table_constraints`, `key_column_usage`; more columns
@@ -367,10 +368,6 @@ engine's object's, a system object's PostgreSQL's):
 
 The differences from PostgreSQL kept on purpose (the D findings of docs/sql-testing-plan.md):
 
-- `numeric` holds 38 significant digits (a 128-bit coefficient and a scale): a value with
-  more is out of range (22003). A numeric literal beyond them that a `float8` holds is a
-  `float8` (`1e100`, `3.4028235e38::real`, `5e-324`), PostgreSQL's a `numeric`. No `NaN` or
-  `±Infinity` of numeric.
 - Intervals are finite: a difference with an infinite date or timestamp is an error (22008),
   PostgreSQL 17's an infinite interval; `generate_series` refuses an infinite bound at once.
 - One time zone, UTC; serializable isolation, one writer at a time (docs/msql-design.md).

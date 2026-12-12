@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <memoria/core/types.hpp>
 #include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
@@ -239,6 +241,20 @@ public:
     void deserialize(DeserializationData& buf)
     {
         FieldFactory<psize_t>::deserialize(buf, allocator_offset_);
+        // Its allocator is one read before in the block (M-R20: the offset is
+        // the bytes', and leads anywhere).
+        if constexpr (requires { buf.overrun; buf.allocators; }) {
+            if (!buf.overrun && buf.dst_end) {
+                const char* self = reinterpret_cast<const char*>(this);
+                const size_t offset = allocator_offset_;
+                if (offset > static_cast<size_t>(self - buf.dst_begin) ||
+                    (offset > 0 && std::find(buf.allocators.begin(), buf.allocators.end(),
+                                             static_cast<const void*>(self - offset)) == buf.allocators.end()))
+                {
+                    buf.refuse("a packed structure's allocator offset leads to no allocator of the block");
+                }
+            }
+        }
     }
 };
 

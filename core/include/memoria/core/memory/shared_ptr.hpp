@@ -265,16 +265,19 @@ public:
         }
     }
 
+    // The new reference is taken before the old one is dropped: a
+    // self-assignment and a source living in the old holder's memory are not
+    // special cases (M-R1).
     MemHolderHandle& operator=(const MemHolderHandle& other)
     {
-        if (holder_) {
-            holder_->unref();
-        }
-
+        LWMemHolder* old = holder_;
         holder_ = other.holder_;
 
         if (holder_) {
             holder_->ref_copy();
+        }
+        if (old) {
+            old->unref();
         }
 
         return *this;
@@ -282,12 +285,14 @@ public:
 
     MemHolderHandle& operator=(MemHolderHandle&& other)
     {
-        if (holder_) {
-            holder_->unref();
+        if (this != &other) {
+            LWMemHolder* old = holder_;
+            holder_ = other.holder_;
+            other.holder_ = nullptr;
+            if (old) {
+                old->unref();
+            }
         }
-
-        holder_ = other.holder_;
-        other.holder_ = nullptr;
 
         return *this;
     }
@@ -477,15 +482,17 @@ public:
     Own& operator=(const Own& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (mem_holder_) {
-                mem_holder_->unref();
-            }
-
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            auto* old = mem_holder_;
             view_ = other.view_;
             mem_holder_ = other.mem_holder_;
 
             if (mem_holder_){
                 mem_holder_->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -495,13 +502,13 @@ public:
     Own& operator=(Own&& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (MMA_UNLIKELY(mem_holder_ != nullptr)) {
-                mem_holder_->unref();
-            }
-
+            auto* old = mem_holder_;
             view_ = other.view_;
             mem_holder_ = other.mem_holder_;
             other.mem_holder_ = nullptr;
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;
@@ -758,17 +765,17 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (holder) {
-                holder->unref();
-            }
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = *static_cast<const ViewT*>(&other);
 
-            holder = this->get_mem_holder();
-            if (holder){
+            if (MemHolder* holder = this->get_mem_holder()) {
                 holder->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -779,15 +786,14 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (MMA_UNLIKELY(holder != nullptr)) {
-                holder->unref();
-            }
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = std::move(*static_cast<const ViewT*>(&other));
 
             other.reset_mem_holder();
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;
@@ -931,17 +937,17 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (holder) {
-                holder->unref();
-            }
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = *static_cast<const ViewT*>(&other);
 
-            holder = this->get_mem_holder();
-            if (holder){
+            if (MemHolder* holder = this->get_mem_holder()) {
                 holder->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -952,15 +958,14 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (MMA_UNLIKELY(holder != nullptr)) {
-                holder->unref();
-            }
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = std::move(*static_cast<const ViewT*>(&other));
 
             other.reset_mem_holder();
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;

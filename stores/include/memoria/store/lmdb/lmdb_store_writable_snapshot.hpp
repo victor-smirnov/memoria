@@ -19,6 +19,7 @@
 
 #include <vector>
 #include <memoria/store/lmdb/lmdb_store_common.hpp>
+#include <memoria/store/device/execution_id.hpp>
 #include <memoria/store/lmdb/lmdb_store_readonly_snapshot.hpp>
 
 #include <memoria/core/tools/2q_cache.hpp>
@@ -130,6 +131,9 @@ class LMDBStoreWritableSnapshot:
     std::vector<uint8_t> superblock_copy_;
     bool failed_{false};
     bool allocator_initialization_mode_{false};
+    // The thread/fiber the writer's mutations are allowed from
+    // (docs/write-transactions.md, W3).
+    store::ExecutionId owner_{store::ExecutionId::current()};
 
     template <typename>
     friend class LMDBStore;
@@ -173,7 +177,10 @@ public:
             );
         }
         catch (...) {
-            mdb_txn_abort(transaction_);
+            // Aborted once: the destructor aborts a transaction it still has
+            // (M-R9: aborted here and there, LMDB freed the environment's
+            // write transaction, which mdb_env_close() then used and freed).
+            mdb_txn_abort(std::exchange(transaction_, nullptr));
             throw;
         }
     }
@@ -242,7 +249,16 @@ public:
         return this->create_ctr_instance(decl, ctr_id);
     }
 
-    virtual void commit(ConsistencyPoint) {
+    bool is_open_writer() const noexcept { return !committed_; }
+    const store::ExecutionId& owner() const noexcept { return owner_; }
+
+    // The writer's end, write()'s (docs/write-transactions.md).
+    void commit_writer(ConsistencyPoint cp) override { commit(cp); }
+    void prepare_writer(ConsistencyPoint cp) override { prepare(cp); }
+    void rollback_writer() override { rollback(); }
+
+    void commit(ConsistencyPoint) {
+        owner_ = store::ExecutionId::current();
         if (MMA_UNLIKELY(failed_)) {
             MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has failed and can't be committed, only rolled back", snapshot_id()).do_throw();
         }
@@ -258,6 +274,9 @@ public:
             }
 
             if (const int rc = mdb_txn_commit(transaction_)) {
+                // A failed commit has aborted the transaction (M-R9: the
+                // destructor or rollback() aborted it again).
+                transaction_ = nullptr;
                 make_generic_error("Can't commit read-write transaction, error = {}", mdb_strerror(rc)).do_throw();
             }
 
@@ -513,13 +532,19 @@ private:
 
     void checkIfConainersCreationAllowed() {
         if (MMA_UNLIKELY(committed_)) {
-            make_generic_error("Snapshot has been already committed").do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot has been already committed or rolled back (the transaction has ended)"));
         }
     }
 
     void check_updates_allowed_legacy() {
         if (MMA_UNLIKELY(committed_)) {
-            make_generic_error("Snapshot has been already committed").do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot has been already committed or rolled back (the transaction has ended)"));
+        }
+        if (MMA_UNLIKELY(!(owner_ == store::ExecutionId::current()))) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "The snapshot can't be updated from this thread or fiber: its writer runs on another one"));
         }
 
         if (MMA_UNLIKELY(failed_)) {
@@ -650,7 +675,8 @@ private:
     virtual SharedBlockConstPtr get_block_legacy(const BlockID& id)
     {
         if (MMA_UNLIKELY(committed_)) {
-            make_generic_error("Snapshot has been already committed").do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot has been already committed or rolled back (the transaction has ended)"));
         }
 
         if (MMA_UNLIKELY(id.is_null())) {

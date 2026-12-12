@@ -130,6 +130,7 @@ protected:
     // grow_store() is running: no growth inside a growth.
     bool growing_{};
     uint64_t freed_blocks_{};      // see freed_blocks()
+    uint64_t m1_sealed_{};         // see m1_sealed()
 
     bool allocator_map_cloned_{};
 
@@ -201,6 +202,8 @@ protected:
     };
 
     State state_{State::ACTIVE};
+    // Committed: the descriptor counts this writer as a reader (RC1).
+    bool counted_as_reader_{false};
 
 public:
     // ST4: a rolled-back writer's blocks are free (reused, trimmed): its
@@ -311,6 +314,10 @@ public:
                 // Nothing can be reported from a destructor. rollback() only
                 // fails if copying the pool fails to allocate memory.
             }
+        }
+        stop_recording();
+        if (counted_as_reader_) {
+            Base::snapshot_descriptor_->unref();
         }
     }
 
@@ -716,7 +723,7 @@ public:
         auto directory_root_id = sb->directory_root_id();
         if (directory_root_id.is_set())
         {
-            auto ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(directory_root_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(directory_root_id, sb->directory_root_hash());
 
             directory_ctr_ = ctr_ref;
             directory_ctr_->internal_detouch_from_store();
@@ -725,7 +732,7 @@ public:
         auto allocator_root_id = sb->allocator_root_id();
         if (allocator_root_id.is_set())
         {
-            auto ctr_ref = this->template internal_find_by_root_typed<AllocationMapCtrType>(allocator_root_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<AllocationMapCtrType>(allocator_root_id, sb->allocator_root_hash());
 
             allocation_map_ctr_ = ctr_ref;
             allocation_map_ctr_->internal_detouch_from_store();
@@ -734,7 +741,7 @@ public:
         auto history_root_id = sb->history_root_id();
         if (history_root_id.is_set())
         {
-            auto ctr_ref = this->template internal_find_by_root_typed<HistoryCtrType>(history_root_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<HistoryCtrType>(history_root_id, sb->history_root_hash());
 
             history_ctr_ = ctr_ref;
             history_ctr_->internal_detouch_from_store();
@@ -749,6 +756,7 @@ public:
     {
         snapshot_descriptor_->set_parent(parent_snapshot_descriptor.get());
         parent_snapshot_id_ = parent_snapshot_descriptor->snapshot_id();
+        start_recording();
 
         // HEAD is always defined here
         head_snapshot_descriptor_ = head;
@@ -756,14 +764,14 @@ public:
         consistency_point_snapshot_descriptor_ = consistency_point;
 
         auto head_snp = store_->do_open_readonly(head);
-        auto head_allocation_map_ctr = head_snp->find(AllocationMapCtrID);
+        auto head_allocation_map_ctr = head_snp->find_pooled(AllocationMapCtrID);
         head_allocation_map_ctr_ = memoria_static_pointer_cast<AllocationMapCtr>(head_allocation_map_ctr);
 
         // HEAD snapshot is not a consistency point
         if (head != consistency_point)
         {
             auto consistency_point_snp = store_->do_open_readonly(consistency_point);
-            auto cp_allocation_map_ctr = consistency_point_snp->find(AllocationMapCtrID);
+            auto cp_allocation_map_ctr = consistency_point_snp->find_pooled(AllocationMapCtrID);
             consistency_point_allocation_map_ctr_ = memoria_static_pointer_cast<AllocationMapCtr>(cp_allocation_map_ctr);
         }
 
@@ -834,6 +842,7 @@ public:
     void init_store_snapshot()
     {
         init_store_mode_ = true;
+        start_recording();
 
         // FIXME: need to configure 'emergency' block allocation pool here.
         uint64_t buffer_size = initial_store_size();
@@ -1387,6 +1396,8 @@ public:
     // The 4 KiB blocks this snapshot's map freed in prepare(): what a trim
     // pass may find (docs/raw-device-design.md, R3).
     uint64_t freed_blocks() const noexcept { return freed_blocks_; }
+    // The blocks M1 sealed at this snapshot's commit.
+    uint64_t m1_sealed() const noexcept { return m1_sealed_; }
 
     static uint64_t blocks_of(Span<const AllocationMetadataT> span) noexcept {
         uint64_t n{};
@@ -1497,6 +1508,21 @@ public:
     uint64_t prepared_header_slot_{};
     bool header_at_risk_{false};
     bool preparing_{false};
+    // prepare(), commit() or rollback() in progress: they suspend (the
+    // cache's flush, the header's write), and another fiber's call in
+    // between is refused (M-R19: a rollback under a suspended commit gave
+    // its blocks back to the pool, and the commit then attached a head over
+    // blocks a new writer reused; its unlock let a second writer begin).
+    bool in_operation_{false};
+
+    void check_no_operation(const char* what)
+    {
+        if (MMA_UNLIKELY(in_operation_)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be {}: another of its operations is in progress (on another fiber)",
+                snapshot_id(), what));
+        }
+    }
 
     uint64_t commit_reserve_blocks()
     {
@@ -1519,9 +1545,23 @@ public:
         }
     }
 
+    // The writer's end, write()'s (docs/write-transactions.md).
+    void commit_writer(ConsistencyPoint cp) override { commit(cp); }
+    void prepare_writer(ConsistencyPoint cp) override { prepare(cp); }
+    void rollback_writer() override { rollback(); }
+
     void prepare(ConsistencyPoint cp)
     {
+        // Refused before the lock is taken over: a refused call is not
+        // the writer's owner (W3).
+        check_no_operation("prepared");
         adopt_writer_lock();
+        FlagScope operation(in_operation_);
+        prepare_active(cp);
+    }
+
+    void prepare_active(ConsistencyPoint cp)
+    {
         if (MMA_UNLIKELY(!is_active())) {
             throw_error(make_error(ErrorCode::CONFLICT, 
                 "Snapshot {} can't be prepared: {}", snapshot_id(), state_description()
@@ -1541,7 +1581,204 @@ public:
         }
     }
 
+public:
+    // W1 (docs/merkle-design.md 2.5): the cache's sealer sealed a node for a
+    // write. A block of this snapshot is recorded with its seal and whether
+    // its references were all set. Inside the cache's write path, which does
+    // not fail: out of memory terminates.
+    void record_written(std::span<uint8_t> bytes) noexcept
+    {
+        BlockType* node = ptr_cast<BlockType>(bytes.data());
+        if (node->snapshot_id() != snapshot_id()) {
+            return;
+        }
+        bool complete = true;
+        auto ops = ProfileMetadata<Profile>::local()
+                ->get_block_operations(node->ctr_type_hash(), node->block_type_hash());
+        ops->for_each_child_ref(node, [&](ChildRef<BlockID>& ref) {
+            complete = complete && !ref.hash().is_zero();
+        });
+        written_[node->id()] = WrittenSeal{node->seal(), complete};
+    }
+
+    // The blocks M1 read again at this snapshot's commit (M2).
+    uint64_t m2_rereads() const noexcept { return m2_rereads_; }
+
+protected:
+    // Review MR-3: a block of this snapshot the cache wrote back is checked,
+    // when loaded again, against the seal it was written with (its parent's
+    // reference has no hash yet, R1). At a load only: one lookup a miss.
+    Expected<void> check_reload(std::span<const uint8_t> bytes, const BlockID& block_id) const
+    {
+        const BlockType* block = ptr_cast<const BlockType>(bytes.data());
+        if (!written_.empty()) {
+            auto ii = written_.find(block_id);
+            if (ii != written_.end() && MMA_UNLIKELY(block->seal() != ii->second.seal)) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "block {} is not the block this snapshot wrote: its seal is {}, the written one's {}",
+                    block_id, block->seal().to_string(), ii->second.seal.to_string());
+            }
+        }
+        // The block asked for, also without a write record (M-R12: another
+        // block of this snapshot at the position, read through a reference
+        // without a hash, was taken for it).
+        if (MMA_UNLIKELY(block->id() != block_id)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "block {} is not the block asked for: the bytes at its position are block {}",
+                block_id, block->id());
+        }
+        return {};
+    }
+
 private:
+    struct WrittenSeal {
+        Hash128 seal;
+        bool complete;
+    };
+
+    // W1-W3: the seals of this snapshot's blocks the cache wrote, until M1.
+    ska::flat_hash_map<BlockID, WrittenSeal> written_;
+    uint64_t m2_rereads_{};
+
+    void start_recording() noexcept { store_->set_seal_recorder(this); }
+
+    // W3: after M1, at the rollback, in the destructor.
+    void stop_recording() noexcept
+    {
+        store_->clear_seal_recorder(this);
+        written_ = {};
+    }
+
+    // Whether the block is in the cache (W2: then its record is not used).
+    virtual bool block_resident(const BlockID& block_id) = 0;
+
+    // M1 (docs/merkle-design.md 2.5): the seal for a reference with the hash
+    // zero (R1). A non-resident block written with all its references set
+    // has its record's seal and is not read; one written with a zero
+    // reference is read again (M2); a resident one, or one without a record
+    // (an older snapshot's), is got.
+    Hash128 child_seal(const BlockID& block_id)
+    {
+        if (!block_resident(block_id))
+        {
+            auto ii = written_.find(block_id);
+            if (ii != written_.end())
+            {
+                if (ii->second.complete) {
+                    return ii->second.seal;
+                }
+                m2_rereads_++;
+            }
+        }
+        return seal_tree(block_id);
+    }
+
+    // An own block is sealed after its children; an older one gives its seal.
+    // A reference with a hash names a child that did not change. The
+    // directory's values are references too, so its walk seals the
+    // containers it names.
+    Hash128 seal_tree(const BlockID& block_id)
+    {
+        auto block = this->get_block_legacy(block_id);
+        if (block->snapshot_id() != snapshot_id()) {
+            return block->seal();
+        }
+
+        BlockType* node = const_cast<BlockType*>(block.block());
+        auto ops = ProfileMetadata<Profile>::local()
+                ->get_block_operations(node->ctr_type_hash(), node->block_type_hash());
+        ops->for_each_child_ref(node, [this](ChildRef<BlockID>& ref) {
+            if (ref.hash().is_zero()) {
+                ref.set_hash(child_seal(ref.id()));
+            }
+        });
+
+        node->seal_block(node->memory_block_size());
+        mark_sealed(block);
+        m1_sealed_++;
+        // Its writes skip the sealer now (W1 makes no record): a record of
+        // an earlier write (M2, the controller's) is brought up to date.
+        if (!written_.empty()) {
+            if (auto ii = written_.find(block_id); ii != written_.end()) {
+                ii->second = WrittenSeal{node->seal(), true};
+            }
+        }
+        return node->seal();
+    }
+
+    // The cache's entry of an own block M1 sealed: its writes do not seal it
+    // again (it changes no more; a change marks it dirty, which forgets it).
+    virtual void mark_sealed(const SharedBlockConstPtr&) noexcept {}
+
+    void seal_root(const BlockID& root_id, Hash128& root_hash)
+    {
+        if (root_id.is_set() && root_hash.is_zero()) {
+            root_hash = child_seal(root_id);
+        }
+    }
+
+    // User containers through the directory, then the system trees. Sealing
+    // one tree changes no other (no allocation, no new ID). Not inlined: the
+    // probe of its cost (callgrind --toggle-collect) names it.
+    [[gnu::noinline]] void seal_snapshot(Superblock* sb)
+    {
+        seal_root(sb->directory_root_id(), sb->directory_root_hash());
+        seal_root(sb->history_root_id(), sb->history_root_hash());
+        seal_root(sb->allocator_root_id(), sb->allocator_root_hash());
+        seal_root(sb->blockmap_root_id(), sb->blockmap_root_hash());
+
+#ifndef NDEBUG
+        check_sealed(sb->directory_root_id(), sb->directory_root_hash());
+        check_sealed(sb->history_root_id(), sb->history_root_hash());
+        check_sealed(sb->allocator_root_id(), sb->allocator_root_hash());
+        check_sealed(sb->blockmap_root_id(), sb->blockmap_root_hash());
+#endif
+        store_->note_sealing(m1_sealed_, m2_rereads_);
+        stop_recording();
+    }
+
+    // The debug re-walk of M1, reading nothing: every resident own block is
+    // sealed, every reference in it has its child's seal (R2, R3): a
+    // resident child's, or a written one's record. A child neither resident
+    // nor recorded is an older snapshot's, not changed (R1).
+    void check_sealed(const BlockID& block_id, const Hash128& expected)
+    {
+        if (block_id.is_null()) {
+            return;
+        }
+        if (!block_resident(block_id))
+        {
+            auto ii = written_.find(block_id);
+            if (ii != written_.end() && MMA_UNLIKELY(ii->second.seal != expected || !ii->second.complete)) {
+                panic("M1: block {} was written with the seal {} (complete: {}), its reference has the hash {}",
+                      block_id, ii->second.seal.to_string(), ii->second.complete, expected.to_string());
+            }
+            return;
+        }
+
+        auto block = this->get_block_legacy(block_id);
+        if (MMA_UNLIKELY(block->seal() != expected)) {
+            panic("M1: block {} has the seal {}, its reference the hash {}",
+                  block_id, block->seal().to_string(), expected.to_string());
+        }
+        if (block->snapshot_id() != snapshot_id()) {
+            return;
+        }
+        if (MMA_UNLIKELY(!block->seal_matches(block->memory_block_size()))) {
+            panic("M1: block {} changed after it was sealed", block_id);
+        }
+
+        BlockType* node = const_cast<BlockType*>(block.block());
+        auto ops = ProfileMetadata<Profile>::local()
+                ->get_block_operations(node->ctr_type_hash(), node->block_type_hash());
+        ops->for_each_child_ref(node, [&](ChildRef<BlockID>& ref) {
+            if (MMA_UNLIKELY(ref.hash().is_zero())) {
+                panic("M1: block {} refers to {} with the hash zero", block_id, ref.id());
+            }
+            check_sealed(ref.id(), ref.hash());
+        });
+    }
+
     void prepare_active_snapshot(ConsistencyPoint cp)
     {
         {
@@ -1703,6 +1940,10 @@ private:
                 ).do_throw();
             }
 
+            // M1 (docs/merkle-design.md 2.5): the trees are final; their made
+            // nodes are sealed bottom up and the roots' seals recorded.
+            seal_snapshot(sb.get());
+
             // From here a consistency point's header may reach its slot, even
             // if do_prepare() then fails (a write that lands and is reported
             // failed): a rollback invalidates the slot. Kept here, as
@@ -1721,9 +1962,13 @@ public:
 
     void commit(ConsistencyPoint cp)
     {
+        // Refused before the lock is taken over: a refused call is not
+        // the writer's owner (W3).
+        check_no_operation("committed");
         adopt_writer_lock();
+        FlagScope operation(in_operation_);
         if (is_active()) {
-            prepare(cp);
+            prepare_active(cp);
         }
 
         if (MMA_UNLIKELY(state_ != State::PREPARED)) {
@@ -1753,6 +1998,12 @@ public:
         // its blocks away. What is left does not throw (out of memory
         // terminates).
         state_ = State::COMMITTED;
+        // From here the writer is a reader of its snapshot while it lives (a
+        // container got in the transaction may outlive write()): QUEUE
+        // reclamation keeps what it reaches (RC1; M-R20, M-R17's open item:
+        // it was not counted in use).
+        Base::snapshot_descriptor_->ref();
+        counted_as_reader_ = true;
         store_->return_born_buffer(std::move(born_));
         [&]() noexcept {
             store_->commit_dead_block_ids(dead_ids_swept_, std::move(dead_ids_freed_));
@@ -1765,7 +2016,11 @@ public:
     // this process forgets the snapshot: a reopened store starts from it.
     void rollback()
     {
+        // Refused before the lock is taken over: a refused call is not
+        // the writer's owner (W3).
+        check_no_operation("rolled back");
         adopt_writer_lock();
+        FlagScope operation(in_operation_);
         if (MMA_UNLIKELY(!is_open())) {
             throw_error(make_error(ErrorCode::CONFLICT, 
                 "Snapshot {} can't be rolled back: {}", snapshot_id(), state_description()
@@ -1778,6 +2033,7 @@ public:
         // consistency point before the store's last one: losing it leaves
         // the last one.)
         const bool header_written = header_at_risk_;
+        stop_recording();
 
         store_->hold_blocks(forget_at_commit_.span(), false);
         forget_at_commit_.clear();
@@ -1840,15 +2096,8 @@ public:
     // The system containers' IDs are the store's (B18): a container made or
     // imported under one put a BlockMap root into a CowLite superblock (an
     // assertion), a history into a QUEUE store, a directory under the
-    // writer's own handle.
-    static void check_user_ctr_id(const CtrID& ctr_id, const char* what)
-    {
-        if (MMA_UNLIKELY(ctr_id == DirectoryCtrID || ctr_id == AllocationMapCtrID ||
-                         ctr_id == HistoryCtrID || ctr_id == BlockMapCtrID)) {
-            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
-                "{}: {} is a system container's ID", what, ctr_id));
-        }
-    }
+    // writer's own handle. check_user_ctr_id() is the base's.
+    using Base::check_user_ctr_id;
 
     Expected<void> check_ctr_reference(const CtrID& ctr_id) override {
         return catch_as_error([&]{ check_user_ctr_id(ctr_id, "set_ctr_reference"); });
@@ -1973,7 +2222,7 @@ public:
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id) {
         check_user_ctr_id(ctr_id, "find");
-        return Base::find(ctr_id);
+        return Base::find_pooled(ctr_id);
     }
 
     virtual bool is_committed() const  {
@@ -2033,6 +2282,7 @@ public:
 
                 auto prev_id = sb->directory_root_id();
                 sb->directory_root_id() = root;
+                sb->directory_root_hash() = Hash128{};   // R1
                 if (prev_id.is_set())
                 {
                     unref_ctr_root(prev_id);
@@ -2051,6 +2301,7 @@ public:
 
                 auto prev_id = sb->allocator_root_id();
                 sb->allocator_root_id() = root;
+                sb->allocator_root_hash() = Hash128{};   // R1
                 allocator_root_version_++;
 
                 if (prev_id.is_set())
@@ -2070,6 +2321,7 @@ public:
 
                 auto prev_id = sb->history_root_id();
                 sb->history_root_id() = root;
+                sb->history_root_hash() = Hash128{};   // R1
                 if (prev_id.is_set())
                 {
                     unref_ctr_root(prev_id);
@@ -2087,6 +2339,7 @@ public:
 
                 auto prev_id = sb->blockmap_root_id();
                 sb->blockmap_root_id() = root;
+                sb->blockmap_root_hash() = Hash128{};   // R1
                 blockmap_root_version_++;
                 if (prev_id.is_set())
                 {
@@ -2139,10 +2392,21 @@ public:
 
     void check_updates_allowed_legacy()
     {
-        if (MMA_UNLIKELY(state_ == State::FAILED)) {
+        // Only an active snapshot is changed (M-R19: a mutation suspended
+        // on a block load went on after another fiber's commit, in blocks of
+        // the sealed head, or after a rollback, from the shared pool).
+        if (MMA_UNLIKELY(state_ != State::ACTIVE)) {
             throw_error(make_error(ErrorCode::CONFLICT,
-                "Snapshot {} can't be updated: {}", snapshot_id(), state_description()
+                "Snapshot {} can't be updated: {}{}", snapshot_id(), state_description(),
+                (state_ == State::COMMITTED || state_ == State::ROLLED_BACK) ? " (the transaction has ended)" : ""
             ));
+        }
+        // W3 (docs/write-transactions.md): the writer's mutations are its
+        // owner fiber's; another fiber's could run between the steps of the
+        // owner's commit.
+        if (MMA_UNLIKELY(!store_->is_writer_owner())) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be updated from this fiber: its writer runs on another one", snapshot_id()));
         }
     }
 
@@ -2267,7 +2531,7 @@ public:
     {
         if (root_block_id.is_set())
         {
-            auto ctr_ref = this->template internal_find_by_root_typed<CtrName>(root_block_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<CtrName>(root_block_id, this->root_ref(ctr_id).hash());
             assign_to = ctr_ref;
         }
         else {
@@ -2559,19 +2823,24 @@ public:
     {
         check_updates_allowed_legacy();
 
-        BlockID root_id = src.get_root_id_legacy(ctr_id);
+        const ChildRef<BlockID> root_ref = src.root_ref(ctr_id);
+        BlockID root_id = root_ref.id();
         if (root_id.is_null()) {
             MEMORIA_MAKE_GENERIC_ERROR("Container {} has no root to copy", ctr_id).do_throw();
         }
 
-        std::vector<BlockID> order{root_id};
+        // The source's blocks are got through their parents' references
+        // (E1), each time: the copies are sealed afresh, and a stale source
+        // block got by its ID alone came out of the copy vouched for by a
+        // new parent hash (M-R12).
+        std::vector<ChildRef<BlockID>> order{root_ref};
         for (size_t c = 0; c < order.size(); c++)
         {
-            auto block = src.get_block_legacy(order[c]);
+            auto block = src.get_block_legacy(order[c].id(), order[c].hash());
             auto ops = ProfileMetadata<Profile>::local()
                     ->get_block_operations(block->ctr_type_hash(), block->block_type_hash());
-            ops->for_each_child(block.block(), [&](const BlockID& child_id){
-                order.push_back(child_id);
+            ops->for_each_child_ref(const_cast<BlockType*>(block.block()), [&](ChildRef<BlockID>& ref){
+                order.push_back(ref);
             });
         }
 
@@ -2583,9 +2852,10 @@ public:
         ska::flat_hash_map<BlockID, BlockID> copies;
         std::vector<BlockID> copy_ids;
         copy_ids.reserve(order.size());
-        for (const BlockID& id: order)
+        for (const ChildRef<BlockID>& ref: order)
         {
-            auto block = src.get_block_legacy(id);
+            const BlockID& id = ref.id();
+            auto block = src.get_block_legacy(id, ref.hash());
             auto copy = create_block_legacy(block->memory_block_size(), ctr_id);
             BlockType* bytes = copy.block();
             const BlockID new_id = bytes->id();
@@ -2621,6 +2891,10 @@ public:
             auto ops = ProfileMetadata<Profile>::local()
                     ->get_block_operations(copy->ctr_type_hash(), copy->block_type_hash());
             ops->cow_resolve_ids(copy, &resolver);
+            // The children are the copies, new blocks: R1, sealed by M1.
+            ops->for_each_child_ref(copy, [](ChildRef<BlockID>& ref) {
+                ref.set_hash(Hash128{});
+            });
         }
 
         set_root_legacy(ctr_id, copies[root_id]);
@@ -2671,11 +2945,19 @@ private:
             ));
         }
 
-        auto source_root = source->get_root_id_legacy(name);
+        const auto source_ref = source->root_ref(name);
+        const auto source_root = source_ref.id();
         if (MMA_UNLIKELY(!source_root.is_set())) {
             throw_error(make_error(ErrorCode::NOT_FOUND,
                 "import of container {}: snapshot {} has no such container", name, source->snapshot_id()
             ));
+        }
+        // The root is the block the source's directory sealed (E1): the
+        // directory here names it with the hash zero, and M1 takes the seal
+        // of the block it finds (M-R12: a stale root at its position was
+        // adopted and vouched for).
+        if (!source_ref.hash().is_zero()) {
+            (void)source->get_block_legacy(source_root, source_ref.hash());
         }
 
         if (this->get_root_id_legacy(name).is_set())

@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -165,8 +166,25 @@ Expected<ChildProcess> ChildProcess::spawn(
     }
     argv.push_back(nullptr);
 
+    // The child starts with an empty signal mask and default dispositions
+    // (M-R15: it inherited a server's blocked SIGTERM and ignored SIGPIPE).
+    posix_spawnattr_t attr;
+    if (int err = posix_spawnattr_init(&attr)) {
+        panic("posix_spawnattr_init: {}", std::strerror(err));
+    }
+    sigset_t empty, all;
+    sigemptyset(&empty);
+    sigfillset(&all);
+    sigdelset(&all, SIGKILL);
+    sigdelset(&all, SIGSTOP);
+    posix_spawnattr_setsigmask(&attr, &empty);
+    posix_spawnattr_setsigdefault(&attr, &all);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
     pid_t pid{};
-    if (int err = posix_spawn(&pid, program_str.c_str(), actions.get(), nullptr, argv.data(), environ)) {
+    int spawn_err = posix_spawn(&pid, program_str.c_str(), actions.get(), &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
+    if (int err = spawn_err) {
         return make_error(ErrorCode::IO, "posix_spawn {}: {}", program_str, std::strerror(err));
     }
 

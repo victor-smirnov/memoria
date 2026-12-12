@@ -86,8 +86,6 @@ struct MultimapValuesChunk: ChunkIteratorBase<MultimapValuesChunk<Key, Value, Pr
 
     virtual bool is_found(const ValueView& key) const = 0;
 
-    virtual KeysChunkPtr my_key() const = 0;
-
     virtual CtrSizeT size() const = 0;
 };
 

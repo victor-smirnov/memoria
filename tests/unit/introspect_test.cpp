@@ -465,3 +465,65 @@ TEST_CASE("introspect.catalogs_and_connections", "[introspect]") {
     for (auto& t: threads) t.join();
     for (auto& r: results) CHECK(r == Rows{{Value(3000), Value(std::int64_t{3000} * 2999 / 2)}});
 }
+
+
+// ---------------------------------------------------------------- M-R10 (docs/memoria-review.md)
+
+#include <memoria/introspect/store/registry.hpp>
+
+TEST_CASE("M-R10: a snapshot history with a cycle of parent links loses no snapshot", "[introspect][memoria-review]")
+{
+    // Snapshots on a cycle were reached from no root: their index stayed 0,
+    // the last loop overwrote snapshot 0's children with theirs and they
+    // vanished, or (all on a cycle) indexed an empty vector.
+    using memoria::introspect::store::SnapshotRecord;
+    auto rec = [](std::string id, std::optional<std::string> parent, std::int64_t seq) {
+        SnapshotRecord r;
+        r.snapshot_id = std::move(id);
+        r.parent_id = std::move(parent);
+        r.sequence_id = seq;
+        return r;
+    };
+    auto check_forest = [](const std::vector<SnapshotRecord>& s, const std::vector<std::size_t>& roots, std::size_t n) {
+        REQUIRE(s.size() == n);
+        std::set<std::string> ids;
+        for (const auto& r: s) ids.insert(r.snapshot_id);
+        CHECK(ids.size() == n);
+        // Every snapshot is reached once from the roots.
+        std::vector<int> seen(n);
+        std::vector<std::size_t> st(roots.begin(), roots.end());
+        while (!st.empty()) {
+            auto i = st.back();
+            st.pop_back();
+            REQUIRE(i < n);
+            seen[i]++;
+            for (auto c: s[i].children) st.push_back(c);
+        }
+        for (auto v: seen) CHECK(v == 1);
+    };
+
+    SECTION("every snapshot on a cycle") {
+        std::vector<SnapshotRecord> s{rec("a", "b", 1), rec("b", "a", 2)};
+        std::vector<std::size_t> roots;
+        memoria::introspect::store::index_snapshot_tree(s, roots);
+        check_forest(s, roots, 2);
+        REQUIRE(roots.size() == 1);
+        CHECK(s[roots[0]].snapshot_id == "a");
+    }
+    SECTION("a self-parent beside a tree") {
+        std::vector<SnapshotRecord> s{rec("r", std::nullopt, 1), rec("c", "r", 2), rec("x", "x", 3), rec("y", "x", 4)};
+        std::vector<std::size_t> roots;
+        memoria::introspect::store::index_snapshot_tree(s, roots);
+        check_forest(s, roots, 4);
+        CHECK(roots.size() == 2);
+    }
+    SECTION("a tree is in preorder") {
+        std::vector<SnapshotRecord> s{rec("c2", "r", 3), rec("r", std::nullopt, 1), rec("c1", "r", 2), rec("g", "c1", 4)};
+        std::vector<std::size_t> roots;
+        memoria::introspect::store::index_snapshot_tree(s, roots);
+        check_forest(s, roots, 4);
+        std::vector<std::string> order;
+        for (const auto& r: s) order.push_back(r.snapshot_id);
+        CHECK(order == std::vector<std::string>{"r", "c1", "g", "c2"});
+    }
+}

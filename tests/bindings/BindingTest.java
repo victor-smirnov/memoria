@@ -186,7 +186,7 @@ public class BindingTest {
                 // The DETAIL as pgjdbc's message carries it.
                 String m = e.getMessage();
                 int d = m.indexOf("\n  Detail: ");
-                log("error", sql, e.getSQLState(), d < 0 ? null : m.substring(d + 11).split("\n")[0]);
+                log("error", sql, e.getSQLState(), d < 0 ? null : m.substring(d + 11).split("\n")[0], detailField(e));
             }
         }
         try {
@@ -278,6 +278,7 @@ public class BindingTest {
         s.execute("DROP TABLE IF EXISTS nope");
         warnings("drop again", s);
         log("count", s.executeQuery("SELECT count(*) FROM t").next());
+        copies(c, s);
         s.close();
         log("statement closed", s.isClosed());
         c.close();
@@ -290,6 +291,93 @@ public class BindingTest {
                 System.out.println("# reopened " + r.getLong(1) + " " + r.getString(2));
                 System.out.println("# product " + again.getMetaData().getDatabaseProductName() + " " + again.getCatalog());
             }
+        }
+    }
+
+    // F58 C4: COPY through pgjdbc's CopyManager and the package's (the same
+    // methods; by reflection, as the test compiles against java.sql only).
+    static void copies(Connection c, Statement s) throws Exception {
+        Object api;
+        Class<?> pg = null;
+        try {
+            pg = Class.forName("org.postgresql.PGConnection");
+        } catch (ClassNotFoundException none) {
+            // the package alone
+        }
+        if (pg != null && c.isWrapperFor(pg)) {
+            api = pg.getMethod("getCopyAPI").invoke(c.unwrap(pg));
+        } else {
+            Class<?> m = Class.forName("org.memoria.sql.JdbcConnection");
+            api = m.getMethod("getCopyAPI").invoke(c.unwrap(m));
+        }
+        s.execute("CREATE TABLE cp(a int, b text, c date)");
+        log("copy in", copy(api, "copyIn", "COPY cp FROM STDIN",
+                new java.io.ByteArrayInputStream("1\tone\t2026-01-02\n2\t\\N\t\\N\n".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        log("copy in reader", copy(api, "copyIn", "COPY cp (a, b) FROM STDIN (FORMAT csv)", new java.io.StringReader("3,три\n4,\"a, b\"\n")));
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        log("copy out", copy(api, "copyOut", "COPY (SELECT * FROM cp ORDER BY a) TO STDOUT", out),
+                out.toString(java.nio.charset.StandardCharsets.UTF_8));
+        java.io.StringWriter w = new java.io.StringWriter();
+        log("copy out writer", copy(api, "copyOut", "COPY (SELECT a, b FROM cp ORDER BY a) TO STDOUT (FORMAT csv, HEADER)", w), w.toString());
+        java.io.ByteArrayOutputStream bin = new java.io.ByteArrayOutputStream();
+        copy(api, "copyOut", "COPY cp TO STDOUT (FORMAT binary)", bin);
+        s.execute("CREATE TABLE cp2 (LIKE cp)");
+        log("copy binary", bin.size(), copy(api, "copyIn", "COPY cp2 FROM STDIN (FORMAT binary)", new java.io.ByteArrayInputStream(bin.toByteArray())));
+        ResultSet rs = s.executeQuery("SELECT count(*) FROM (SELECT * FROM cp EXCEPT SELECT * FROM cp2) x");
+        rs.next();
+        log("copy binary back", rs.getLong(1));
+        try {
+            copy(api, "copyIn", "COPY cp FROM STDIN", new java.io.InputStream() {
+                @Override
+                public int read() throws java.io.IOException {
+                    throw new java.io.IOException("source broke");
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws java.io.IOException {
+                    throw new java.io.IOException("source broke");
+                }
+            });
+        } catch (java.io.IOException e) {
+            log("copy source failed", e.getMessage());
+        }
+        try {
+            copy(api, "copyIn", "COPY cp FROM STDIN", new java.io.StringReader("x\ty\t\\N\n"));
+        } catch (SQLException e) {
+            log("copy error", e.getSQLState());
+        }
+        rs = s.executeQuery("SELECT count(*) FROM cp");
+        rs.next();
+        log("copy rows", rs.getLong(1));
+        s.execute("DROP TABLE cp, cp2");
+    }
+
+    static Object copy(Object api, String name, String sql, Object stream) throws Exception {
+        for (java.lang.reflect.Method m : api.getClass().getMethods()) {
+            if (!m.getName().equals(name) || m.getParameterCount() != 2 || !m.getParameterTypes()[1].isInstance(stream)) continue;
+            try {
+                return m.invoke(api, sql, stream);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (e.getCause() instanceof Exception x) throw x;
+                throw e;
+            }
+        }
+        throw new NoSuchMethodException(name + " for " + stream.getClass());
+    }
+
+    // The DETAIL field: MemoriaSqlException.getDetail(), pgjdbc's
+    // getServerErrorMessage().getDetail() (by reflection: the test compiles
+    // against java.sql only).
+    static String detailField(SQLException e) {
+        try {
+            try {
+                return (String) e.getClass().getMethod("getDetail").invoke(e);
+            } catch (NoSuchMethodException none) {
+                Object sem = e.getClass().getMethod("getServerErrorMessage").invoke(e);
+                return sem == null ? null : (String) sem.getClass().getMethod("getDetail").invoke(sem);
+            }
+        } catch (ReflectiveOperationException x) {
+            return "no detail accessor: " + x;
         }
     }
 }

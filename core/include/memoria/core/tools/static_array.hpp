@@ -20,6 +20,7 @@
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/tools/optional.hpp>
+#include <memoria/core/tools/assert.hpp>
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/strings/strings.hpp>
 
@@ -161,6 +162,7 @@ public:
 
     void insert(int32_t idx, const Value& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         for (int32_t c = size_; c > idx; c--)
         {
             values_[c] = std::move(values_[c - 1]);
@@ -172,6 +174,7 @@ public:
 
     void insert(int32_t idx, Value&& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         for (int32_t c = size_; c > idx; c--)
         {
             values_[c] = std::move(values_[c - 1]);
@@ -183,17 +186,20 @@ public:
 
     void append(const Value& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         values_[size_++] = value;
     }
 
     void append(Value&& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         values_[size_++] = std::move(value);
     }
 
     void remove(int32_t idx) noexcept
     {
-        for (int32_t c = idx; c < size_; c++)
+        // To size_ - 1 (M-R15: a full array read values_[Size]).
+        for (int32_t c = idx; c < size_ - 1; c++)
         {
             values_[c] = values_[c + 1];
         }

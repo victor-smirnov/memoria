@@ -1,0 +1,172 @@
+# Review Q-R19 (docs/sql-ctr-review.md): the catalog as PostgreSQL's for the
+# same DDL. Checked against PostgreSQL 19.
+hash-threshold 1000
+
+statement ok
+create table t(a int primary key, b int, c int not null, d timestamp default current_timestamp, e date default current_date, f text default null, g varchar(5) default 'x')
+
+statement ok
+alter table t drop column b
+
+statement ok
+alter table t add column b int
+
+# A dropped column's attnum is kept, its slot attisdropped.
+query TIT
+select attname, attnum, attisdropped from pg_attribute where attrelid='t'::regclass and attnum>0 order by attnum
+----
+a
+1
+f
+........pg.dropped.2........
+2
+t
+c
+3
+f
+d
+4
+f
+e
+5
+f
+f
+6
+f
+g
+7
+f
+b
+8
+f
+
+query I
+select relnatts from pg_class where oid='t'::regclass
+----
+8
+
+query TITTTTT
+select column_name, ordinal_position, column_default, numeric_precision_radix, datetime_precision, character_octet_length, is_updatable from information_schema.columns where table_name='t' order by ordinal_position
+----
+a
+1
+NULL
+2
+NULL
+NULL
+YES
+c
+3
+NULL
+2
+NULL
+NULL
+YES
+d
+4
+CURRENT_TIMESTAMP
+NULL
+6
+NULL
+YES
+e
+5
+CURRENT_DATE
+NULL
+0
+NULL
+YES
+f
+6
+NULL
+NULL
+NULL
+1073741824
+YES
+g
+7
+'x'::character varying
+NULL
+NULL
+20
+YES
+b
+8
+NULL
+2
+NULL
+NULL
+YES
+
+# DEFAULT NULL is no default.
+query T
+select atthasdef from pg_attribute where attrelid='t'::regclass and attname='f'
+----
+f
+
+query TTTTT
+select to_regtype('int4'), to_regtype('nosuch'), to_regclass('t'), to_regclass('nosuch'), to_regtype('varchar(10)')
+----
+integer
+NULL
+t
+NULL
+character varying
+
+query TTTT
+select quote_ident('abc'), quote_ident('Abc'), quote_ident('select'), quote_ident('a b')
+----
+abc
+"Abc"
+"select"
+"a b"
+
+query TTT
+select ' t '::regclass, 'varchar(10)'::regtype, 'numeric(10,2)'::regtype
+----
+t
+character varying
+numeric
+
+query TT
+select pg_total_relation_size('t') > 0, pg_relation_size('T') >= 0
+----
+t
+t
+
+statement error
+select pg_relation_size('"T"')
+
+query T
+select '2020-01-01 1:2:3.4567'::timestamp
+----
+2020-01-01 01:02:03.4567
+
+statement ok
+create table t2(a int, z time default localtime)
+
+query T
+select column_default from information_schema.columns where table_name='t2' and column_name='z'
+----
+LOCALTIME
+
+query TT
+select constraint_name, check_clause from information_schema.check_constraints where constraint_schema='public' order by 1
+----
+t_a_not_null
+a IS NOT NULL
+t_c_not_null
+c IS NOT NULL
+
+query TTT
+select table_name, column_name, constraint_name from information_schema.constraint_column_usage where table_name='t' order by 3,2
+----
+t
+a
+t_a_not_null
+t
+c
+t_c_not_null
+t
+a
+t_pkey

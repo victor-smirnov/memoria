@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -207,7 +208,7 @@ public:
 			dtr_ = std::move(other.dtr_);
 		}
 
-		return this;
+		return *this;
 	}
 
 	template <typename TT, typename FFn>

@@ -273,6 +273,127 @@ napi_value stmt_run(napi_env env, napi_callback_info info)
     return out;
 }
 
+// ---- COPY (msql_copy_streams): the JavaScript source and sink, called
+// within copyRun's step; what they throw is kept, the cause of the 57014 error.
+
+struct CopyCtx {
+    napi_env env{};
+    napi_value reader{};
+    napi_value writer{};
+    napi_value raised{};
+    std::string chunk;
+    std::string message;
+
+    const char* keep_raised()
+    {
+        napi_value e;
+        napi_get_and_clear_last_exception(env, &e);
+        raised = e;
+        message = "an exception";
+        napi_value m;
+        bool has = false;
+        napi_valuetype t;
+        if (napi_typeof(env, e, &t) == napi_ok && t == napi_object && napi_has_named_property(env, e, "message", &has) == napi_ok && has
+            && napi_get_named_property(env, e, "message", &m) == napi_ok) {
+            bool ok = false;
+            std::string text = utf8_of(env, m, ok);
+            if (ok) message = text;
+        }
+        return message.c_str();
+    }
+};
+
+int copy_read(void* ctx, const char** data, size_t* len, const char** error)
+{
+    auto& c = *static_cast<CopyCtx*>(ctx);
+    napi_value undefined, r;
+    napi_get_undefined(c.env, &undefined);
+    if (napi_call_function(c.env, undefined, c.reader, 0, nullptr, &r) != napi_ok) {
+        *error = c.keep_raised();
+        return MSQL_ERROR;
+    }
+    napi_valuetype t;
+    napi_typeof(c.env, r, &t);
+    if (t == napi_null || t == napi_undefined) return MSQL_DONE;
+    bool is_buffer = false;
+    napi_is_buffer(c.env, r, &is_buffer);
+    if (is_buffer) {
+        void* p;
+        size_t n;
+        napi_get_buffer_info(c.env, r, &p, &n);
+        c.chunk.assign(static_cast<const char*>(p), n);
+    }
+    else if (t == napi_string) {
+        bool ok = false;
+        c.chunk = utf8_of(c.env, r, ok);
+    }
+    else {
+        napi_throw_type_error(c.env, nullptr, "a COPY source gives strings or Buffers");
+        *error = c.keep_raised();
+        return MSQL_ERROR;
+    }
+    if (c.chunk.empty()) return copy_read(ctx, data, len, error);
+    *data = c.chunk.data();
+    *len = c.chunk.size();
+    return MSQL_ROW;
+}
+
+int copy_write(void* ctx, const char* data, size_t len, const char** error)
+{
+    auto& c = *static_cast<CopyCtx*>(ctx);
+    napi_value undefined, buf, r;
+    napi_get_undefined(c.env, &undefined);
+    void* p = nullptr;
+    if (napi_create_buffer_copy(c.env, len, data, &p, &buf) != napi_ok
+        || napi_call_function(c.env, undefined, c.writer, 1, &buf, &r) != napi_ok) {
+        *error = c.keep_raised();
+        return MSQL_ERROR;
+    }
+    return MSQL_OK;
+}
+
+napi_value stmt_copy_direction(napi_env env, napi_callback_info info)
+{
+    size_t argc = 0;
+    msql_stmt* st = open_stmt_of(env, self_of<Stmt>(env, info, &argc, nullptr));
+    if (!st) return nullptr;
+    napi_value v;
+    CHECK(napi_create_int32(env, msql_copy_direction(st), &v));
+    return v;
+}
+
+// copyRun(reader, writer): run's result, the COPY's data from reader() (a
+// string, a Buffer; null at the end) or to writer(buffer).
+napi_value stmt_copy_run(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2];
+    msql_stmt* st = open_stmt_of(env, self_of<Stmt>(env, info, &argc, argv));
+    if (!st) return nullptr;
+    CopyCtx c;
+    c.env = env;
+    auto fn = [&](napi_value v) {
+        napi_valuetype t;
+        return napi_typeof(env, v, &t) == napi_ok && t == napi_function ? v : nullptr;
+    };
+    c.reader = argc > 0 ? fn(argv[0]) : nullptr;
+    c.writer = argc > 1 ? fn(argv[1]) : nullptr;
+    msql_copy_streams(st, c.reader ? &copy_read : nullptr, c.writer ? &copy_write : nullptr, &c);
+    napi_value r = stmt_run(env, info);
+    msql_copy_streams(st, nullptr, nullptr, nullptr);
+    if (!r && c.raised) {
+        bool pending = false;
+        napi_is_exception_pending(env, &pending);
+        if (pending) {
+            napi_value e;
+            napi_get_and_clear_last_exception(env, &e);
+            napi_set_named_property(env, e, "cause", c.raised);
+            napi_throw(env, e);
+        }
+    }
+    return r;
+}
+
 napi_value stmt_param_count(napi_env env, napi_callback_info info)
 {
     size_t argc = 0;
@@ -324,6 +445,8 @@ napi_value db_prepare(napi_env env, napi_callback_info info)
                                     {{"bind", nullptr, stmt_bind, nullptr, nullptr, nullptr, napi_default, nullptr},
                                      {"run", nullptr, stmt_run, nullptr, nullptr, nullptr, napi_default, nullptr},
                                      {"paramCount", nullptr, stmt_param_count, nullptr, nullptr, nullptr, napi_default, nullptr},
+                                     {"copyDirection", nullptr, stmt_copy_direction, nullptr, nullptr, nullptr, napi_default, nullptr},
+                                     {"copyRun", nullptr, stmt_copy_run, nullptr, nullptr, nullptr, napi_default, nullptr},
                                      {"close", nullptr, stmt_close, nullptr, nullptr, nullptr, napi_default, nullptr}});
         if (!handle) return nullptr;
     }

@@ -33,20 +33,6 @@
 
 namespace memoria::sql {
 
-// Strings made while a statement runs (a concatenation, a cast's text).
-class TextPool {
-public:
-    std::string_view keep(std::string s)
-    {
-        return std::string_view(texts_.emplace_back(std::move(s)));
-    }
-    void clear() noexcept { texts_.clear(); }
-    size_t size() const noexcept { return texts_.size(); }
-
-private:
-    std::deque<std::string> texts_;
-};
-
 struct Value {
     TypeId type{TypeId::unknown};
     bool null{true};
@@ -73,6 +59,13 @@ struct Value {
 // PostgreSQL's text of a value (float8out, numeric_out, boolout: t/f); nullopt
 // for NULL.
 std::optional<std::string> format(const Value& v);
+
+// extra_float_digits (F66), PostgreSQL's float8out's: above 0 the shortest
+// text that reads back; 0 and below `%.*g` of 15 (real: 6) plus it digits.
+// The thread's, as PostgreSQL's GUC is the backend's: a Database sets it from
+// the session's setting when a statement runs and when its rows are read.
+void set_extra_float_digits(int n) noexcept;
+int extra_float_digits() noexcept;
 
 // The order of two non-null values of one type (text: bytes, the C
 // collation; float: NaN after everything, as PostgreSQL).

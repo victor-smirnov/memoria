@@ -36,6 +36,23 @@
 
 namespace memoria {
 
+// Reads of an inspection (docs/store-spec.md ST5). An inspection open
+// validates each block it loads; a block that fails is CORRUPT_DATA to the
+// containers' code (it trusts what it loads), and is given as it is only to
+// reads in an InspectRawReads scope: the introspection's node relations, which
+// show a corrupt node and validate what they show. Per thread: a store is used
+// by one thread (ST6).
+inline thread_local bool inspect_raw_reads_active = false;
+
+class InspectRawReads {
+    bool prev_;
+public:
+    InspectRawReads() noexcept: prev_(inspect_raw_reads_active) { inspect_raw_reads_active = true; }
+    ~InspectRawReads() noexcept { inspect_raw_reads_active = prev_; }
+    InspectRawReads(const InspectRawReads&) = delete;
+    InspectRawReads& operator=(const InspectRawReads&) = delete;
+};
+
 template <typename Profile>
 struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
 
@@ -65,6 +82,16 @@ struct IStoreBase: IStoreApiBase<ApiProfile<Profile>> {
     virtual CtrID createCtrName() = 0;
 
     virtual Expected<SharedBlockConstPtr> getBlock(const BlockID& id) = 0;
+
+    // getBlock() through a reference that carries the block's hash
+    // (docs/merkle-design.md E1): a store that loads the block from a device
+    // refuses it, CORRUPT_DATA, when its seal is not `expected_seal`. Only at
+    // the load; a resident block is not checked again. A zero hash checks
+    // nothing (R1). The default ignores the hash.
+    virtual Expected<SharedBlockConstPtr> getChildBlock(const BlockID& id, const Hash128& expected_seal) {
+        (void)expected_seal;
+        return getBlock(id);
+    }
 
     // A hint that getBlock(id) follows soon (readahead, docs/io-stack-design.md
     // I3 R2): a store that reads blocks from a device may start loading it.

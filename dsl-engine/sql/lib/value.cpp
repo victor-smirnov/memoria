@@ -15,8 +15,10 @@
 #include <memoria/sql/value.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
+#include <memoria/sql/json.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -66,14 +68,23 @@ std::string_view utf8_prefix(std::string_view s, size_t n) noexcept
     return s;
 }
 
+thread_local int tl_extra_float_digits = 1;   // F66: the thread's extra_float_digits
+
 // PostgreSQL's float8out / float4out: the shortest text that reads back,
-// exponential below 1e-4 and from 1e15 (1e6 for real).
+// exponential below 1e-4 and from 1e15 (1e6 for real); with extra_float_digits
+// 0 or below, `%.*g` of DBL_DIG (FLT_DIG) plus it.
 std::string float_text(double d, bool single)
 {
     if (std::isnan(d)) return "NaN";
     if (std::isinf(d)) return d > 0 ? "Infinity" : "-Infinity";
     if (d == 0) return std::signbit(d) ? "-0" : "0";
     char buf[64];
+    if (tl_extra_float_digits <= 0) {
+        const int digits = std::max(1, (single ? 6 : 15) + tl_extra_float_digits);
+        if (single) std::snprintf(buf, sizeof(buf), "%.*g", digits, double(float(d)));
+        else std::snprintf(buf, sizeof(buf), "%.*g", digits, d);
+        return buf;
+    }
     auto r = single ? std::to_chars(buf, buf + sizeof(buf), float(d), std::chars_format::scientific)
                     : std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::scientific);
     std::string_view t(buf, size_t(r.ptr - buf));
@@ -84,7 +95,13 @@ std::string float_text(double d, bool single)
     for (char c: t.substr(0, e)) {
         if (c != '.') digits.push_back(c);
     }
-    int exp = std::atoi(std::string(t.substr(e + 1)).c_str());
+    // to_chars' exponent: a sign, then digits ("e+05", "e-07").
+    std::string_view et = t.substr(e + 1);
+    const bool eneg = !et.empty() && et.front() == '-';
+    if (!et.empty() && (et.front() == '-' || et.front() == '+')) et.remove_prefix(1);
+    int exp = 0;
+    std::from_chars(et.data(), et.data() + et.size(), exp);
+    if (eneg) exp = -exp;
     std::string out = neg ? "-" : "";
     const int threshold = single ? 6 : 15;
     if (exp < -4 || exp >= threshold) {
@@ -140,6 +157,9 @@ const char* type_word(TypeId t)
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
+        case TypeId::json: return "json";
+        case TypeId::jsonb: return "jsonb";
+        case TypeId::jsonpath: return "jsonpath";
         default: return "text";
     }
 }
@@ -155,23 +175,14 @@ Unexpected out_of_range(TypeId t)
     return make_error(ErrorCode::INVALID_ARGUMENT, "{} out of range (SQLSTATE 22003)", type_word(t));
 }
 
-Expected<Numeric> apply_numeric_mod(Numeric n, int32_t mod)
+// numeric(p, s): the type modifier is p << 16 | s (s as an int16: negative
+// scales).
+Expected<Numeric> apply_numeric_mod(Numeric n, int32_t mod, TextPool& pool)
 {
     if (mod < 0) {
         return n;
     }
-    const int p = mod >> 16, sc = mod & 0xFFFF;
-    LOGOS_TRY(auto r, n.rescale(sc));
-    // Digits before the point at most p − s.
-    Numeric whole = r;
-    whole.coef = r.coef < 0 ? -r.coef : r.coef;
-    int ipdigits = 0;
-    for (i128 v = whole.coef; v > 0; v /= 10) ipdigits++;
-    ipdigits -= sc;
-    if (ipdigits > p - sc) {
-        return make_error(ErrorCode::INVALID_ARGUMENT, "numeric field overflow (SQLSTATE 22003)");
-    }
-    return r;
+    return apply_typmod(n, numeric_mod_precision(mod), numeric_mod_scale(mod), pool);
 }
 
 Expected<Value> apply_string_mod(Value v, SqlType to, TextPool& pool, bool assignment)
@@ -228,6 +239,9 @@ Expected<int64_t> check_range(TypeId t, int64_t v)
     return v;
 }
 
+void set_extra_float_digits(int n) noexcept { tl_extra_float_digits = std::clamp(n, -15, 3); }
+int extra_float_digits() noexcept { return tl_extra_float_digits; }
+
 std::optional<std::string> format(const Value& v)
 {
     if (v.null) {
@@ -256,6 +270,15 @@ std::optional<std::string> format(const Value& v)
         case TypeId::record: return format_record(v.s);
         case TypeId::oid: return std::to_string(uint32_t(v.i));
         case TypeId::name: return std::string(v.s);
+        case TypeId::json: return std::string(v.s);
+        case TypeId::jsonb: {
+            auto t = jsonb_out(v.s);
+            return t ? std::optional<std::string>(std::move(*t)) : std::nullopt;
+        }
+        case TypeId::jsonpath: {
+            auto t = jsonpath_out(v.s);
+            return t ? std::optional<std::string>(std::move(*t)) : std::nullopt;
+        }
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: {
             const auto n = reg_name(v.s);
             return n.empty() ? std::to_string(reg_oid(v.s)) : std::string(n);
@@ -306,6 +329,7 @@ int compare(const Value& a, const Value& b) noexcept
             return compare_regs(a.s, b.s);
         case TypeId::array: return compare_arrays(a.s, b.s);
         case TypeId::record: return compare_records(a.s, b.s);
+        case TypeId::jsonb: return jsonb_compare(a.s, b.s);
         case TypeId::bpchar: {
             const int c = rtrim_spaces(a.s).compare(rtrim_spaces(b.s));
             return c < 0 ? -1 : c > 0;
@@ -356,6 +380,7 @@ uint64_t hash(const Value& v) noexcept
             // A reg type here, not as a case: a case of its own costs every
             // hash (sql_bench's group, +13 instructions a call).
             if (is_reg(v.type)) [[unlikely]] return hash_reg(v.s);
+            if (v.type == TypeId::jsonb) [[unlikely]] return mix(jsonb_hash(v.s));
             const std::string_view s = v.type == TypeId::bpchar ? rtrim_spaces(v.s) : v.s;
             uint64_t h = 0xcbf29ce484222325ull;
             for (unsigned char c: s) {
@@ -403,14 +428,61 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
         case TypeId::int2:
         case TypeId::int4:
         case TypeId::int8: {
+            // PostgreSQL 16's pg_strtoint64_safe: a sign, 0x 0o 0b prefixes,
+            // single underscores between digits (Q-R24).
             const auto s = trim(text);
-            int64_t v{};
-            const char* b = s.data();
-            if (!s.empty() && s[0] == '+') b++;
-            auto r = std::from_chars(b, s.data() + s.size(), v);
-            if (s.empty() || r.ptr != s.data() + s.size()) {
-                return invalid_input(t.id, text);
+            {
+                // Plain decimal digits: the fast path (COPY's).
+                int64_t v{};
+                const char* b = s.data();
+                if (!s.empty() && s[0] == '+') b++;
+                auto r = std::from_chars(b, s.data() + s.size(), v);
+                // ("+-1" is not a number: from_chars after the '+' took it)
+                if (!s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size() && !(b != s.data() && *b == '-')) {
+                    if (!check_range(t.id, v)) {
+                        return make_error(ErrorCode::INVALID_ARGUMENT, "value \"{}\" is out of range for type {} (SQLSTATE 22003)",
+                                          text, type_word(t.id));
+                    }
+                    return Value::of_int(t.id, v);
+                }
             }
+            size_t i = 0;
+            bool neg = false;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) neg = s[i++] == '-';
+            unsigned base = 10;
+            if (i + 1 < s.size() && s[i] == '0') {
+                const char p = char(s[i + 1] | 0x20);
+                if (p == 'x') base = 16;
+                else if (p == 'o') base = 8;
+                else if (p == 'b') base = 2;
+                if (base != 10) i += 2;
+            }
+            auto digit = [&](char c) -> int {
+                int d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : 99;
+                return d < int(base) ? d : -1;
+            };
+            uint64_t mag = 0;
+            bool over = false, any = false;
+            while (i < s.size()) {
+                if (s[i] == '_') {
+                    // after a digit (or a prefix), before a digit
+                    if ((base == 10 && !any) || i + 1 >= s.size() || digit(s[i + 1]) < 0) return invalid_input(t.id, text);
+                    i++;
+                    continue;
+                }
+                const int d = digit(s[i]);
+                if (d < 0) return invalid_input(t.id, text);
+                if (mag > (std::numeric_limits<uint64_t>::max() - unsigned(d)) / base) over = true;
+                else mag = mag * base + unsigned(d);
+                any = true;
+                i++;
+            }
+            if (!any) return invalid_input(t.id, text);
+            const uint64_t limit = neg ? uint64_t(1) << 63 : (uint64_t(1) << 63) - 1;
+            int64_t v = 0;
+            struct { std::errc ec{}; } r;
+            if (over || mag > limit) r.ec = std::errc::result_out_of_range;
+            else v = neg ? int64_t(0 - mag) : int64_t(mag);
             if (r.ec == std::errc::result_out_of_range) {
                 return make_error(ErrorCode::INVALID_ARGUMENT, "value \"{}\" is out of range for type {} (SQLSTATE 22003)",
                                   text, type_word(t.id));
@@ -437,18 +509,23 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             if (s.empty() || end != s.c_str() + s.size()) {
                 return invalid_input(t.id, text);
             }
-            if (errno == ERANGE && std::isinf(d)) {
+            // PostgreSQL's float8in / float4in: out of range above and below
+            // (an underflow to zero too; float4's own range; Q-R6).
+            const bool zero = d == 0;
+            // float4 rounded once, from the text (Q-R13: through double, twice).
+            double r = t.id == TypeId::float4 ? double(std::strtof(s.c_str(), nullptr)) : d;
+            const bool range = (errno == ERANGE && (std::isinf(d) || zero))
+                || (std::isinf(r) && !std::isinf(d))
+                || (t.id == TypeId::float4 && r == 0 && !zero);
+            if (range) {
                 return make_error(ErrorCode::INVALID_ARGUMENT, "\"{}\" is out of range for type {} (SQLSTATE 22003)",
                                   text, type_word(t.id));
             }
-            return Value::of_float(t.id, t.id == TypeId::float4 ? double(float(d)) : d);
+            return Value::of_float(t.id, r);
         }
         case TypeId::numeric: {
-            auto n = Numeric::parse(text);
-            if (!n) {
-                return invalid_input(t.id, text);
-            }
-            LOGOS_TRY(auto r, apply_numeric_mod(*n, t.mod));
+            LOGOS_TRY(auto n, Numeric::parse(text, pool));
+            LOGOS_TRY(auto r, apply_numeric_mod(n, t.mod, pool));
             return Value::of_numeric(r);
         }
         case TypeId::unknown:
@@ -492,6 +569,18 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             return Value::of_int(t.id, int64_t(uint32_t(v)));
         }
         case TypeId::name: return Value::of_text(t.id, name_of(text));
+        case TypeId::json: {
+            LOGOS_TRY_VOID(json_parse(text, nullptr, false));
+            return Value::of_text(t.id, pool.keep(std::string(text)));
+        }
+        case TypeId::jsonb: {
+            LOGOS_TRY(auto image, jsonb_in(text));
+            return Value::of_text(t.id, pool.keep(std::move(image)));
+        }
+        case TypeId::jsonpath: {
+            LOGOS_TRY(auto image, jsonpath_in(text));
+            return Value::of_text(t.id, pool.keep(std::move(image)));
+        }
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: {
             // A number only: a name is looked up in the catalog where the
             // statement runs (the binder's Fn::reg_in).
@@ -561,6 +650,19 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
         LOGOS_TRY(auto y, check_range(to.id, x));
         return Value::of_int(to.id, y);
     }
+    if (from == TypeId::jsonb && (is_numeric_category(to.id) || to.id == TypeId::boolean)) {
+        // PostgreSQL's jsonb_numeric, jsonb_int4, jsonb_bool, ...: a scalar
+        // of the kind; a JSON null is NULL.
+        LOGOS_TRY(auto sc, jsonb_scalar(v.s, pool));
+        if (sc.kind == "null") return Value::null_of(to.id);
+        const bool fits = to.id == TypeId::boolean ? sc.kind == "boolean" : sc.kind == "numeric";
+        if (!fits) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "cannot cast jsonb {} to type {} (SQLSTATE 22023)", sc.kind,
+                              type_name(SqlType{to.id}));
+        }
+        if (to.id == TypeId::boolean) return Value::of_bool(sc.b);
+        return cast(Value::of_numeric(sc.n), to, pool, assignment);
+    }
     if (from == to.id && (is_datetime(from) || from == TypeId::interval)) {
         Value r = v;
         if (from == TypeId::interval) r.iv.us = round_time(r.iv.us, to.mod);
@@ -620,6 +722,7 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
                 return Value::of_int(to.id, x);
             }
             if (from == TypeId::numeric) {
+                if (v.n.is_special()) { LOGOS_TRY(auto never, v.n.to_int64(type_word(to.id))); (void)never; }
                 auto x = v.n.to_int64();
                 if (!x) return out_of_range(to.id);
                 LOGOS_TRY(auto y, check_range(to.id, *x));
@@ -632,11 +735,26 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
             double d;
             if (is_integer(from)) d = double(v.i);
             else if (is_float(from)) d = v.f;
-            else if (from == TypeId::numeric) d = v.n.to_double();
+            else if (from == TypeId::numeric) {
+                // PostgreSQL's numeric_float8 / _float4: the special values as
+                // the float's, else float8in / float4in of its text.
+                if (v.n.is_special()) {
+                    return Value::of_float(to.id, v.n.to_double());
+                }
+                const std::string text = v.n.text();
+                const double x = to.id == TypeId::float4 ? double(std::strtof(text.c_str(), nullptr))
+                                                         : std::strtod(text.c_str(), nullptr);
+                if (std::isinf(x) || (x == 0 && v.n.sign() != 0)) {
+                    return make_error(ErrorCode::INVALID_ARGUMENT, "\"{}\" is out of range for type {} (SQLSTATE 22003)",
+                                      text, to.id == TypeId::float4 ? "real" : "double precision");
+                }
+                return Value::of_float(to.id, x);
+            }
             else break;
             if (to.id == TypeId::float4) {
-                // PostgreSQL's float84: rounded to float, then checked.
-                const float r = float(d);
+                // PostgreSQL's float84: rounded to float, then checked; a
+                // numeric's text rounded once (Q-R13: twice, through double).
+                const float r = from == TypeId::numeric ? std::strtof(v.n.text().c_str(), nullptr) : float(d);
                 if (std::isinf(r) && !std::isinf(d)) {
                     return make_error(ErrorCode::INVALID_ARGUMENT, "value out of range: overflow (SQLSTATE 22003)");
                 }
@@ -651,18 +769,25 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
             Numeric n;
             if (is_integer(from)) n = Numeric::of_int(v.i);
             else if (is_float(from)) {
-                LOGOS_TRY(auto x, Numeric::of_double(v.f));
+                // float4's FLT_DIG significant digits, float8's DBL_DIG
+                // (PostgreSQL's float4_numeric, float8_numeric; Q-R6).
+                LOGOS_TRY(auto x, from == TypeId::float4 ? Numeric::of_double(v.f, pool, 6) : Numeric::of_double(v.f, pool));
                 n = x;
             }
             else if (from == TypeId::numeric) n = v.n;
             else break;
-            LOGOS_TRY(auto r, apply_numeric_mod(n, to.mod));
+            LOGOS_TRY(auto r, apply_numeric_mod(n, to.mod, pool));
             return Value::of_numeric(r);
         }
         default:
             break;
     }
-    if (from == TypeId::bytea && to.id == TypeId::bytea) return v;
+    if ((from == TypeId::bytea || from == TypeId::json || from == TypeId::jsonb || from == TypeId::jsonpath) && to.id == from) return v;
+    if (from == TypeId::json && to.id == TypeId::jsonb) return parse_value(v.s, to, pool);
+    if (from == TypeId::jsonb && to.id == TypeId::json) {
+        LOGOS_TRY(auto t, jsonb_out(v.s));
+        return Value::of_text(to.id, pool.keep(std::move(t)));
+    }
     return make_error(ErrorCode::INVALID_ARGUMENT, "cannot cast type {} to {} (SQLSTATE 42846)",
                       type_name(SqlType{from}), type_name(to));
 }

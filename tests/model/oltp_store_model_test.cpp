@@ -147,7 +147,7 @@ public:
         held.clear();
         for (int c = 0; c < 2; c++) {
             begin("an empty commit, a consistency point");
-            store->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
         }
         durable = head;
         trace.expect(store->eviction_queue_blocks() <= 8,
@@ -163,22 +163,30 @@ private:
     void write()
     {
         begin("begin");
-        auto snp = store->begin();
         Content cur = head;
-        size_t ops = rng.in(1, 8);
-        for (size_t c = 0; c < ops; c++) {
-            map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
-        }
+        bool rolled_back = false;
+        bool cp = false;
+        auto r = store->write([&](auto& snp) {
+            size_t ops = rng.in(1, 8);
+            for (size_t c = 0; c < ops; c++) {
+                map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
+            }
 
-        if (rng.coin(0.15)) {
-            begin("roll back");
-            snp->rollback();
+            if (rng.coin(0.15)) {
+                begin("roll back");
+                rolled_back = true;
+                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                return;
+            }
+
+            cp = !async || rng.coin(0.2);
+            begin(format_u8("commit {}{}", snp.snapshot_id(), cp ? ", a consistency point" : "").to_std_string());
+            snp.set_consistency_point(async ? (cp ? ConsistencyPoint::YES : ConsistencyPoint::NO) : ConsistencyPoint::AUTO);
+        });
+        if (rolled_back) {
             return;
         }
-
-        bool cp = !async || rng.coin(0.2);
-        begin(format_u8("commit {}{}", snp->snapshot_id(), cp ? ", a consistency point" : "").to_std_string());
-        snp->commit(async ? (cp ? ConsistencyPoint::YES : ConsistencyPoint::NO) : ConsistencyPoint::AUTO);
+        value_or_throw(std::move(r));
         head = std::move(cur);
         if (cp) {
             durable = head;
@@ -229,7 +237,7 @@ private:
             check_store(trace, st, "the crash copy: the store check");
             verify(st->open(), durable, "the crash copy: the head");
 
-            st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             check_store(trace, st, "the crash copy after a commit: the store check");
             verify(st->open(), durable, "the crash copy after a commit: the head");
             st->close();
@@ -252,8 +260,8 @@ private:
             check_store(trace, st, what + ": the store check");
             verify(st->open(), head, what + ": the head");
 
-            st->begin()->commit(ConsistencyPoint::YES);
-            st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
+            value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             check_store(trace, st, what + " after two commits: the store check");
             verify(st->open(), head, what + " after two commits: the head");
             st->close();
@@ -317,7 +325,7 @@ TEST_CASE("model.store.oltp.unsupported")
 
         // Opened as an SWMR store, it keeps its mode: one branch.
         auto swmr = open_lite_swmr_store(path);
-        CHECK_THROWS(swmr->begin("another"));
+        CHECK(!swmr->write("another", [](auto&) {}).has_value());
         swmr->close();
     }
     remove_file(path);
@@ -336,9 +344,10 @@ TEST_CASE("model.store.oltp.unsupported")
 namespace memoria::tests::model {
 namespace {
 
-void upsert_keys(const WSnapshotPtr& snp, Content& content, uint64_t n, int64_t from, size_t len, int64_t salt = 0)
+template <typename Snp>
+void upsert_keys(Snp& snp, Content& content, uint64_t n, int64_t from, size_t len, int64_t salt = 0)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+    auto&& ro = find_ops(snp);
     auto ctr = memoria::find<MapT>(ro, ctr_id(n));
     for (size_t c = 0; c < len; c++) {
         int64_t k = from + static_cast<int64_t>(c) * 7;
@@ -371,17 +380,19 @@ TEST_CASE("model.store.oltp.reclamation")
         auto store = create_oltp_store(path, SWMRParams(16).max_file_size(16));
         Content head;
         {
-            auto snp = store->begin();
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
-            head[1] = {};
-            upsert_keys(snp, head, 1, 0, 20000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                memoria::create(snp, MapT(), ctr_id(1));
+                head[1] = {};
+                upsert_keys(snp, head, 1, 0, 20000);
+            }));
         }
 
         for (int c = 0; c < 3000; c++) {
-            auto snp = store->begin();
-            upsert_keys(snp, head, 1, (c * 131) % 140000, 3, c);
-            snp->commit((c % 100 == 0) ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point((c % 100 == 0) ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                upsert_keys(snp, head, 1, (c * 131) % 140000, 3, c);
+            }));
         }
         expect_head(store, head, "after 3000 commits");
 
@@ -390,9 +401,10 @@ TEST_CASE("model.store.oltp.reclamation")
         auto reader = store->open();
         uint64_t before = store->eviction_queue_blocks();
         for (int c = 0; c < 200; c++) {
-            auto snp = store->begin();
-            upsert_keys(snp, head, 1, (c * 977) % 140000, 3, c + 5000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                upsert_keys(snp, head, 1, (c * 977) % 140000, 3, c + 5000);
+            }));
         }
         CHECK(store->eviction_queue_blocks() > before + 200);
         {
@@ -404,7 +416,7 @@ TEST_CASE("model.store.oltp.reclamation")
 
         reader.reset();
         for (int c = 0; c < 2; c++) {
-            store->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
         }
         CHECK(store->eviction_queue_blocks() <= 8);
 
@@ -437,11 +449,12 @@ TEST_CASE("model.store.oltp.young")
         auto store = create_oltp_store(path, SWMRParams(64));
         Content head;
         {
-            auto snp = store->begin();
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
-            head[1] = {};
-            upsert_keys(snp, head, 1, 0, 20000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                memoria::create(snp, MapT(), ctr_id(1));
+                head[1] = {};
+                upsert_keys(snp, head, 1, 0, 20000);
+            }));
         }
         const Content durable = head;
 
@@ -451,9 +464,10 @@ TEST_CASE("model.store.oltp.young")
         // commits.
         auto commits = [&](int from, int to) {
             for (int c = from; c < to; c++) {
-                auto snp = store->begin();
-                upsert_keys(snp, head, 1, (c * 131) % 40000, 3, c);
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    upsert_keys(snp, head, 1, (c * 131) % 40000, 3, c);
+                }));
             }
         };
         commits(0, 300);
@@ -466,9 +480,10 @@ TEST_CASE("model.store.oltp.young")
         Content held_content = head;
         auto reader = store->open();
         for (int c = 0; c < 100; c++) {
-            auto snp = store->begin();
-            upsert_keys(snp, head, 1, (c * 977) % 40000, 3, c + 5000);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                upsert_keys(snp, head, 1, (c * 977) % 40000, 3, c + 5000);
+            }));
         }
         CHECK(store->eviction_queue_blocks() > old_blocks + 100);
         {
@@ -480,8 +495,8 @@ TEST_CASE("model.store.oltp.young")
         // Released when it goes.
         const uint64_t held_blocks = store->eviction_queue_blocks();
         reader.reset();
-        store->begin()->commit(ConsistencyPoint::NO);
-        store->begin()->commit(ConsistencyPoint::NO);
+        value_or_throw(store->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::NO); }));
+        value_or_throw(store->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::NO); }));
         CHECK(store->eviction_queue_blocks() + 100 < held_blocks);
 
         std::string errors;
@@ -536,9 +551,10 @@ std::string durable_differences(const std::string& path, const Content& expected
     return err;
 }
 
-void upsert_one(const WSnapshotPtr& snp, Content& content, int64_t k, int64_t v)
+template <typename Snp>
+void upsert_one(Snp& snp, Content& content, int64_t k, int64_t v)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+    auto&& ro = find_ops(snp);
     memoria::find<MapT>(ro, ctr_id(1))->upsert_key(k, v);
     content[1][k] = v;
 }
@@ -555,11 +571,11 @@ TEST_CASE("model.store.oltp.thresholds")
     {
         auto store = create_oltp_store(path, SWMRParams(64));
         Content head;
-        store->modify([&](auto snp) {
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
+        value_or_throw(store->write([&](auto& snp) {
+            memoria::create(snp, MapT(), ctr_id(1));
             head[1] = {};
             upsert_keys(snp, head, 1, 0, 1000);
-        });
+        }));
         store->flush(true);
 
         store->set_cp_timeout(-1);
@@ -569,7 +585,7 @@ TEST_CASE("model.store.oltp.thresholds")
         SECTION("commits") {
             Content at_cp = head;
             for (int c = 1; c <= 10; c++) {
-                store->modify([&](auto snp) { upsert_one(snp, head, 1000000 + c, c); });
+                value_or_throw(store->write([&](auto& snp) { upsert_one(snp, head, 1000000 + c, c); }));
                 if (c % 4 == 0) {
                     at_cp = head;
                 }
@@ -582,17 +598,17 @@ TEST_CASE("model.store.oltp.thresholds")
             store->set_cp_snapshot_threshold(1ull << 40);
             store->set_cp_allocation_threshold(200);
             Content at_cp = head;
-            store->modify([&](auto snp) { upsert_one(snp, head, 2000000, 1); });
+            value_or_throw(store->write([&](auto& snp) { upsert_one(snp, head, 2000000, 1); }));
             CHECK(durable_differences(path, at_cp) == "");
             // 30,000 keys: far more than 200 blocks.
-            store->modify([&](auto snp) { upsert_keys(snp, head, 1, 3000000, 30000, 5); });
+            value_or_throw(store->write([&](auto& snp) { upsert_keys(snp, head, 1, 3000000, 30000, 5); }));
             CHECK(durable_differences(path, head) == "");
         }
 
         SECTION("time") {
             store->set_cp_snapshot_threshold(1ull << 40);
             store->set_cp_timeout(0);
-            store->modify([&](auto snp) { upsert_one(snp, head, 4000000, 1); });
+            value_or_throw(store->write([&](auto& snp) { upsert_one(snp, head, 4000000, 1); }));
             CHECK(durable_differences(path, head) == "");
         }
 
@@ -601,23 +617,23 @@ TEST_CASE("model.store.oltp.thresholds")
             store->set_async(false);
             CHECK_FALSE(store->is_async());
             for (int c = 1; c <= 3; c++) {
-                store->modify([&](auto snp) { upsert_one(snp, head, 5000000 + c, c); });
+                value_or_throw(store->write([&](auto& snp) { upsert_one(snp, head, 5000000 + c, c); }));
                 CHECK(durable_differences(path, head) == "");
             }
         }
 
-        SECTION("modify rolls back on a throw") {
+        SECTION("write() rolls back on a throw") {
             Content before = head;
-            CHECK_THROWS(store->modify([&](auto snp) {
+            CHECK_THROWS(value_or_throw(store->write([&](auto& snp) {
                 Content scratch = head;
                 upsert_one(snp, scratch, 6000000, 1);
                 throw std::runtime_error("the update fails");
-            }));
-            std::string err = snapshot_differences(store->open(), before, "after the failed modify()");
+            })));
+            std::string err = snapshot_differences(store->open(), before, "after the failed write()");
             CHECK(err.empty());
             INFO(err);
-            store->modify([&](auto snp) { upsert_one(snp, head, 6000001, 1); });
-            err = snapshot_differences(store->open(), head, "after the next modify()");
+            value_or_throw(store->write([&](auto& snp) { upsert_one(snp, head, 6000001, 1); }));
+            err = snapshot_differences(store->open(), head, "after the next write()");
             CHECK(err.empty());
         }
 

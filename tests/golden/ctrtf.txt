@@ -6,9 +6,9 @@ CowProfile Set<FixedArray<16> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<FixedArray<16>, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<FixedArray<16>, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -21,9 +21,9 @@ CowProfile Set<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -36,9 +36,9 @@ CowProfile Set<UUID>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UUID, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -51,9 +51,9 @@ CowProfile Vector<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -66,9 +66,9 @@ CowProfile Vector<UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<UTinyInt, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -81,9 +81,9 @@ CowProfile Map<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -98,9 +98,9 @@ CowProfile Map<BigInt, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -115,9 +115,9 @@ CowProfile Multimap<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<U8StringView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -138,9 +138,9 @@ CowProfile Map<BigInt, BigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<long, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<BigInt, (PkdSearchType)1>, sizeof 4
@@ -155,9 +155,9 @@ CowProfile Map<UID256, UID256>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID256, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID256, (PkdSearchType)1>, sizeof 4
@@ -172,9 +172,9 @@ CowProfile Map<UID256, UID64>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID64, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID64, (PkdSearchType)1>, sizeof 4
@@ -189,9 +189,9 @@ CowProfile Multimap<BigInt, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -212,9 +212,9 @@ CowProfile Multimap<UUID, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<UUID>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -235,9 +235,9 @@ CowProfile Multimap<UBigInt, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<unsigned long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UBigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -258,9 +258,9 @@ CowProfile Map<BigInt, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -275,9 +275,9 @@ CowProfile Map<WritKey, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -292,9 +292,9 @@ CowProfile Set<WritKey>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -307,9 +307,9 @@ CowProfile Multimap<WritKey, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -330,9 +330,9 @@ CowProfile Multimap<RowId, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -353,9 +353,9 @@ CowProfile AllocationMap
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 9> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 9ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -368,9 +368,9 @@ CowProfile Map<UID256, CowBlockID<UID256> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<CowBlockID<UID256>, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<CowBlockID<UID256>, (PkdSearchType)1>, sizeof 4
@@ -385,9 +385,9 @@ CowProfile Map<UID256, SnapshotMetadataDT<CoreApiProfileDT> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<SWMRSnapshotMetadata<CoreApiProfileT<void> >, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<SnapshotMetadataDT<CoreApiProfileDT>, (PkdSearchType)1>, sizeof 4
@@ -402,9 +402,9 @@ CowProfile Sequence<2ul>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -417,13 +417,30 @@ CowProfile Sequence<4ul>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 4> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 4ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 1: PkdSSRLESeq<PkdSSRLSeqTypes<4ul, 256ul, true> >, sizeof 24
+
+CowProfile Map<UID256, ChildRef<CowBlockID<UID256> > >
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<ChildRef<CowBlockID<UID256> >, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<ChildRef<CowBlockID<UID256> >, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<UID256> >, std::tuple<bt::EmptyVector<ChildRef<CowBlockID<UID256> > > > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<ChildRef<CowBlockID<UID256> >, 0> >
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<ChildRef<CowBlockID<UID256> >, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<ChildRef<CowBlockID<UID256> >, false, 1ul, (DTOrdering)2> >, sizeof 24
 
 CowLiteProfile Set<FixedArray<16> >
   BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<FixedArray<16>, true, 1ul, (DTOrdering)1> > > >
@@ -432,9 +449,9 @@ CowLiteProfile Set<FixedArray<16> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<FixedArray<16>, 1> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<FixedArray<16>, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -447,9 +464,9 @@ CowLiteProfile Set<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -462,9 +479,9 @@ CowLiteProfile Set<UUID>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UUID, 1> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -477,9 +494,9 @@ CowLiteProfile Vector<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -492,9 +509,9 @@ CowLiteProfile Vector<UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<UTinyInt, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -507,9 +524,9 @@ CowLiteProfile Map<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -524,9 +541,9 @@ CowLiteProfile Map<BigInt, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -541,9 +558,9 @@ CowLiteProfile Multimap<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<U8StringView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -564,9 +581,9 @@ CowLiteProfile Map<BigInt, BigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<long, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<BigInt, (PkdSearchType)1>, sizeof 4
@@ -581,9 +598,9 @@ CowLiteProfile Map<UID256, UID256>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID256, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID256, (PkdSearchType)1>, sizeof 4
@@ -598,9 +615,9 @@ CowLiteProfile Map<UID256, UID64>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID64, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID64, (PkdSearchType)1>, sizeof 4
@@ -615,9 +632,9 @@ CowLiteProfile Multimap<BigInt, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -638,9 +655,9 @@ CowLiteProfile Multimap<UUID, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<UUID>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -661,9 +678,9 @@ CowLiteProfile Multimap<UBigInt, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<unsigned long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UBigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -684,9 +701,9 @@ CowLiteProfile Map<BigInt, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -701,9 +718,9 @@ CowLiteProfile Map<WritKey, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -718,9 +735,9 @@ CowLiteProfile Set<WritKey>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -733,9 +750,9 @@ CowLiteProfile Multimap<WritKey, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -756,9 +773,9 @@ CowLiteProfile Multimap<RowId, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -779,9 +796,9 @@ CowLiteProfile AllocationMap
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 9> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 9ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -794,9 +811,9 @@ CowLiteProfile Map<UID256, CowBlockID<UID64> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<CowBlockID<UID64>, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<CowBlockID<UID64>, (PkdSearchType)1>, sizeof 4
@@ -811,9 +828,9 @@ CowLiteProfile Map<UID256, SnapshotMetadataDT<CoreApiProfileDT> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<SWMRSnapshotMetadata<CoreApiProfileT<void> >, 0> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<SnapshotMetadataDT<CoreApiProfileDT>, (PkdSearchType)1>, sizeof 4
@@ -828,9 +845,9 @@ CowLiteProfile Sequence<2ul>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 2ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -843,13 +860,30 @@ CowLiteProfile Sequence<4ul>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 4> >
-  sizeof block header 104, node base 152, metadata 48
-  branch[0] sizeof 152
-  leaf  [0] sizeof 152
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 4ul, (DTOrdering)0> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
   leaf struct 1: PkdSSRLESeq<PkdSSRLSeqTypes<4ul, 256ul, true> >, sizeof 24
+
+CowLiteProfile Map<UID256, ChildRef<CowBlockID<UID64> > >
+  BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, PackedEmptyStruct<ChildRef<CowBlockID<UID64> >, (PkdSearchType)1> > >
+  LeafStreamsStructList: TypeList<TypeList<TypeList<PackedSizedStruct<long, 1ul, (PkdSearchType)0> >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> > >, TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<ChildRef<CowBlockID<UID64> >, false, 1ul, (DTOrdering)2> > > > >
+  IteratorBranchNodeEntry: std::tuple<std::tuple<bt::EmptyVector<unsigned long> >, std::tuple<bt::EmptyVector<UID256> >, std::tuple<bt::EmptyVector<ChildRef<CowBlockID<UID64> > > > >
+  LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
+  LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
+  BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<ChildRef<CowBlockID<UID64> >, 0> >
+  sizeof block header 120, node base 168, metadata 48
+  branch[0] sizeof 168
+  leaf  [0] sizeof 168
+  branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
+  branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
+  branch struct 2: PackedEmptyStruct<ChildRef<CowBlockID<UID64> >, (PkdSearchType)1>, sizeof 4
+  leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
+  leaf struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
+  leaf struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<ChildRef<CowBlockID<UID64> >, false, 1ul, (DTOrdering)2> >, sizeof 24
 
 NoCowProfile Set<FixedArray<16> >
   BranchStreamsStructList: TypeList<TypeList<PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, PackedDataTypeBuffer<PackedDataTypeBufferTypes<FixedArray<16>, true, 1ul, (DTOrdering)1> > > >
@@ -858,9 +892,9 @@ NoCowProfile Set<FixedArray<16> >
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<FixedArray<16>, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<FixedArray<16>, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -873,9 +907,9 @@ NoCowProfile Set<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -888,9 +922,9 @@ NoCowProfile Set<UUID>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UUID, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -903,9 +937,9 @@ NoCowProfile Vector<Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -918,9 +952,9 @@ NoCowProfile Vector<UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedEmptyStruct<UTinyInt, (PkdSearchType)1>, sizeof 4
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -933,9 +967,9 @@ NoCowProfile Map<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -950,9 +984,9 @@ NoCowProfile Map<BigInt, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<U8StringView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<Varchar, (PkdSearchType)1>, sizeof 4
@@ -967,9 +1001,9 @@ NoCowProfile Multimap<Varchar, Varchar>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<U8StringView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<U8StringView, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<Varchar, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -990,9 +1024,9 @@ NoCowProfile Map<BigInt, BigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<long, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<BigInt, (PkdSearchType)1>, sizeof 4
@@ -1007,9 +1041,9 @@ NoCowProfile Map<UID256, UID256>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID256, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID256, (PkdSearchType)1>, sizeof 4
@@ -1024,9 +1058,9 @@ NoCowProfile Map<UID256, UID64>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<UID256, 1>, core::StaticVector<UID64, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<UID256, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<UID64, (PkdSearchType)1>, sizeof 4
@@ -1041,9 +1075,9 @@ NoCowProfile Multimap<BigInt, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -1064,9 +1098,9 @@ NoCowProfile Multimap<UUID, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<UUID>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UUID, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -1087,9 +1121,9 @@ NoCowProfile Multimap<UBigInt, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<unsigned long>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<UBigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -1110,9 +1144,9 @@ NoCowProfile Map<BigInt, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<long, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<BigInt, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -1127,9 +1161,9 @@ NoCowProfile Map<WritKey, WritDoc>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1>, core::StaticVector<WritDocView, 0> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedEmptyStruct<WritDoc, (PkdSearchType)1>, sizeof 4
@@ -1144,9 +1178,9 @@ NoCowProfile Set<WritKey>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<WritKeyView, 1> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   leaf struct 0: PackedSizedStruct<long, 1ul, (PkdSearchType)0>, sizeof 8
@@ -1159,9 +1193,9 @@ NoCowProfile Multimap<WritKey, UBigInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<std::optional<WritKeyView>, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeOptBuffer<PackedDataTypeOptBufferTypes<WritKey, true, 1ul, (DTOrdering)1> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
@@ -1182,9 +1216,9 @@ NoCowProfile Multimap<RowId, UTinyInt>
   LeafRangeOffsetList: TypeList<ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int>, ValueList<int> >
   LeafRangeList: TypeList<TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<>, TypeList<> >
   BranchNodeEntry: std::tuple<core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned char, 0>, core::StaticVector<unsigned long, 1>, core::StaticVector<unsigned long, 2> >
-  sizeof block header 152, node base 224, metadata 48
-  branch[0] sizeof 224
-  leaf  [0] sizeof 224
+  sizeof block header 168, node base 240, metadata 48
+  branch[0] sizeof 240
+  leaf  [0] sizeof 240
   branch struct 0: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 1: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24
   branch struct 2: PackedDataTypeBuffer<PackedDataTypeBufferTypes<unsigned long, true, 1ul, (DTOrdering)0> >, sizeof 24

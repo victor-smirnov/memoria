@@ -57,7 +57,17 @@ int         msql_column_bool(const msql_stmt*, int i);
 int64_t     msql_changes(const msql_stmt*);           // a DML statement's rows
 const char* msql_tag(const msql_stmt*);               // "SELECT 3", "INSERT 0 1", ...
 int         msql_notice_count(const msql_stmt*);
-const char* msql_notice(const msql_stmt*, int i, char field);   // 'S' 'C' 'M' 'D'
+const char* msql_notice(const msql_stmt*, int i, char field);   // 'S' 'C' 'M' 'D' 'W'
+
+// COPY ... FROM STDIN | TO STDOUT (docs/sql-copy-design.md, C4): its direction (0, 1
+// in, 2 out) and format; its source and sink, set before the first step and called
+// in it. in: a chunk in *data, *len, MSQL_ROW, or MSQL_DONE; out: a chunk (a row),
+// MSQL_OK; MSQL_ERROR with *error ends the COPY with 57014. Inside them the
+// connection's exec, prepare, step, reset, finalize, checkpoint and close are
+// MSQL_ERROR, 55000 "another command is already in progress" (Q-R21).
+int msql_copy_direction(const msql_stmt*);
+int msql_copy_binary(const msql_stmt*);
+int msql_copy_streams(msql_stmt*, msql_copy_in_fn in, msql_copy_out_fn out, void* ctx);
 
 const char* msql_errmsg(const msql_db*);      const char* msql_stmt_errmsg(const msql_stmt*);
 const char* msql_sqlstate(const msql_db*);    const char* msql_stmt_sqlstate(const msql_stmt*);
@@ -223,7 +233,8 @@ publishing, after: the build makes each package's directory ready to install fro
   GOT's loads of globals); no function stands out. Accepted: one build for programs and
   the library. A build without PIC for programs alone is an option of the presets if
   it is ever worth its second set of objects.
-- `libmsql.so` of `build/dev` is ~950 MB: the engine's debug information (`-g`).
+- `libmsql.so` of `build/dev` is about 1 GB (1.07 GB on 2026-12-11): the engine's debug
+  information (`-g`).
   `build/release`'s has none of it.
 
 **F-b, F-c, F-d.** `dsl-engine/bindings/{python,node,java}`; built into

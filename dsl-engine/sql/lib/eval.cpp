@@ -18,6 +18,8 @@
 // by the frame's values.
 
 #include "engine.hpp"
+#include "formatting.hpp"
+#include "pg_regex.hpp"
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
 
@@ -26,35 +28,74 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <unistd.h>
+#include <functional>
+#include <memory>
 #include <cmath>
 #include <format>
 #include <limits>
-#include <regex>
 #include <string>
 #include <unordered_map>
 
 namespace memoria::sql {
 
+const TimeZone& Ctx::zone()
+{
+    if (!zone_) {
+        if (session) {
+            if (auto t = session->show("TimeZone")) {
+                if (auto z = TimeZone::parse(*t)) zone_ = std::move(*z);
+            }
+        }
+        if (!zone_) zone_ = TimeZone::utc();
+    }
+    return *zone_;
+}
+
 namespace {
 
-// A regular expression compiled once per pattern (a statement's are few): the
-// ECMAScript grammar as the approximation of PostgreSQL's ARE (docs 6.6).
-Expected<const std::regex*> cached_regex(std::string_view pattern, bool icase)
+// PostgreSQL's width_bucket_numeric and width_bucket_float8: the bucket of
+// `x` among `count` equal ones from b1 (inclusive) to b2 (exclusive), 0 below
+// them, count + 1 above (NaN above).
+Expected<Value> width_bucket(const Value& x, const Value& b1, const Value& b2, int64_t count, TextPool& pool)
 {
-    static thread_local std::unordered_map<std::string, std::regex> cache[2];
-    auto& c = cache[icase];
-    std::string key(pattern);
-    if (auto it = c.find(key); it != c.end()) return &it->second;
-    if (c.size() >= 256) c.clear();
-    try {
-        auto flags = std::regex::ECMAScript | (icase ? std::regex::icase : std::regex::ECMAScript);
-        auto [it, ok] = c.emplace(key, std::regex(key, flags));
-        return &it->second;
+    const auto bad = [](std::string_view m) { return sql_error("2201G", std::string(m)); };
+    if (count <= 0) return bad("count must be greater than zero");
+    const auto over = [&]() -> Expected<Value> {
+        if (count >= INT32_MAX) return sql_error("22003", "integer out of range");
+        return Value::of_int(TypeId::int4, count + 1);
+    };
+    if (x.type == TypeId::numeric) {
+        if (b1.n.is_nan() || b2.n.is_nan()) return bad("lower and upper bounds cannot be NaN");
+        if (b1.n.is_inf() || b2.n.is_inf()) return bad("lower and upper bounds must be finite");
+        const int c = compare(b1.n, b2.n);
+        if (c == 0) return bad("lower bound cannot equal upper bound");
+        const int lo = compare(x.n, b1.n), hi = compare(x.n, b2.n);
+        if (c < 0 ? lo < 0 : lo > 0) return Value::of_int(TypeId::int4, 0);
+        if (c < 0 ? hi >= 0 : hi <= 0) return over();
+        // ((x - b1) * count) / (b2 - b1) + 1, the quotient truncated.
+        LOGOS_TRY(auto d, sub(x.n, b1.n, pool));
+        LOGOS_TRY(auto w, sub(b2.n, b1.n, pool));
+        LOGOS_TRY(auto p, mul(d, Numeric::of_int(count), pool));
+        LOGOS_TRY(auto q, div_trunc(p, w, pool));
+        LOGOS_TRY(auto r, q.to_int64("integer"));
+        if (r + 1 > INT32_MAX) return sql_error("22003", "integer out of range");
+        return Value::of_int(TypeId::int4, r + 1);
     }
-    catch (const std::regex_error& e) {
-        return sql_error("2201B", std::format("invalid regular expression: {}", e.what()));
-    }
+    const double v = x.f, l = b1.f, h = b2.f;
+    if (std::isnan(l) || std::isnan(h)) return bad("lower and upper bounds cannot be NaN");
+    if (std::isinf(l) || std::isinf(h)) return bad("lower and upper bounds must be finite");
+    if (l == h) return bad("lower bound cannot equal upper bound");
+    const bool up = l < h;
+    if (up ? (std::isnan(v) || v >= h) : (v <= h)) return over();
+    if (up ? v < l : (std::isnan(v) || v > l)) return Value::of_int(TypeId::int4, 0);
+    // The quotient is in [0, 1]; a width past DBL_MAX halves every input.
+    const double q = !std::isinf(h - l) ? (v - l) / (h - l) : (v / 2 - l / 2) / (h / 2 - l / 2);
+    int64_t r = int64_t(int32_t(double(count) * q));
+    if (r >= count) r = count - 1;
+    return Value::of_int(TypeId::int4, r + 1);
 }
+
 
 // now(): the clock at the statement's first call, a timestamptz.
 int64_t now_of(Ctx& ctx)
@@ -92,12 +133,35 @@ Value float_result(TypeId t, double x)
     return Value::of_float(t, t == TypeId::float4 ? double(float(x)) : x);
 }
 
+// PostgreSQL's float_overflow_error / float_underflow_error (Q-R6): a result
+// infinite of finite operands, or zero of nonzero ones (`zero_ok`: an add's).
+Expected<Value> checked_float(TypeId t, double x, double a, double b, bool zero_ok)
+{
+    const double r = t == TypeId::float4 ? double(float(x)) : x;
+    if (std::isinf(r) && std::isfinite(a) && std::isfinite(b)) {
+        return sql_error("22003", "value out of range: overflow");
+    }
+    if (r == 0 && !zero_ok && a != 0 && std::isfinite(b) && b != 0) {
+        return sql_error("22003", "value out of range: underflow");
+    }
+    return Value::of_float(t, r);
+}
+
+// PostgreSQL's largest value, MaxAllocSize (1 GB - 1): a string longer is
+// 54000 before it is made (Q-R8: lpad of 2^31 ended in std::bad_alloc).
+constexpr size_t MaxValueBytes = (size_t(1) << 30) - 1;
+
+Unexpected too_long()
+{
+    return sql_error("54000", std::format("requested length too large: the largest value is {} bytes", MaxValueBytes));
+}
+
 Unexpected div_zero()
 {
     return sql_error("22012", "division by zero");
 }
 
-Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b)
+Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b, TextPool& pool)
 {
     if (is_integer(t)) {
         const __int128 x = a.i, y = b.i;
@@ -116,12 +180,12 @@ Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b)
     }
     else if (is_float(t)) {
         switch (fn) {
-            case Fn::add: return float_result(t, a.f + b.f);
-            case Fn::sub: return float_result(t, a.f - b.f);
-            case Fn::mul: return float_result(t, a.f * b.f);
+            case Fn::add: return checked_float(t, a.f + b.f, a.f, b.f, true);
+            case Fn::sub: return checked_float(t, a.f - b.f, a.f, b.f, true);
+            case Fn::mul: return checked_float(t, a.f * b.f, a.f, b.f, false);
             case Fn::div:
                 if (b.f == 0) return div_zero();
-                return float_result(t, a.f / b.f);
+                return checked_float(t, a.f / b.f, a.f, std::isinf(b.f) ? b.f : 1.0, false);
             case Fn::pow: {
                 if (a.f == 0 && b.f < 0) {
                     return sql_error("2201F", "zero raised to a negative power is undefined");
@@ -129,7 +193,14 @@ Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b)
                 if (a.f < 0 && std::floor(b.f) != b.f) {
                     return sql_error("2201F", "a negative number raised to a non-integer power yields a complex result");
                 }
-                return float_result(t, std::pow(a.f, b.f));
+                const double r = std::pow(a.f, b.f);
+                if (std::isinf(r) && std::isfinite(a.f) && std::isfinite(b.f)) {
+                    return sql_error("22003", "value out of range: overflow");
+                }
+                if (r == 0 && a.f != 0 && std::isfinite(a.f) && std::isfinite(b.f)) {
+                    return sql_error("22003", "value out of range: underflow");
+                }
+                return float_result(t, r);
             }
             default: break;
         }
@@ -137,16 +208,12 @@ Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b)
     else if (t == TypeId::numeric) {
         Expected<Numeric> r = Numeric{};
         switch (fn) {
-            case Fn::add: r = add(a.n, b.n); break;
-            case Fn::sub: r = sub(a.n, b.n); break;
-            case Fn::mul: r = mul(a.n, b.n); break;
-            case Fn::div: r = div(a.n, b.n); break;
-            case Fn::mod: r = mod(a.n, b.n); break;
-            case Fn::pow: {
-                auto n = Numeric::of_double(std::pow(a.n.to_double(), b.n.to_double()));
-                if (!n) return sql_error("22003", "value overflows numeric format");
-                return Value::of_numeric(n->rescale(std::max(16, std::max(a.n.scale, b.n.scale))).value_or(*n));
-            }
+            case Fn::add: r = add(a.n, b.n, pool); break;
+            case Fn::sub: r = sub(a.n, b.n, pool); break;
+            case Fn::mul: r = mul(a.n, b.n, pool); break;
+            case Fn::div: r = div(a.n, b.n, pool); break;
+            case Fn::mod: r = mod(a.n, b.n, pool); break;
+            case Fn::pow: r = power_of(a.n, b.n, pool); break;
             default: break;
         }
         LOGOS_TRY(auto n, std::move(r));
@@ -182,53 +249,93 @@ std::string_view rtrim_sp(std::string_view s)
     return s;
 }
 
-// LIKE: '%' any run, '_' one character, the escape before a literal one.
-bool like(std::string_view s, std::string_view p, char esc, bool has_esc)
+// LIKE: PostgreSQL's MatchText (like_match.c). '%' any run, '_' one character,
+// the escape (one character, maybe multibyte; empty: none) before a literal
+// one; a pattern whose match reaches a trailing escape is 22025. ILIKE folds
+// the compared characters (the C locale's: ASCII), never the escape (Q-R22:
+// the pattern was folded first, an escape 'X' lost; '%' as the escape was
+// still a wildcard; a multibyte escape refused).
+enum class LikeResult : int8_t { no, yes, abort, trailing_escape, too_deep };
+
+LikeResult like_match(std::string_view t, std::string_view p, std::string_view esc, bool fold)
 {
-    size_t si = 0, pi = 0, star_p = std::string_view::npos, star_s = 0;
     auto char_len = [](std::string_view x, size_t i) {
         size_t n = 1;
         while (i + n < x.size() && (static_cast<unsigned char>(x[i + n]) & 0xC0) == 0x80) n++;
         return n;
     };
-    while (si < s.size()) {
-        if (pi < p.size() && p[pi] == '%') {
-            star_p = pi++;
-            star_s = si;
-            continue;
+    auto byte = [fold](char c) {
+        return fold && c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    };
+    auto is_esc = [&](size_t pi) { return !esc.empty() && p.substr(pi, esc.size()) == esc; };
+    if (p.size() == 1 && p[0] == '%' && !is_esc(0)) return LikeResult::yes;
+    if (stack_too_deep()) return LikeResult::too_deep;
+    size_t ti = 0, pi = 0;
+    while (ti < t.size() && pi < p.size()) {
+        if (is_esc(pi)) {
+            pi += esc.size();
+            if (pi >= p.size()) return LikeResult::trailing_escape;
+            if (byte(p[pi]) != byte(t[ti])) return LikeResult::no;
         }
-        if (pi < p.size()) {
-            if (has_esc && p[pi] == esc && pi + 1 < p.size()) {
-                const size_t n = char_len(p, pi + 1);
-                if (s.substr(si, n) == p.substr(pi + 1, n)) {
-                    si += n;
-                    pi += 1 + n;
-                    continue;
+        else if (p[pi] == '%') {
+            pi++;
+            while (pi < p.size()) {
+                if (is_esc(pi)) break;
+                if (p[pi] == '%') {
+                    pi++;
+                }
+                else if (p[pi] == '_') {
+                    if (ti >= t.size()) return LikeResult::abort;
+                    ti += char_len(t, ti);
+                    pi++;
+                }
+                else {
+                    break;
                 }
             }
-            else if (p[pi] == '_') {
-                si += char_len(s, si);
-                pi++;
-                continue;
+            if (pi >= p.size()) return LikeResult::yes;
+            char first;
+            if (is_esc(pi)) {
+                if (pi + esc.size() >= p.size()) return LikeResult::trailing_escape;
+                first = byte(p[pi + esc.size()]);
             }
             else {
-                const size_t n = char_len(p, pi);
-                if (s.substr(si, n) == p.substr(pi, n)) {
-                    si += n;
-                    pi += n;
-                    continue;
-                }
+                first = byte(p[pi]);
             }
+            while (ti < t.size()) {
+                if (byte(t[ti]) == first) {
+                    const auto r = like_match(t.substr(ti), p.substr(pi), esc, fold);
+                    if (r != LikeResult::no) return r;
+                }
+                ti += char_len(t, ti);
+            }
+            return LikeResult::abort;
         }
-        if (star_p == std::string_view::npos) {
-            return false;
+        else if (p[pi] == '_') {
+            ti += char_len(t, ti);
+            pi++;
+            continue;
         }
-        pi = star_p + 1;
-        star_s += char_len(s, star_s);
-        si = star_s;
+        else if (byte(p[pi]) != byte(t[ti])) {
+            return LikeResult::no;
+        }
+        // A byte at a time: a multibyte character's bytes compare in turn.
+        ti++;
+        pi++;
     }
-    while (pi < p.size() && p[pi] == '%') pi++;
-    return pi == p.size();
+    if (ti < t.size()) return LikeResult::no;
+    while (pi < p.size() && p[pi] == '%' && !is_esc(pi)) pi++;
+    return pi >= p.size() ? LikeResult::yes : LikeResult::abort;
+}
+
+Expected<bool> like(std::string_view s, std::string_view p, std::string_view esc, bool fold)
+{
+    switch (like_match(s, p, esc, fold)) {
+        case LikeResult::yes: return true;
+        case LikeResult::trailing_escape: return sql_error("22025", "LIKE pattern must not end with escape character");
+        case LikeResult::too_deep: return stack_depth_error();
+        default: return false;
+    }
 }
 
 std::string lower_ascii(std::string_view s)
@@ -240,38 +347,13 @@ std::string lower_ascii(std::string_view s)
     return r;
 }
 
-Expected<Numeric> numeric_round(Numeric n, int32_t scale, bool truncate)
-{
-    if (scale >= n.scale) {
-        return n.rescale(scale);
-    }
-    if (truncate) {
-        // Toward zero: drop the digits.
-        Numeric r = n;
-        __int128 p = 1;
-        for (int32_t i = scale; i < n.scale; i++) p *= 10;
-        r.coef = n.coef / p;
-        r.scale = scale;
-        if (scale < 0) {
-            for (int32_t i = scale; i < 0; i++) r.coef *= 10;
-            r.scale = 0;
-        }
-        return r;
-    }
-    if (scale < 0) {
-        LOGOS_TRY(auto r, n.rescale(0));
-        __int128 p = 1;
-        for (int32_t i = scale; i < 0; i++) p *= 10;
-        const __int128 q = r.coef / p, rem = r.coef % p;
-        __int128 c = q;
-        if (rem * 2 >= p) c++;
-        else if (rem * 2 <= -p) c--;
-        r.coef = c * p;
-        return r;
-    }
-    return n.rescale(scale);
+
 }
 
+Expected<void> check_regex(std::string_view pattern, int cflags)
+{
+    LOGOS_TRY_VOID(pgre::compile(pattern, cflags));
+    return {};
 }
 
 Value own(const Value& v, TextPool& pool)
@@ -416,8 +498,8 @@ std::string reg_out(TypeId t, uint32_t oid, Storage& st)
 {
     switch (t) {
         case TypeId::regclass:
-            for (const auto& r: relation_refs(st)) {
-                if (r.oid != oid) continue;
+            if (const auto* found = relation_ref(st, oid)) {
+                const auto& r = *found;
                 // Qualified when the search path would not find it by its name.
                 const auto schema = st.schema_name(r.schema);
                 const auto& path = st.search_path();
@@ -459,7 +541,10 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
     };
     if (is_integer(v.type) || v.type == TypeId::oid) return made(uint32_t(v.i));
     if (is_reg(v.type)) return made(reg_oid(v.s));
-    const std::string_view text = v.s;
+    // PostgreSQL's: blanks around the name are not its (Q-R19).
+    std::string_view text = v.s;
+    while (!text.empty() && std::isspace(uint8_t(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(uint8_t(text.back()))) text.remove_suffix(1);
     if (all_digits(text)) return made(uint32_t(std::strtoull(std::string(text).c_str(), nullptr, 10)));
     if (text == "-") return Value::of_text(t, ctx.pool.keep(make_reg(0, "-")));
     auto parts = name_parts(text);
@@ -467,9 +552,8 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
         case TypeId::regclass: {
             if (parts.size() > 2) return sql_error("42601", std::format("improper relation name (too many dotted names): {}", text));
             const auto key = parts.size() == 2 ? st.resolve(parts[0], parts[1]) : st.resolve({}, parts[0]);
-            const auto refs = relation_refs(st);
-            for (const auto& r: refs) {
-                if (!key.empty() && rel_key(r.schema, r.name) == key) return made(uint32_t(r.oid));
+            if (!key.empty()) {
+                if (const auto* r = relation_ref_by_key(st, key)) return made(uint32_t(r->oid));
             }
             // A unique key's index has no object of its own yet (P-d): by its
             // name in the named schema, or in the search path's order.
@@ -484,9 +568,7 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
                 }
             }
             for (uint64_t sc: schemas) {
-                for (const auto& r: refs) {
-                    if (r.schema == sc && r.name == parts.back()) return made(uint32_t(r.oid));
-                }
+                if (const auto* r = relation_ref_by_key(st, rel_key(sc, parts.back()))) return made(uint32_t(r->oid));
             }
             return sql_error("42P01", std::format("relation \"{}\" does not exist", text));
         }
@@ -498,6 +580,14 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
         case TypeId::regtype: {
             std::string n(text);
             if (n.starts_with("pg_catalog.")) n = n.substr(11);
+            // A type's modifiers name the type (Q-R19: 'varchar(10)' refused).
+            if (const auto open = n.find('('); open != std::string::npos) {
+                if (const auto close = n.find(')', open); close != std::string::npos) {
+                    n = n.substr(0, open) + n.substr(close + 1);
+                    while (!n.empty() && n.back() == ' ') n.pop_back();
+                    if (const auto sp = n.find(" ["); sp != std::string::npos) n.erase(sp, 1);
+                }
+            }
             if (auto ty = type_of_name(n)) return made(pg_type_oid(*ty));
             return sql_error("42704", std::format("type \"{}\" does not exist", text));
         }
@@ -516,8 +606,184 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
     return sql_error("XX000", "not a reg type");
 }
 
+// JSON_TABLE's rows (J4.3): PostgreSQL's JsonTablePlanState machine (jsonpath_exec.c,
+// JsonTablePlanNextRow): a scan's row its item's and its NESTED plan's next row (none:
+// NULLs, an outer join's); a sibling join's rows the left's, then the right's.
+Expected<std::vector<std::vector<Value>>> json_table_rows(const JsonTableSpec& spec, std::span<const Value> args, Ctx& ctx)
+{
+    std::vector<std::vector<Value>> out;
+    if (args.empty() || args[0].null) return out;
+    LOGOS_TRY(auto vars, json_path_vars(spec.names, args.subspan(1)));
+    jsonpath::Env penv;
+    penv.zone = &ctx.zone();
+    penv.notices = ctx.notices;
+    penv.datetime_vars = &vars.datetimes;
+    struct State {
+        const JsonTablePlan* plan{};
+        State* parent{};
+        std::vector<std::string> found;
+        size_t iter{};
+        bool has{};          // current's set
+        std::string current;
+        int32_t ordinal{};
+        std::unique_ptr<State> nested, left, right;
+    };
+    std::vector<State*> colstate(spec.cols.size());
+    std::function<std::unique_ptr<State>(const JsonTablePlan&, State*)> init = [&](const JsonTablePlan& p, State* parent) {
+        auto st = std::make_unique<State>();
+        st->plan = &p;
+        st->parent = parent;
+        if (p.scan) {
+            for (size_t c: p.cols) colstate[c] = st.get();
+            if (p.child) st->nested = init(*p.child, st.get());
+        }
+        else {
+            st->left = init(*p.left, parent);
+            st->right = init(*p.right, parent);
+        }
+        return st;
+    };
+    auto reset = [&](State& st, std::string_view item) -> Expected<void> {
+        st.found.clear();
+        auto run = jsonpath::run(item, st.plan->path.s, vars.image, spec.error_on_error, jsonpath::Want::items, penv);
+        if (!run) return Unexpected(std::move(run.error()));
+        if (run->status != jsonpath::Run::Status::error) st.found = std::move(run->items);
+        st.iter = 0;
+        st.has = false;
+        st.current.clear();
+        st.ordinal = 0;
+        return {};
+    };
+    std::function<Expected<void>(State&)> reset_nested = [&](State& st) -> Expected<void> {
+        if (st.plan->scan) {
+            if (st.parent->has) return reset(st, st.parent->current);
+            return {};
+        }
+        LOGOS_TRY_VOID(reset_nested(*st.left));
+        return reset_nested(*st.right);
+    };
+    std::function<Expected<bool>(State&)> next = [&](State& st) -> Expected<bool> {
+        if (!st.plan->scan) {
+            LOGOS_TRY(bool l, next(*st.left));
+            if (l) return true;
+            return next(*st.right);
+        }
+        if (st.has && st.nested) {
+            LOGOS_TRY(bool n, next(*st.nested));
+            if (n) return true;
+        }
+        if (st.iter >= st.found.size()) {
+            st.has = false;
+            st.current.clear();
+            return false;
+        }
+        st.current = std::move(st.found[st.iter++]);
+        st.has = true;
+        st.ordinal++;
+        if (st.nested) {
+            LOGOS_TRY_VOID(reset_nested(*st.nested));
+            LOGOS_TRY(bool ignored, next(*st.nested));
+            (void)ignored;
+        }
+        return true;
+    };
+    auto root = init(*spec.root, nullptr);
+    LOGOS_TRY_VOID(reset(*root, args[0].s));
+    // A column's row: the item (jsonb), PASSING's values.
+    std::vector<Value> crow(1 + args.size() - 1);
+    for (size_t i = 1; i < args.size(); i++) crow[i] = args[i];
+    while (true) {
+        LOGOS_TRY(bool more, next(*root));
+        if (!more) break;
+        std::vector<Value> row(spec.cols.size());
+        for (size_t c = 0; c < spec.cols.size(); c++) {
+            const State& st = *colstate[c];
+            if (!st.has) {
+                row[c] = Value::null_of(spec.cols[c] ? spec.cols[c]->type.id : TypeId::int4);
+                continue;
+            }
+            if (!spec.cols[c]) {
+                row[c] = Value::of_int(TypeId::int4, st.ordinal);
+                continue;
+            }
+            crow[0] = Value::of_text(TypeId::jsonb, st.current);   // the results copy what they keep
+            LOGOS_TRY(row[c], eval(*spec.cols[c], RowRef(crow), ctx));
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+// JSON_EXISTS, JSON_VALUE, JSON_QUERY (J4.2): ExecEvalJsonExprPath and its behaviors.
+Expected<Value> eval_json_expr(const BExpr& e, RowRef row, Ctx& ctx)
+{
+    using B = JsonExprSpec::B;
+    const auto& sp = *e.jspec;
+    LOGOS_TRY(auto item, eval(*e.args[0], row, ctx));
+    LOGOS_TRY(auto path, eval(*e.args[1], row, ctx));
+    std::vector<Value> vars;
+    for (size_t i = 2; i < e.args.size(); i++) {
+        LOGOS_TRY(auto v, eval(*e.args[i], row, ctx));
+        vars.push_back(v);
+    }
+    if (item.null || path.null) return Value::null_of(e.type.id);
+    const JsonEnv env{&ctx.zone(), ctx.notices};
+    LOGOS_TRY(auto r, json_expr_run(uint8_t(sp.op), sp.wrapper, sp.omit_quotes, sp.on_error == B::error, item, path, sp.names, vars,
+                                    e.type, ctx.pool, env, sp.column));
+    // A behavior's value: its constant's, its DEFAULT's (a jsonb one made the type).
+    auto behave = [&](B b, const BExprP& def, bool as_json, std::string_view clause) -> Expected<Value> {
+        auto from_json = [&](std::string_view image, std::string_view what) -> Expected<Value> {
+            LOGOS_TRY(auto c, json_expr_coerce(image, sp.omit_quotes, e.type, ctx.pool));
+            if (c.k == JsonExprOut::K::error) {
+                return sql_error_detail_hint("42804", std::format("could not coerce {} expression ({}) to the RETURNING type", clause, what),
+                                             sql_message(*c.error), "");
+            }
+            return c.v;
+        };
+        switch (b) {
+            case B::null_: case B::unknown: return Value::null_of(e.type.id);
+            case B::true_: case B::false_: {
+                auto c = json_bool_as(b == B::true_, e.type, ctx.pool);
+                if (c.k == JsonExprOut::K::error) {
+                    return sql_error_detail_hint("42804", std::format("could not coerce {} expression ({}) to the RETURNING type", clause,
+                                                                      b == B::true_ ? "TRUE" : "FALSE"),
+                                                 sql_message(*c.error), "");
+                }
+                return c.v;
+            }
+            case B::empty_array: case B::empty_object: {
+                LOGOS_TRY(auto image, jsonb_in(b == B::empty_array ? "[]" : "{}"));
+                return from_json(image, b == B::empty_array ? "EMPTY ARRAY" : "EMPTY OBJECT");
+            }
+            case B::default_: {
+                LOGOS_TRY(auto v, eval(*def, row, ctx));
+                if (v.null || !as_json) return v.null ? Value::null_of(e.type.id) : v;
+                return from_json(v.s, "DEFAULT");
+            }
+            case B::error: break;
+        }
+        return Value::null_of(e.type.id);
+    };
+    switch (r.k) {
+        case JsonExprOut::K::value: return r.v;
+        case JsonExprOut::K::empty:
+            if (sp.on_empty == B::error) {
+                if (!sp.column.empty()) {
+                    return sql_error("22035", std::format("no SQL/JSON item found for specified path of column \"{}\"", sp.column));
+                }
+                return sql_error("22035", "no SQL/JSON item found for specified path");
+            }
+            return behave(sp.on_empty, e.lhs, sp.empty_json, "ON EMPTY");
+        case JsonExprOut::K::error:
+            if (sp.on_error == B::error) return Unexpected(std::move(*r.error));
+            return behave(sp.on_error, e.else_, sp.error_json, "ON ERROR");
+    }
+    return Value::null_of(e.type.id);
+}
+
 Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
 {
+    if (stack_too_deep()) [[unlikely]] return stack_depth_error();
     switch (e.kind) {
         case BK::constant: return e.val;
         case BK::column: return row[size_t(e.index)];
@@ -530,6 +796,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case BK::agg: return sql_error("XX000", "an aggregate out of its query");
         case BK::dl: return eval_dl(e, row, ctx);
+        case BK::json_expr: return eval_json_expr(e, row, ctx);
         case BK::case_: {
             for (size_t i = 0; i + 1 < e.args.size(); i += 2) {
                 LOGOS_TRY(bool c, eval_pred(*e.args[i], row, ctx));
@@ -551,6 +818,17 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case BK::is_null: {
             LOGOS_TRY(auto v, eval(*e.args[0], row, ctx));
+            if (!v.null && v.type == TypeId::record) {
+                // PostgreSQL's for a row: IS NULL when every field is null,
+                // IS NOT NULL when none is (Q-R6).
+                const auto fields = record_fields(v.s);
+                bool all = true, none = true;
+                for (const auto& f: fields) {
+                    all &= f.null;
+                    none &= !f.null;
+                }
+                return Value::of_bool(e.negated ? none : all);
+            }
             return Value::of_bool(v.null != e.negated);
         }
         case BK::is_bool: {
@@ -589,23 +867,21 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case BK::like: {
             LOGOS_TRY(auto s, eval(*e.args[0], row, ctx));
             LOGOS_TRY(auto p, eval(*e.args[1], row, ctx));
-            char esc = '\\';
-            bool has_esc = true;
+            std::string_view esc = "\\";
             if (e.args.size() > 2) {
                 LOGOS_TRY(auto ev, eval(*e.args[2], row, ctx));
-                if (ev.null) return Value::null_of(TypeId::boolean);
-                if (ev.s.size() > 1) {
-                    return sql_error("22025", "invalid escape string");
+                // like_escape(pattern, escape) is strict: a NULL pattern is
+                // NULL before the escape is checked (Q-R22).
+                if (ev.null || p.null) return Value::null_of(TypeId::boolean);
+                if (std::ranges::count_if(ev.s, [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }) > 1) {
+                    return sql_error_detail_hint("22025", "invalid escape string", "", "Escape string must be empty or one character.");
                 }
-                has_esc = !ev.s.empty();
-                esc = has_esc ? ev.s[0] : 0;
+                esc = ev.s;
             }
             if (s.null || p.null) {
                 return Value::null_of(TypeId::boolean);
             }
-            bool r;
-            if (e.flag) r = like(lower_ascii(s.s), lower_ascii(p.s), esc, has_esc);
-            else r = like(s.s, p.s, esc, has_esc);
+            LOGOS_TRY(bool r, like(s.s, p.s, esc, e.flag));
             return Value::of_bool(r != e.negated);
         }
         case BK::exists: {
@@ -704,6 +980,19 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     unknown = true;
                     continue;
                 }
+                if (e.index != 0) {
+                    // ~, LIKE and their kin (Q-R22).
+                    bool b;
+                    if (e.index & AnyMatchRegex) {
+                        LOGOS_TRY(b, pgre::matches(x.s, v.s, pgre::flag::ADVANCED | ((e.index & AnyMatchFold) ? pgre::flag::ICASE : 0), &ctx));
+                    }
+                    else {
+                        LOGOS_TRY(b, like(x.s, v.s, "\\", (e.index & AnyMatchFold) != 0));
+                    }
+                    if (e.index & AnyMatchNot) b = !b;
+                    if (b != all) return Value::of_bool(b);
+                    continue;
+                }
                 const int c = compare(x, v);
                 bool b = false;
                 switch (e.fn) {
@@ -779,6 +1068,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     r.append(*t);   // the type's output: true is 't', as PostgreSQL's
                 }
             }
+            if (r.size() > MaxValueBytes) return too_long();
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
         }
         case Fn::record_ctor: {
@@ -934,24 +1224,78 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             }
             return best;
         }
+        case Fn::notify: {
+            // Not strict, PostgreSQL's: a NULL channel is an empty one, a NULL payload empty.
+            if (!ctx.session) return sql_error("0A000", "no session here");
+            LOGOS_TRY(auto ch, eval(*e.args[0], row, ctx));
+            LOGOS_TRY(auto pl, eval(*e.args[1], row, ctx));
+            LOGOS_TRY_VOID(ctx.session->notify(ch.null ? std::string_view{} : std::string_view(ch.s),
+                                               pl.null ? std::string_view{} : std::string_view(pl.s)));
+            return Value::of_text(TypeId::text, "");
+        }
+        case Fn::json_fn: {
+            // jsonb_set_lax, json(b)_build_object, _array and SQL/JSON's constructors
+            // (their flags after a NULL value) are not strict.
+            const auto jf = JsonFn(e.args[0]->val.i);
+            if (jf != JsonFn::set_lax && jf != JsonFn::build_object && jf != JsonFn::build_array && jf != JsonFn::sql_object
+                && jf != JsonFn::sql_array && jf != JsonFn::parse && jf != JsonFn::is_json) {
+                break;
+            }
+            std::vector<Value> xs(e.args.size() - 1);
+            for (size_t i = 0; i < xs.size(); i++) {
+                LOGOS_TRY(xs[i], eval(*e.args[i + 1], row, ctx));
+            }
+            return json_call(jf, xs, e.type, ctx.pool, JsonEnv{&ctx.zone(), ctx.notices});
+        }
+        case Fn::regexp_match: case Fn::regexp_replace: case Fn::regexp_split: case Fn::regexp_split_table: case Fn::regexp_like:
+        case Fn::regexp_count: case Fn::regexp_instr: case Fn::regexp_substr:
+        case Fn::regex_substring: case Fn::similar_to_escape: case Fn::similar_escape: {
+            // Strict, up to 7 arguments (regexp_instr's): pg_regex.cpp's (R2).
+            Value xs[7];
+            const size_t n = std::min<size_t>(e.args.size(), 7);
+            bool null = false;
+            for (size_t i = 0; i < n; i++) {
+                LOGOS_TRY(xs[i], eval(*e.args[i], row, ctx));
+                null |= xs[i].null;
+            }
+            // similar_escape: a NULL escape is the default one.
+            if (e.fn == Fn::similar_escape && !xs[0].null && xs[1].null) {
+                return pgre::call(Fn::similar_to_escape, std::span<const Value>(xs, 1), ctx);
+            }
+            if (null) return Value::null_of(e.type.id);
+            return pgre::call(e.fn, std::span<const Value>(xs, n), ctx);
+        }
         default: break;
     }
 
-    // Strict functions: NULL in, NULL out.
+    // Strict functions: NULL in, NULL out, every argument evaluated first, as
+    // PostgreSQL's (Q-R12: `x + y*2` with x NULL hid y*2's overflow).
     Value av[6];
     const size_t n = e.args.size();
+    bool any_null = false;
     for (size_t i = 0; i < n && i < 6; i++) {
         LOGOS_TRY(av[i], eval(*e.args[i], row, ctx));
-        if (av[i].null) {
-            if (e.fn == Fn::nullif && i == 1) break;
-            return Value::null_of(e.type.id);
-        }
+        if (av[i].null && !(e.fn == Fn::nullif && i == 1)) any_null = true;
     }
+    if (any_null && e.fn == Fn::set_config) {
+        // Not strict, PostgreSQL's: no name 22004; no value the default's
+        // (RESET); is_local NULL false (Q-R27: NULL).
+        if (av[0].null) return sql_error("22004", "SET requires parameter name");
+        if (!ctx.session) return sql_error("0A000", "no session here");
+        const bool local = n > 2 && !av[2].null && av[2].b;
+        std::optional<std::string_view> v;
+        if (!av[1].null) v = av[1].s;
+        LOGOS_TRY(auto r, ctx.session->set_config(av[0].s, v, local));
+        return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
+    }
+    if (any_null) return Value::null_of(e.type.id);
     const Value& a = av[0];
     const Value& b = av[1];
     const TypeId t = e.type.id;
 
     switch (e.fn) {
+        case Fn::json_fn:
+            return json_call(JsonFn(a.i), std::span<const Value>(av + 1, n - 1), e.type, ctx.pool, JsonEnv{&ctx.zone(), ctx.notices});
         case Fn::subscript: {
             auto arr = ArrayView::of(a.s);
             if (b.i < 1 || size_t(b.i) > arr->size()) return Value::null_of(t);
@@ -1027,11 +1371,24 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     LOGOS_TRY(auto user, setting("session_authorization"));
                     std::vector<std::string> found;
                     const bool implicit = f == SessionFact::schemas && b.b;
+                    // The session's temporary schema, once made: "pg_temp" its
+                    // name, first of the implicit ones unless the path names it
+                    // (PostgreSQL's; Q-R26: left out, "pg_temp" printed).
                     const auto& path = ctx.st->search_path();
+                    const auto tmp = ctx.st->temp();
+                    const std::string temp_name = tmp ? tmp->name : std::string();
+                    if (implicit && !temp_name.empty() && std::ranges::find(path, std::string_view("pg_temp")) == path.end()) {
+                        found.push_back(temp_name);
+                    }
                     if (implicit && std::ranges::find(path, std::string_view("pg_catalog")) == path.end()) found.push_back("pg_catalog");
                     for (const auto& s: path) {
+                        if (s == "pg_temp") {
+                            if (!temp_name.empty() && std::ranges::find(found, temp_name) == found.end()) found.push_back(temp_name);
+                            continue;
+                        }
                         const std::string n = s == "$user" ? user : s;
-                        if (ctx.st->schema_oid(n)) found.push_back(n);
+                        // Once each (Q-R27: a path naming one twice listed it twice).
+                        if (ctx.st->schema_oid(n) && std::ranges::find(found, n) == found.end()) found.push_back(n);
                     }
                     if (f == SessionFact::schema) {
                         if (found.empty()) return Value::null_of(TypeId::name);
@@ -1055,14 +1412,59 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             LOGOS_TRY(auto v, ctx.session->show(a.s));
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)));
         }
-        case Fn::set_config: {
-            // is_local's undoing at the transaction's end is not had: as SET.
+        case Fn::backend_pid:
+            return Value::of_int(TypeId::int4, ctx.session ? ctx.session->backend_pid() : int32_t(::getpid()));
+        case Fn::listening_channels: {
             if (!ctx.session) return sql_error("0A000", "no session here");
-            LOGOS_TRY_VOID(ctx.session->set(a.s, b.s));
-            LOGOS_TRY(auto v, ctx.session->show(a.s));
+            ArrayBuilder r(TypeId::text);
+            for (const auto& c: ctx.session->listening_channels()) r.push(Value::of_text(TypeId::text, ctx.pool.keep(c)));
+            return std::move(r).value(ctx.pool);
+        }
+        case Fn::set_config: {
+            // is_local: the transaction's, as SET LOCAL.
+            if (!ctx.session) return sql_error("0A000", "no session here");
+            LOGOS_TRY(auto v, ctx.session->set_config(a.s, b.s, e.args.size() > 2 && av[2].b));
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)));
         }
         case Fn::reg_in: return reg_in(a, t, ctx);
+        case Fn::to_reg: {
+            // A name of no object is NULL, as an invalid name (PostgreSQL 16+).
+            auto r = reg_in(a, t, ctx);
+            if (!r) {
+                const auto state = sqlstate(r.error());
+                if (state.starts_with("42") || state.starts_with("3F") || state.starts_with("22")) return Value::null_of(t);
+            }
+            return r;
+        }
+        case Fn::input_is_valid: case Fn::input_error_info: {
+            const SqlType ty = e.args[1]->type;
+            // A string's modifier as its input takes it (varchar(3)'s length: an error,
+            // not the cast's cut).
+            auto r = cast(Value::of_text(is_string(ty.id) ? TypeId::text : TypeId::unknown, a.s), ty, ctx.pool, true);
+            if (e.fn == Fn::input_is_valid) return Value::of_bool(bool(r));
+            const auto text_or_null = [&](std::string s) {
+                return s.empty() ? Value::null_of(TypeId::text) : Value::of_text(TypeId::text, ctx.pool.keep(std::move(s)));
+            };
+            std::vector<Value> fs(4, Value::null_of(TypeId::text));
+            if (!r) {
+                fs = {text_or_null(sql_message(r.error())), text_or_null(sql_detail(r.error())), text_or_null(sql_hint(r.error())),
+                      text_or_null(sqlstate(r.error()))};
+            }
+            return Value::of_text(TypeId::record, ctx.pool.keep(make_record(fs)));
+        }
+        case Fn::quote_ident: {
+            // PostgreSQL's: a reserved word quoted too.
+            std::string q = sql_ident(a.s);
+            if (q.size() == a.s.size()) {
+                for (const auto& k: sql_keywords()) {
+                    if (k.catcode == 'R' && k.word == a.s) {
+                        q = "\"" + q + "\"";
+                        break;
+                    }
+                }
+            }
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::move(q)));
+        }
         case Fn::pg_get_indexdef: {
             if (!ctx.st) return sql_error("0A000", "no catalog here");
             auto d = index_definition(*ctx.st, uint64_t(a.i), n > 1 ? int(b.i) : 0);
@@ -1089,17 +1491,17 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (!ctx.st) return sql_error("0A000", "no catalog here");
             // Visible: the first schema of the search path with a relation of
             // its name is its own (a key's index has no object a name resolves to).
-            const auto refs = relation_refs(*ctx.st);
-            for (const auto& r: refs) {
-                if (r.oid != uint64_t(a.i)) continue;
-                for (uint64_t s: ctx.st->search_schema_oids()) {
-                    for (const auto& o: refs) {
-                        if (o.schema == s && o.name == r.name) return Value::of_bool(s == r.schema);
-                    }
-                }
-                return Value::of_bool(false);
+            const auto* r = relation_ref(*ctx.st, uint64_t(a.i));
+            if (!r) return Value::null_of(TypeId::boolean);
+            for (uint64_t s: ctx.st->search_schema_oids()) {
+                if (relation_ref_by_key(*ctx.st, rel_key(s, r->name))) return Value::of_bool(s == r->schema);
             }
-            return Value::null_of(TypeId::boolean);
+            return Value::of_bool(false);
+        }
+        case Fn::is_other_temp_schema: {
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            const auto rid = ctx.st->rid_of_pg_oid(uint32_t(a.i));
+            return Value::of_bool(rid && ctx.st->other_temp(ctx.st->schema_name(*rid)));
         }
         case Fn::type_is_visible: return type_of_oid(uint32_t(a.i)) ? Value::of_bool(true) : Value::null_of(TypeId::boolean);
         case Fn::pg_get_constraintdef: {
@@ -1168,9 +1570,14 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::bit_shr: {
             // PostgreSQL's: C's shift in the type's width (the count taken
             // modulo the width, as the machine does); >> keeps the sign.
+            // int2's operand is promoted to C's int: its count modulo 32
+            // (Q-R13: modulo 16, 3::int2 << -7 was 1536, PostgreSQL's 0).
             const int w = t == TypeId::int2 ? 16 : t == TypeId::int4 ? 32 : 64;
-            const int k = int(b.i & (w - 1));
-            if (e.fn == Fn::bit_shr) return Value::of_int(t, a.i >> k);
+            const int k = int(b.i & (w == 64 ? 63 : 31));
+            if (e.fn == Fn::bit_shr) {
+                const int64_t r = a.i >> k;
+                return Value::of_int(t, w == 16 ? int16_t(r) : r);
+            }
             const uint64_t r = uint64_t(a.i) << k;
             if (w == 16) return Value::of_int(t, int16_t(uint16_t(r)));
             if (w == 32) return Value::of_int(t, int32_t(uint32_t(r)));
@@ -1183,7 +1590,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::gt: return Value::of_bool(compare(a, b) > 0);
         case Fn::ge: return Value::of_bool(compare(a, b) >= 0);
         case Fn::add: case Fn::sub: case Fn::mul: case Fn::div: case Fn::mod: case Fn::pow:
-            return arith(e.fn, t, a, b);
+            return arith(e.fn, t, a, b, ctx.pool);
         case Fn::neg:
             if (is_integer(t)) return int_result(t, -__int128(a.i));
             if (is_float(t)) return Value::of_float(t, -a.f);
@@ -1193,13 +1600,13 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (is_float(t)) return Value::of_float(t, std::fabs(a.f));
             return Value::of_numeric(abs(a.n));
         case Fn::sign:
-            if (t == TypeId::numeric) return Value::of_numeric(Numeric::of_int(a.n.sign()));
+            if (t == TypeId::numeric) return Value::of_numeric(sign_of(a.n));
             return Value::of_float(t, a.f > 0 ? 1.0 : a.f < 0 ? -1.0 : 0.0);
         case Fn::round:
         case Fn::trunc: {
             if (t == TypeId::numeric) {
                 const int32_t scale = n > 1 ? int32_t(b.i) : 0;
-                LOGOS_TRY(auto r, numeric_round(a.n, scale, e.fn == Fn::trunc));
+                LOGOS_TRY(auto r, e.fn == Fn::trunc ? trunc(a.n, scale, ctx.pool) : round(a.n, scale, ctx.pool));
                 return Value::of_numeric(r);
             }
             return Value::of_float(t, e.fn == Fn::round ? std::rint(a.f) : std::trunc(a.f));
@@ -1207,13 +1614,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::ceil:
         case Fn::floor: {
             if (t == TypeId::numeric) {
-                LOGOS_TRY(auto r, numeric_round(a.n, 0, true));
-                if (e.fn == Fn::ceil && compare(r, a.n) < 0) {
-                    LOGOS_TRY(r, add(r, Numeric::of_int(1)));
-                }
-                if (e.fn == Fn::floor && compare(r, a.n) > 0) {
-                    LOGOS_TRY(r, sub(r, Numeric::of_int(1)));
-                }
+                LOGOS_TRY(auto r, e.fn == Fn::ceil ? ceil(a.n, ctx.pool) : floor(a.n, ctx.pool));
                 return Value::of_numeric(r);
             }
             return Value::of_float(t, e.fn == Fn::ceil ? std::ceil(a.f) : std::floor(a.f));
@@ -1221,20 +1622,27 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::sqrt:
         case Fn::exp:
         case Fn::ln: {
-            const double x = t == TypeId::numeric ? a.n.to_double() : a.f;
+            if (t == TypeId::numeric) {
+                LOGOS_TRY(auto n, e.fn == Fn::sqrt ? sqrt_of(a.n, ctx.pool) : e.fn == Fn::exp ? exp_of(a.n, ctx.pool)
+                                                                             : ln_of(a.n, ctx.pool));
+                return Value::of_numeric(n);
+            }
+            const double x = a.f;
             if (e.fn == Fn::sqrt && x < 0) return sql_error("2201F", "cannot take square root of a negative number");
             if (e.fn == Fn::ln && x <= 0) {
                 return sql_error("2201E", x == 0 ? "cannot take logarithm of zero" : "cannot take logarithm of a negative number");
             }
             const double r = e.fn == Fn::sqrt ? std::sqrt(x) : e.fn == Fn::exp ? std::exp(x) : std::log(x);
-            if (t == TypeId::numeric) {
-                auto nr = Numeric::of_double(r);
-                if (!nr) return sql_error("22003", "value overflows numeric format");
-                return Value::of_numeric(*nr);
+            if (e.fn == Fn::exp && std::isfinite(x)) {
+                // PostgreSQL's dexp: overflow and underflow are errors (Q-R6).
+                if (std::isinf(r)) return sql_error("22003", "value out of range: overflow");
+                if (r == 0) return sql_error("22003", "value out of range: underflow");
             }
             return Value::of_float(t, r);
         }
-        case Fn::concat: return Value::of_text(TypeId::text, ctx.pool.keep(std::string(a.s) + std::string(b.s)));
+        case Fn::concat:
+            if (a.s.size() + b.s.size() > MaxValueBytes) return too_long();
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::string(a.s) + std::string(b.s)));
         case Fn::length: {
             const auto s = e.args[0]->type.id == TypeId::bpchar ? rtrim_sp(a.s) : a.s;
             return Value::of_int(TypeId::int4, int64_t(utf8_length(s)));
@@ -1328,7 +1736,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case Fn::repeat: {
             if (b.i <= 0) return Value::of_text(TypeId::text, std::string_view{});
-            if (a.s.size() * size_t(b.i) > (size_t(1) << 30)) return sql_error("54000", "requested length too large");
+            if (a.s.size() * size_t(b.i) > MaxValueBytes) return too_long();
             std::string r;
             r.reserve(a.s.size() * size_t(b.i));
             for (int64_t i = 0; i < b.i; i++) r.append(a.s);
@@ -1361,13 +1769,14 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::now_fn: {
             const int64_t x = now_of(ctx);
             if (t == TypeId::date) return Value::of_int(t, x >= 0 ? x / USECS_PER_DAY : -((-x + USECS_PER_DAY - 1) / USECS_PER_DAY));
+            if (t == TypeId::time) return Value::of_int(t, ((x % USECS_PER_DAY) + USECS_PER_DAY) % USECS_PER_DAY);   // LOCALTIME
             return Value::of_int(t, x);
         }
         case Fn::date_pli:
         case Fn::date_mii: {
             if (!date_finite(a.i)) return Value::of_int(TypeId::date, a.i);
             const int64_t d = e.fn == Fn::date_pli ? a.i + b.i : a.i - b.i;
-            if (d < -2451545 || d > 2147483494LL - 2451545) return sql_error("22008", "date out of range");
+            if (d < -2451545 || d >= 2147483494LL - 2451545) return sql_error("22008", "date out of range");
             return Value::of_int(TypeId::date, d);
         }
         case Fn::date_mi:
@@ -1448,7 +1857,10 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (b.i < 1 || b.i > 12 || av[2].i < 1 || av[2].i > days_in_month(y, int(b.i))) {
                 return sql_error("22008", std::format("date field value out of range: {}-{:02}-{:02}", a.i, b.i, av[2].i));
             }
-            return Value::of_int(TypeId::date, days_of(y, int(b.i), int(av[2].i)));
+            const int64_t days = days_of(y, int(b.i), int(av[2].i));
+            // PostgreSQL's range, both ends (Q-R13: a day before julian day 0).
+            if (!date_valid(days)) return sql_error("22008", std::format("date out of range: {}-{:02}-{:02}", a.i, b.i, av[2].i));
+            return Value::of_int(TypeId::date, days);
         }
         case Fn::make_time: {
             const double sec = av[2].f;
@@ -1476,8 +1888,32 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (std::isinf(a.f)) return Value::of_int(TypeId::timestamptz, a.f > 0 ? TS_NOEND : TS_NOBEGIN);
             if (std::isnan(a.f)) return sql_error("22008", "timestamp cannot be NaN");
             const double us = std::rint(a.f * double(USECS_PER_SEC)) + double(UNIX_EPOCH_DAYS * USECS_PER_DAY);
-            if (us < -9.2e18 || us > 9.2e18) return sql_error("22008", std::format("timestamp out of range: \"{}\"", a.f));
+            if (us < -9.2e18 || us > 9.2e18 || !ts_valid(int64_t(us))) {
+                return sql_error("22008", std::format("timestamp out of range: \"{}\"", float_text_of(a.f)));
+            }
             return Value::of_int(TypeId::timestamptz, int64_t(us));
+        }
+        case Fn::to_timestamp_fmt: {
+            LOGOS_TRY(auto x, to_timestamp_fmt(a.s, b.s, ctx.zone()));
+            return Value::of_int(TypeId::timestamptz, x);
+        }
+        case Fn::to_date_fmt: {
+            LOGOS_TRY(auto x, to_date_fmt(a.s, b.s));
+            return Value::of_int(TypeId::date, x);
+        }
+        case Fn::to_char_fn: {
+            std::optional<std::string> r;
+            if (a.type == TypeId::interval) {
+                LOGOS_TRY(r, to_char_interval(a.iv, b.s));
+            }
+            else if (a.type == TypeId::timestamptz) {
+                LOGOS_TRY(r, to_char_timestamptz(a.i, b.s, ctx.zone()));
+            }
+            else {
+                LOGOS_TRY(r, to_char_timestamp(a.i, b.s));
+            }
+            if (!r) return Value::null_of(TypeId::text);
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::move(*r)));
         }
         case Fn::age: {
             int64_t from = b.i;
@@ -1501,8 +1937,8 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (a.type == TypeId::oid) {
                 // By OID, PostgreSQL's: NULL for no relation; a view has no storage,
                 // nor a key's index that is the table's own order (T-f).
-                for (const auto& r: relation_refs(*ctx.st)) {
-                    if (r.oid != uint64_t(a.i)) continue;
+                if (const auto* found = relation_ref(*ctx.st, uint64_t(a.i))) {
+                    const auto& r = *found;
                     const auto key = r.kind == 'v' ? std::string() : ctx.st->resolve(ctx.st->schema_name(r.schema), r.name);
                     if (key.empty()) return Value::of_int(TypeId::int8, 0);
                     LOGOS_TRY(auto bytes, ctx.st->relation_size(key, RelPart(b.i)));
@@ -1570,6 +2006,8 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             const int64_t want = std::max<int64_t>(b.i, 0);
             const int64_t len = int64_t(utf8_length(a.s));
             if (len >= want || fill.empty()) return Value::of_text(TypeId::text, a.s.substr(0, utf8_offset(a.s, want)));
+            // PostgreSQL's bound: the characters at the encoding's widest.
+            if (uint64_t(want) * 4 > MaxValueBytes) return too_long();
             std::string pad;
             const int64_t fl = int64_t(utf8_length(fill));
             for (int64_t k = 0; k < want - len; k++) {
@@ -1585,19 +2023,15 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_text(TypeId::text, ctx.pool.keep(std::format("{:x}", x)));
         }
         case Fn::div_int: {
-            if (b.n.sign() == 0) return sql_error("22012", "division by zero");
-            LOGOS_TRY(auto q, div(a.n, b.n));
-            LOGOS_TRY(auto r, q.rescale(q.scale));
-            // Truncated toward zero, scale 0.
-            Numeric t = r;
-            while (t.scale > 0) {
-                t.coef /= 10;
-                t.scale--;
-            }
-            return Value::of_numeric(t);
+            LOGOS_TRY(auto q, div_trunc(a.n, b.n, ctx.pool));
+            return Value::of_numeric(q);
         }
         case Fn::gcd:
         case Fn::lcm: {
+            if (t == TypeId::numeric) {
+                LOGOS_TRY(auto r, e.fn == Fn::gcd ? gcd(a.n, b.n, ctx.pool) : lcm(a.n, b.n, ctx.pool));
+                return Value::of_numeric(r);
+            }
             auto g = [](uint64_t x, uint64_t y) { while (y) { const uint64_t t = x % y; x = y; y = t; } return x; };
             const uint64_t x = a.i < 0 ? uint64_t(0) - uint64_t(a.i) : uint64_t(a.i);
             const uint64_t y = b.i < 0 ? uint64_t(0) - uint64_t(b.i) : uint64_t(b.i);
@@ -1614,6 +2048,10 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case Fn::log:
         case Fn::log_base: {
+            if (t == TypeId::numeric) {
+                LOGOS_TRY(auto r, e.fn == Fn::log ? log_of(Numeric::of_int(10), a.n, ctx.pool) : log_of(a.n, b.n, ctx.pool));
+                return Value::of_numeric(r);
+            }
             const double x = e.fn == Fn::log ? a.f : b.f;
             if (x <= 0) return sql_error("2201E", x == 0 ? "cannot take logarithm of zero" : "cannot take logarithm of a negative number");
             if (e.fn == Fn::log) return Value::of_float(TypeId::float8, std::log10(x));
@@ -1621,14 +2059,35 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (a.f == 1) return sql_error("22012", "division by zero");
             return Value::of_float(TypeId::float8, std::log(x) / std::log(a.f));
         }
+        case Fn::scale:
+        case Fn::min_scale: {
+            const auto s = e.fn == Fn::scale ? scale_of(a.n) : min_scale_of(a.n);
+            return s ? Value::of_int(TypeId::int4, *s) : Value::null_of(TypeId::int4);
+        }
+        case Fn::trim_scale: {
+            LOGOS_TRY(auto r, trim_scale(a.n, ctx.pool));
+            return Value::of_numeric(r);
+        }
+        case Fn::factorial: {
+            LOGOS_TRY(auto r, factorial(a.i, ctx.pool));
+            return Value::of_numeric(r);
+        }
+        case Fn::width_bucket: return width_bucket(av[0], av[1], av[2], av[3].i, ctx.pool);
+        case Fn::grouping_bits: {
+            int64_t r = 0;
+            // The indexes are constants: read past av's few slots.
+            for (size_t i = 1; i < e.args.size(); i++) r = (r << 1) | (av[0].i >> e.args[i]->val.i & 1);
+            return Value::of_int(TypeId::int4, r);
+        }
         case Fn::cbrt: return Value::of_float(TypeId::float8, std::cbrt(a.f));
         case Fn::degrees: return Value::of_float(TypeId::float8, a.f * (180.0 / M_PI));
         case Fn::radians: return Value::of_float(TypeId::float8, a.f * (M_PI / 180.0));
         case Fn::pi: return Value::of_float(TypeId::float8, M_PI);
         case Fn::regex:
         case Fn::regex_i: {
-            LOGOS_TRY(const std::regex* re, cached_regex(b.s, e.fn == Fn::regex_i));
-            return Value::of_bool(std::regex_search(a.s.begin(), a.s.end(), *re));
+            // PostgreSQL's textregexeq / texticregexeq (docs/sql-regex-design.md).
+            LOGOS_TRY(bool m, pgre::matches(a.s, b.s, pgre::flag::ADVANCED | (e.fn == Fn::regex_i ? pgre::flag::ICASE : 0), &ctx));
+            return Value::of_bool(m);
         }
         case Fn::position: {
             const auto p = a.s.find(b.s);

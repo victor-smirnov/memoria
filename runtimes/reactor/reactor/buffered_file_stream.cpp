@@ -218,17 +218,22 @@ void BufferedFileOutputStreamHandlerImpl::write(const void* mem, size_t offset, 
         return;
     }
 
+    // A short write is continued (M-R5: it was an error); one that writes
+    // nothing is.
     const uint8_t* data = static_cast<const uint8_t*>(mem) + offset;
-    auto written = file_.write(data, position_, length);
-    if (!written) {
-        fail(std::move(written.error()));
-        return;
-    }
-
-    position_ += *written;
-
-    if (*written != length) {
-        fail(make_error(ErrorCode::IO, "can't write {} bytes to file {}: {} written", length, file_.path().string(), *written));
+    size_t done = 0;
+    while (done < length) {
+        auto written = file_.write(data + done, position_, length - done);
+        if (!written) {
+            fail(std::move(written.error()));
+            return;
+        }
+        if (*written == 0) {
+            fail(make_error(ErrorCode::IO, "can't write {} bytes to file {}: {} written", length, file_.path().string(), done));
+            return;
+        }
+        position_ += *written;
+        done += *written;
     }
 }
 
@@ -277,7 +282,8 @@ size_t BufferedFileInputStreamHandlerImpl::read(void* mem, size_t offset, size_t
 
 Expected<std::unique_ptr<FileOutputStreamHandler>> FileOutputStreamHandler::create_buffered(const std::filesystem::path& file)
 {
-    LOGOS_TRY(auto ff, reactor::open_buffered_file(file, reactor::FileFlags::WRONLY | reactor::FileFlags::CREATE));
+    // TRUNCATE: a longer file kept its old tail after the stream (M-R5).
+    LOGOS_TRY(auto ff, reactor::open_buffered_file(file, reactor::FileFlags::WRONLY | reactor::FileFlags::CREATE | reactor::FileFlags::TRUNCATE));
     return std::unique_ptr<FileOutputStreamHandler>(std::make_unique<reactor::BufferedFileOutputStreamHandlerImpl>(std::move(ff)));
 }
 

@@ -20,6 +20,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <atomic>
 #include <concepts>
 #include <memory>
@@ -688,6 +689,32 @@ TEST_CASE("fibers: promise and future on one thread", "[fibers]")
     }
 }
 
+TEST_CASE("fibers: a future completed after its waiter's scheduler is gone wakes nothing", "[fibers]")
+{
+    // M-R20 (M-R14's open item): the scheduler leaks a fiber blocked on the
+    // future when it is destroyed; the promise set later reached the freed
+    // scheduler. It reaches its lifeline now, which says the scheduler is gone.
+    auto pr = std::make_unique<promise<int>>();
+    std::thread owner([&] {
+        Scheduler scheduler;
+        fiber waiter([fut = pr->get_future()]() mutable {
+            (void)fut.get();
+        });
+        waiter.detach();
+        scheduler.yield();      // the waiter blocks on the future
+    });                         // the scheduler is destroyed, the waiter leaked
+    owner.join();
+    pr->set_value(1);           // a wakeup of the leaked fiber: nothing happens
+    pr.reset();
+    // A scheduler made later on this thread (perhaps at the same address) is
+    // not woken either.
+    std::thread other([] {
+        Scheduler scheduler;
+        CHECK(scheduler.stats().remote_wakeups == 0);
+    });
+    other.join();
+}
+
 TEST_CASE("fibers: cross-thread wakeup", "[fibers]")
 {
     SECTION("the main context waits for another thread")
@@ -968,4 +995,81 @@ TEST_CASE("fibers: wait_list", "[fibers]")
         CHECK(order[c] == c);
     }
     CHECK(list.empty());
+}
+
+
+// --------------------------------------- M-R4 (docs/memoria-review.md)
+
+namespace {
+
+// Larger than the default stack of 1 MiB (a smaller stack_size is raised to
+// it), smaller than the stack and its guard: the frame's bottom lands in the
+// guard of 64 KiB, beyond a guard of one page.
+[[gnu::noinline]] int big_frame()
+{
+    volatile char frame[1024 * 1024 + 32 * 1024];
+    frame[0] = 1;
+    return frame[0];
+}
+
+}
+
+TEST_CASE("M-R4: a frame larger than a page overflows into the guard, not the next stack", "[fibers][memoria-review]")
+{
+    std::string output = run_dying([] {
+        install_stack_overflow_handler();
+        fiber victim({.name = "victim"}, [] { this_fiber::yield(); });
+        fiber ff({.name = "big"}, [] {
+            recursion_sink = big_frame();
+        });
+        (void)ff.join();
+        (void)victim.join();
+    });
+    CHECK(output.find("stack overflow in fiber") != std::string::npos);
+    CHECK(output.find("'big'") != std::string::npos);
+}
+
+TEST_CASE("M-R4: a fiber's function larger than its stack is refused", "[fibers][memoria-review]")
+{
+    std::string output = run_dying([] {
+        auto big = std::make_shared<std::array<char, 2 * 1024 * 1024>>();
+        std::array<char, 2 * 1024 * 1024>& ref = *big;
+        fiber ff({.name = "fat", .stack_size = 64 * 1024}, [copy = ref] { recursion_sink = copy[0]; });
+        (void)ff.join();
+    });
+    CHECK(output.find("does not fit") != std::string::npos);
+}
+
+TEST_CASE("M-R4: a timeout of the duration's maximum waits", "[fibers][memoria-review]")
+{
+    mutex m;
+    condition_variable cv;
+    bool ready = false;
+    bool result = false;
+    std::chrono::steady_clock::duration waited{};
+
+    fiber waiter([&] {
+        std::unique_lock<mutex> lock(m);
+        auto t0 = std::chrono::steady_clock::now();
+        result = cv.wait_for(lock, std::chrono::nanoseconds::max(), [&]{ return ready; });
+        waited = std::chrono::steady_clock::now() - t0;
+    });
+    fiber notifier([&] {
+        this_fiber::sleep_for(20ms);
+        {
+            std::unique_lock<mutex> lock(m);
+            ready = true;
+        }
+        cv.notify_all();
+    });
+    REQUIRE_OK(waiter.join());
+    REQUIRE_OK(notifier.join());
+    CHECK(result);
+    CHECK(waited >= 15ms);
+
+    // A sleep of hours::max() is cut by nothing: only its deadline is
+    // checked, saturated.
+    CHECK(detail::deadline_after(std::chrono::hours::max()) == std::chrono::steady_clock::time_point::max());
+    auto passed = detail::deadline_after(-5s);
+    CHECK(passed <= std::chrono::steady_clock::now());
 }

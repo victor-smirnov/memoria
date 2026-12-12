@@ -38,7 +38,10 @@ using UniquePtr = std::unique_ptr<T, void (*)(void*)>;
 template <typename T>
 UniquePtr<T> allocate_system(size_t size)
 {
-    size_t alc_size = size * detail::AllocationSizeH<T>::value;
+    size_t alc_size;
+    if (__builtin_mul_overflow(size, detail::AllocationSizeH<T>::value, &alc_size)) {
+        return UniquePtr<T>(nullptr, ::free);   // M-R1: wrapped to a small block
+    }
     void* ptr = ::malloc(alc_size);
 
     T* tptr = ptr_cast<T>(ptr);
@@ -63,14 +66,21 @@ UniquePtr<T> uptr_from_raw(T* ptr) {
 template <typename T>
 UniquePtr<T> reallocate_system(void* ptr, size_t size)
 {
-    return UniquePtr<T>(ptr_cast<T>(::realloc(ptr, size * detail::AllocationSizeH<T>::value)), ::free);
+    size_t alc_size;
+    if (__builtin_mul_overflow(size, detail::AllocationSizeH<T>::value, &alc_size)) {
+        return UniquePtr<T>(nullptr, ::free);   // as a failed realloc: `ptr` kept
+    }
+    return UniquePtr<T>(ptr_cast<T>(::realloc(ptr, alc_size)), ::free);
 }
 
 template <typename T>
 UniquePtr<T> allocate_system_zeroed(size_t size)
 {
-    void* ptr = ::malloc(size * detail::AllocationSizeH<T>::value);
-    std::memset(ptr, 0, size * detail::AllocationSizeH<T>::value);
+    size_t alc_size;
+    if (__builtin_mul_overflow(size, detail::AllocationSizeH<T>::value, &alc_size)) {
+        return UniquePtr<T>(nullptr, ::free);
+    }
+    void* ptr = ::calloc(alc_size, 1);
 
     return UniquePtr<T>(ptr_cast<T>(ptr), ::free);
 }

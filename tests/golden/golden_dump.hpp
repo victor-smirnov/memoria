@@ -100,11 +100,11 @@ using SnapshotMetadataMap = Map<UID256, SnapshotMetadataDT<DataTypeFromProfile<A
 template <typename Profile> struct StoreInstancesT { using Type = TypeList<>; };
 
 template <> struct StoreInstancesT<CowProfile> {
-    using Type = TypeList<AllocationMap, Map<UID256, CowBlockID<UID256>>, SnapshotMetadataMap, Sequence<2>, Sequence<4>>;
+    using Type = TypeList<AllocationMap, Map<UID256, CowBlockID<UID256>>, SnapshotMetadataMap, Sequence<2>, Sequence<4>, Map<UID256, ChildRef<CowBlockID<UID256>>>>;
 };
 
 template <> struct StoreInstancesT<CowLiteProfile> {
-    using Type = TypeList<AllocationMap, Map<UID256, CowBlockID<UID64>>, SnapshotMetadataMap, Sequence<2>, Sequence<4>>;
+    using Type = TypeList<AllocationMap, Map<UID256, CowBlockID<UID64>>, SnapshotMetadataMap, Sequence<2>, Sequence<4>, Map<UID256, ChildRef<CowBlockID<UID64>>>>;
 };
 
 template <typename Profile>

@@ -114,6 +114,18 @@ TEST_CASE("file streams keep their first failure", "[core_errors][stream]")
     std::filesystem::remove(path);
 }
 
+TEST_CASE("a file stream's buffered tail that cannot be written fails its close", "[core_errors][stream]")
+{
+    // /dev/full takes the open and refuses every write (ENOSPC): the bytes
+    // sit in the buffer until close (review Q-R15: close ignored the failure).
+    if (!std::filesystem::exists("/dev/full")) SKIP("no /dev/full");
+    auto out = require_ok(FileOutputStreamHandler::create("/dev/full"));
+    *out << int64_t{42};
+    REQUIRE_FALSE(out->failed());
+    out->close();
+    CHECK_ERROR(out->take_status(), ErrorCode::IO);
+}
+
 TEST_CASE("WritMessage reports missing and mistyped fields", "[core_errors][writ]")
 {
     auto msg = require_ok(WritMessage::parse(R"({"code": "run", "n": 3})"));

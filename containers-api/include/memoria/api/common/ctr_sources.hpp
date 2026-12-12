@@ -532,16 +532,33 @@ struct upsert_sorted_fn {
             }
         };
 
+        // The source's key before (owned): the source is strictly
+        // increasing across found keys, single ones and runs (Q-R2: a
+        // found key was passed unchecked). A run's keys are checked by the
+        // run's batch, its last one kept here.
+        Optional<DTValue<K>> prev;
+        auto check_after_prev = [&](const View& key) {
+            if (prev && !(dt_view<K>(*prev) < key)) {
+                throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                    "upsert_sorted(): a source out of order: {} after {}", key, dt_view<K>(*prev)));
+            }
+        };
+
         Size inserted{};
         auto it = std::ranges::begin(src);
         const auto end = std::ranges::end(src);
         while (it != end) {
-            const View key = key_of(*it);
+            // Owned (Q-R2): a source of values (a transform's) gives a
+            // temporary, and a view of it dangled.
+            const DTValue<K> key_owned(key_of(*it));
+            const View key = dt_view<K>(key_owned);
+            check_after_prev(key);
             auto at = ctr.find(key);
             if (at->is_found(key)) {
                 if constexpr (KeyValueInput<CtrT>) {
                     ctr.upsert_key(key, dt_input<CtrValueT<CtrT>, P>(std::get<1>(*it)));
                 }
+                prev = key_owned;
                 ++it;
                 continue;
             }
@@ -561,17 +578,24 @@ struct upsert_sorted_fn {
                 else {
                     ctr.upsert(key);
                 }
+                prev = key_owned;
                 inserted++;
                 it = next;
                 continue;
             }
 
             // The key the run starts with, owned: `it` moves on as the batch is filled.
-            const DTValue<K> first(key);
+            const DTValue<K>& first = key_owned;
             CtrBatchInputFn<Buffer> producer = [&](Buffer& b) {
-                for (size_t k = 0; k < n && it != end && in_run(*it); k++, ++it) {
+                auto last = it;
+                size_t k = 0;
+                for (; k < n && it != end && in_run(*it); k++, ++it) {
                     detail::put<CtrT>(b, *it);
+                    last = it;
                     inserted++;
+                }
+                if (k > 0) {
+                    prev = DTValue<K>(key_of(*last));
                 }
                 return it == end || !in_run(*it);
             };

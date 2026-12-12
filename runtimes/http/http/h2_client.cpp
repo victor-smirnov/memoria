@@ -45,7 +45,10 @@ uint64_t switches() noexcept {
 }
 
 struct Http2Stream::State {
-    Http2Client::Impl* c{};
+    // The client: a stream may outlive it (M-R20, M-R7's open item: a raw
+    // pointer, a use-after-free in read(), write() or response() after the
+    // client was destroyed). Each operation holds it while it runs.
+    std::weak_ptr<Http2Client::Impl> c;
     int32_t id{-1};
     bool open{true};
 
@@ -58,6 +61,8 @@ struct Http2Stream::State {
     // The response.
     bool head_done{false};
     bool in_trailers{false};
+    std::size_t head_bytes{0};      // of the head, then of the trailers
+    bool head_too_large{false};
     ClientResponse head;
     std::string in_pending;
     std::string in_current;
@@ -132,7 +137,8 @@ struct Http2Client::Impl {
     }
 
     Unexpected closed_error(const Http2Stream::State& s) const {
-        return make_error(ErrorCode::CLOSED, "HTTP/2 stream {} to {}: {}", s.id, stream->peer(), s.reason);
+        return make_error(s.head_too_large ? ErrorCode::OUT_OF_SPACE : ErrorCode::CLOSED,
+                          "HTTP/2 stream {} to {}: {}", s.id, stream->peer(), s.reason);
     }
 
     Http2Stream::State* state_of(int32_t id) noexcept {
@@ -176,6 +182,7 @@ struct Http2Client::Impl {
             if (Http2Stream::State* s = c.state_of(frame->hd.stream_id)) {
                 if (s->head_done) {
                     s->in_trailers = true;
+                    s->head_bytes = 0;
                 }
             }
         }
@@ -192,6 +199,16 @@ struct Http2Client::Impl {
         }
         std::string_view n = as_view(name, namelen);
         std::string_view v = as_view(value, valuelen);
+        s->head_bytes += n.size() + v.size() + 32;
+        if (s->head_bytes > c.config.max_head_bytes) {
+            // The stream is reset (M-R7).
+            s->head_too_large = true;
+            if (!s->reset) {
+                s->reset = true;
+                s->reason = fmt::format("the response's head is larger than {} bytes", c.config.max_head_bytes);
+            }
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        }
         if (s->in_trailers) {
             s->head.trailers.emplace_back(n, v);
         }
@@ -288,7 +305,11 @@ struct Http2Client::Impl {
                 s.reset_code = error_code;
             }
         }
-        if (!s.in_pending.empty() && !s.remote_closed) {
+        // The unread bytes go back to the connection window at the close:
+        // read() returns only an open stream's (M-R7: a response that ended
+        // before it was read kept its bytes from the window for good, and
+        // the connection stalled).
+        if (!s.in_pending.empty()) {
             nghttp2_session_consume_connection(session, s.in_pending.size());
         }
         s.deferred = false;
@@ -544,6 +565,7 @@ Expected<std::unique_ptr<Http2Client>> Http2Client::connect(const reactor::IPAdd
 Expected<std::unique_ptr<Http2Stream>> Http2Client::open(const ClientRequest& request, bool end_stream)
 {
     Impl& c = *impl_;
+    LOGOS_TRY_VOID(check_client_request(request, false));
     if (c.reader_done || c.aborted || c.closing) {
         return make_error(ErrorCode::CLOSED, "HTTP/2 connection to {} is closed", c.stream->peer());
     }
@@ -562,7 +584,7 @@ Expected<std::unique_ptr<Http2Stream>> Http2Client::open(const ClientRequest& re
     }
 
     auto state = std::make_shared<Http2Stream::State>();
-    state->c = &c;
+    state->c = impl_;
     state->out_eof = end_stream;
     nghttp2_data_provider2 provider{};
     provider.source.ptr = state.get();
@@ -630,7 +652,7 @@ bool Http2Client::connection_closed() const noexcept {return impl_->reader_done;
 bool Http2Client::wait_closed(std::chrono::milliseconds timeout)
 {
     Impl& c = *impl_;
-    auto until = std::chrono::steady_clock::now() + timeout;
+    auto until = fibers::detail::deadline_after(timeout);
     std::unique_lock<fibers::mutex> lock(c.mutex);
     while (!c.reader_done && std::chrono::steady_clock::now() < until) {
         c.closed_cv.wait_until(lock, until);
@@ -678,9 +700,18 @@ TlsStream* Http2Client::tls() noexcept {return impl_->tls;}
 Http2Stream::Http2Stream(std::shared_ptr<State> state) noexcept: state_(std::move(state)) {}
 
 Http2Stream::~Http2Stream() noexcept {
-    if (state_->open && !state_->c->aborted) {
+    auto c = state_->c.lock();
+    if (c && state_->open && !c->aborted) {
         reset();
     }
+}
+
+namespace {
+
+Unexpected client_gone(int32_t id) {
+    return make_error(ErrorCode::CLOSED, "HTTP/2 stream {}: its client is destroyed", id);
+}
+
 }
 
 int32_t Http2Stream::id() const noexcept {return state_->id;}
@@ -688,7 +719,11 @@ int32_t Http2Stream::id() const noexcept {return state_->id;}
 Expected<void> Http2Stream::write(std::string_view data)
 {
     State& s = *state_;
-    Http2Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http2Client::Impl& c = *client;
     if (s.reset || !s.open) {
         return c.closed_error(s);
     }
@@ -702,7 +737,11 @@ Expected<void> Http2Stream::write(std::string_view data)
 Expected<void> Http2Stream::write_owned(OwnedBytes bytes)
 {
     State& s = *state_;
-    Http2Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http2Client::Impl& c = *client;
     if (s.reset || !s.open) {
         return c.closed_error(s);
     }
@@ -716,7 +755,11 @@ Expected<void> Http2Stream::write_owned(OwnedBytes bytes)
 Expected<void> Http2Stream::wrote()
 {
     State& s = *state_;
-    Http2Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http2Client::Impl& c = *client;
     c.resume(s);
     std::size_t limit = std::max<std::size_t>(c.config.stream_output_bytes, 1);
     std::unique_lock<fibers::mutex> lock(c.mutex);
@@ -735,26 +778,34 @@ Expected<void> Http2Stream::finish(const Headers& trailers)
     if (s.out_eof) {
         return {};
     }
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
     if (s.reset || !s.open) {
-        return s.c->closed_error(s);
+        return client->closed_error(s);
     }
     s.out_trailers = trailers;
     s.out_eof = true;
-    s.c->resume(s);
+    client->resume(s);
     return {};
 }
 
 Expected<ClientResponse> Http2Stream::response()
 {
     State& s = *state_;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
     {
-        std::unique_lock<fibers::mutex> lock(s.c->mutex);
+        std::unique_lock<fibers::mutex> lock(client->mutex);
         while (!s.head_done && !s.reset && s.open) {
             s.cv.wait(lock);
         }
     }
     if (!s.head_done) {
-        return s.c->closed_error(s);
+        return client->closed_error(s);
     }
     ClientResponse head;
     head.status = s.head.status;
@@ -766,7 +817,11 @@ Expected<ClientResponse> Http2Stream::response()
 Expected<std::span<const uint8_t>> Http2Stream::read()
 {
     State& s = *state_;
-    Http2Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http2Client::Impl& c = *client;
     s.in_current.clear();
     {
         std::unique_lock<fibers::mutex> lock(c.mutex);
@@ -800,9 +855,10 @@ void Http2Stream::reset(uint32_t code) noexcept
     s.reset = true;
     s.reset_code = code;
     s.reason = fmt::format("reset by this side ({})", h2_error_name(code));
-    if (!s.c->aborted) {
-        nghttp2_submit_rst_stream(s.c->session, NGHTTP2_FLAG_NONE, s.id, code);
-        s.c->kick();
+    auto client = s.c.lock();
+    if (client && !client->aborted) {
+        nghttp2_submit_rst_stream(client->session, NGHTTP2_FLAG_NONE, s.id, code);
+        client->kick();
     }
     s.cv.notify_all();
 }

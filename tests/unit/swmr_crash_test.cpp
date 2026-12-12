@@ -22,6 +22,7 @@
 // takes commits and closes again.
 
 #include <memoria/store/swmr/device_swmr_store.hpp>
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/store/device/block_device.hpp>
 #include <memoria/api/set/set_api.hpp>
 #include <memoria/memoria.hpp>
@@ -195,8 +196,7 @@ struct Workload {
     {
         Content model = base;
 
-        auto change = [&](int from, int to, int erase_from, int erase_to) {
-            auto snp = store->begin();
+        auto change = [&](auto& snp, int from, int to, int erase_from, int erase_to) {
             set_persistent(snp);
             auto ctr = find<SetT>(snp, set_id());
             REQUIRE(ctr);
@@ -208,47 +208,36 @@ struct Workload {
                 ctr->remove(entry(c));
                 model.erase(entry(c));
             }
-            return snp;
+        };
+        // A transaction that commits with `cp`, `phase` set before its commit.
+        auto commit = [&](int from, int to, int erase_from, int erase_to, int at_phase, ConsistencyPoint cp) {
+            value_or_throw(store->write([&](auto& snp) {
+                change(snp, from, to, erase_from, erase_to);
+                snp.set_consistency_point(cp);
+                phase = at_phase;
+            }));
         };
 
-        {
-            auto snp = change(200, 400, 0, 0);
-            phase = 1;
-            snp->commit(ConsistencyPoint::YES);
-        }
-        {
-            auto snp = change(400, 700, 0, 60);
-            phase = 2;
-            snp->commit(ConsistencyPoint::FULL);
-        }
+        commit(200, 400, 0, 0, 1, ConsistencyPoint::YES);
+        commit(400, 700, 0, 60, 2, ConsistencyPoint::FULL);
         {
             // A consistency point prepared and rolled back: its header is
             // written, then made unusable by the rollback; the commits after
             // it reuse its blocks (docs/allocation-pool.md, "Commit,
-            // rollback, crash").
+            // rollback, crash"). A writer kept prepared: the internal
+            // writer handle (docs/write-transactions.md).
             Content saved = model;
-            auto snp = change(1000, 1100, 100, 120);
+            auto snp = ::memoria::store::internal::begin(*store);
+            change(snp, 1000, 1100, 100, 120);
             phase = 3;
-            snp->prepare(ConsistencyPoint::YES);
+            ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES);
             phase = 2;
-            snp->rollback();
+            ::memoria::store::internal::rollback(snp);
             model = saved;
         }
-        {
-            auto snp = change(700, 720, 60, 80);
-            phase = 4;
-            snp->commit(ConsistencyPoint::NO);
-        }
-        {
-            auto snp = change(720, 900, 80, 100);
-            phase = 5;
-            snp->commit(ConsistencyPoint::FULL);
-        }
-        {
-            auto snp = change(900, 950, 0, 0);
-            phase = 6;
-            snp->commit(ConsistencyPoint::NO);
-        }
+        commit(700, 720, 60, 80, 4, ConsistencyPoint::NO);
+        commit(720, 900, 80, 100, 5, ConsistencyPoint::FULL);
+        commit(900, 950, 0, 0, 6, ConsistencyPoint::NO);
         phase = 6;
         store->close();
     }
@@ -287,43 +276,46 @@ std::vector<uint8_t> make_image(const Kind& kind, Content& base, uint64_t store_
     CrashDevice device(zeros, 0);
     {
         auto store = with_trim(create_device_swmr_store(std::make_unique<LentDevice>(device, nullptr, nullptr), kind.kind));
-        auto snp = store->begin();
-        set_persistent(snp);
-        auto ctr = create(snp, SetT(), set_id());
-        for (int c = 0; c < 200; c++) {
-            ctr->upsert(entry(c));
-            base.insert(entry(c));
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            set_persistent(snp);
+            auto ctr = create(snp, SetT(), set_id());
+            for (int c = 0; c < 200; c++) {
+                ctr->upsert(entry(c));
+                base.insert(entry(c));
+            }
+        }));
 
         // The sweeps' gate: half the entries removed and put back, again
         // and again, so that the BlockMap has dead IDs near a quarter.
         for (int r = 0; r < g_churn; r++) {
             for (int put = 0; put < 2; put++) {
-                auto snp2 = store->begin();
-                set_persistent(snp2);
-                auto ctr2 = find<SetT>(snp2, set_id());
-                for (int c = r % 2; c < 200; c += 2) {
-                    if (put) {
-                        ctr2->upsert(entry(c));
+                value_or_throw(store->write([&](auto& snp2) {
+                    snp2.set_consistency_point(ConsistencyPoint::YES);
+                    set_persistent(snp2);
+                    auto ctr2 = find<SetT>(snp2, set_id());
+                    for (int c = r % 2; c < 200; c += 2) {
+                        if (put) {
+                            ctr2->upsert(entry(c));
+                        }
+                        else {
+                            ctr2->remove(entry(c));
+                        }
                     }
-                    else {
-                        ctr2->remove(entry(c));
-                    }
-                }
-                snp2->commit(ConsistencyPoint::YES);
+                }));
             }
         }
         // Then half removed, below the trigger: the gated commits cross it.
         if (g_churn > 0) {
-            auto snp2 = store->begin();
-            set_persistent(snp2);
-            auto ctr2 = find<SetT>(snp2, set_id());
-            for (int c = 1; c < 200; c += 2) {
-                ctr2->remove(entry(c));
-                base.erase(entry(c));
-            }
-            snp2->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp2) {
+                snp2.set_consistency_point(ConsistencyPoint::YES);
+                set_persistent(snp2);
+                auto ctr2 = find<SetT>(snp2, set_id());
+                for (int c = 1; c < 200; c += 2) {
+                    ctr2->remove(entry(c));
+                    base.erase(entry(c));
+                }
+            }));
         }
         store->close();
     }
@@ -398,11 +390,12 @@ void recover_and_continue(const Kind& kind, std::vector<uint8_t>& image, const s
         expected = head;
         store->check(fail_on_error());
 
-        auto snp = store->begin();
-        auto ctr = find<SetT>(snp, set_id());
-        REQUIRE(ctr);
-        ctr->upsert("after the crash");
-        snp->commit(ConsistencyPoint::FULL);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::FULL);
+            auto ctr = find<SetT>(snp, set_id());
+            REQUIRE(ctr);
+            ctr->upsert("after the crash");
+        }));
         store->close();
     }
     {
@@ -582,10 +575,11 @@ TEST_CASE("SWMR crash gate: a create over an old store's image", "[swmr][crash]"
         {
             auto store = create_device_swmr_store(std::make_unique<LentDevice>(old_dev, nullptr, nullptr), kind);
             for (int c = 0; c < 3; c++) {
-                auto snp = store->begin();
-                auto ctr = c == 0 ? create(snp, SetT(), set_id()) : find<SetT>(snp, set_id());
-                ctr->upsert(entry(c));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    auto ctr = c == 0 ? create(snp, SetT(), set_id()) : find<SetT>(snp, set_id());
+                    ctr->upsert(entry(c));
+                }));
             }
             store->close();
         }

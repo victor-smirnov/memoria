@@ -87,8 +87,8 @@ direction: NEXT | PRIOR | FIRST | LAST | ABSOLUTE n | RELATIVE n | n | ALL
 - `WITHOUT HOLD` (the default) only in a transaction block (25P01 `DECLARE CURSOR can only
   be used in transaction blocks`); closed at the transaction's end. `WITH HOLD` lives until
   CLOSE or the session's end; one declared in a transaction that rolls back is dropped
-  (PostgreSQL's). `ROLLBACK TO SAVEPOINT` keeps cursors (PostgreSQL closes those opened
-  after the savepoint: not done, noted).
+  (PostgreSQL's). `ROLLBACK TO SAVEPOINT` closes the cursors opened after the savepoint
+  and keeps the earlier ones, their positions as they are (PostgreSQL's; F73, 2026-12-11).
 - `BINARY`: refused (0A000); a protocol's binary results are its Bind's formats.
 - Errors: 34000 `cursor "x" does not exist`, 42P03 `cursor "x" already exists`.
 - The cursors are the session's: `Database::Settings::cursors` (a shared pointer; null
@@ -122,8 +122,9 @@ direction: NEXT | PRIOR | FIRST | LAST | ABSOLUTE n | RELATIVE n | n | ALL
   (which prepares each statement of a simple Query from its text) adds the statement's
   offset. msqld's `P` and msql's embedded caret are psql's against PostgreSQL for the
   cases of tests/unit/sql_session_messages_test.cpp.
-- Not had: DETAIL and HINT (PostgreSQL's "There is no function of that name.", "You might
-  need to add explicit type casts."); the position of a too long INSERT's VALUES item;
+- Not had: the HINTs of an unknown function (PostgreSQL's "There is no function of that
+  name.", "You might need to add explicit type casts."; errors carry DETAIL and HINT since,
+  e.g. a duplicate key's DETAIL, the JSON functions' HINTs); the position of a too long INSERT's VALUES item;
   `SELECT` with no select list (PostgreSQL's one row of no columns) is a syntax error.
 - datascope shows an engine's error as its message and SQLSTATE, without the position.
 - Tests: tests/unit/sql_session_messages_test.cpp ("an error's position", "a position in
@@ -168,8 +169,8 @@ direction: NEXT | PRIOR | FIRST | LAST | ABSOLUTE n | RELATIVE n | n | ALL
   theirs), through `FETCH FORWARD 0`, without the lock.
 - Differences from PostgreSQL: `pg_cursors.statement` is the DECLARE's text without its
   `;` (PostgreSQL's is the whole query string); `is_scrollable` is true unless NO SCROLL
-  (PostgreSQL's: when the plan can go backward); BINARY refused; `ROLLBACK TO SAVEPOINT`
-  keeps the cursors opened after the savepoint.
+  (PostgreSQL's: when the plan can go backward); BINARY refused (after the transaction block's
+  and the name's checks, as PostgreSQL's order).
 - Tests: tests/unit/sql_session_messages_test.cpp ("cursors' directions", "cursors'
   lives", "each session's cursors", "the cursor statements' words are names too");
   tests/drivers/psycopg_test.py (named cursors: fetchone, fetchmany, iteration with

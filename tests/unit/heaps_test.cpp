@@ -480,19 +480,21 @@ TEST_CASE("A CPU heap's limit stops its allocations", "[heaps]")
 
 TEST_CASE("The process limit is shared by the CPU heaps and the global heap", "[heaps]")
 {
+    // The limit is 4 MiB above what the process holds already: earlier test cases
+    // in the same process (the whole binary, not one case per process) may leave
+    // the global heap charged, and the test's room must not depend on them.
+    const size_t charged_before = process_heap_stats().process_charged;
+    const size_t limit = charged_before + 4 * MiB;
     HeapConfig config = small_config(2);
-    config.process_limit = 4 * MiB;
+    config.process_limit = limit;
     config.limit_per_cpu = 4 * MiB;
     config.budget_batch = 256 * KiB;
     config.decommit_target = 0;
 
-    size_t charged_before = process_heap_stats().process_charged;
     Heaps heaps(config);
     OverrunRecorder recorder;
 
-    // The limit applies to what is charged from now on.
-    REQUIRE(charged_before < 4 * MiB);
-    const size_t room = 4 * MiB - charged_before;
+    const size_t room = 4 * MiB;
 
     std::vector<void*> blocks0, blocks1;
     {
@@ -513,11 +515,11 @@ TEST_CASE("The process limit is shared by the CPU heaps and the global heap", "[
         REQUIRE(overruns.size() == 1);
         CHECK(overruns[0].kind == testing::OverrunKind::PROCESS_LIMIT);
         CHECK(overruns[0].cpu == 1);
-        CHECK(overruns[0].limit == 4 * MiB);
+        CHECK(overruns[0].limit == limit);
     }
 
     ProcessHeapStats process = process_heap_stats();
-    CHECK(process.process_charged <= 4 * MiB);
+    CHECK(process.process_charged <= limit);
     CHECK(process.cpu_budgets == heap_stats(0).budget + heap_stats(1).budget);
 
     // The global heap is out of room as well.

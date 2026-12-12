@@ -414,6 +414,17 @@ TEST_CASE("pgwire: SCRAM's client speaks as psql did", "[pgwire]")
     CHECK(!other.final(c.server_first));
 }
 
+TEST_CASE("pgwire: SCRAM's client refuses an iteration count above its limit", "[pgwire]")
+{
+    // M-R20 (M-R18's open item): the server's count was run as given.
+    ScramClient c("pencil", "abc");
+    c.first();
+    const std::string salt = base64_encode("salt");
+    CHECK(c.final("r=abcdef,s=" + salt + ",i=" + std::to_string(ScramClient::MAX_ITERATIONS + 1)) == std::nullopt);
+    CHECK(c.final("r=abcdef,s=" + salt + ",i=2147483647") == std::nullopt);
+    CHECK(c.final("r=abcdef,s=" + salt + ",i=4096"));
+}
+
 TEST_CASE("pgwire: SCRAM's two sides agree", "[pgwire]")
 {
     ScramServer s(scram_verifier("correct horse", 4096));

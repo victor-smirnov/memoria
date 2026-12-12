@@ -141,25 +141,33 @@ public:
         update_run_size();
     }
 
+    // The run's part in the leaf, from the chunk's position in the leaf and
+    // in the run (Q-R1: next() and prev() kept a start of 0, and the part
+    // was another key's values). The run starts in this leaf when the
+    // position is at least the offset in the run; otherwise, in an earlier
+    // leaf, and its part here starts at 0.
     void update_run_size()
     {
-        CtrSizeT run_remainder = run_size_ - run_offset_;
-
-        if (leaf_run_start_ + run_remainder <= size_) {
-            leaf_run_size_ = run_remainder;
-        }
-        else {
-            leaf_run_size_ = size_ - leaf_run_start_;
-        }
+        const CtrSizeT pos = leaf_pos();
+        leaf_run_start_ = pos >= run_offset_ ? pos - run_offset_ : 0;
+        const CtrSizeT at_start = run_offset_ - (pos - leaf_run_start_);
+        const CtrSizeT rest = run_size_ - at_start;
+        const CtrSizeT in_leaf = size_ >= leaf_run_start_ ? size_ - leaf_run_start_ : 0;
+        leaf_run_size_ = std::min(rest, in_leaf);
     }
 
     virtual CtrSizeT size() const {
         return run_size_;
     }
 
+    // At a value of the run (Q-R1: past the run, the next key's).
+    bool at_value() const {
+        return leaf_pos() < size_ && !before_start_ && run_offset_ < run_size_;
+    }
+
     virtual DTRef<Value> current_value() const
     {
-        if (leaf_pos() < size_ && !before_start_) {
+        if (at_value()) {
             if (!view_) {
                 init_current();
             }
@@ -175,10 +183,11 @@ public:
         return run_offset_;
     }
 
+    // The run's offset of the chunk's start (Q-R17: 0 past the run's first
+    // part, entry_offset() != chunk_offset() + entry_offset_in_chunk()).
     virtual CtrSizeT chunk_offset() const
     {
-
-        return CtrSizeT{};
+        return run_offset_ - entry_offset_in_chunk();
     }
 
     virtual size_t chunk_size() const {
@@ -204,23 +213,23 @@ public:
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
-        CtrSizeT delta;
-
-        if (run_offset_ + num <= run_size_) {
-            delta = num;
+        // From before the run's start the first step is to its first value
+        // (Q-R17: it was to the second).
+        const bool from_before = before_start_ && num > 0;
+        const CtrSizeT advance = from_before ? num - 1 : num;
+        const CtrSizeT delta = std::min(advance, run_size_ - std::min(run_offset_, run_size_));
+        // Past the end of the run: none (as the other chunks past their
+        // ends).
+        if (!from_before && delta == 0 && run_offset_ >= run_size_) {
+            return ChunkPtr{};
         }
-        else {
-            delta = run_size_ - run_offset_;
+        auto next_ptr = value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, from_before ? delta + 1 : delta));
+        if (!next_ptr) {
+            return ChunkPtr{};
         }
-        auto next_ptr = value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, delta));
 
         next_ptr->run_offset_ += delta;
-        next_ptr->before_start_ = false;
-
-        if (leaf_pos() + delta >= size_) {
-            next_ptr->leaf_run_start_ = 0;
-        }
-
+        next_ptr->before_start_ = before_start_ && num == 0;
         next_ptr->update_run_size();
 
         return next_ptr;
@@ -241,9 +250,13 @@ public:
             before_start = true;
         }
         auto prev_ptr = value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, delta));
+        if (!prev_ptr) {
+            return ChunkPtr{};
+        }
 
         prev_ptr->run_offset_ -= delta;
         prev_ptr->before_start_ = before_start;
+        prev_ptr->update_run_size();
 
         return prev_ptr;
     }
@@ -254,9 +267,20 @@ public:
         return next(remainder);
     }
 
-    virtual ChunkPtr prev_chunk() const {
-        CtrSizeT prefix = leaf_pos() - leaf_run_start_;
-        return prev(prefix);
+    // The run's part before this one, at its start; none from the first
+    // (Q-R17: at a part's start it was the chunk itself, a backward walk
+    // never ended).
+    virtual ChunkPtr prev_chunk() const
+    {
+        const CtrSizeT prefix = leaf_pos() - leaf_run_start_;
+        if (before_start_ || run_offset_ <= prefix) {
+            return ChunkPtr{};
+        }
+        auto last = prev(prefix + 1);
+        if (!last) {
+            return ChunkPtr{};
+        }
+        return last->prev(last->entry_offset_in_chunk());
     }
 
     void reset_state() noexcept
@@ -310,16 +334,12 @@ public:
 
     virtual bool is_found(const ValueView& key) const
     {
-        if (leaf_pos() < size_ && !before_start_) {
+        if (at_value()) {
             init_current();
             return view_.value() == key;
         }
 
         return false;
-    }
-
-    virtual KeysChunkPtr my_key() const {
-        return KeysChunkPtr{};
     }
 
 protected:

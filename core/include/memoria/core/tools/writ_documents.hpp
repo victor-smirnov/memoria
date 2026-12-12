@@ -21,6 +21,7 @@
 
 #include <memoria/core/error.hpp>
 
+#include <logos/writ/config.hpp>
 #include <logos/writ/document.hpp>
 
 #include <cstdint>
@@ -28,6 +29,19 @@
 #include <vector>
 
 namespace memoria {
+
+// Whether this Logos refuses writes into a document's borrowed bytes: a
+// document writ_find() reads in place is the store's block
+// (docs/writ-read-only-design.md). Logos defines LOGOS_WRIT_BORROWED_READ_ONLY
+// from the version that does. Memoria builds with every Logos from its minimum
+// (cmake/LogosWrit.cmake): with an older one, such a document is read-only by
+// convention only.
+// kb-anchor: core.writ_documents.borrowed_read_only
+#if defined(LOGOS_WRIT_BORROWED_READ_ONLY)
+inline constexpr bool writ_borrowed_read_only = true;
+#else
+inline constexpr bool writ_borrowed_read_only = false;
+#endif
 
 // How a container's writ_find() read a document.
 // kb-anchor: core.writ_documents.read_kind
@@ -37,9 +51,23 @@ enum class WritRead {
     COPIED,     // copied out: over more leaves, or not 8-aligned in the leaf
 };
 
-// The image of `doc`: the document itself when it is in one chunk, a
-// compactified copy otherwise. Its bytes are writ_image_bytes().
-Expected<logos::writ::WritCtr> writ_image(const logos::writ::WritCtr& doc);
+// How a document's image is made (review M-R16).
+// kb-anchor: core.writ_documents.image_mode
+enum class WritImageMode {
+    // The document itself when it is in one chunk: its arena's dead content
+    // (values overwritten or removed) goes with it, and two equal documents
+    // built differently have different images. The cheaper one.
+    AS_IS,
+    // Always compactified: only what the root reaches, removed data not
+    // written. Costs a copy of the document: for an edited order of 640
+    // bytes, 41.8 thousand instructions per writ_upsert into a Map instead of
+    // 30.4 (benchmarks/writ_upsert_bench), the image 640 bytes instead of 683.
+    COMPACT,
+};
+
+// The image of `doc`: the document itself when it is in one chunk (AS_IS),
+// a compactified copy otherwise. Its bytes are writ_image_bytes().
+Expected<logos::writ::WritCtr> writ_image(const logos::writ::WritCtr& doc, WritImageMode mode = WritImageMode::AS_IS);
 
 inline std::span<const uint8_t> writ_image_bytes(const logos::writ::WritCtr& image) {
     return {image.blob_data(), image.blob_size()};
@@ -56,9 +84,10 @@ Expected<logos::writ::WritCtr> writ_load_image(std::span<const uint8_t> image);
 // The root of an image read in place (C16 of docs/sql-engine-design.md): no
 // document made, its objects read where they are (an image's references are
 // relative). Valid while the image's words are. `image` is 8-aligned (a
-// container's leaf may not be: writ_image_aligned) and a checked image (as a
-// container's documents are, checked when written); null when empty.
-logos::writ::AnyVal writ_image_root(std::span<const uint64_t> image) noexcept;
+// container's leaf may not be: writ_image_aligned); it is checked
+// (writ_check_image(): CORRUPT_DATA), as not every write checks it; null when
+// empty.
+Expected<logos::writ::AnyVal> writ_image_root(std::span<const uint64_t> image);
 
 // `image` 8-aligned: itself when it is, else copied into `buffer`.
 std::span<const uint64_t> writ_image_aligned(std::span<const uint64_t> image, std::vector<uint64_t>& buffer);

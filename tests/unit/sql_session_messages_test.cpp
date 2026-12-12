@@ -414,3 +414,47 @@ TEST_CASE("sql session: a constraint's error has PostgreSQL's DETAIL", "[sql][se
     REQUIRE(!r);
     CHECK(sql_detail(r.error()).empty());
 }
+
+// docs/sql-notify-design.md: an embedded session's LISTEN / NOTIFY, and two
+// sessions of one database (a server's, through Settings).
+TEST_CASE("sql session: LISTEN and NOTIFY", "[sql][session][notify]")
+{
+    auto db = open_db();
+    auto texts = [](const std::vector<Notification>& ns) {
+        std::string r;
+        for (const auto& n: ns) r += n.channel + ":" + n.payload + ";";
+        return r;
+    };
+    REQUIRE(db.exec("LISTEN ch"));
+    REQUIRE(db.exec("NOTIFY ch, 'one'; NOTIFY other, 'unheard'"));
+    CHECK(texts(db.take_notifications()) == "ch:one;");
+    CHECK(db.take_notifications().empty());
+    REQUIRE(db.exec("BEGIN; NOTIFY ch, 'x'; NOTIFY ch, 'x'; SELECT pg_notify('ch', 'y')"));
+    CHECK(db.take_notifications().empty());
+    REQUIRE(db.exec("COMMIT"));
+    CHECK(texts(db.take_notifications()) == "ch:x;ch:y;");
+    REQUIRE(db.exec("BEGIN; NOTIFY ch, 'gone'; ROLLBACK"));
+    CHECK(db.take_notifications().empty());
+
+    // Two sessions: the registry delivers to the other's inbox and wakes it.
+    db.set_session(101);
+    auto first = db.settings();
+    db.set_settings(Database::Settings{});
+    int woken = 0;
+    db.set_session(202, [&] { woken++; });
+    REQUIRE(db.exec("LISTEN ch"));
+    auto second = db.settings();
+    db.set_settings(first);
+    REQUIRE(db.exec("NOTIFY ch, 'both'"));
+    CHECK(woken == 1);
+    const auto got = second.take_notifications();
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].pid == 101);
+    CHECK(got[0].payload == "both");
+    CHECK(texts(db.take_notifications()) == "ch:both;");
+    // An ended session receives nothing, its wake not called.
+    second.end_session();
+    REQUIRE(db.exec("NOTIFY ch, 'after'"));
+    CHECK(woken == 1);
+    CHECK(second.take_notifications().empty());
+}

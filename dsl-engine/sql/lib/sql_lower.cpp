@@ -18,6 +18,8 @@
 // its reader is here: names and literals spelled, `?` numbered, SQL's call forms,
 // a table's constraints gathered, each statement's text.
 
+#include "engine.hpp"
+#include <memoria/sql/json.hpp>
 #include <memoria/sql/parser.hpp>
 
 #include "sql_parser.hpp"
@@ -27,6 +29,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 #include <format>
 
 namespace memoria::sql {
@@ -61,15 +64,39 @@ std::vector<AnyVal> items_of(AnyVal v)
     return tom::elements(v);
 }
 
+// A statement's names truncated while it is lowered (ident is static): their
+// texts' addresses (one notice for each place), the notices' messages.
+struct Truncations {
+    std::set<const char*> at;
+    std::vector<std::string> messages;
+};
+thread_local Truncations* tls_truncations = nullptr;
+
+// PostgreSQL's NAMEDATALEN - 1, cut at a character's start (pg_mbcliplen).
+constexpr size_t MaxIdentifier = 63;
+
 class Lower {
 public:
-    explicit Lower(std::string_view source): src_(source) {}
+    // `source` parsed; `original` the text as given, of the same length
+    // (blank_nested_comments' changes undone: statements' texts, strings' values).
+    Lower(std::string_view source, std::string_view original): src_(source), orig_(original) {}
+
+    // A recursion past the stack's budget (a chain of 20000 binary operators:
+    // Q-R9): a placeholder, and parse_sql's 54001.
+    bool too_deep = false;
+    // A comparison of a comparison without parentheses: PostgreSQL's comparisons do
+    // not associate (`a < b < c` is a syntax error at the second); the first such.
+    std::optional<std::pair<Pos, std::string>> nonassoc;
 
     std::vector<StmtP> script(AnyVal root)
     {
         std::vector<StmtP> r;
         for (AnyVal s: items_of(root)) {
+            Truncations tr;
+            tls_truncations = &tr;
             r.push_back(stmt(s));
+            tls_truncations = nullptr;
+            if (r.back()) r.back()->truncated = std::move(tr.messages);
         }
         // `?` is numbered by its place in the script.
         std::ranges::stable_sort(qparams_, {}, [](const auto& p) { return p->pos; });
@@ -97,11 +124,164 @@ private:
         return at < src_.size() ? Pos(at) : fallback;
     }
 
+    // ---- GROUP BY's grouping sets (V6)
+
+    using Sets = std::vector<std::vector<int>>;
+
+    // An element's columns: a parenthesized list is one composite element.
+    std::vector<int> group_cols(Query& q, AnyVal n)
+    {
+        auto e = expr(n);
+        std::vector<int> r;
+        if (e->kind == EK::row) {
+            for (auto& a: e->args) {
+                q.group.push_back(std::move(a));
+                r.push_back(int(q.group.size() - 1));
+            }
+            return r;
+        }
+        q.group.push_back(std::move(e));
+        r.push_back(int(q.group.size() - 1));
+        return r;
+    }
+
+    Sets group_elem(Query& q, AnyVal n, bool& sets)
+    {
+        if (code_of(n) != T::GROUPING_SET) return Sets{group_cols(q, n)};
+        sets = true;
+        if (!has(n, T::OP)) return Sets{{}};
+        const auto op = op_text(get(n, T::OP));
+        Sets r;
+        if (op == "sets") {
+            for (AnyVal x: items_of(get(n, T::ITEMS))) {
+                for (auto& s: group_elem(q, x, sets)) r.push_back(std::move(s));
+            }
+            return r;
+        }
+        std::vector<std::vector<int>> cs;
+        for (AnyVal x: items_of(get(n, T::ITEMS))) cs.push_back(group_cols(q, x));
+        if (op == "rollup") {
+            // (c1..cn), (c1..cn-1), ..., ().
+            for (size_t k = cs.size() + 1; k-- > 0;) {
+                std::vector<int> s;
+                for (size_t i = 0; i < k; i++) s.insert(s.end(), cs[i].begin(), cs[i].end());
+                r.push_back(std::move(s));
+            }
+            return r;
+        }
+        // CUBE: every subset (at most 4096 sets are taken: the binder's 54001 past them).
+        const size_t n_cs = std::min<size_t>(cs.size(), 13);
+        for (size_t m = (size_t(1) << n_cs); m-- > 0;) {
+            std::vector<int> s;
+            for (size_t i = 0; i < n_cs; i++) {
+                if (m >> (n_cs - 1 - i) & 1) s.insert(s.end(), cs[i].begin(), cs[i].end());
+            }
+            r.push_back(std::move(s));
+        }
+        return r;
+    }
+
+    void group_by(Query& q, AnyVal n)
+    {
+        if (n.is_null()) return;
+        bool sets = false;
+        Sets all{{}};
+        for (AnyVal x: items_of(n)) {
+            const Sets es = group_elem(q, x, sets);
+            Sets next;
+            for (const auto& a: all) {
+                for (const auto& b: es) {
+                    auto s = a;
+                    s.insert(s.end(), b.begin(), b.end());
+                    next.push_back(std::move(s));
+                    if (next.size() > 4097) break;
+                }
+                if (next.size() > 4097) break;
+            }
+            all = std::move(next);
+        }
+        if (sets) q.grouping_sets = std::move(all);
+    }
+
+    // Where a node's text ends (its last operand's end, past spaces and closing
+    // parentheses): the next token's position. Nodes made in a grammar loop have
+    // spans of their own text only, not their left operand's.
+    Pos end_of(AnyVal n, Pos fallback) const
+    {
+        switch (code_of(n)) {
+            case T::BETWEEN: {
+                const auto xs = items_of(get(n, T::ARGS));
+                AnyVal last;
+                for (AnyVal x: xs) last = x;
+                return last.is_null() ? fallback : op_pos(last, fallback);
+            }
+            case T::LIKE: return op_pos(has(n, T::ESCAPE) ? get(n, T::ESCAPE) : get(n, T::RHS), fallback);
+            case T::IN_LIST: {
+                AnyVal last;
+                for (AnyVal x: items_of(get(n, T::ARGS))) last = x;
+                return last.is_null() ? fallback : op_pos(last, fallback);
+            }
+            case T::IN_QUERY: return op_pos(get(n, T::QUERY), fallback);
+            case T::BINOP: return op_pos(get(n, T::RHS), fallback);
+            default: return op_pos(n, fallback);
+        }
+    }
+
+    // The token at a position: a word upper-cased, or an operator's characters.
+    std::string token_at(Pos at) const
+    {
+        std::string w;
+        size_t i = at;
+        if (i < src_.size() && std::isalpha(static_cast<unsigned char>(src_[i]))) {
+            for (; i < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[i])) || src_[i] == '_'); i++) {
+                w += char(std::toupper(static_cast<unsigned char>(src_[i])));
+            }
+            return w;
+        }
+        for (; i < src_.size() && std::strchr("<>=!~+-*/%^&|#@?", src_[i]); i++) w += src_[i];
+        return w;
+    }
+
+    void nonassoc_at(Pos at)
+    {
+        if (!nonassoc) nonassoc.emplace(at, token_at(at));
+    }
+
+    bool is_cmp_quantified(AnyVal n) const
+    {
+        return code_of(n) == T::QUANTIFIED && is_cmp(op_text(get(n, T::OP)));
+    }
+
+    static bool is_cmp(std::string_view op) noexcept
+    {
+        return op == "=" || op == "<>" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
+    }
+
+    bool is_cmp_node(AnyVal n) const
+    {
+        return code_of(n) == T::BINOP && is_cmp(op_text(get(n, T::OP)));
+    }
+
     std::string_view text(AnyVal n) const noexcept
     {
         const uint64_t s = tom::span(n, T::SRC_SPAN);
-        const size_t at = std::min(tom::span_start(s), src_.size());
-        return src_.substr(at, std::min(tom::span_length(s), src_.size() - at));
+        const size_t at = std::min(tom::span_start(s), orig_.size());
+        return orig_.substr(at, std::min(tom::span_length(s), orig_.size() - at));
+    }
+
+    // A string literal's (LIT_STR) value; a dollar-quoted one's from the
+    // original text (a $tag$ string was parsed masked).
+    std::string str_value(AnyVal lit) const
+    {
+        const auto t = text_of(get(lit, T::VALUE));
+        if (t.starts_with("$$")) {
+            const auto o = text(lit);
+            if (o.size() == t.size() && o.starts_with('$') && !o.starts_with("$$")) {
+                const size_t tag = o.find('$', 1) + 1;
+                return std::string(o.substr(tag, o.size() - 2 * tag));
+            }
+        }
+        return string_value(t);
     }
 
     // A string constant's value: '...' with '' for a quote, or E'...' with
@@ -110,6 +290,7 @@ private:
     // character escaped is itself).
     static std::string string_value(std::string_view t)
     {
+        if (t.starts_with("$$")) return std::string(t.substr(2, t.size() - 4));   // dollar-quoted: as written
         const bool esc = !t.empty() && (t[0] == 'e' || t[0] == 'E');
         if (esc) t.remove_prefix(1);
         std::string s;
@@ -154,6 +335,7 @@ private:
                 case 'n': s.push_back('\n'); break;
                 case 'r': s.push_back('\r'); break;
                 case 't': s.push_back('\t'); break;
+                case 'v': s.push_back('\v'); break;   // PostgreSQL 16's (Q-R23)
                 case 'x': {
                     auto [v, k] = digits(i, 2, 16);
                     if (k == 0) s.push_back('x');
@@ -186,15 +368,31 @@ private:
     {
         if (code_of(n) == T::IDENTIFIER) n = get(n, T::VALUE);
         const auto t = text_of(n);
+        std::string r;
         if (t.size() >= 2 && t.front() == '"') {
-            std::string r;
             for (size_t i = 1; i + 1 < t.size(); i++) {
                 r.push_back(t[i]);
                 if (t[i] == '"') i++;
             }
-            return r;
         }
-        return lower(t);
+        else {
+            r = lower(t);
+        }
+        return truncate(t.data(), std::move(r));
+    }
+
+    // A name longer than 63 bytes: its first 63 (a character not split), and
+    // a NOTICE (Q-R26: kept whole; LISTEN took a channel NOTIFY refused).
+    static std::string truncate(const char* at, std::string r)
+    {
+        if (r.size() <= MaxIdentifier) return r;
+        size_t n = MaxIdentifier;
+        while (n > 0 && (uint8_t(r[n]) & 0xC0) == 0x80) n--;
+        std::string cut = r.substr(0, n);
+        if (tls_truncations && tls_truncations->at.insert(at).second) {
+            tls_truncations->messages.push_back(std::format("identifier \"{}\" will be truncated to \"{}\"", r, cut));
+        }
+        return cut;
     }
 
     static std::vector<std::string> names(AnyVal list)
@@ -231,7 +429,10 @@ private:
         if (!mods.is_null()) {
             t.m1 = int32_t(std::stol(std::string(text_of(get(mods, T::LHS)))));
             AnyVal m2 = get(mods, T::RHS);
-            if (!m2.is_null()) t.m2 = int32_t(std::stol(std::string(text_of(get(m2, T::VALUE)))));
+            if (!m2.is_null()) {
+                t.m2 = int32_t(std::stol(std::string(text_of(get(m2, T::VALUE)))));
+                if (!get(m2, T::NEG).is_null()) t.m2 = -t.m2;
+            }
         }
         return t;
     }
@@ -263,6 +464,32 @@ private:
 
     ExprP opt_expr(AnyVal n) { return n.is_null() ? nullptr : expr(n); }
 
+    // A call's arguments (call_args): named ones' names, the VARIADIC one's index.
+    std::vector<ExprP> call_args(AnyVal list, std::vector<std::string>& names, std::vector<Pos>& name_pos, int& variadic)
+    {
+        std::vector<ExprP> r;
+        for (AnyVal x: items_of(list)) {
+            if (code_of(x) == T::NAMED_ARG) {
+                names.resize(r.size());
+                name_pos.resize(r.size());
+                names.push_back(ident(get(x, T::NAME)));
+                name_pos.push_back(pos(x));
+                r.push_back(expr(get(x, T::VALUE)));
+                continue;
+            }
+            if (code_of(x) == T::VARIADIC_ARG) {
+                variadic = int(r.size());
+                x = get(x, T::VALUE);
+            }
+            if (!names.empty()) {
+                names.push_back("");
+                name_pos.push_back(pos(x));
+            }
+            r.push_back(expr(x));
+        }
+        return r;
+    }
+
     static std::string op_text(AnyVal tok)
     {
         if (code_of(tok) == T::OPERATOR_REF) {
@@ -274,6 +501,10 @@ private:
                 if (schema != "pg_catalog") return schema + "." + op;
             }
             return op;
+        }
+        if (code_of(tok) == T::QMARK_OP) {
+            // jsonb's ?, ?| and ?&: a QMARK and its PIPE or AMP.
+            return has(tok, T::OP) ? "?" + std::string(text_of(get(tok, T::OP))) : std::string("?");
         }
         auto op = lower(text_of(tok));
         return op == "!=" ? std::string("<>") : op;
@@ -290,11 +521,15 @@ private:
     ExprP expr(AnyVal n)
     {
         const Pos p = pos(n);
+        if (too_deep || stack_too_deep()) [[unlikely]] {
+            too_deep = true;
+            return node(EK::literal, p);
+        }
         switch (code_of(n)) {
         case T::LIT_INT: return literal(Lit::integer, p, std::string(text_of(get(n, T::VALUE))));
         case T::LIT_DEC: return literal(Lit::decimal, p, std::string(text_of(get(n, T::VALUE))));
         case T::LIT_STR: {
-            return literal(Lit::string, p, string_value(text_of(get(n, T::VALUE))));
+            return literal(Lit::string, p, str_value(n));
         }
         case T::LIT_NULL: return literal(Lit::null, p, "NULL");
         case T::DEFAULT_EXPR: return node(EK::default_, p);
@@ -313,7 +548,7 @@ private:
             AnyVal nm = get(n, T::NAME);
             auto name = ident(nm);
             const bool qualified = has(n, T::QUAL);
-            if (!qualified && (name == "current_date" || name == "current_timestamp" || name == "localtimestamp"
+            if (!qualified && (name == "current_date" || name == "current_timestamp" || name == "localtimestamp" || name == "localtime"
                                || name == "current_catalog" || name == "current_schema" || name == "current_user"
                                || name == "session_user" || name == "current_role" || name == "user")
                 && text_of(code_of(nm) == T::IDENTIFIER ? get(nm, T::VALUE) : nm).front() != '"') {
@@ -340,6 +575,13 @@ private:
                 return e;
             }
             // At its operator, as PostgreSQL's errors point (S1).
+            if (is_cmp(op) && is_cmp_node(get(n, T::LHS)) && !nonassoc) {
+                // After the inner comparison's right side: the left's span ends past it.
+                nonassoc.emplace(op_pos(get(get(n, T::LHS), T::RHS), a->pos), op);
+            }
+            // `a = b < ANY (...)`: the quantified comparison's operator meets this one
+            // (gram.y's comparisons do not associate).
+            if (is_cmp(op) && is_cmp_quantified(get(n, T::RHS))) nonassoc_at(op_pos(get(get(n, T::RHS), T::LHS), a->pos));
             auto e = node(EK::binary, op_pos(get(n, T::LHS), a->pos));
             e->op = std::move(op);
             e->args.push_back(std::move(a));
@@ -363,8 +605,20 @@ private:
         }
         case T::IS: {
             auto a = expr(get(n, T::LHS));
-            auto e = node(EK::is, a->pos);
+            // IS DISTINCT FROM's errors at its IS, as PostgreSQL's.
+            auto e = node(EK::is, has(n, T::RHS) ? op_pos(get(n, T::LHS), a->pos) : a->pos);
             auto what = op_text(get(n, T::OP));
+            {
+                // IS DISTINCT FROM's right side ends before another IS (gram.y's
+                // %nonassoc IS): `a IS DISTINCT FROM b IS NULL` is a syntax error.
+                AnyVal l = get(n, T::LHS);
+                if (code_of(l) == T::IS && has(l, T::RHS) && !nonassoc) {
+                    const Pos at = op_pos(l, a->pos);
+                    std::string word;
+                    for (size_t i = at; i < src_.size() && std::isalpha(static_cast<unsigned char>(src_[i])); i++) word += char(std::toupper(src_[i]));
+                    nonassoc.emplace(at, word);
+                }
+            }
             e->negated = has(n, T::NEG);
             if (what == "isnull") what = "null";
             if (what == "notnull") {
@@ -379,15 +633,20 @@ private:
         case T::QUANTIFIED: {
             auto a = expr(get(n, T::LHS));
             if (!has(n, T::QUERY)) {
-                // op ANY | ALL (an array)
-                auto e = node(EK::any_array, a->pos);
+                // op ANY | ALL (an array); at the operator, as gram.y's @2
+                // (Q-R22: at the left operand).
+                auto e = node(EK::any_array, op_pos(get(n, T::LHS), a->pos));
                 e->op = op_text(get(n, T::OP));
+                // [NOT] LIKE | ILIKE ANY (...): the operators ~~, ~~*, !~~, !~~*.
+                if (e->op == "like" || e->op == "ilike") {
+                    e->op = std::string(has(n, T::NEG) ? "!" : "") + (e->op == "like" ? "~~" : "~~*");
+                }
                 e->text = op_text(get(n, T::ALL)) == "all" ? "all" : "any";
                 e->args.push_back(std::move(a));
                 e->args.push_back(expr(get(n, T::RHS)));
                 return e;
             }
-            auto e = node(EK::in_query, a->pos);
+            auto e = node(EK::in_query, op_pos(get(n, T::LHS), a->pos));
             e->op = op_text(get(n, T::OP));
             e->text = op_text(get(n, T::ALL)) == "all" ? "all" : "any";
             e->args.push_back(std::move(a));
@@ -397,8 +656,28 @@ private:
         case T::BETWEEN: case T::IN_QUERY: case T::IN_LIST: case T::LIKE: {
             auto a = expr(get(n, T::LHS));
             const int32_t c = code_of(n);
+            // BETWEEN and LIKE do not associate with each other or IN: `a LIKE b NOT IN
+            // (...)`. An IN ends at its ')', which binds tighter: `a IN (b) BETWEEN ...` is one.
+            if (code_of(get(n, T::LHS)) == T::BETWEEN || code_of(get(n, T::LHS)) == T::LIKE) {
+                nonassoc_at(end_of(get(n, T::LHS), a->pos));
+            }
+            if (c == T::BETWEEN) {
+                // The lower bound is a b_expr: no ANY or ALL.
+                AnyVal lo;
+                for (AnyVal x: items_of(get(n, T::ARGS))) {
+                    lo = x;
+                    break;
+                }
+                if (!lo.is_null() && code_of(lo) == T::QUANTIFIED) {
+                    Pos at = op_pos(get(lo, T::LHS), a->pos);
+                    while (at < src_.size() && std::strchr("<>=! \t\n\r", src_[at])) at++;
+                    nonassoc_at(at);
+                }
+            }
+            // BETWEEN's, IN (query)'s and LIKE's errors at the keyword (gram.y's
+            // @2; Q-R22: an IN's and a LIKE's at the left operand).
             auto e = node(c == T::BETWEEN ? EK::between : c == T::IN_QUERY ? EK::in_query : c == T::IN_LIST ? EK::in_list : EK::like,
-                          a->pos);
+                          c != T::IN_LIST ? op_pos(get(n, T::LHS), a->pos) : a->pos);
             e->negated = has(n, T::NEG);
             e->args.push_back(std::move(a));
             if (c == T::BETWEEN) {
@@ -410,6 +689,17 @@ private:
             }
             else if (c == T::IN_LIST) {
                 for (auto& x: exprs(get(n, T::ARGS))) e->args.push_back(std::move(x));
+            }
+            else if (op_text(get(n, T::OP)) == "similar") {
+                // gram.y's: a [NOT] SIMILAR TO p [ESCAPE e] is a ~ similar_to_escape(p[, e]).
+                auto e2 = node(EK::binary, e->pos);
+                e2->op = e->negated ? "!~" : "~";
+                e2->args.push_back(std::move(e->args[0]));
+                std::vector<ExprP> fa;
+                fa.push_back(expr(get(n, T::RHS)));
+                if (has(n, T::ESCAPE)) fa.push_back(expr(get(n, T::ESCAPE)));
+                e2->args.push_back(func("similar_to_escape", e->pos, std::move(fa)));
+                return e2;
             }
             else {
                 e->op = op_text(get(n, T::OP));
@@ -489,9 +779,238 @@ private:
         }
         case T::WORD: return literal(Lit::string, p, ident(get(n, T::VALUE)));
         case T::TRIM: return trim(n, p);
+        case T::JSON_CTOR: return json_ctor(n, p);
+        case T::JSON_FUNC: return json_func(n, p);
+        case T::IS_JSON: {
+            auto a = expr(get(n, T::LHS));
+            auto e = node(EK::is_json, a->pos);
+            e->negated = has(n, T::NEG);
+            e->json = std::make_shared<JsonClause>();
+            e->json->form = has(n, T::KIND) ? lower(text_of(get(n, T::KIND))) : "value";
+            if (has(n, T::UNIQUE)) e->json->unique = lower(text_of(get(get(n, T::UNIQUE), T::VALUE))) == "with";
+            e->args.push_back(std::move(a));
+            return e;
+        }
         case T::FUNC: return call(n, p);
         default: return literal(Lit::null, p, "NULL");   // not an expression: the grammar's bug
         }
+    }
+
+    // SQL/JSON's constructors (J4.1): EK::json_ctor, the binder makes them.
+    JsonFormat json_format(AnyVal f)
+    {
+        JsonFormat r;
+        if (f.is_null()) return r;
+        r.json = true;
+        r.pos = pos(f);
+        if (has(f, T::VALUE)) {
+            r.encoding = lower(ident(get(f, T::VALUE)));
+            r.enc_pos = pos(get(f, T::VALUE));
+        }
+        return r;
+    }
+
+    // JSON_EXISTS, JSON_VALUE, JSON_QUERY (J4.2).
+    // JSON_TABLE (J4.3): a FROM's function json_table, gram.y's checks.
+    TableRefP json_table(AnyVal n)
+    {
+        auto t = std::make_shared<TableRef>();
+        t->pos = pos(n);
+        t->kind = TableRef::K::function;
+        t->name = "json_table";
+        auto jt = std::make_shared<JsonTable>();
+        AnyVal ctx = get(n, T::VALUE);
+        jt->context = expr(get(ctx, T::VALUE));
+        jt->format = json_format(get(ctx, T::FORMAT));
+        jt->path = expr(get(n, T::RHS));
+        if (has(n, T::NAME)) {
+            jt->path_name = ident(get(n, T::NAME));
+            jt->name_pos = pos(get(n, T::NAME));
+        }
+        for (AnyVal a: items_of(get(n, T::ARGS))) {
+            AnyVal v = get(a, T::RHS);
+            jt->passing.push_back(expr(get(v, T::VALUE)));
+            jt->formats.push_back(json_format(get(v, T::FORMAT)));
+            jt->names.push_back(ident(get(a, T::LHS)));
+        }
+        if (has(n, T::LHS)) {
+            AnyVal b = get(get(n, T::LHS), T::RHS);
+            jt->on_error.pos = pos(b);
+            jt->on_error.kind = lower(text_of(get(b, T::OP)));
+            if (jt->on_error.kind == "empty") jt->on_error.kind = "empty_array";
+            if (jt->on_error.kind == "default") jt->on_error.def = 0;
+        }
+        jt->cols = json_table_cols(get(n, T::COLS), *jt);
+        alias(*t, get(n, T::ALIAS));
+        t->jtable = std::move(jt);
+        return t;
+    }
+
+    std::vector<JsonTableCol> json_table_cols(AnyVal list, const JsonTable& jt)
+    {
+        std::vector<JsonTableCol> r;
+        for (AnyVal c: items_of(list)) {
+            JsonTableCol col;
+            const auto op = has(c, T::OP) ? lower(text_of(get(c, T::OP))) : std::string{};
+            if (op == "nested") {
+                col.kind = JsonTableCol::K::nested;
+                if (has(c, T::NAME)) {
+                    col.name = ident(get(c, T::NAME));
+                    col.pos = pos(get(c, T::NAME));
+                }
+                auto pe = expr(get(c, T::RHS));
+                col.path = pe->text;
+                col.path_pos = pe->pos;
+                col.cols = json_table_cols(get(c, T::COLS), jt);
+                r.push_back(std::move(col));
+                continue;
+            }
+            col.name = ident(get(c, T::NAME));
+            col.pos = pos(c);
+            if (op == "ordinality") {
+                col.kind = JsonTableCol::K::ordinality;
+                r.push_back(std::move(col));
+                continue;
+            }
+            col.kind = op == "exists" ? JsonTableCol::K::exists : JsonTableCol::K::value;
+            // The column's function: its args[0] (the row's item) none.
+            auto e = node(EK::json_ctor, col.pos);
+            auto j = std::make_shared<JsonClause>();
+            j->column = col.name;
+            const auto fmt = json_format(get(c, T::FORMAT));
+            j->form = op == "exists" ? "json_exists" : fmt.json ? "json_query" : "json_value";
+            e->args.push_back(nullptr);
+            j->formats.push_back(JsonFormat{});
+            if (has(c, T::RHS)) e->args.push_back(expr(get(c, T::RHS)));
+            else {
+                // transformJsonTableColumn's default: '$."name"'.
+                std::string path = "$.";
+                json_escape(path, col.name);
+                e->args.push_back(literal(Lit::string, col.pos, std::move(path)));
+            }
+            j->formats.push_back(JsonFormat{});
+            for (size_t i = 0; i < jt.names.size(); i++) {
+                e->args.push_back(nullptr);
+                j->formats.push_back(jt.formats[i]);
+                j->names.push_back(jt.names[i]);
+            }
+            j->returning = true;
+            j->ret = type(get(c, T::TYPE));
+            j->ret_pos = pos(get(c, T::TYPE));
+            j->ret_format = fmt;
+            if (has(c, T::KIND)) {
+                const auto w = lower(text_of(get(get(c, T::KIND), T::VALUE)));
+                j->wrapper = w == "without" ? 0 : w == "conditional" ? 2 : 1;
+            }
+            if (has(c, T::QUOTES)) j->quotes = lower(text_of(get(get(c, T::QUOTES), T::VALUE))) == "omit" ? 1 : 0;
+            json_behaviors(get(c, T::LHS), *e, *j);
+            e->json = std::move(j);
+            col.fn = std::move(e);
+            r.push_back(std::move(col));
+        }
+        return r;
+    }
+
+    void json_behaviors(AnyVal bs, Expr& e, JsonClause& j)
+    {
+        auto behavior = [&](AnyVal b, JsonClause::Behavior& out) {
+            if (b.is_null()) return;
+            out.pos = pos(b);
+            out.kind = lower(text_of(get(b, T::OP)));
+            if (out.kind == "empty") {
+                out.kind = has(b, T::KIND) && lower(text_of(get(b, T::KIND))) == "object" ? "empty_object" : "empty_array";
+            }
+            if (out.kind == "default") {
+                out.def = int(e.args.size());
+                e.args.push_back(expr(get(b, T::VALUE)));
+                j.formats.push_back(JsonFormat{});
+            }
+        };
+        if (bs.is_null()) return;
+        behavior(get(bs, T::LHS), j.on_empty);
+        behavior(get(bs, T::RHS), j.on_error);
+    }
+
+    ExprP json_func(AnyVal n, Pos p)
+    {
+        auto e = node(EK::json_ctor, p);
+        auto j = std::make_shared<JsonClause>();
+        j->form = lower(text_of(get(n, T::OP)));
+        AnyVal ctx = get(n, T::VALUE);
+        e->args.push_back(expr(get(ctx, T::VALUE)));
+        j->formats.push_back(json_format(get(ctx, T::FORMAT)));
+        e->args.push_back(expr(get(n, T::RHS)));
+        j->formats.push_back(JsonFormat{});
+        for (AnyVal a: items_of(get(n, T::ARGS))) {
+            AnyVal v = get(a, T::RHS);
+            e->args.push_back(expr(get(v, T::VALUE)));
+            j->formats.push_back(json_format(get(v, T::FORMAT)));
+            j->names.push_back(ident(get(a, T::LHS)));
+        }
+        if (has(n, T::RETURNING)) {
+            AnyVal r = get(n, T::RETURNING);
+            j->returning = true;
+            j->ret = type(get(r, T::TYPE));
+            j->ret_pos = pos(get(r, T::TYPE));
+            j->ret_format = json_format(get(r, T::FORMAT));
+        }
+        if (has(n, T::KIND)) {
+            const auto w = lower(text_of(get(get(n, T::KIND), T::VALUE)));
+            j->wrapper = w == "without" ? 0 : w == "conditional" ? 2 : 1;
+        }
+        if (has(n, T::QUOTES)) j->quotes = lower(text_of(get(get(n, T::QUOTES), T::VALUE))) == "omit" ? 1 : 0;
+        json_behaviors(get(n, T::LHS), *e, *j);
+        e->json = std::move(j);
+        return e;
+    }
+
+    ExprP json_ctor(AnyVal n, Pos p)
+    {
+        auto e = node(EK::json_ctor, p);
+        auto j = std::make_shared<JsonClause>();
+        j->form = lower(text_of(get(n, T::OP)));
+        auto arg = [&](AnyVal a) {
+            if (code_of(a) == T::JSON_ARG) {
+                e->args.push_back(expr(get(a, T::VALUE)));
+                j->formats.push_back(json_format(get(a, T::FORMAT)));
+            }
+            else {
+                e->args.push_back(expr(a));
+                j->formats.push_back(JsonFormat{});
+            }
+        };
+        auto kv = [&](AnyVal a) {
+            e->args.push_back(expr(get(a, T::LHS)));
+            j->formats.push_back(JsonFormat{});
+            arg(get(a, T::RHS));
+        };
+        AnyVal args = get(n, T::ARGS);
+        if (!args.is_null()) {
+            if (code_of(args) == T::JSON_KV) kv(args);
+            else if (code_of(args) == T::LIST) {
+                for (AnyVal a: items_of(args)) {
+                    if (code_of(a) == T::JSON_KV) kv(a);
+                    else arg(a);
+                }
+            }
+            else arg(args);
+        }
+        if (has(n, T::QUERY)) e->query = query(get(n, T::QUERY));
+        j->format = json_format(get(n, T::FORMAT));
+        if (has(n, T::NULLS)) j->absent = lower(text_of(get(get(n, T::NULLS), T::VALUE))) == "absent";
+        if (has(n, T::UNIQUE)) j->unique = lower(text_of(get(get(n, T::UNIQUE), T::VALUE))) == "with";
+        if (has(n, T::RETURNING)) {
+            AnyVal r = get(n, T::RETURNING);
+            j->returning = true;
+            j->ret = type(get(r, T::TYPE));
+            j->ret_pos = pos(get(r, T::TYPE));
+            j->ret_format = json_format(get(r, T::FORMAT));
+        }
+        e->agg_order = order(get(n, T::ORDER));
+        e->filter = opt_expr(get(n, T::FILTER));
+        if (has(n, T::OVER)) e->over = window(get(n, T::OVER));
+        e->json = std::move(j);
+        return e;
     }
 
     // trim([LEADING | TRAILING | BOTH] [chars] FROM s), trim(s[, chars]): btrim, ltrim, rtrim.
@@ -526,7 +1045,10 @@ private:
         // functions, or the binder's 42883).
         auto [schema, name] = qname(get(n, T::NAME));
         if (!schema.empty() && schema != "pg_catalog") name = schema + "." + name;
-        auto args = exprs(get(n, T::ARGS));
+        std::vector<std::string> arg_names;
+        std::vector<Pos> arg_name_pos;
+        int variadic = -1;
+        auto args = call_args(get(n, T::ARGS), arg_names, arg_name_pos, variadic);
         AnyVal tail = get(n, T::TAIL);
         if (!tail.is_null()) {
             // SQL's forms: substring(s FROM a FOR b) as substring(s, a, b), position(a IN s)
@@ -537,7 +1059,7 @@ private:
                 return func("strpos", p, {std::move(a), std::move(args[0])});
             }
             if (kw != "in" && name == "substring" && args.size() == 1) {
-                if (kw == "from") {
+                if (kw == "from" || kw == "similar") {
                     args.push_back(std::move(a));
                     if (has(tail, T::RHS)) args.push_back(expr(get(tail, T::RHS)));
                 }
@@ -551,6 +1073,9 @@ private:
             return func(name + " " + kw, p, std::move(args));
         }
         auto e = func(std::move(name), p, std::move(args));
+        e->arg_names = std::move(arg_names);
+        e->arg_name_pos = std::move(arg_name_pos);
+        e->variadic = variadic;
         e->star = has(n, T::STAR);
         e->distinct = has(n, T::DISTINCT);
         e->agg_order = order(get(n, T::ORDER));
@@ -672,10 +1197,11 @@ private:
             q->distinct = true;
             q->distinct_on = exprs(get(d, T::ARGS));
         }
-        q->items = select_items(get(n, T::ITEMS));
+        if (has(n, T::ITEMS)) q->items = select_items(get(n, T::ITEMS));
+        else q->items.push_back(SelectItem{nullptr, {}, true, {}});   // TABLE name
         for (AnyVal t: items_of(get(n, T::FROM))) q->from.push_back(table(t));
         q->where = opt_expr(get(n, T::WHERE));
-        q->group = exprs(get(n, T::GROUP));
+        group_by(*q, get(n, T::GROUP));
         q->having = opt_expr(get(n, T::HAVING));
         return q;
     }
@@ -714,6 +1240,7 @@ private:
             t->query = query(get(n, T::QUERY));
             alias(*t, get(n, T::ALIAS));
             return t;
+        case T::JSON_TABLE: return json_table(n);
         case T::LATERAL: {
             auto x = table(get(n, T::VALUE));
             if (x->kind == TableRef::K::subquery) x->lateral = true;
@@ -746,8 +1273,9 @@ private:
             t->name_end = t->pos + Pos(text(get(n, T::NAME)).size());
             if (has(n, T::ARGS)) {
                 t->kind = TableRef::K::function;
-                t->args = exprs(get(get(n, T::ARGS), T::ARGS));
+                t->args = call_args(get(get(n, T::ARGS), T::ARGS), t->arg_names, t->arg_name_pos, t->variadic);
             }
+            t->ordinality = has(n, T::OP);
             alias(*t, get(n, T::ALIAS));
             return t;
         }
@@ -792,6 +1320,105 @@ private:
         return r;
     }
 
+    // COPY (docs/sql-copy-design.md): gram.y's CopyStmt, its options as DefElems.
+    StmtP copy_stmt(AnyVal n)
+    {
+        auto s = make(SK::copy, n);
+        auto c = std::make_shared<CopyDef>();
+        c->from = lower(text_of(get(n, T::OP))) == "from";
+        c->program = has(n, T::KIND);
+        const AnyVal target = get(n, T::VALUE);
+        if (code_of(target) == T::LIT_STR) c->file = str_value(target);
+        else c->stdio = true;
+        if (has(n, T::QUERY)) {
+            s->inner = stmt(get(n, T::QUERY));
+            // The query form's error is at its TO (gram.y's @5); the table form's has none
+            // (@8, copy_delimiter, empty).
+            Pos at = end_of(get(n, T::QUERY), s->pos);
+            while (at < src_.size() && (std::isspace(static_cast<unsigned char>(src_[at])) || src_[at] == ')')) at++;
+            c->program_stdio_pos = at;
+        }
+        else {
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            for (AnyVal x: items_of(get(n, T::COLS))) s->cols.push_back(ident(x));
+            if (has(n, T::WHERE)) {
+                c->where_pos = pos(get(n, T::WHERE));
+                s->where = expr(get(get(n, T::WHERE), T::VALUE));
+            }
+        }
+        // A name or keyword: a quoted one as written (Q-R21: its quotes were kept).
+        auto word = [&](AnyVal v) { return ident(v); };
+        auto arg = [&](CopyOpt& o, AnyVal v) {
+            if (v.is_null()) return;
+            if (code_of(v) == T::LIT_STR) {
+                o.arg = CopyOpt::Arg::string;
+                o.value = str_value(v);
+            }
+            else if (code_of(v) == T::LIST && has(v, T::VALUE)) {   // a signed number
+                o.arg = CopyOpt::Arg::number;
+                o.value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE)));
+            }
+            else if (code_of(v) == T::LIST) {
+                o.arg = CopyOpt::Arg::list;
+                for (AnyVal x: items_of(v)) o.list.push_back(code_of(x) == T::LIT_STR ? str_value(x) : word(x));
+            }
+            else if (text_of(v) == "*") {
+                o.arg = CopyOpt::Arg::star;
+            }
+            else {
+                o.arg = CopyOpt::Arg::word;
+                o.value = word(v);
+            }
+        };
+        auto old = [&](AnyVal o) {
+            CopyOpt x;
+            x.pos = pos(o);
+            const auto w = lower(text_of(get(o, T::OP)));
+            if (w == "binary" || w == "csv" || w == "json") {
+                x.name = "format";
+                x.arg = CopyOpt::Arg::string;
+                x.value = w;
+            }
+            else if (w == "delimiters") {
+                x.name = "delimiter";
+                x.pos = pos(get(o, T::OP));
+                arg(x, get(o, T::VALUE));
+            }
+            else if (w == "force") {
+                const auto k = lower(text_of(get(o, T::NAME)));
+                x.name = k == "quote" ? "force_quote" : k == "not" ? "force_not_null" : "force_null";
+                const AnyVal v = get(o, T::VALUE);
+                if (code_of(v) == T::LIST) {
+                    x.arg = CopyOpt::Arg::list;
+                    for (AnyVal i: items_of(v)) x.list.push_back(ident(i));
+                }
+                else {
+                    x.arg = CopyOpt::Arg::star;
+                }
+            }
+            else {
+                x.name = w;
+                arg(x, get(o, T::VALUE));
+            }
+            c->opts.push_back(std::move(x));
+        };
+        if (has(n, T::FORMAT)) old(get(n, T::FORMAT));
+        if (has(n, T::TAIL)) old(get(n, T::TAIL));
+        for (AnyVal o: items_of(get(n, T::ITEMS))) {
+            if (has(o, T::OP)) {
+                old(o);
+                continue;
+            }
+            CopyOpt x;
+            x.pos = pos(o);
+            x.name = word(get(o, T::NAME));
+            arg(x, get(o, T::VALUE));
+            c->opts.push_back(std::move(x));
+        }
+        s->copy = std::move(c);
+        return s;
+    }
+
     StmtP make(SK kind, AnyVal n)
     {
         auto s = std::make_shared<Stmt>();
@@ -834,6 +1461,7 @@ private:
             }
             return s;
         }
+        case T::COPY: return copy_stmt(n);
         case T::SET_TRANSACTION: {
             auto s = make(SK::set_transaction, n);
             s->or_replace = has(n, T::OP);
@@ -847,13 +1475,31 @@ private:
             s->if_not_exists = has(n, T::IF_EXISTS);
             if (has(n, T::NAME)) s->name = ident(get(n, T::NAME));
             std::tie(s->table_schema, s->table) = qname(get(n, T::TABLE));
-            if (has(n, T::OP)) s->object_kind = lower(text_of(get(n, T::OP)));   // USING method
-            for (AnyVal c: items_of(get(n, T::COLS))) s->cols.push_back(ident(get(c, T::NAME)));
+            // USING method; an opclass: identifiers, a quoted one's case kept
+            // (Q-R25: "gin" was ""gin"", "JSONB_OPS" jsonb_ops); pg_catalog's
+            // qualified, another schema's none (42704 of its name).
+            if (has(n, T::OP)) s->object_kind = ident(get(n, T::OP));
+            for (AnyVal c: items_of(get(n, T::COLS))) {
+                s->cols.push_back(ident(get(c, T::NAME)));
+                std::string oc;
+                if (has(c, T::OP)) {
+                    const AnyVal o = get(c, T::OP);
+                    if (code_of(o) == T::QNAME) {
+                        const auto schema = ident(get(o, T::SCHEMA));
+                        oc = ident(get(o, T::NAME));
+                        if (schema != "pg_catalog") oc = schema + "." + oc;
+                    }
+                    else oc = ident(o);
+                }
+                s->opclasses.push_back(std::move(oc));
+            }
             return s;
         }
         case T::CREATE_VIEW: {
             auto s = make(SK::create_view, n);
             s->or_replace = has(n, T::OP);
+            s->temp = has(n, T::KIND);
+            s->name_pos = pos(get(n, T::NAME));
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->cols = names(get(n, T::COLS));
             s->query = query(get(n, T::QUERY));
@@ -917,24 +1563,45 @@ private:
         case T::SET_VAR: {
             auto s = make(SK::set, n);
             s->name = lower(ident(get(n, T::NAME)));
+            s->local = has(n, T::OP);
+            const bool time_zone = s->name == "time";   // SET TIME ZONE
+            if (time_zone) s->name = "timezone";
             for (AnyVal v: items_of(get(n, T::ITEMS))) {
                 if (code_of(v) == T::DEFAULT_VALUE) {
                     s->values.clear();
                     break;
                 }
                 if (code_of(v) == T::LIT_STR) {
-                    s->values.push_back(string_value(text_of(get(v, T::VALUE))));
+                    s->values.push_back(str_value(v));
                 }
                 else if (code_of(v) == T::LIT_INT || code_of(v) == T::LIT_DEC) {
-                    s->values.push_back(std::string(text_of(get(v, T::VALUE))));
+                    // SET x = -3: PostgreSQL's NumericOnly, signed.
+                    s->values.push_back((has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE))));
                 }
                 else {
                     s->values.push_back(ident(v));
                 }
             }
+            // SET TIME ZONE LOCAL: the default.
+            if (time_zone && s->values.size() == 1 && lower(s->values[0]) == "local" && code_of(items_of(get(n, T::ITEMS))[0]) != T::LIT_STR) {
+                s->values.clear();
+            }
             return s;
         }
         case T::CHECKPOINT: return make(SK::checkpoint, n);
+        case T::NOTIFY: {
+            const auto w = lower(text_of(get(n, T::OP)));
+            auto s = make(w == "listen" ? SK::listen : w == "unlisten" ? SK::unlisten : SK::notify, n);
+            if (has(n, T::NAME)) s->name = ident(get(n, T::NAME));
+            if (has(n, T::VALUE)) s->values.push_back(str_value(get(n, T::VALUE)));
+            return s;
+        }
+        case T::DISCARD: {
+            auto s = make(SK::discard, n);
+            s->object_kind = lower(text_of(get(n, T::OP)));
+            if (s->object_kind == "temporary") s->object_kind = "temp";
+            return s;
+        }
         case T::DECLARE_CURSOR: {
             auto s = make(SK::declare_cursor, n);
             s->name = ident(get(n, T::NAME));
@@ -1003,6 +1670,7 @@ private:
         case T::SHOW: {
             auto s = make(SK::show, n);
             s->name = lower(ident(get(n, T::NAME)));
+            if (s->name == "time") s->name = "timezone";   // SHOW TIME ZONE
             return s;
         }
         case T::INSERT: {
@@ -1174,7 +1842,15 @@ private:
         auto s = make(SK::create_table, n);
         std::tie(s->schema, s->name) = qname(get(n, T::NAME));
         s->if_not_exists = has(n, T::IF_EXISTS);
+        s->temp = has(n, T::KIND);
+        s->name_pos = pos(get(n, T::NAME));
         AnyVal body = get(n, T::BODY);
+        // ON COMMIT: after the columns, before AS query.
+        for (AnyVal at: {n, body}) {
+            if (!has(at, T::OP)) continue;
+            const auto w = lower(text_of(get(get(at, T::OP), T::VALUE)));
+            s->on_commit = w == "preserve" ? 'p' : w == "delete" ? 'd' : 'x';
+        }
         if (code_of(body) == T::TABLE_AS) {
             s->names = names(get(body, T::COLS));
             s->query = query(get(body, T::QUERY));
@@ -1184,6 +1860,30 @@ private:
         for (AnyVal e: items_of(get(body, T::ITEMS))) {
             switch (code_of(e)) {
             case T::COLUMN_DEF: s->columns.push_back(column(cs, e)); break;
+            case T::TABLE_LIKE: {
+                TableLike l;
+                std::tie(l.schema, l.name) = qname(get(e, T::NAME));
+                l.at = s->columns.size();
+                l.pos = pos(get(e, T::NAME));
+                for (AnyVal o: items_of(get(e, T::ITEMS))) {
+                    const bool inc = lower(ident(get(o, T::VALUE))) == "including";
+                    const bool exc = lower(ident(get(o, T::VALUE))) == "excluding";
+                    AnyVal w = get(o, T::NAME);
+                    const std::string what = lower(code_of(w) == T::WORD ? std::string(text_of(get(w, T::VALUE))) : ident(w));
+                    static const std::pair<std::string_view, uint32_t> words[] = {
+                        {"defaults", LikeDefaults}, {"constraints", LikeConstraints}, {"indexes", LikeIndexes},
+                        {"all", LikeDefaults | LikeConstraints | LikeIndexes}, {"comments", 0}, {"compression", 0},
+                        {"generated", 0}, {"identity", 0}, {"statistics", 0}, {"storage", 0}};
+                    const auto* f = std::ranges::find_if(words, [&](const auto& x) { return x.first == what; });
+                    if ((!inc && !exc) || f == std::end(words)) {
+                        if (l.bad_option.empty()) l.bad_option = inc || exc ? what : lower(ident(get(o, T::VALUE)));
+                        continue;
+                    }
+                    l.including = inc ? l.including | f->second : l.including & ~f->second;
+                }
+                s->likes.push_back(std::move(l));
+                break;
+            }
             case T::NAMED_CONSTRAINT:
                 table_constraint(cs, get(e, T::VALUE));
                 cs.name_last(ident(get(e, T::NAME)));
@@ -1201,6 +1901,7 @@ private:
     }
 
     std::string_view src_;
+    std::string_view orig_;
     std::vector<ExprP> qparams_;
 };
 
@@ -1259,20 +1960,222 @@ std::string_view token_at(std::string_view src, size_t offset)
 
 }
 
+// The first literal or comment the text does not close, scan.l's lexer
+// errors: its start and the message (none: nullopt).
+std::optional<std::pair<size_t, const char*>> unterminated(std::string_view src)
+{
+    const size_t n = src.size();
+    auto ident_char = [](char x) { return std::isalnum(uint8_t(x)) || x == '_' || x == '$' || uint8_t(x) >= 0x80; };
+    for (size_t i = 0; i < n;) {
+        const char c = src[i];
+        if (c == '\'' || c == '"') {
+            const bool escapes = c == '\'' && i > 0 && (src[i - 1] == 'E' || src[i - 1] == 'e')
+                                 && !(i > 1 && ident_char(src[i - 2]));
+            size_t j = i + 1;
+            bool closed = false;
+            while (j < n) {
+                if (escapes && src[j] == '\\') { j += 2; continue; }
+                if (src[j] == c) {
+                    if (j + 1 < n && src[j + 1] == c) { j += 2; continue; }
+                    closed = true;
+                    break;
+                }
+                j++;
+            }
+            if (!closed) {
+                const size_t at = escapes ? i - 1 : i;
+                return std::pair{at, c == '"' ? "unterminated quoted identifier" : "unterminated quoted string"};
+            }
+            i = j + 1;
+            continue;
+        }
+        if (c == '-' && i + 1 < n && src[i + 1] == '-') {
+            const size_t e = src.find('\n', i);
+            i = e == std::string_view::npos ? n : e;
+            continue;
+        }
+        if (c == '$') {
+            if (i > 0 && ident_char(src[i - 1])) {
+                i++;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < n && (std::isalnum(uint8_t(src[j])) || src[j] == '_' || uint8_t(src[j]) >= 0x80)) j++;
+            if (j < n && src[j] == '$' && !(j > i + 1 && std::isdigit(uint8_t(src[i + 1])))) {
+                const std::string_view tag = src.substr(i, j - i + 1);
+                const size_t end = src.find(tag, j + 1);
+                if (end == std::string_view::npos) return std::pair{i, "unterminated dollar-quoted string"};
+                i = end + tag.size();
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            int depth = 0;
+            size_t j = i;
+            while (j < n) {
+                if (src[j] == '/' && j + 1 < n && src[j + 1] == '*') {
+                    depth++;
+                    j += 2;
+                }
+                else if (src[j] == '*' && j + 1 < n && src[j + 1] == '/') {
+                    j += 2;
+                    if (--depth == 0) break;
+                }
+                else j++;
+            }
+            if (depth > 0) return std::pair{i, "unterminated /* comment"};
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    return std::nullopt;
+}
+
+// PostgreSQL's comments nest (/* /* */ */); the grammar's skip rule does
+// not. A text with a nested one is parsed with its comments blanked (their
+// bytes spaces, newlines kept: the positions stay), so a comment ends where
+// PostgreSQL's does (Q-R10: msql_exec and the prepare/tail loop split
+// `SELECT 1 /* /* */; SELECT 2; /* */` differently).
+// A dollar-quoted string with a tag ($q$...$q$, F57): the grammar's lexer
+// has no back-references, so it is parsed as `$$xx...xx$$` of the same length
+// (newlines kept), its value read from the original text (Lower::orig_).
+// Nothing to change: nullopt.
+std::optional<std::string> blank_nested_comments(std::string_view src)
+{
+    if (src.find("/*") == std::string_view::npos && src.find('$') == std::string_view::npos) return std::nullopt;
+    std::string out(src);
+    bool nested = false, masked = false;
+    auto ident_char = [](char x) { return std::isalnum(uint8_t(x)) || x == '_' || x == '$' || uint8_t(x) >= 0x80; };
+    const size_t n = src.size();
+    for (size_t i = 0; i < n;) {
+        const char c = src[i];
+        if (c == '\'' || c == '"') {
+            const bool escapes = c == '\'' && i > 0 && (src[i - 1] == 'E' || src[i - 1] == 'e');
+            size_t j = i + 1;
+            while (j < n) {
+                if (escapes && src[j] == '\\') { j += 2; continue; }
+                if (src[j] == c) {
+                    if (j + 1 < n && src[j + 1] == c) { j += 2; continue; }
+                    break;
+                }
+                j++;
+            }
+            i = j + 1;
+            continue;
+        }
+        if (c == '-' && i + 1 < n && src[i + 1] == '-') {
+            const size_t e = src.find('\n', i);
+            i = e == std::string_view::npos ? n : e;
+            continue;
+        }
+        if (c == '$') {
+            // An identifier's `$` (a$b) starts no string (scan.l's).
+            if (i > 0 && ident_char(src[i - 1])) {
+                i++;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < n && (std::isalnum(uint8_t(src[j])) || src[j] == '_' || uint8_t(src[j]) >= 0x80)) j++;
+            if (j < n && src[j] == '$' && !(j > i + 1 && std::isdigit(uint8_t(src[i + 1])))) {
+                const std::string_view tag = src.substr(i, j - i + 1);
+                const size_t end = src.find(tag, j + 1);
+                if (end != std::string_view::npos && tag.size() > 2) {
+                    const size_t stop = end + tag.size();
+                    out[i] = out[i + 1] = '$';
+                    for (size_t k = i + 2; k + 2 < stop; k++) out[k] = src[k] == '\n' ? '\n' : 'x';
+                    out[stop - 2] = out[stop - 1] = '$';
+                    masked = true;
+                }
+                i = end == std::string_view::npos ? n : end + tag.size();
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            int depth = 0;
+            size_t j = i;
+            while (j < n) {
+                if (src[j] == '/' && j + 1 < n && src[j + 1] == '*') {
+                    if (++depth > 1) nested = true;
+                    j += 2;
+                }
+                else if (src[j] == '*' && j + 1 < n && src[j + 1] == '/') {
+                    j += 2;
+                    if (--depth == 0) break;
+                }
+                else j++;
+            }
+            if (depth > 0) return std::nullopt;   // unterminated: the parser's error
+            for (size_t k = i; k < j; k++) {
+                if (out[k] != '\n') out[k] = ' ';
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    if (!nested && !masked) return std::nullopt;
+    return out;
+}
+
 Expected<std::vector<StmtP>> parse_sql(std::string_view source)
 {
+    StackAnchor anchor;
+    LOGOS_TRY_VOID(check_nesting(source));
+    const std::string_view original = source;
+    const auto blanked = blank_nested_comments(source);
+    if (blanked) source = *blanked;
     sql_grammar::SqlParser p(source);
     auto doc = p.parse_script();
     if (!doc || doc.root().is_null() || !p.at_eof()) {
         const auto last = p.furthest_text();
         const size_t from = last.data() ? size_t(last.data() - source.data()) + last.size() : 0;
-        const auto text = token_at(source, from);
+        const auto text = token_at(original, from);   // as written (a masked $tag$ string's)
         // PostgreSQL's: the message names the token, the position (S1) says where.
-        const size_t at = text.empty() ? source.size() : size_t(text.data() - source.data());
+        const size_t at = text.empty() ? original.size() : size_t(text.data() - original.data());
+        // A literal not closed before the error's place: the lexer's error, its
+        // text to the input's end (scan.l's).
+        if (auto u = unterminated(original); u && u->first <= at) {
+            return make_error(ErrorCode::PARSE_ERROR, "{} at or near \"{}\" (SQLSTATE 42601 at {})", u->second,
+                              original.substr(u->first), u->first);
+        }
+        // A number run into a name (scan.l's *_junk, the grammar's NUMJUNK).
+        const bool junk = !text.empty() && (std::isdigit(static_cast<unsigned char>(text[0])) || text[0] == '.') &&
+                          text.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") != std::string_view::npos;
+        if (junk) {
+            std::string_view t = text;
+            // "1e+": the sign is the literal's too (scan.l's realfail).
+            const size_t end = size_t(t.data() - original.data()) + t.size();
+            if ((t.back() == 'e' || t.back() == 'E') && end < original.size() && (original[end] == '+' || original[end] == '-')) {
+                t = original.substr(size_t(t.data() - original.data()), t.size() + 1);
+            }
+            // A prefix without its digits: scan.l's {hex,oct,bin}fail.
+            const char* kind = t.size() >= 2 && t[0] == '0' ? (t[1] == 'x' || t[1] == 'X') ? "hexadecimal"
+                                                             : (t[1] == 'o' || t[1] == 'O') ? "octal"
+                                                             : (t[1] == 'b' || t[1] == 'B') ? "binary" : nullptr
+                                                            : nullptr;
+            if (kind && (t.size() == 2 || t[2] == '_')) {
+                return make_error(ErrorCode::PARSE_ERROR, "invalid {} integer at or near \"{}\" (SQLSTATE 42601 at {})", kind,
+                                  t, at);
+            }
+            return make_error(ErrorCode::PARSE_ERROR, "trailing junk after numeric literal at or near \"{}\" (SQLSTATE 42601 at {})",
+                              t, at);
+        }
         return make_error(ErrorCode::PARSE_ERROR, "syntax error at {} (SQLSTATE 42601 at {})",
                           text.empty() ? std::string("end of input") : std::format("or near \"{}\"", text), at);
     }
-    return Lower(source).script(doc.root());
+    Lower lower(source, original);
+    auto r = lower.script(doc.root());
+    if (lower.too_deep) return stack_depth_error();
+    if (lower.nonassoc) {
+        return make_error(ErrorCode::PARSE_ERROR, "syntax error at or near \"{}\" (SQLSTATE 42601 at {})", lower.nonassoc->second,
+                          lower.nonassoc->first);
+    }
+    return r;
 }
 
 }

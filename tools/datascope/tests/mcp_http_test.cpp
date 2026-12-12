@@ -652,6 +652,88 @@ HTTP_TEST(mcp_http_options)
     CHECK(!decode_base64("abc") && !decode_base64("a=bc") && !decode_base64("ab!c"), "invalid base64");
 }
 
+// docs/sql-interrupt.md (M-R20; M-R10's open item): an endless query is bounded
+// by the request budget, cancelled by notifications/cancelled, and by stop();
+// another session answers after it.
+HTTP_TEST(mcp_http_interrupt)
+{
+    using namespace std::chrono_literals;
+    const std::string ENDLESS = R"({"sql":"WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t"})";
+    auto secs = [](auto d) {return std::chrono::duration_cast<std::chrono::milliseconds>(d).count() / 1000.0;};
+
+    {
+        auto o = test_options();
+        o.mcp.query_budget = 200ms;
+        auto server = REQUIRE_OK(McpHttpServer::start(o));
+        McpClient c(server->port());
+        auto t0 = std::chrono::steady_clock::now();
+        auto r = c.modern_tool("query", ENDLESS);
+        auto took = std::chrono::steady_clock::now() - t0;
+        CHECK(contains_text(r, "57014") && contains_text(r, "statement timeout"), "the budget stops an endless query: " + r.body);
+        CHECK(took < 10s, "within the budget and a poll (" + std::to_string(secs(took)) + " s)");
+        auto q = c.modern_tool("query", R"({"sql":"SELECT 40 + 2"})");
+        CHECK(contains(tool_text(q), "42"), "the next query answers");
+        REQUIRE_OK(server->stop());
+    }
+
+    auto o = test_options();
+    o.mcp.query_budget = 0ms;
+    auto server = REQUIRE_OK(McpHttpServer::start(o));
+    const uint16_t port = server->port();
+
+    // Legacy sessions: A runs an endless query; B's request waits behind it on
+    // the worker and is cancelled there; then A's is cancelled; C answers.
+    McpClient a(port), b(port), c(port);
+    CHECK(a.initialize().status == 200, "initialize a");
+    CHECK(b.initialize().status == 200, "initialize b");
+    CHECK(c.initialize().status == 200, "initialize c");
+    auto cancel = [&](McpClient& owner, int id) {
+        McpClient side(port);
+        side.session = owner.session;
+        auto r = side.post(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":)" + std::to_string(id) +
+                           R"(,"reason":"test"}})", {{"MCP-Protocol-Version", owner.version}});
+        return r.status;
+    };
+
+    ClientResponse ra, rb;
+    const int a_id = a.next_id, b_id = b.next_id;
+    fibers::fiber fa([&] {ra = a.legacy_tool("query", ENDLESS);});
+    reactor::engine().sleep_for(100ms);
+    fibers::fiber fb([&] {rb = b.legacy_tool("query", R"({"sql":"SELECT 1"})");});
+    reactor::engine().sleep_for(50ms);
+    CHECK(cancel(b, b_id) == 202, "a cancel of the queued request: 202");
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(cancel(a, a_id) == 202, "a cancel of the running request: 202");
+    REQUIRE_OK(fa.join());
+    REQUIRE_OK(fb.join());
+    auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(contains_text(ra, "57014") && contains_text(ra, "user request"), "the running request is cancelled: " + ra.body);
+    CHECK(took < 10s, "promptly (" + std::to_string(secs(took)) + " s)");
+    CHECK(error_code(rb) == mcp_error::request_cancelled, "the queued request is answered without running: " + rb.body);
+    CHECK(cancel(a, 9999) == 202, "a cancel of an unknown request: 202, nothing happens");
+    auto q = c.legacy_tool("query", R"({"sql":"SELECT 40 + 2"})");
+    CHECK(contains(tool_text(q), "42"), "another session answers");
+    auto again = a.legacy_tool("query", R"({"sql":"SELECT 7"})");
+    CHECK(contains(tool_text(again), "7") && !contains_text(again, "57014"), "the cancelled session's next query runs");
+    CHECK(server->stats().cancels == 3, "stats: 3 cancels");
+
+    // stop() cancels what runs.
+    ClientResponse rs;
+    bool answered = false;
+    fibers::fiber fs([&] {
+        McpClient d(port);
+        rs = d.modern_tool("query", ENDLESS);
+        answered = true;
+    });
+    reactor::engine().sleep_for(100ms);
+    t0 = std::chrono::steady_clock::now();
+    REQUIRE_OK(server->stop(std::chrono::milliseconds(5000)));
+    took = std::chrono::steady_clock::now() - t0;
+    REQUIRE_OK(fs.join());
+    CHECK(took < 5s, "stop() does not wait for the endless query (" + std::to_string(secs(took)) + " s)");
+    CHECK(answered && contains_text(rs, "57014"), "the query is answered, cancelled: " + rs.body);
+}
+
 // The datascope binary: `mcp --http` with the token from the environment,
 // stopped by SIGTERM.
 HTTP_TEST(mcp_http_cli)

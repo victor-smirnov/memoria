@@ -14,6 +14,8 @@
 
 // ADR 0062 R11g: Uid256 and Uid64 as Writ user datatypes (writ_datatypes.hpp).
 
+#include <mutex>
+#include <string_view>
 #include <memoria/core/tools/writ_datatypes.hpp>
 #include <memoria/core/datatypes/catalog.hpp>
 #include <memoria/core/error.hpp>
@@ -35,17 +37,17 @@ template <typename UID>
 UID load(const uint8_t* v) { UID u; std::memcpy(&u, v, sizeof(UID)); return u; }
 
 template <typename UID>
-void uid_text(const uint8_t* v, std::string& out) { out += load<UID>(v).to_u8().to_std_string(); }
+void uid_text(const uint8_t* v, uint32_t, std::string& out) { out += load<UID>(v).to_u8().to_std_string(); }
 
 template <typename UID>
-int uid_compare(const uint8_t* a, const uint8_t* b) {
+int uid_compare(const uint8_t* a, uint32_t, const uint8_t* b, uint32_t) {
     UID x = load<UID>(a), y = load<UID>(b);
     return x < y ? -1 : (y < x ? 1 : 0);
 }
 
 // A UID256 read from a document: a type it has (its text panics for
 // another), and an empty one (TYPE0) all zero.
-const char* uid256_check(const uint8_t* v)
+const char* uid256_check(const uint8_t* v, uint32_t)
 {
     UID256 uid = load<UID256>(v);
     if (uid.type() > UID256::Type::TYPE3) {
@@ -58,9 +60,9 @@ const char* uid256_check(const uint8_t* v)
 }
 
 // The temporal types: an int64, ordered as integers.
-void int64_text(const uint8_t* v, std::string& out) { out += std::to_string(load<int64_t>(v)); }
+void int64_text(const uint8_t* v, uint32_t, std::string& out) { out += std::to_string(load<int64_t>(v)); }
 
-void interval_text(const uint8_t* v, std::string& out)
+void interval_text(const uint8_t* v, uint32_t, std::string& out)
 {
     int64_t us;
     int32_t days, months;
@@ -70,12 +72,12 @@ void interval_text(const uint8_t* v, std::string& out)
     out += std::to_string(months) + " mons " + std::to_string(days) + " days " + std::to_string(us) + " us";
 }
 
-int interval_compare(const uint8_t* a, const uint8_t* b) {
+int interval_compare(const uint8_t* a, uint32_t, const uint8_t* b, uint32_t) {
     const __int128 x = detail::dt_interval_span(a), y = detail::dt_interval_span(b);
     return x < y ? -1 : (y < x ? 1 : 0);
 }
 
-int int64_compare(const uint8_t* a, const uint8_t* b) {
+int int64_compare(const uint8_t* a, uint32_t, const uint8_t* b, uint32_t) {
     int64_t x = load<int64_t>(a), y = load<int64_t>(b);
     return x < y ? -1 : (y < x ? 1 : 0);
 }
@@ -99,28 +101,45 @@ Expected<logos::writ::AnyVal> make(logos::writ::Arena& arena, uint64_t code, con
 void register_writ_datatypes() {
     using logos::writ::UserDatatype;
     using logos::writ::find_user_datatype;
+    using namespace writ_udt;
     const UserDatatype types[] = {
         {.code = WRIT_UID256_CODE, .name = "memoria::Uid256", .size = 32,
-         .to_text = uid_text<UID256>, .check = uid256_check, .compare = uid_compare<UID256>},
+         .to_text = text<uid_text<UID256>, 32>, .check = check<uid256_check, 32>, .compare = compare<uid_compare<UID256>, 32>},
         {.code = WRIT_UID64_CODE, .name = "memoria::Uid64", .size = 8,
-         .to_text = uid_text<UID64>, .compare = uid_compare<UID64>},
+         .to_text = text<uid_text<UID64>, 8>, .compare = compare<uid_compare<UID64>, 8>},
         {.code = WritUserCode<UUID>, .name = "memoria::UUID", .size = 16,
-         .to_text = uid_text<UUID>, .compare = uid_compare<UUID>},
+         .to_text = text<uid_text<UUID>, 16>, .compare = compare<uid_compare<UUID>, 16>},
         {.code = WritUserCode<Timestamp>, .name = "memoria::Timestamp", .size = 8,
-         .to_text = int64_text, .compare = int64_compare},
+         .to_text = text<int64_text, 8>, .compare = compare<int64_compare, 8>},
         {.code = WritUserCode<TimestampWithTZ>, .name = "memoria::TimestampWithTZ", .size = 8,
-         .to_text = int64_text, .compare = int64_compare},
+         .to_text = text<int64_text, 8>, .compare = compare<int64_compare, 8>},
         {.code = WritUserCode<Date>, .name = "memoria::Date", .size = 8,
-         .to_text = int64_text, .compare = int64_compare},
+         .to_text = text<int64_text, 8>, .compare = compare<int64_compare, 8>},
         {.code = WritUserCode<Time>, .name = "memoria::Time", .size = 8,
-         .to_text = int64_text, .compare = int64_compare},
+         .to_text = text<int64_text, 8>, .compare = compare<int64_compare, 8>},
         {.code = WritUserCode<TimeWithTZ>, .name = "memoria::TimeWithTZ", .size = 8,
-         .to_text = int64_text, .compare = int64_compare},
+         .to_text = text<int64_text, 8>, .compare = compare<int64_compare, 8>},
         {.code = WritUserCode<Interval>, .name = "memoria::Interval", .size = 16,
-         .to_text = interval_text, .compare = interval_compare},
+         .to_text = text<interval_text, 16>, .compare = compare<interval_compare, 16>},
     };
+    // Two threads' first initialisations: the check and the registration
+    // are one step (M-R8: both passed the check, the second registration
+    // was refused and panicked).
+    static std::mutex registration;
+    std::lock_guard<std::mutex> lock(registration);
     for (const UserDatatype& dt: types) {
-        if (find_user_datatype(dt.code)) continue;
+        // Registered already: ours (a second initialisation), or another
+        // component's under our code, whose size the conversions would use
+        // (M-R16: a size not of whole words overflowed from_writ's buffer).
+        if (const UserDatatype* have = find_user_datatype(dt.code)) {
+            if (!have->name || std::string_view(have->name) != dt.name || have->size != dt.size ||
+                have->to_text != dt.to_text || have->compare != dt.compare || have->check != dt.check) {
+                panic("Writ datatype code {} is registered as '{}' ({} bytes), not as {}",
+                      dt.code, have->name ? have->name : "", have->size, dt.name);
+            }
+            continue;
+        }
+        if (dt.size % 8 != 0) panic("Writ datatype {}: {} bytes, not whole words", dt.name, dt.size);
         auto r = logos::writ::register_user_datatype(dt);
         // Fixed types at init: a refusal is a programming error.
         if (!r) panic("can't register Writ datatype {}: {}", dt.name, r.error());

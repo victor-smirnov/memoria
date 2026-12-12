@@ -130,10 +130,16 @@ Expected<uint64_t> BufferedFileImpl::fpos()
 
 Expected<size_t> BufferedFileImpl::read(uint8_t* buffer, uint64_t offset, size_t size)
 {
-    // Moves the file position, as a seek and a read do.
+    // Moves the file position, as a seek and a read do. The data are read
+    // by pread(): a seek then a read in the pool raced with another fiber's
+    // seek (M-R5: the wrong block was read). The position after concurrent
+    // calls is one of theirs.
     SysResult res = in_thread_pool([&]() -> int64_t {
-        off64_t r = lseek64(fd_, offset, SEEK_SET);
-        return r < 0 ? r : ::read(fd_, buffer, size);
+        ssize_t r = ::pread64(fd_, buffer, size, static_cast<off64_t>(offset));
+        if (r >= 0 && lseek64(fd_, static_cast<off64_t>(offset) + r, SEEK_SET) < 0) {
+            return -1;
+        }
+        return r;
     });
 
     if (res.value < 0) {
@@ -158,10 +164,14 @@ Expected<size_t> BufferedFileImpl::read(uint8_t* buffer, size_t size)
 
 Expected<size_t> BufferedFileImpl::write(const uint8_t* buffer, uint64_t offset, size_t size)
 {
-    // Moves the file position, as a seek and a write do.
+    // Moves the file position, as a seek and a write do; pwrite(), as
+    // read() above.
     SysResult res = in_thread_pool([&]() -> int64_t {
-        off64_t r = lseek64(fd_, offset, SEEK_SET);
-        return r < 0 ? r : ::write(fd_, buffer, size);
+        ssize_t r = ::pwrite64(fd_, buffer, size, static_cast<off64_t>(offset));
+        if (r >= 0 && lseek64(fd_, static_cast<off64_t>(offset) + r, SEEK_SET) < 0) {
+            return -1;
+        }
+        return r;
     });
 
     if (res.value < 0) {

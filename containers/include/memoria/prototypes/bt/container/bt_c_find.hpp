@@ -372,8 +372,10 @@ public:
     Expected<IterSharedPtr<StateTypeT>> ctr_ride_fw_from(this const MyType& self, const StateTypeT* current, const Target& target,
                                                          rides::Result* result = nullptr)
     {
+        // The position in the leaf (a chunk's offset in its chunk is not:
+        // a multimap's values chunk counts from its run's start).
         const size_t size = static_cast<size_t>(self.ctr_leaf_sizes(current->path().leaf())[S]);
-        if (static_cast<size_t>(current->entry_offset_in_chunk()) >= size) {
+        if (static_cast<size_t>(current->iter_leaf_position(S)) >= size) {
             return IterSharedPtr<StateTypeT>{};
         }
         const size_t pos = static_cast<size_t>(current->iter_leaf_position(S));
@@ -408,10 +410,35 @@ public:
 
     // next(n) of a chunk of data stream S: n elements forward from its
     // position.
+    // From before the start the first step is to the first element (Q-R17:
+    // it was to the second, the mirror of ctr_skip_bw's after-the-end). A
+    // step count is bounded by 2^62, more than any container's elements (the
+    // ride's target counts from the leaf's start: a count near 2^64 wrapped).
     template <int S, typename StateTypeT>
     Expected<IterSharedPtr<StateTypeT>> ctr_skip_fw(this const MyType& self, const StateTypeT* current, CtrSizeT n)
     {
-        return self.template ctr_ride_fw_from<rides::standard::skip_fw_in<S>, S>(current, static_cast<uint64_t>(n));
+        uint64_t steps = std::min<uint64_t>(static_cast<uint64_t>(n), uint64_t(1) << 62);
+        if (current->is_before_start())
+        {
+            const size_t size = static_cast<size_t>(self.ctr_leaf_sizes(current->path().leaf())[S]);
+            if (steps == 0 || size == 0) {
+                IterSharedPtr<StateTypeT> same = self.make_block_iterator_state(std::type_identity<StateTypeT>{});
+                same->prepare_ride(*current);
+                same->finish_ride(0, size, steps == 0);
+                same->iter_prefix_source("ctr_skip_fw");
+                return std::move(same);
+            }
+            steps--;
+            if (steps == 0) {
+                IterSharedPtr<StateTypeT> first = self.make_block_iterator_state(std::type_identity<StateTypeT>{});
+                first->prepare_ride(*current);
+                first->finish_ride(0, size, false);
+                first->iter_prefix_source("ctr_skip_fw");
+                return std::move(first);
+            }
+            return self.template ctr_ride_from<rides::standard::skip_fw_in<S>>(current, 0, steps);
+        }
+        return self.template ctr_ride_fw_from<rides::standard::skip_fw_in<S>, S>(current, steps);
     }
 
     // prev(n): n elements back. Nothing from before the start. From after the

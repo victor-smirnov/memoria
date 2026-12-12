@@ -45,6 +45,17 @@ U8String writ_key_declaration(const WritKey& key);
 // hash.
 Expected<WritKey> writ_key_of_declaration(U8StringView declaration, size_t param);
 
+// Two Writ values in the order of keys: Binary bytewise, then by length;
+// the others in Writ's order (with the catalog's user datatypes). nullopt
+// for values Writ does not order.
+std::optional<int> writ_value_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept;
+
+// A hash that agrees with writ_value_order()'s equality: an Interval by its
+// span, an array by its elements', a NaN as every NaN, the others Writ's
+// (M-R8: the tables hashed and compared by Writ's equality, which takes an
+// Interval by its bytes and a NaN as unequal to itself).
+uint64_t writ_value_hash(logos::writ::AnyVal v) noexcept;
+
 // The key's value: the image's root, read in place (the image is not
 // checked).
 logos::writ::AnyVal writ_key_value(WritKeyView key) noexcept;
@@ -87,6 +98,7 @@ public:
 class WritKeyBuilder {
     logos::writ::WritCtr doc_;
     size_t empty_{};
+    const uint8_t* start_base_{};   // the chunk at start(): finish() refuses a moved one
 
     WritKeyBuilder(logos::writ::WritCtr doc, size_t empty): doc_(std::move(doc)), empty_(empty) {}
 

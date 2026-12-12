@@ -43,13 +43,14 @@ int main() {
     {
         // The file is created with its size, in MiB.
         auto store = create_swmr_store(file, SWMRParams(64));
-        auto snp = store->begin();
-        auto orders = create(snp, Orders(), orders_id);
-        for (int i = 0; i < 10000; i++) {
-            orders->upsert_key(std::format("order-{:06}", i), std::format("item-{}", i % 97));
-        }
-        // Durable at a consistency point: this commit makes one.
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto orders = create(snp, Orders(), orders_id);
+            for (int i = 0; i < 10000; i++) {
+                orders->upsert_key(std::format("order-{:06}", i), std::format("item-{}", i % 97));
+            }
+            // Durable at a consistency point: this commit makes one.
+        }));
         store->close();
     }
 

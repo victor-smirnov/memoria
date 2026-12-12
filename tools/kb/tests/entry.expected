@@ -45,6 +45,11 @@ demo.map.find  src/map.hpp:8-10
     kb/versioned-kv.md  (ok)
 [exit 0]
 
+$ kb who ./src/map.hpp:9
+demo.map.find  src/map.hpp:8-10
+    kb/versioned-kv.md  (ok)
+[exit 0]
+
 $ kb who src/map.hpp:15
 src/map.hpp:15  kb: versioned-kv
 [exit 0]

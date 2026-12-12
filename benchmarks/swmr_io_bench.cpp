@@ -216,15 +216,16 @@ void drop_page_cache(const std::string& path)
     g_latencies.reserve(static_cast<size_t>(commits));
     for (int c = 0; c < commits; c++) {
         const auto tc = Clock::now();
-        auto snp = store.basic->begin();
-        auto map = find<MapT>(snp, id);
-        for (int k = 0; k < keys; k++) {
-            int64_t key = static_cast<int64_t>(rng() % static_cast<uint64_t>(key_range));
-            map->upsert_key(key, key);
-            n++;
-        }
         const bool point = every > 0 ? (c + 1) % every == 0 : cp != ConsistencyPoint::NO;
-        snp->commit(every > 0 ? (point ? ConsistencyPoint::YES : ConsistencyPoint::NO) : cp);
+        value_or_throw(store.basic->write([&](auto& snp) {
+            snp.set_consistency_point(every > 0 ? (point ? ConsistencyPoint::YES : ConsistencyPoint::NO) : cp);
+            auto map = find<MapT>(snp, id);
+            for (int k = 0; k < keys; k++) {
+                int64_t key = static_cast<int64_t>(rng() % static_cast<uint64_t>(key_range));
+                map->upsert_key(key, key);
+                n++;
+            }
+        }));
         if (store.lmdb && every > 0 && point) {
             store.lmdb->flush(true);
         }
@@ -291,10 +292,11 @@ int commit_mode(const std::string& path, int commits, int keys, std::string_view
     Store store = create_store(path, g_file_mb);
     CtrID id;
     {
-        auto snp = store.basic->begin();
-        auto map = create<MapT>(snp, MapT{});
-        id = map->name();
-        snp->commit(ConsistencyPoint::FULL);
+        value_or_throw(store.basic->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::FULL);
+            auto map = create<MapT>(snp, MapT{});
+            id = map->name();
+        }));
     }
     if (store.lmdb) {
         store.lmdb->set_async(every > 0 || cp == ConsistencyPoint::NO);
@@ -325,20 +327,22 @@ int commit_mode(const std::string& path, int commits, int keys, std::string_view
 // A map of `entries` keys 0, 2, 4, ..., appended in one commit.
 CtrID fill(Store& store, int64_t entries)
 {
-    auto snp = store.basic->begin();
-    auto map = create<MapT>(snp, MapT{});
-    CtrID id = map->name();
-    int64_t next = 0;
-    map->append([&](auto& buf) {
-        int64_t end = std::min(entries, next + 10000);
-        for (int64_t k = next; k < end; k++) {
-            buf.keys().append(k * 2);
-            buf.values().append(k * 2);
-        }
-        next = end;
-        return next == entries;
-    });
-    snp->commit(ConsistencyPoint::FULL);
+    CtrID id;
+    value_or_throw(store.basic->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::FULL);
+        auto map = create<MapT>(snp, MapT{});
+        id = map->name();
+        int64_t next = 0;
+        map->append([&](auto& buf) {
+            int64_t end = std::min(entries, next + 10000);
+            for (int64_t k = next; k < end; k++) {
+                buf.keys().append(k * 2);
+                buf.values().append(k * 2);
+            }
+            next = end;
+            return next == entries;
+        });
+    }));
     return id;
 }
 

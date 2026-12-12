@@ -19,6 +19,7 @@
 // stream), the prototype's operations mirrored on the model, and the checks:
 // every leaf against the model, the stream sizes, the container's check().
 
+#include <memoria/store/internal/writer.hpp>
 #include "test_fl.hpp"
 
 #include <optional>
@@ -105,7 +106,7 @@ public:
     using Input = TestFLInputOf<Name>;
 
     using StorePtr = decltype(create_memory_store());
-    using SnpPtr = decltype(std::declval<StorePtr&>()->master()->branch());
+    using SnpPtr = decltype(::memoria::store::internal::branch(*std::declval<StorePtr&>()->master()));
     using RefPtr = decltype(std::declval<SnpPtr&>()->find(std::declval<CtrID>()));
 
 private:
@@ -122,7 +123,9 @@ public:
     {
         init_test_fl();
         store_ = create_memory_store();
-        snp_ = store_->master()->branch();
+        // The fixture's writer lives as long as the fixture: the internal
+        // writer handle (docs/write-transactions.md).
+        snp_ = ::memoria::store::internal::branch(*store_->master());
         create(block_size);
     }
 
@@ -157,8 +160,8 @@ public:
         auto id = ref_->name();
         ref_.reset();
         ctr_ = nullptr;
-        snp_->commit();
-        snp_ = snp_->branch();
+        ::memoria::store::internal::commit(snp_);
+        snp_ = ::memoria::store::internal::branch(*snp_);
         ref_ = snp_->find(id);
         ctr_ = dynamic_cast<Ctr*>(ref_.get());
         REQUIRE(ctr_ != nullptr);

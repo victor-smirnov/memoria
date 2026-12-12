@@ -43,7 +43,7 @@ public:
         return store_->open();
     }
 
-    WritableSnapshotPtr begin() override {
+    WritableSnapshotPtr begin_writer() override {
         return store_->begin();
     }
 
@@ -140,11 +140,11 @@ private:
             for (const auto& ctr_id: src->container_names()) {
                 writer->import_compacted(*src, ctr_id);
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         catch (...) {
             if (!snp->is_committed()) {
-                try { snp->rollback(); } catch (...) {}
+                try { ::memoria::store::internal::rollback(snp); } catch (...) {}
             }
             snp.reset();
             // Closed here, before the copy is discarded (its destructor
@@ -180,27 +180,6 @@ private:
 public:
     void flush(bool) override {
         store_->flush(FlushType::DEFAULT);
-    }
-
-    void modify(std::function<void (WritableSnapshotPtr)> fn) override
-    {
-        auto snp = store_->begin();
-        try {
-            fn(snp);
-        }
-        catch (...) {
-            // Active, prepared or failed: rolled back here (the writer lock
-            // went only with the last handle, which a container handle kept
-            // from the lambda may hold).
-            if (!snp->is_committed()) {
-                try { snp->rollback(); } catch (...) {}
-            }
-            throw;
-        }
-        // The lambda may commit itself: the work is done.
-        if (!snp->is_committed()) {
-            snp->commit(ConsistencyPoint::AUTO);
-        }
     }
 
     uint64_t set_cp_snapshot_threshold(uint64_t commits) override {

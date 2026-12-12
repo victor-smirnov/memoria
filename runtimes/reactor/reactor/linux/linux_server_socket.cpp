@@ -56,7 +56,7 @@ Expected<void> ServerSocketImpl::open()
         return make_error(ErrorCode::UNSUPPORTED, "server socket {}: only IPv4 sockets are supported", ip_address_);
     }
 
-    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd_ < 0) {
         int err = errno;
         return make_io_error(err, "can't create a server socket for {}:{}", ip_address_, ip_port_);
@@ -101,7 +101,10 @@ Expected<void> ServerSocketImpl::open()
     }
 
     MEMORIA_TRY_VOID_CONTEXT(
-        epoll_add(fd_, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP, &fiber_io_message_),
+        // Edge-triggered: accept() calls until EAGAIN before it waits. A
+        // level-triggered listener with connections queued and no fiber in
+        // accept() made every epoll_wait return at once (M-R5).
+        epoll_add(fd_, EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET, &fiber_io_message_),
         "server socket {}:{}", ip_address_, ip_port_
     );
     registered_ = true;
@@ -169,9 +172,11 @@ Expected<SocketConnectionData> ServerSocketImpl::accept()
             return make_error(ErrorCode::CLOSED, "server socket {}:{} is closed", ip_address_, ip_port_);
         }
 
-        int fd = ::accept(fd_, ptr_cast<sockaddr>(&client_addr), &cli_len);
+        cli_len = sizeof(client_addr);
+        int fd = ::accept4(fd_, ptr_cast<sockaddr>(&client_addr), &cli_len, SOCK_CLOEXEC);
         if (fd >= 0) {
-            return SocketConnectionData(fd, ip_address_, ip_port_);
+            // The peer's address (M-R5: the server's own was reported).
+            return SocketConnectionData(fd, IPAddress(client_addr.sin_addr), ntohs(client_addr.sin_port));
         }
 
         int err = errno;

@@ -104,7 +104,7 @@ public:
         auto root_block_id = sb->directory_root_id();
         if (root_block_id.is_set())
         {
-            auto directory_ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(root_block_id);
+            auto directory_ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(root_block_id, sb->directory_root_hash());
 
             directory_ctr_ = directory_ctr_ref;
             directory_ctr_->internal_detouch_from_store();
@@ -156,17 +156,23 @@ public:
         }
     }
 
-    virtual ResolvedBlock resolve_block(const BlockID& block_id)
+    virtual ResolvedBlock resolve_block(const BlockID& block_id, const Hash128& expected_seal = {})
     {
         uint64_t at = block_id.value().value();
         int64_t level = block_id.value().metadata();
         this->check_block_placement(at, level, block_id);
 
         // Validated when the cache loads it.
+        // Two words: the validator stays in std::function's own buffer (no
+        // allocation per call).
+        const typename Base::LoadAsk ask{block_id, expected_seal};
         auto pin = block_store_->load_block_pin(at * BASIC_BLOCK_SIZE, BASIC_BLOCK_SIZE << level,
-            [&](uint64_t, std::span<const uint8_t> bytes) -> Expected<void> {
-                return this->validate_block_image(bytes, block_id);
-            });
+            [this, &ask](uint64_t pos, std::span<const uint8_t> bytes) -> Expected<void> {
+                return this->validate_block_image(pos, bytes, ask.id, ask.seal);
+            }, SEAL_NODE);
+        this->attest_cached(pin, at * BASIC_BLOCK_SIZE, block_id, expected_seal);
+
+        this->check_inspected_block(at * BASIC_BLOCK_SIZE, block_id);
 
         BlockType* block = ptr_cast<BlockType>(pin.data());
         Shared* shared = new (shared_pool_.malloc()) PinnedSharedT(std::move(pin), block_id, block);

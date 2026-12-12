@@ -426,7 +426,17 @@ struct EntryReader {
             }
         }
         if (auto o = root.get("stamped_at")) {
-            if (auto s = string(*o, "stamped_at", field_line("stamped_at"))) e.stamped_at = *s;
+            if (auto s = string(*o, "stamped_at", field_line("stamped_at"))) {
+                // A commit: it goes to git as an argument (M-R20, M-R10's
+                // open item: any text did, `--output=...` as git's option).
+                static const std::regex commit("[0-9a-f]{7,64}");
+                if (!std::regex_match(*s, commit)) {
+                    error(field_line("stamped_at"), "stamped_at must be a commit hash, 7 to 64 hex digits");
+                }
+                else {
+                    e.stamped_at = *s;
+                }
+            }
         }
         if (auto o = root.get("forces")) strings(*o, "forces");
         if (auto o = root.get("use_when")) {

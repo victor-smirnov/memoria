@@ -25,8 +25,17 @@
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/api/common/ctr_api.hpp>
 
+// The diagnostics of the explicit writer calls (docs/write-transactions.md,
+// "Diagnostics"): the members are deleted with these messages.
+#define MEMORIA_WRITE_TXN_BEGIN_MSG "a write transaction is a lambda: store->write([&](auto& ctx) { ... }) (docs/write-transactions.md)"
+#define MEMORIA_WRITE_TXN_END_MSG "a write transaction commits when its write() lambda returns a value, and rolls back on an error, ctx.abort() or an exception (docs/write-transactions.md)"
+
 
 namespace memoria {
+
+// write()'s and the internal writer handle's access to the writers
+// (txn_ctx.hpp).
+struct WriterAccess;
 
 template <typename Profile>
 class IROStoreSnapshotCtrOps {
@@ -93,7 +102,8 @@ public:
         return this->create(decl);
     }
 
-    virtual void commit(ConsistencyPoint cp = ConsistencyPoint::AUTO) = 0;
+    // The commit is write()'s (docs/write-transactions.md).
+    void commit(ConsistencyPoint cp = ConsistencyPoint::AUTO) = delete(MEMORIA_WRITE_TXN_END_MSG);
 
     // True after a mutating container operation failed in this snapshot
     // (docs/error-model.md, "Failed mutations and space"): its containers may
@@ -112,6 +122,9 @@ public:
 
 protected:
     virtual SnpSharedPtr<ApIROStoreBaseT> snapshot_ref_creation_allowed() = 0;
+
+    friend struct WriterAccess;
+    virtual void commit_writer(ConsistencyPoint cp) = 0;
 };
 
 

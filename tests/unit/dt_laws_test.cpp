@@ -353,47 +353,49 @@ TEST_CASE("dt laws: WritDoc", "[dt-laws]")
 TEST_CASE("dt laws: the spans of a container's chunks", "[dt-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    auto strings = create(snp, Map<Varchar, Varchar>(), ctr_id(1));
-    auto numbers = create(snp, Map<BigInt, BigInt>(), ctr_id(2));
+    (void)(store->write([&](auto& snp) {
+        auto strings = create(snp, Map<Varchar, Varchar>(), ctr_id(1));
+        auto numbers = create(snp, Map<BigInt, BigInt>(), ctr_id(2));
 
-    std::map<std::string, std::string> model;
-    for (int c = 0; c < 50; c++) {
-        auto k = fmt::format("key-{:03}", c);
-        auto v = fmt::format("value-{}", c * c);
-        strings->upsert_key(k, v);
-        numbers->upsert_key(c, c * 10);
-        model[k] = v;
-    }
+        std::map<std::string, std::string> model;
+        for (int c = 0; c < 50; c++) {
+            auto k = fmt::format("key-{:03}", c);
+            auto v = fmt::format("value-{}", c * c);
+            strings->upsert_key(k, v);
+            numbers->upsert_key(c, c * 10);
+            model[k] = v;
+        }
 
-    // Keys and values of a chunk, zipped: entries with structured bindings,
-    // and owned copies of them.
-    auto chunk = strings->first_entry();
-    auto keys = chunk->keys();
-    auto values = chunk->values();
-    REQUIRE(keys.size() == model.size());
+        // Keys and values of a chunk, zipped: entries with structured bindings,
+        // and owned copies of them.
+        auto chunk = strings->first_entry();
+        auto keys = chunk->keys();
+        auto values = chunk->values();
+        REQUIRE(keys.size() == model.size());
 
-    size_t n = 0;
-    for (auto [k, v]: std::views::zip(keys, values)) {
-        CHECK(model.at(std::string(k)) == v);
-        n++;
-    }
-    CHECK(n == model.size());
+        size_t n = 0;
+        for (auto [k, v]: std::views::zip(keys, values)) {
+            CHECK(model.at(std::string(k)) == v);
+            n++;
+        }
+        CHECK(n == model.size());
 
-    auto copy = std::views::zip(keys, values) | std::ranges::to<std::map<std::string, std::string>>();
-    CHECK(copy == model);
+        auto copy = std::views::zip(keys, values) | std::ranges::to<std::map<std::string, std::string>>();
+        CHECK(copy == model);
 
-    // A ref outlives its chunk and span: it keeps the leaf.
-    DTRef<Varchar> first = keys[0];
-    chunk = decltype(chunk){};
-    keys = decltype(keys){};
-    values = decltype(values){};
-    CHECK(first == "key-000");
+        // A ref outlives its chunk and span: it keeps the leaf.
+        DTRef<Varchar> first = keys[0];
+        chunk = decltype(chunk){};
+        keys = decltype(keys){};
+        values = decltype(values){};
+        CHECK(first == "key-000");
 
-    // Fixed-size: the leaf's memory itself.
-    auto nchunk = numbers->first_entry();
-    auto nkeys = nchunk->keys();
-    static_assert(std::ranges::contiguous_range<decltype(nkeys)>);
-    CHECK(std::ranges::equal(nkeys, std::views::iota(int64_t{0}, int64_t{50})));
-    CHECK(std::ranges::data(nkeys) == nkeys.storage().data());
+        // Fixed-size: the leaf's memory itself.
+        auto nchunk = numbers->first_entry();
+        auto nkeys = nchunk->keys();
+        static_assert(std::ranges::contiguous_range<decltype(nkeys)>);
+        CHECK(std::ranges::equal(nkeys, std::views::iota(int64_t{0}, int64_t{50})));
+        CHECK(std::ranges::data(nkeys) == nkeys.storage().data());
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

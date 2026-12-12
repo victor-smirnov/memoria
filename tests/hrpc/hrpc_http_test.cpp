@@ -563,9 +563,11 @@ TEST_CASE( "HTTP: the server stops with sessions open" ) {
     for (auto& c: clients) {
         CHECK(c->join() == OK);
         CHECK(c->session->is_closed());
+        // The peer drained it first: a call is REFUSED (retry elsewhere), the
+        // session closed or not.
         auto after = c->session->call(ADD_ENDPOINT, add_request(1, 1));
         REQUIRE(!after);
-        CHECK(error_code(after.error()) == ErrorCode::CLOSED);
+        CHECK(error_code(after.error()) == ErrorCode::REFUSED);
     }
     for (auto& r: server.results) {
         CHECK(r == OK);
@@ -573,4 +575,33 @@ TEST_CASE( "HTTP: the server stops with sessions open" ) {
     auto refused = server.server->new_session();
     REQUIRE(!refused);
     CHECK(error_code(refused.error()) == ErrorCode::CLOSED);
+}
+
+
+// M-R6 (docs/memoria-review.md): the HTTP transport read up to
+// MESSAGE_SIZE_LIMIT (256 MiB), not the session's max_message_bytes (64 MiB
+// by default), and allocated the declared size for a header alone.
+TEST_CASE( "M-R6: HTTP: a message above max_message_bytes ends the session before its body", "[memoria-review][mr6-http]" ) {
+    if (!test_transport().is_http()) {
+        SKIP("hrpc_failures_test covers TCP");
+    }
+    LocalServer server;
+    auto connection = require_value(test_http_connect(server.port()));
+    with_raw_stream(*connection, [&](auto& stream) {
+        Bytes big = header_message(0, MessageType::SESSION_START, PROTOCOL_VERSION.value());
+        uint32_t size = 100 * 1024 * 1024;
+        std::memcpy(big.data(), &size, sizeof(size));
+        require_value(stream.write(as_text(big)));
+        FrameReader<std::remove_reference_t<decltype(stream)>> reader{stream};
+        while (true) {
+            auto frame = reader.next();
+            if (!frame || !*frame) {
+                break;
+            }
+        }
+    });
+    REQUIRE(server.wait_sessions(1));
+    server.join_loops();
+    REQUIRE(server.results.size() == 1);
+    CHECK(server.results[0] == name(ErrorCode::PARSE_ERROR));
 }

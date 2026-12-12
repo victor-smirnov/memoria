@@ -22,6 +22,7 @@
 #include <format>
 #include <fstream>
 #include <regex>
+#include <sstream>
 #include <set>
 
 namespace memoria::kb {
@@ -125,7 +126,14 @@ CommandResult cmd_who(const Tree& tree, std::string_view what) {
         }
     }
     std::error_code ec;
+    // Relative to the root, or, when no such file is there, to the current
+    // directory (M-R10: `./x.hpp` and paths from a subdirectory matched
+    // nothing).
+    if (!fs::path(file).is_absolute() && !fs::exists(fs::path(tree.root) / file, ec) && fs::exists(file, ec)) {
+        file = fs::absolute(file, ec).string();
+    }
     if (fs::path(file).is_absolute()) file = fs::relative(file, tree.root, ec).generic_string();
+    else file = fs::path(file).lexically_normal().generic_string();
     bool found = false;
     for (const auto& a: tree.anchors) {
         if (a.file != file) continue;
@@ -186,6 +194,9 @@ CommandResult cmd_stamp(const Tree& tree, std::string_view id, const std::vector
     const Entry* e = tree.entry(id);
     if (!e) return fail(std::format("kb stamp: no entry {} (kb/{}.md)\n", id, id));
     if (e->header_end == 0) return fail(std::format("kb stamp: {} has no header; kb check says why\n", e->file));
+    // Its fields are partial: a rewrite lost what the reader did not take
+    // (M-R10: anchors written as a list became {}, and the entry passed).
+    if (!e->valid) return fail(std::format("kb stamp: {} breaks the schema; kb check says how, fix it first\n", e->file));
 
     for (const auto& n: names) {
         if (std::ranges::none_of(e->anchors, [&](const auto& a) { return a.name == n; })) {
@@ -248,6 +259,21 @@ CommandResult cmd_diff(const Tree& tree, std::string_view id) {
     std::set<std::string> files;
     for (const auto& r: e->anchors) if (const Anchor* a = tree.anchor(r.name)) files.insert(a->file);
     if (files.empty()) return fail(std::format("kb diff: none of the anchors of {} is defined\n", e->file));
+    // The files the anchors were in at the stamp too: an anchor moved to
+    // another file since shows where it came from (M-R20, M-R10's open item:
+    // only its new file was diffed).
+    for (const auto& r: e->anchors) {
+        auto [out, rc] = run(std::format("git -C {} grep -l -F {} {} --", quote_shell(tree.root.string()),
+                                         quote_shell(std::format("kb-anchor: {}", r.name)), quote_shell(e->stamped_at)));
+        if (rc != 0) continue;     // none then, or git's error: the diff reports it
+        std::istringstream lines(out);
+        for (std::string line; std::getline(lines, line);) {
+            // "<commit>:<path>"
+            if (auto colon = line.find(':'); colon != std::string::npos && colon + 1 < line.size()) {
+                files.insert(line.substr(colon + 1));
+            }
+        }
+    }
     std::string cmd = std::format("git -C {} diff {} --", quote_shell(tree.root.string()), quote_shell(e->stamped_at));
     for (const auto& f: files) cmd += " " + quote_shell(f);
     auto [out, rc] = run(cmd);

@@ -453,8 +453,17 @@ fails at the caller with `ErrorCode::REFUSED`: over TCP and HTTP it is answered 
 `HrpcErrors::REFUSED`, which the caller's session turns into the error, over QUIC its stream is
 reset with HRPC_REFUSED. The peer that receives SESSION_DRAIN fails its calls at L and above with
 `REFUSED`, refuses new ones from `call()`, lets the others finish, and runs the drain listener.
-A session that drains closes itself (SESSION_CLOSE) once no handler runs and no call of its own
-waits. `drain_sessions()` (`reactor/hrpc/session.hpp`) is the servers' common part of `stop()`.
+A session closes itself (SESSION_CLOSE) once no handler runs and no call of its own waits, when
+either it drains or its peer does. It closes on the peer's drain too for two reasons:
+
+- No call can be made on the session any more. A call after the close is still `REFUSED`, not
+  `CLOSED`.
+- The draining side's close may be lost. Over QUIC it is a CONNECTION_CLOSE, one datagram, and
+  the server answers it again only within a closing period of three PTOs, about 3 ms on a
+  loopback. A client that waited for it would wait out its idle timeout (review M-R7, the flaky
+  "drain under loss").
+
+An HTTP/2 client does the same after GOAWAY once its streams end. `drain_sessions()` (`reactor/hrpc/session.hpp`) is the servers' common part of `stop()`.
 
 Tests: `tests/hrpc/hrpc_drain_test.cpp` over tcp, h2, h2c, h3 and quic (a stop with calls running,
 calls made while the drain goes on, a deadline that expires, a client that drains its side, the

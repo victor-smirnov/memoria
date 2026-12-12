@@ -355,7 +355,7 @@ H1Connection::~H1Connection() noexcept = default;
 
 void H1Connection::set_deadline(std::chrono::milliseconds timeout) noexcept
 {
-    deadline_ = timeout.count() > 0 ? Clock::now() + timeout : Clock::time_point::max();
+    deadline_ = timeout.count() > 0 ? fibers::detail::deadline_after(timeout) : Clock::time_point::max();
 }
 
 void H1Connection::expire() noexcept

@@ -25,7 +25,7 @@ namespace {
 
 Unexpected backward_refused()
 {
-    return sql_error("55000", "cursor can only scan forward");
+    return sql_error_detail_hint("55000", "cursor can only scan forward", "", "Declare it with SCROLL option to enable backward scan.");
 }
 
 }

@@ -52,17 +52,17 @@ int main() {
     // more than one level.
     const CtrID words_id = CtrID::make_random();
     auto store = create_memory_store();
-    auto v1 = store->master()->branch();
-    auto words = create(v1, Words(), words_id);
-    for (int i = 0; i < 100; i++) words->upsert_key(std::format("w{:05}", i), "first");
-    v1->commit();
-    v1->set_as_master();
+    value_or_throw(store->write([&](auto& v1) {
+        auto words = create(v1, Words(), words_id);
+        for (int i = 0; i < 100; i++) words->upsert_key(std::format("w{:05}", i), "first");
+        v1.set_as_master();
+    }));
 
-    auto v2 = store->master()->branch();
-    auto w2 = find<Words>(v2, words_id);
-    for (int i = 100; i < 20000; i++) w2->upsert_key(std::format("w{:05}", i), std::string(40, 'x'));
-    v2->commit();
-    v2->set_as_master();
+    value_or_throw(store->write([&](auto& v2) {
+        auto w2 = find<Words>(v2, words_id);
+        for (int i = 100; i < 20000; i++) w2->upsert_key(std::format("w{:05}", i), std::string(40, 'x'));
+        v2.set_as_master();
+    }));
     store->store("words.mms");
 
     // One query per line of output (jsonl): the store, the head's container,

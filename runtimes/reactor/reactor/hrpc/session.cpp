@@ -22,9 +22,12 @@ namespace memoria::reactor::hrpc {
 
 void drain_sessions(const std::vector<PoolSharedPtr<st::Session>>& sessions, std::chrono::milliseconds drain)
 {
+    // Each drain in a fiber of its own: its SESSION_DRAIN may wait for a
+    // peer that stopped reading, up to the write timeout or for ever (M-R20,
+    // M-R6's open item: one such peer held the others' drains and the
+    // deadline). A session whose drain can't be sent is closed below.
     for (auto& session: sessions) {
-        // A session whose drain can't be sent is closed below.
-        (void)session->drain();
+        fibers::fiber([session] { (void)session->drain(); }).detach();
     }
     auto open = [&] {
         for (auto& session: sessions) {
@@ -34,13 +37,17 @@ void drain_sessions(const std::vector<PoolSharedPtr<st::Session>>& sessions, std
         }
         return false;
     };
-    auto until = std::chrono::steady_clock::now() + drain;
+    // Saturated: a drain of milliseconds::max() ("until done") overflowed
+    // and closed every session at once (M-R6).
+    auto until = fibers::detail::deadline_after(drain);
     while (open() && std::chrono::steady_clock::now() < until) {
         fibers::this_fiber::sleep_for(std::chrono::milliseconds(5));
     }
+    // Past the deadline: closed without a SESSION_CLOSE, which could wait
+    // as the drain did. The peer sees the transport end.
     for (auto& session: sessions) {
         if (!session->is_closed()) {
-            (void)session->close();
+            session->terminate("the server stopped: its drain deadline passed");
         }
     }
 }

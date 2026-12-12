@@ -300,128 +300,136 @@ std::string skey(uint64_t c) { return fmt::format("k{:06}", c); }
 TEST_CASE("ctr laws: Map<Varchar, Varchar>", "[ctr-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    for (uint64_t size: {0, 1, 7, 3000}) {
-        INFO("size " << size);
-        auto map = create(snp, Map<Varchar, Varchar>(), ctr_id(100 + size));
-        std::vector<std::pair<std::string, std::string>> model;
-        for (uint64_t c = 0; c < size; c++) {
-            auto k = skey(c * 2);
-            auto v = fmt::format("v{}-{}", c, std::string(c % 13, '*'));
-            map->upsert_key(k, v);
-            model.emplace_back(k, v);
+        for (uint64_t size: {0, 1, 7, 3000}) {
+            INFO("size " << size);
+            auto map = create(snp, Map<Varchar, Varchar>(), ctr_id(100 + size));
+            std::vector<std::pair<std::string, std::string>> model;
+            for (uint64_t c = 0; c < size; c++) {
+                auto k = skey(c * 2);
+                auto v = fmt::format("v{}-{}", c, std::string(c % 13, '*'));
+                map->upsert_key(k, v);
+                model.emplace_back(k, v);
+            }
+
+            check_chunked(map, model);
+
+            std::vector<std::string> probes{"", "k", skey(0), skey(1), skey(size), skey(size * 2), "z"};
+            if (size > 2) {
+                probes.push_back(skey(size - 1));
+                probes.push_back(skey(size));
+            }
+            check_searchable(map, model, probes);
+
+            std::vector<std::string> absent{"", "k", "z"};
+            for (uint64_t c = 0; c < size; c++) {
+                absent.push_back(skey(c * 2 + 1));
+            }
+            check_point_reads(map, model, absent);
+
+            // ranges::to a std::map: the entries as owned pairs.
+            auto copy = ctr::entries(map) | rng::to<std::map<std::string, std::string>>();
+            CHECK(copy.size() == size);
+
+            check_removable(map, model);
         }
-
-        check_chunked(map, model);
-
-        std::vector<std::string> probes{"", "k", skey(0), skey(1), skey(size), skey(size * 2), "z"};
-        if (size > 2) {
-            probes.push_back(skey(size - 1));
-            probes.push_back(skey(size));
-        }
-        check_searchable(map, model, probes);
-
-        std::vector<std::string> absent{"", "k", "z"};
-        for (uint64_t c = 0; c < size; c++) {
-            absent.push_back(skey(c * 2 + 1));
-        }
-        check_point_reads(map, model, absent);
-
-        // ranges::to a std::map: the entries as owned pairs.
-        auto copy = ctr::entries(map) | rng::to<std::map<std::string, std::string>>();
-        CHECK(copy.size() == size);
-
-        check_removable(map, model);
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("ctr laws: Map<BigInt, BigInt>", "[ctr-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    for (uint64_t size: {0, 1, 5000}) {
-        INFO("size " << size);
-        auto map = create(snp, Map<BigInt, BigInt>(), ctr_id(200 + size));
-        std::vector<std::pair<int64_t, int64_t>> model;
-        for (int64_t c = 0; c < static_cast<int64_t>(size); c++) {
-            map->upsert_key(c * 2 - 100, c * c);
-            model.emplace_back(c * 2 - 100, c * c);
+        for (uint64_t size: {0, 1, 5000}) {
+            INFO("size " << size);
+            auto map = create(snp, Map<BigInt, BigInt>(), ctr_id(200 + size));
+            std::vector<std::pair<int64_t, int64_t>> model;
+            for (int64_t c = 0; c < static_cast<int64_t>(size); c++) {
+                map->upsert_key(c * 2 - 100, c * c);
+                model.emplace_back(c * 2 - 100, c * c);
+            }
+
+            check_chunked(map, model);
+            std::vector<int64_t> probes{-1000, -100, -99, 0, 1, 2, static_cast<int64_t>(size), 1'000'000};
+            check_searchable(map, model, probes);
+
+            std::vector<int64_t> absent{-1000, 1'000'000};
+            for (int64_t c = 0; c < static_cast<int64_t>(size); c++) {
+                absent.push_back(c * 2 - 99);
+            }
+            check_point_reads(map, model, absent);
+            check_removable(map, model);
         }
-
-        check_chunked(map, model);
-        std::vector<int64_t> probes{-1000, -100, -99, 0, 1, 2, static_cast<int64_t>(size), 1'000'000};
-        check_searchable(map, model, probes);
-
-        std::vector<int64_t> absent{-1000, 1'000'000};
-        for (int64_t c = 0; c < static_cast<int64_t>(size); c++) {
-            absent.push_back(c * 2 - 99);
-        }
-        check_point_reads(map, model, absent);
-        check_removable(map, model);
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("ctr laws: Set<Varchar>", "[ctr-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    for (uint64_t size: {0, 1, 4000}) {
-        INFO("size " << size);
-        auto set = create(snp, Set<Varchar>(), ctr_id(300 + size));
-        std::vector<std::string> model;
-        for (uint64_t c = 0; c < size; c++) {
-            set->upsert(skey(c * 2));
-            model.push_back(skey(c * 2));
+        for (uint64_t size: {0, 1, 4000}) {
+            INFO("size " << size);
+            auto set = create(snp, Set<Varchar>(), ctr_id(300 + size));
+            std::vector<std::string> model;
+            for (uint64_t c = 0; c < size; c++) {
+                set->upsert(skey(c * 2));
+                model.push_back(skey(c * 2));
+            }
+
+            check_chunked(set, model);
+            std::vector<std::string> probes{"", skey(0), skey(1), skey(size), "zz"};
+            check_searchable(set, model, probes);
+
+            std::vector<std::string> absent{"", "zz"};
+            for (uint64_t c = 0; c < size; c++) {
+                absent.push_back(skey(c * 2 + 1));
+            }
+            check_point_reads(set, model, absent);
+            check_removable(set, model);
         }
-
-        check_chunked(set, model);
-        std::vector<std::string> probes{"", skey(0), skey(1), skey(size), "zz"};
-        check_searchable(set, model, probes);
-
-        std::vector<std::string> absent{"", "zz"};
-        for (uint64_t c = 0; c < size; c++) {
-            absent.push_back(skey(c * 2 + 1));
-        }
-        check_point_reads(set, model, absent);
-        check_removable(set, model);
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("ctr laws: Vector<UTinyInt> and Vector<Varchar>", "[ctr-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    for (uint64_t size: {0, 1, 20000}) {
-        INFO("size " << size);
-        auto bytes = create(snp, Vector<UTinyInt>(), ctr_id(400 + size));
-        std::vector<uint8_t> model;
-        for (uint64_t c = 0; c < size; c++) {
-            model.push_back(static_cast<uint8_t>(c * 7));
-        }
-        if (size) {
-            bytes->append(Span<const uint8_t>(model.data(), model.size()));
-        }
-        check_chunked(bytes, model);
-        check_removable(bytes, model);
+        for (uint64_t size: {0, 1, 20000}) {
+            INFO("size " << size);
+            auto bytes = create(snp, Vector<UTinyInt>(), ctr_id(400 + size));
+            std::vector<uint8_t> model;
+            for (uint64_t c = 0; c < size; c++) {
+                model.push_back(static_cast<uint8_t>(c * 7));
+            }
+            if (size) {
+                bytes->append(Span<const uint8_t>(model.data(), model.size()));
+            }
+            check_chunked(bytes, model);
+            check_removable(bytes, model);
 
-        auto strings = create(snp, Vector<Varchar>(), ctr_id(500 + size));
-        std::vector<std::string> smodel;
-        std::vector<U8StringView> views;
-        for (uint64_t c = 0; c < size / 10; c++) {
-            smodel.push_back(fmt::format("s{}", c * 31 % 1000));
+            auto strings = create(snp, Vector<Varchar>(), ctr_id(500 + size));
+            std::vector<std::string> smodel;
+            std::vector<U8StringView> views;
+            for (uint64_t c = 0; c < size / 10; c++) {
+                smodel.push_back(fmt::format("s{}", c * 31 % 1000));
+            }
+            for (const auto& s: smodel) {
+                views.push_back(s);
+            }
+            if (!views.empty()) {
+                strings->append(Span<const U8StringView>(views.data(), views.size()));
+            }
+            check_chunked(strings, smodel);
         }
-        for (const auto& s: smodel) {
-            views.push_back(s);
-        }
-        if (!views.empty()) {
-            strings->append(Span<const U8StringView>(views.data(), views.size()));
-        }
-        check_chunked(strings, smodel);
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 namespace {
@@ -441,46 +449,48 @@ static_assert(!ContainsWith<VecB, int>);    // a vector is not searchable
 TEST_CASE("ctr laws: std::ranges over entries; the container or its pointer", "[ctr-laws]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    auto map = create(snp, Map<BigInt, Varchar>(), ctr_id(600));
-    for (int64_t c = 0; c < 2000; c++) {
-        map->upsert_key(c, fmt::format("{}", c % 10 == 0 ? "ten" : "other"));
-    }
+    (void)(store->write([&](auto& snp) {
+        auto map = create(snp, Map<BigInt, Varchar>(), ctr_id(600));
+        for (int64_t c = 0; c < 2000; c++) {
+            map->upsert_key(c, fmt::format("{}", c % 10 == 0 ? "ten" : "other"));
+        }
 
-    const auto& ref = *map;
-    CHECK(ctr::entries(ref).size() == 2000);
-    CHECK(rng::count_if(ctr::entries(map), [](const auto& e) { return e.second == "ten"; }) == 200);
+        const auto& ref = *map;
+        CHECK(ctr::entries(ref).size() == 2000);
+        CHECK(rng::count_if(ctr::entries(map), [](const auto& e) { return e.second == "ten"; }) == 200);
 
-    auto it = rng::find_if(ctr::entries(map), [](const auto& e) { return e.first > 1500 && e.second == "ten"; });
-    REQUIRE(it != ctr::entries(map).end());
-    CHECK((*it).first == 1510);
-    CHECK(it.cursor().position() == 1510);
+        auto it = rng::find_if(ctr::entries(map), [](const auto& e) { return e.first > 1500 && e.second == "ten"; });
+        REQUIRE(it != ctr::entries(map).end());
+        CHECK((*it).first == 1510);
+        CHECK(it.cursor().position() == 1510);
 
-    auto keys = ctr::entries(map, 10, 20) | std::views::keys | rng::to<std::vector>();
-    CHECK(keys == std::vector<int64_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
+        auto keys = ctr::entries(map, 10, 20) | std::views::keys | rng::to<std::vector>();
+        CHECK(keys == std::vector<int64_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
 
-    // Map's and Set's for_each are derived from the ranges.
-    int64_t sum = 0;
-    map->for_each([&](int64_t k, const auto&) { sum += k; });
-    CHECK(sum == 1999 * 2000 / 2);
+        // Map's and Set's for_each are derived from the ranges.
+        int64_t sum = 0;
+        map->for_each([&](int64_t k, const auto&) { sum += k; });
+        CHECK(sum == 1999 * 2000 / 2);
 
-    size_t chunks = 0, entries = 0;
-    map->for_each_chunk([&](const auto& ks, const auto& vs) {
-        CHECK(ks.size() == vs.size());
-        chunks++;
-        entries += ks.size();
-    });
-    CHECK(entries == 2000);
-    CHECK(chunks == static_cast<size_t>(rng::distance(ctr::chunks(map))));
+        size_t chunks = 0, entries = 0;
+        map->for_each_chunk([&](const auto& ks, const auto& vs) {
+            CHECK(ks.size() == vs.size());
+            chunks++;
+            entries += ks.size();
+        });
+        CHECK(entries == 2000);
+        CHECK(chunks == static_cast<size_t>(rng::distance(ctr::chunks(map))));
 
-    // A cursor reads in place along a leaf.
-    auto cur = ctr::cursor(map, 100);
-    CHECK(cur.state() == ctr::CursorState::at);
-    CHECK(cur.key() == 100);
-    CHECK(cur.value() == "ten");
-    CHECK(cur.keys_rest().front() == 100);
-    CHECK(cur.keys_rest().size() == cur.rest_in_chunk());
-    cur.advance(1900);
-    CHECK(cur.state() == ctr::CursorState::after_end);
-    CHECK(cur.position() == 2000);
+        // A cursor reads in place along a leaf.
+        auto cur = ctr::cursor(map, 100);
+        CHECK(cur.state() == ctr::CursorState::at);
+        CHECK(cur.key() == 100);
+        CHECK(cur.value() == "ten");
+        CHECK(cur.keys_rest().front() == 100);
+        CHECK(cur.keys_rest().size() == cur.rest_in_chunk());
+        cur.advance(1900);
+        CHECK(cur.state() == ctr::CursorState::after_end);
+        CHECK(cur.position() == 2000);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

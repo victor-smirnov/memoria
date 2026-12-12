@@ -55,6 +55,7 @@ protected:
     using typename Base::HistoryNode;
     using typename Base::SnapshotPtr;
     using typename Base::SnapshotApiPtr;
+    using typename Base::WritableSnapshotApiPtr;
 
     using AllocatorMutexT	= typename std::remove_reference<decltype(std::declval<HistoryNode>().allocator_mutex())>::type;
     using MutexT			= typename std::remove_reference<decltype(std::declval<HistoryNode>().snapshot_mutex())>::type;
@@ -81,6 +82,10 @@ protected:
 
     SnapshotApiPtr upcast(SnapshotPtr&& ptr) {
         return memoria_static_pointer_cast<IMemorySnapshot<ApiProfileT>>(std::move(ptr));
+    }
+
+    WritableSnapshotApiPtr upcast_writable(SnapshotPtr&& ptr) {
+        return memoria_static_pointer_cast<IMemoryWritableSnapshot<ApiProfileT>>(std::move(ptr));
     }
 
 public:
@@ -119,7 +124,6 @@ public:
     			if (history_node_->is_active())
     			{
     				drop1 = true;
-                    history_tree_raw_->unref_active();
     			}
     			else if(history_node_->is_dropped())
     			{
@@ -130,8 +134,12 @@ public:
 
     	if (drop1)
     	{
+            // Dropped and forgotten before the store counts it inactive
+            // (M-R9: a store() waiting for no active snapshot woke and
+            // walked this node while do_drop() freed its blocks).
     		do_drop();
     		history_tree_raw_->forget_snapshot(history_node_);
+            history_tree_raw_->unref_active();
     	}
 
     	if (drop2)
@@ -161,9 +169,16 @@ public:
         return SnapshotMetadata<ApiProfileT>(parent_id, history_node_->snapshot_id(), children, history_node_->metadata(), history_node_->status());
     }
 
+    // The writer's begin and end, write()'s (docs/write-transactions.md).
+    void commit_writer(ConsistencyPoint cp) override { commit(cp); }
+    void rollback_writer() override { rollback(); }
+    WritableSnapshotApiPtr branch_writer() override { return branch(); }
+
     void commit(ConsistencyPoint)
     {
     	LockGuardT lock_guard(history_node_->snapshot_mutex());
+        // The commit's own mutations (flush, seal) are its fiber's (W3).
+        history_node_->set_owner(store::ExecutionId::current());
 
         if (MMA_UNLIKELY(this->failed_)) {
             MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has failed and can't be committed, only dropped: {}", uuid(), this->failure_).do_throw();
@@ -172,6 +187,7 @@ public:
         if (history_node_->is_active())
         {
             this->flush_open_containers();
+            this->seal_snapshot();
 
             history_node_->commit();
             history_tree_raw_->unref_active();
@@ -213,6 +229,19 @@ public:
         else {
             MEMORIA_MAKE_GENERIC_ERROR("Can't drop root snapshot {}", uuid()).do_throw();
         }
+    }
+
+    // write()'s rollback: an active snapshot is dropped; a committed one is
+    // not this transaction's to drop.
+    void rollback()
+    {
+        {
+            LockGuardT lock_guard(history_node_->snapshot_mutex());
+            if (MMA_UNLIKELY(!history_node_->is_active())) {
+                throw_error(make_error(ErrorCode::CONFLICT, "Snapshot {} is not active: can't be rolled back", uuid()));
+            }
+        }
+        drop();
     }
 
     U8String snapshot_metadata() const
@@ -259,7 +288,7 @@ public:
     }
 
 
-    SnapshotApiPtr branch()
+    WritableSnapshotApiPtr branch()
     {
     	std::lock(history_node_->allocator_mutex(), history_node_->snapshot_mutex());
 
@@ -270,6 +299,7 @@ public:
         {
             HistoryNode* history_node = new HistoryNode(history_node_);
             history_node->ref_root();
+            history_node->set_owner(store::ExecutionId::current());
 
             if (history_tree_raw_->is_dump_snapshot_lifecycle()) {
                 std::cout << "MEMORIA: BRANCH snapshot: " << history_node->snapshot_id() << std::endl;
@@ -279,7 +309,7 @@ public:
 
             history_tree_raw_->snapshot_map_[history_node->snapshot_id()] = history_node;
 
-            return upcast(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
+            return upcast_writable(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
         }
         else
         {
@@ -295,25 +325,34 @@ public:
 
     SnapshotApiPtr parent()
     {
-        std::lock(history_node_->snapshot_mutex(), history_node_->allocator_mutex());
+    	AllocatorLockGuardT lock_guard2(history_node_->allocator_mutex());
 
-    	AllocatorLockGuardT lock_guard2(history_node_->allocator_mutex(), std::adopt_lock);
-    	LockGuardT lock_guard1(history_node_->snapshot_mutex(), std::adopt_lock);
-
-        if (history_node_->parent())
+        HistoryNode* history_node;
         {
-            HistoryNode* history_node = history_node_->parent();
-            return upcast(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
+            LockGuardT lock_guard1(history_node_->snapshot_mutex());
+            history_node = history_node_->parent();
         }
-        else
-        {
+        if (!history_node) {
             MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has no parent.", uuid()).do_throw();
         }
+
+        // The parent is referenced under its own mutex, and a dropped one no
+        // one holds is its last holder's to free (M-R19: it was referenced
+        // under the child's mutex, as its blocks were freed).
+        LockGuardT parent_guard(history_node->snapshot_mutex());
+        if (history_node->is_dropped() && history_node->references() == 0) {
+            MEMORIA_MAKE_GENERIC_ERROR("The parent {} of snapshot {} is dropped.", history_node->snapshot_id(), uuid()).do_throw();
+        }
+        return upcast(make_snapshot<MyType>(history_node, history_tree_->shared_from_this()));
     }
 
     SharedPtr<SnapshotMemoryStat<ApiProfileT>> memory_stat()
     {
+        // Held for the computation only (M-R9: std::lock() alone left both
+        // locked for good).
         std::lock(history_node_->snapshot_mutex(), history_node_->allocator_mutex());
+        std::lock_guard snapshot_lock(history_node_->snapshot_mutex(), std::adopt_lock);
+        std::lock_guard allocator_lock(history_node_->allocator_mutex(), std::adopt_lock);
         return this->do_compute_memory_stat();
     }
 

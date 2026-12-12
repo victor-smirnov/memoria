@@ -16,30 +16,82 @@
 
 namespace memoria::datascope {
 
+namespace {
+
+bool ident_char(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        || static_cast<unsigned char>(c) >= 0x80;
+}
+
+}
+
 bool is_complete(std::string_view sql)
 {
-    // The last token outside quotes and comments is ';'.
+    // The last token outside quotes and comments is ';'. PostgreSQL's
+    // lexing (M-R20, M-R10's open item: a ';' in $$..$$ or after \' in
+    // E'..' ended the statement): dollar quotes $tag$..$tag$, E'..' with
+    // backslash escapes, nested block comments.
     bool done = false;
-    for (std::size_t i = 0; i < sql.size(); i++) {
+    const std::size_t n = sql.size();
+    for (std::size_t i = 0; i < n; i++) {
         const char c = sql[i];
-        if (c == '\'' || c == '"') {
+        const bool word_before = i > 0 && ident_char(sql[i - 1]);
+        if ((c == 'E' || c == 'e') && !word_before && i + 1 < n && sql[i + 1] == '\'') {
             done = false;
-            const char q = c;
-            for (i++; i < sql.size(); i++) {
-                if (sql[i] == q) {
-                    if (i + 1 < sql.size() && sql[i + 1] == q) i++;
+            for (i += 2; i < n; i++) {
+                if (sql[i] == '\\') i++;
+                else if (sql[i] == '\'') {
+                    if (i + 1 < n && sql[i + 1] == '\'') i++;
                     else break;
                 }
             }
-            if (i >= sql.size()) return false;
+            if (i >= n) return false;
         }
-        else if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-            while (i < sql.size() && sql[i] != '\n') i++;
+        else if (c == '\'' || c == '"') {
+            done = false;
+            const char q = c;
+            for (i++; i < n; i++) {
+                if (sql[i] == q) {
+                    if (i + 1 < n && sql[i + 1] == q) i++;
+                    else break;
+                }
+            }
+            if (i >= n) return false;
         }
-        else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-            const auto e = sql.find("*/", i + 2);
-            if (e == std::string_view::npos) return false;
-            i = e + 1;
+        else if (c == '$' && !word_before) {
+            // $tag$: a tag of identifier characters, not starting with a
+            // digit ($1 is a parameter).
+            std::size_t e = i + 1;
+            while (e < n && ident_char(sql[e]) && !(e == i + 1 && sql[e] >= '0' && sql[e] <= '9')) e++;
+            done = false;
+            if (e < n && sql[e] == '$') {
+                const std::string_view tag = sql.substr(i, e - i + 1);
+                const auto close = sql.find(tag, e + 1);
+                if (close == std::string_view::npos) return false;
+                i = close + tag.size() - 1;
+            }
+            else {
+                i = e - 1;
+            }
+        }
+        else if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') i++;
+        }
+        else if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+            std::size_t depth = 1;
+            for (i += 2; i < n && depth > 0; i++) {
+                if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') {
+                    depth++;
+                    i++;
+                }
+                else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/') {
+                    depth--;
+                    i++;
+                }
+            }
+            if (depth > 0) return false;
+            i--;
         }
         else if (c == ';') {
             done = true;

@@ -175,9 +175,10 @@ private:
         CtrID ctr_id = CtrID::make_random();
 
         {
-            auto snp = store->begin();
-            create(snp, CtrType(), ctr_id);
-            snp->commit(ConsistencyPoint::AUTO);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::AUTO);
+                create(snp, CtrType(), ctr_id);
+            }));
         }
 
         constexpr size_t batch_size = 1000;
@@ -186,19 +187,25 @@ private:
 
         for (size_t batch = 0; !failure; batch++)
         {
-            auto snp = store->begin();
+            // A failed mutation throws out of the transaction, a failed
+            // commit is its error: either way it is rolled back.
             try {
-                auto ctr = find<CtrType>(snp, ctr_id);
-                for (size_t c = 0; c < batch_size; c++) {
-                    ctr->upsert(format_u8("Entry {:012} with some padding to fill the store", batch * batch_size + c));
+                auto r = store->write([&](auto& snp) {
+                    auto ctr = find<CtrType>(snp, ctr_id);
+                    for (size_t c = 0; c < batch_size; c++) {
+                        ctr->upsert(format_u8("Entry {:012} with some padding to fill the store", batch * batch_size + c));
+                    }
+                });
+                if (r) {
+                    committed += batch_size;
                 }
-                snp->commit(ConsistencyPoint::AUTO);
-                committed += batch_size;
+                else {
+                    failure = U8String(to_string(r.error()));
+                }
             }
             catch (const ErrorException& ex) {
                 failure = U8String(ex.what());
             }
-            // An uncommitted snapshot is rolled back when it is dropped here.
         }
 
         out() << "Committed " << committed << " entries, then: " << failure.value() << std::endl;
@@ -210,10 +217,11 @@ private:
 
         // A new writer can start, so the failed snapshot released the lock.
         {
-            auto snp = store->begin();
-            auto ctr = find<CtrType>(snp, ctr_id);
-            assert_equals(committed, static_cast<uint64_t>(ctr->size()));
-            snp->rollback();
+            (void)(store->write([&](auto& snp) {
+                auto ctr = find<CtrType>(snp, ctr_id);
+                assert_equals(committed, static_cast<uint64_t>(ctr->size()));
+                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+            }));
         }
 
         store->check([](CheckSeverity svr, const U8String& msg) {

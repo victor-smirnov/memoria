@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -128,21 +129,25 @@ public:
         if (entry->queue_type == QueueType::A1)
         {
             while (a1_queue_.size() > a1_capacity_) {
-                auto ii = a1_queue_.begin();
-                a1_queue_.erase(ii);
-                map_.erase((*ii).id());
-                eviction_fn(&*ii);
+                EntryT& victim = a1_queue_.front();
+                a1_queue_.pop_front();
+                map_.erase(victim.id());
+                eviction_fn(&victim);
             }
 
             a1_queue_.push_back(*entry);
         }
         else {
             while (am_queue_.size() > am_capacity_) {
-                auto ii = am_queue_.begin();
-                am_queue_.erase(ii);
-                map_.erase((*ii).id());
-                eviction_fn(&*ii);
+                EntryT& victim = am_queue_.front();
+                am_queue_.pop_front();
+                map_.erase(victim.id());
+                eviction_fn(&victim);
             }
+
+            // M-R15: an entry used twice was never queued again, so never
+            // evicted: the cache grew with every block read twice.
+            am_queue_.push_back(*entry);
         }
     }
 

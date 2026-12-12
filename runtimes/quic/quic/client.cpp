@@ -18,6 +18,7 @@
 // server, no library call switches fibers: every ngtcp2 call runs under
 // SslCall and the callbacks only record and notify.
 
+#include <memoria/fibers/scheduler.hpp>
 #include <memoria/quic/client.hpp>
 
 #include <memoria/fibers/fiber.hpp>
@@ -209,7 +210,12 @@ Expected<void> QuicClientConnection::init(const reactor::IPAddress& address, uin
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
     own_info_.params.apply(params);
-    params.max_idle_timeout = to_quic_duration(config_.idle_timeout);
+    // 0: none, as the server's (M-R7: a negative one wrapped to a huge
+    // value; an unbounded one is none too).
+    {
+        const ngtcp2_duration idle = to_quic_duration(config_.idle_timeout);
+        params.max_idle_timeout = idle == UINT64_MAX ? 0 : idle;
+    }
     params.active_connection_id_limit = 8;
 
     ngtcp2_path path{};
@@ -374,7 +380,7 @@ void QuicClientConnection::shutdown() noexcept
 
 bool QuicClientConnection::wait_ended(std::chrono::milliseconds timeout)
 {
-    auto until = std::chrono::steady_clock::now() + timeout;
+    auto until = fibers::detail::deadline_after(timeout);
     std::unique_lock<fibers::mutex> lock(mutex_);
     while (!ended_ && std::chrono::steady_clock::now() < until) {
         state_cv_.wait_until(lock, until);

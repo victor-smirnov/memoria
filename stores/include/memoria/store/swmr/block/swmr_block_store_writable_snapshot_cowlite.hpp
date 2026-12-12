@@ -116,7 +116,7 @@ public:
 
     using typename Base::ResolvedBlock;
 
-    virtual ResolvedBlock resolve_block(const BlockID& block_id) override
+    virtual ResolvedBlock resolve_block(const BlockID& block_id, const Hash128& expected_seal = {}) override
     {
         this->check_readable();
         if (block_id)
@@ -127,13 +127,23 @@ public:
 
             // Validated when the cache loads it: blocks of older snapshots
             // (this snapshot's own, evicted and reloaded, were made here).
+            // Two words: the validator stays in std::function's own buffer (no
+            // allocation per call).
+            const typename Base::LoadAsk ask{block_id, expected_seal};
             auto pin = block_store_->load_block_pin(at * BASIC_BLOCK_SIZE, BASIC_BLOCK_SIZE << level,
-                [&](uint64_t, std::span<const uint8_t> bytes) -> Expected<void> {
+                [this, &ask](uint64_t pos, std::span<const uint8_t> bytes) -> Expected<void> {
                     if (ptr_cast<const BlockType>(bytes.data())->snapshot_id() == snapshot_id()) {
-                        return {};
+                        // Its own block, written back before the commit:
+                        // sealed when written (S2), verified as any (S3).
+                        LOGOS_TRY_VOID(this->verify_block_seal(bytes, ask.id, ask.seal));
+                    return this->check_reload(bytes, ask.id);
                     }
-                    return this->validate_block_image(bytes, block_id);
-                });
+                    // An older block where this snapshot wrote one (a lost
+                // write) is not the one it wrote (MR-3).
+                LOGOS_TRY_VOID(this->validate_block_image(pos, bytes, ask.id, ask.seal));
+                return this->check_reload(bytes, ask.id);
+                }, SEAL_NODE);
+            this->attest_cached(pin, at * BASIC_BLOCK_SIZE, block_id, expected_seal);
 
             BlockType* block = ptr_cast<BlockType>(pin.data());
             Shared* shared = new (shared_pool_.malloc()) PinnedSharedT(std::move(pin), block_id, block);
@@ -150,6 +160,14 @@ public:
         else {
             MEMORIA_MAKE_GENERIC_ERROR("BlockId is null").do_throw();
         }
+    }
+
+    bool block_resident(const BlockID& block_id) override {
+        return block_store_->block_cache().resident(block_id.value().value() * BASIC_BLOCK_SIZE);
+    }
+
+    void mark_sealed(const SharedBlockConstPtr& block) noexcept override {
+        static_cast<PinnedSharedT*>(block.shared())->pin().mark_sealed();
     }
 
     AllocationMetadataT resolve_block_allocation(const BlockID& block_id) override
@@ -170,7 +188,7 @@ public:
         BlockID id{bid};
 
         // Zeroed by the cache.
-        auto pin = block_store_->create_block_pin(at * BASIC_BLOCK_SIZE, size);
+        auto pin = block_store_->create_block_pin(at * BASIC_BLOCK_SIZE, size, true, SEAL_NODE);
 
         BlockType* block = new (pin.data()) BlockType(id);
 
@@ -188,7 +206,7 @@ public:
     {
         int32_t size = source->memory_block_size();
 
-        auto pin = block_store_->create_block_pin(at * BASIC_BLOCK_SIZE, size, false);
+        auto pin = block_store_->create_block_pin(at * BASIC_BLOCK_SIZE, size, false, SEAL_NODE);
         uint8_t* block_addr = pin.data();
         std::memcpy(block_addr, source, size);
         int32_t scale_factor = size / BASIC_BLOCK_SIZE;

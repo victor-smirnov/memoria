@@ -10,3 +10,9 @@ CREATE VIEW kv_ok AS SELECT id FROM kv WHERE ok;
 ALTER TABLE log ADD COLUMN tag text DEFAULT 'x';
 CREATE TABLE docs(id integer PRIMARY KEY, body text);
 INSERT INTO docs VALUES (1, repeat('abc', 10000));
+-- More rows than sql_rows reads at a time (256): a heap and a clustered table
+-- with negative keys (M-R20: sql_rows reads in batches, each from the last RID).
+CREATE TABLE many(v integer);
+INSERT INTO many SELECT g FROM generate_series(1, 700) AS g;
+CREATE TABLE many_c(id integer PRIMARY KEY, v integer);
+INSERT INTO many_c SELECT g - 350, g FROM generate_series(1, 700) AS g;

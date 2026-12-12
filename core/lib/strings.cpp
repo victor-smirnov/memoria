@@ -23,6 +23,9 @@
 #include <memoria/core/strings/format.hpp>
 
 #include <errno.h>
+#include <cctype>
+#include <cmath>
+#include <type_traits>
 
 namespace memoria {
 
@@ -116,7 +119,7 @@ bool isEmpty(U8StringRef str, size_t start, size_t end, U8StringRef sep)
 {
     if (end == StdString::npos) end = str.length();
 
-    if (start != StdString::npos && start < str.length() && start < end - 1)
+    if (start != StdString::npos && start < str.length() && start < end)
     {
         size_t idx = str.to_std_string().find_first_not_of((sep+"\t ").data(), start);
 
@@ -137,7 +140,7 @@ bool isEmpty(StdStringRef str, size_t start, size_t end, StdStringRef sep)
 {
     if (end == StdString::npos) end = str.length();
 
-    if (start != StdString::npos && start < str.length() && start < end - 1)
+    if (start != StdString::npos && start < str.length() && start < end)
     {
         size_t idx = str.find_first_not_of((sep+"\t ").data(), start);
 
@@ -154,17 +157,6 @@ bool isEmpty(StdStringRef str, size_t start, size_t end, StdStringRef sep)
     }
 }
 
-U8String ReplaceFirst(U8StringRef str, U8StringRef txt) {
-    return str;
-}
-
-U8String ReplaceLast(U8StringRef str, U8StringRef txt) {
-    return str;
-}
-
-U8String ReplaceAll(U8StringRef str, U8StringRef txt) {
-    return str;
-}
 
 
 
@@ -194,14 +186,54 @@ Expected<void> check_end(const char* chars, const char* ptr)
     return {};
 }
 
+// A number, then one multiplier letter or nothing: no empty number, no
+// trailing text, no value out of T's range, no sign for an unsigned T
+// (M-R2: "12Kx", "", "K", "-1" as unsigned and out-of-range values passed).
 template <typename T, typename Fn>
 Expected<T> convert_integer(U8StringRef str, Fn&& strto)
 {
     const char* chars = str.data();
+    const char* digits = chars;
+    // As strtoul() skips (M-R15: "\n-1" passed as unsigned).
+    while (std::isspace(static_cast<unsigned char>(*digits))) {
+        digits++;
+    }
+    if (std::is_unsigned_v<T> && *digits == '-') {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
+
     char* endptr;
+    errno = 0;
     T value = strto(chars, &endptr, 0);
+    if (endptr == chars || !(*endptr == 0 || endptr[1] == 0)) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
+    if (errno == ERANGE) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
     LOGOS_TRY(int32_t multiplier, value_multiplier(chars, endptr));
-    return value * multiplier;
+    T result;
+    if (__builtin_mul_overflow(value, static_cast<T>(multiplier), &result)) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
+    return result;
+}
+
+template <typename T, typename Fn>
+Expected<T> convert_float(U8StringRef str, Fn&& strto)
+{
+    const char* chars = str.data();
+    char* endptr;
+    errno = 0;
+    T value = strto(chars, &endptr);
+    if (endptr == chars) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
+    LOGOS_TRY_VOID(check_end(chars, endptr));
+    if (errno == ERANGE && (value == HUGE_VAL || value == -HUGE_VAL)) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
+    return value;
 }
 
 }
@@ -223,22 +255,12 @@ Expected<unsigned long long> ConvertToULongLong(U8StringRef str) {
     return convert_integer<unsigned long long>(str, strtoull);
 }
 
-Expected<double> ConvertToDouble(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-    double value = strtod(chars, &endptr);
-    LOGOS_TRY_VOID(check_end(chars, endptr));
-    return value;
+Expected<double> ConvertToDouble(U8StringRef str) {
+    return convert_float<double>(str, strtod);
 }
 
-Expected<long double> ConvertToLongDouble(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-    long double value = strtod(chars, &endptr);
-    LOGOS_TRY_VOID(check_end(chars, endptr));
-    return value;
+Expected<long double> ConvertToLongDouble(U8StringRef str) {
+    return convert_float<long double>(str, strtold);   // M-R2: was strtod
 }
 
 Expected<bool> ConvertToBool(U8StringRef str)

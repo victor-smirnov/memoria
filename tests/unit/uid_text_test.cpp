@@ -14,8 +14,7 @@
 
 // UID64, UID256 and IPv4 texts, read by core/lib/uid_parse.cpp and by the parser
 // peg_gen_cpp generates from runtimes/reactor/grammars/ip_address.peg, against
-// what C++ Memoria's Boost Spirit Qi parsers read from the same texts
-// (data/uid_ipv4_qi.tsv, made by the floor; see its header).
+// the corpus data/uid_ipv4_text.tsv (see its header).
 
 #include <memoria/core/tools/uid_64.hpp>
 #include <memoria/core/tools/uid_256.hpp>
@@ -76,9 +75,9 @@ std::string read(const std::string& kind, const std::string& in) {
 
 }
 
-TEST_CASE("UID64, UID256 and IPv4 texts read as Qi read them", "[uid][ipv4][writ]")
+TEST_CASE("UID64, UID256 and IPv4 texts read as the corpus says", "[uid][ipv4][writ]")
 {
-    std::ifstream data(MEMORIA_UNIT_DATA_DIR "/uid_ipv4_qi.tsv");
+    std::ifstream data(MEMORIA_UNIT_DATA_DIR "/uid_ipv4_text.tsv");
     REQUIRE(data.good());
 
     size_t rows = 0, accepted = 0;
@@ -96,5 +95,30 @@ TEST_CASE("UID64, UID256 and IPv4 texts read as Qi read them", "[uid][ipv4][writ
     }
     // The corpus covers each kind on both sides.
     CHECK(rows == 4017);
-    CHECK(accepted == 920);
+    CHECK(accepted == 649);
+}
+
+// M-R20: a UID's text reads back as the UID, and a field that does not fit is
+// an error, not truncated.
+TEST_CASE("M-R20: UID texts round-trip and refuse fields that do not fit", "[uid][memoria-review]")
+{
+    for (UID64 u: {UID64{}, UID64(1, 0), UID64(1, 15), UID64((uint64_t{1} << 60) - 1, 7)}) {
+        auto back = UID64::parse(u.to_u8());
+        REQUIRE(back);
+        CHECK(back->value() == u.value());
+        CHECK(back->metadata() == u.metadata());
+    }
+    for (const char* bad: {"{1152921504606846976}", "{1|16}", "{1|42}", "{0|5}"}) {
+        INFO(bad);
+        CHECK_FALSE(UID64::parse(U8StringView(bad)));
+    }
+    for (UID256 u: {UID256{}, UID256::make_type2(255, 9), UID256::make_type3(65535, 9)}) {
+        auto back = UID256::parse(u.to_u8());
+        REQUIRE(back);
+        CHECK(*back == u);
+    }
+    for (const char* bad: {"{2|ab|256|1}", "{3|ab|65536|1}", "{0|ab}"}) {
+        INFO(bad);
+        CHECK_FALSE(UID256::parse(U8StringView(bad)));
+    }
 }

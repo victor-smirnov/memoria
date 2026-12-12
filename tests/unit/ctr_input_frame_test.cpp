@@ -108,48 +108,50 @@ TEST_CASE("input frames: append_runs and append_head against the model", "[ctr-i
 TEST_CASE("input frames: append_structure of a frame and of its slices", "[ctr-input-frame]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    std::mt19937_64 rng(6);
-    std::geometric_distribution<uint64_t> geo(0.3);
+    (void)(store->write([&](auto& snp) {
+        std::mt19937_64 rng(6);
+        std::geometric_distribution<uint64_t> geo(0.3);
 
-    std::map<uint64_t, std::vector<uint64_t>> m;
-    for (uint64_t k = 0; k < 3000; k++) {
-        auto& run = m[k * 2];
-        const uint64_t n = k == 1000 ? 2000 : geo(rng);
-        for (uint64_t v = 0; v < n; v++) {
-            run.push_back(v);
-        }
-    }
-    auto mm = ctr::build(snp, Multimap<UBigInt, UBigInt>(), ctr_id(1), m);
-
-    int frames = 0;
-    for (auto cur = ctr::cursor(mm); cur && frames < 6; cur.next_chunk(), frames++) {
-        const auto& f = *cur.frame();
-        const auto s = f.structure();
-        std::vector<size_t> all;
-        for (uint64_t c = 0; c < s.size(); c++) {
-            all.push_back(s[c]);
-        }
-
-        typename IMMap::CtrInputBuffer whole;
-        ctr::InputFrame<IMMap>(whole).append_structure(s);
-        CHECK(symbols_of(whole) == all);
-
-        for (int t = 0; t < 30; t++) {
-            uint64_t from = rng() % (s.size() + 1);
-            uint64_t to = rng() % (s.size() + 1);
-            if (from > to) {
-                std::swap(from, to);
+        std::map<uint64_t, std::vector<uint64_t>> m;
+        for (uint64_t k = 0; k < 3000; k++) {
+            auto& run = m[k * 2];
+            const uint64_t n = k == 1000 ? 2000 : geo(rng);
+            for (uint64_t v = 0; v < n; v++) {
+                run.push_back(v);
             }
-            typename IMMap::CtrInputBuffer part;
-            ctr::InputFrame<IMMap> in(part);
-            // Slices in a row: each one's runs merge with the one's before.
-            in.append_structure(s.subspan(0, from));
-            in.append_structure(s.subspan(from, to - from));
-            in.append_structure(s.subspan(to));
-            CHECK(symbols_of(part) == all);
-            CHECK(part.symbols().check().has_value());
         }
-    }
-    CHECK(frames > 0);
+        auto mm = ctr::build(snp, Multimap<UBigInt, UBigInt>(), ctr_id(1), m);
+
+        int frames = 0;
+        for (auto cur = ctr::cursor(mm); cur && frames < 6; cur.next_chunk(), frames++) {
+            const auto& f = *cur.frame();
+            const auto s = f.structure();
+            std::vector<size_t> all;
+            for (uint64_t c = 0; c < s.size(); c++) {
+                all.push_back(s[c]);
+            }
+
+            typename IMMap::CtrInputBuffer whole;
+            ctr::InputFrame<IMMap>(whole).append_structure(s);
+            CHECK(symbols_of(whole) == all);
+
+            for (int t = 0; t < 30; t++) {
+                uint64_t from = rng() % (s.size() + 1);
+                uint64_t to = rng() % (s.size() + 1);
+                if (from > to) {
+                    std::swap(from, to);
+                }
+                typename IMMap::CtrInputBuffer part;
+                ctr::InputFrame<IMMap> in(part);
+                // Slices in a row: each one's runs merge with the one's before.
+                in.append_structure(s.subspan(0, from));
+                in.append_structure(s.subspan(from, to - from));
+                in.append_structure(s.subspan(to));
+                CHECK(symbols_of(part) == all);
+                CHECK(part.symbols().check().has_value());
+            }
+        }
+        CHECK(frames > 0);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

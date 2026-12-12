@@ -18,6 +18,8 @@
 #include "engine.hpp"
 #include "temporal_cells.hpp"
 
+#include <memoria/sql/array.hpp>
+
 #include <memoria/tables/relation.hpp>
 #include <memoria/core/error_adapters.hpp>
 #include <memoria/core/datatypes/catalog.hpp>
@@ -103,12 +105,12 @@ Expected<lw::AnyVal> cell_of(const Value& v, SqlType t, lw::Arena& arena)
         return lw::AnyVal{};
     }
     switch (t.id) {
-        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid: return detail::dt_make_int(arena, v.i);
+        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid: return ::memoria::detail::dt_make_int(arena, v.i);
         case TypeId::boolean: return lw::AnyVal::pod_bool(v.b, uint8_t(lw::tc::WA_BOOL));
         case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz:
             return temporal_cell(arena, t.id, v.i);
-        case TypeId::float8: return detail::dt_make_f64(arena, v.f);
-        default: return detail::dt_make_str(arena, v.s);
+        case TypeId::float8: return ::memoria::detail::dt_make_f64(arena, v.f);
+        default: return ::memoria::detail::dt_make_str(arena, v.s);
     }
 }
 
@@ -179,6 +181,11 @@ Expected<bool> run_external(const Plan& p, RowRef row, Ctx& ctx, const std::func
         for (uint32_t r = 0; r < batch.size(); r++) {
             for (uint32_t c = 0; c < arity; c++) {
                 out[c] = value_of(batch.at(r, c), e.types[c], ctx.pool);
+                // An array's bytes from the relation are checked before
+                // ArrayView reads them without bounds (M-R18).
+                if (out[c].type == TypeId::array && !out[c].null && !valid_array(out[c].s)) {
+                    return make_error(ErrorCode::CORRUPT_DATA, "column {} of an external relation is not an array's bytes", c);
+                }
             }
             LOGOS_TRY(bool m, sink(out));
             if (!m) return false;

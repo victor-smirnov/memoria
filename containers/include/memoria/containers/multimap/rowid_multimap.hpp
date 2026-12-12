@@ -217,19 +217,42 @@ struct MEMORIA_PART(bt::Access::read) RPart {
     template <typename Fn>
     CtrSizeT rid_scan(this const MyType& self, Rid from, Fn&& fn)
     {
-        using FrameT = Frame<ContainerTypeName>;
         if (from == 0) {
             from = 1;
         }
         bt::rides::Result r;
         auto ii = value_or_throw(self.template ctr_ride_root<find_rid>(std::type_identity<KeysChunkImplT>{}, from, &r));
+        return self.rid_scan_from(std::move(ii), r.acc.guide[0], std::forward<Fn>(fn));
+    }
+
+    // The live rows from the row number `row` (0: the first) on, as rid_scan's.
+    template <typename Fn>
+    CtrSizeT rid_scan_at(this const MyType& self, CtrSizeT row, Fn&& fn)
+    {
+        auto [ii, before] = value_or_throw(self.rid_seek_sum(row));
+        return self.rid_scan_from(std::move(ii), before, std::forward<Fn>(fn));
+    }
+
+    // The rows from the entry `ii` on, `rid` the sum of the weights before it.
+    template <typename Fn>
+    CtrSizeT rid_scan_from(this const MyType& self, KeysChunkImplPtrT ii, Rid rid, Fn&& fn)
+    {
+        using FrameT = Frame<ContainerTypeName>;
         const CtrSizeT entries = value_or_throw(self.rid_entries());
         if (ii->is_after_end() || entries == 0) {
             return 0;
         }
         CtrSizeT pos = ii->entry_offset();
-        Rid rid = r.acc.guide[0];
         CtrSizeT visited = 0;
+        // A function that changes the heap (Q-R3): the scan's frames borrow
+        // the leaves it would change. Its mutation is refused (CONFLICT,
+        // ctr_mutate_as()), as a batch producer's.
+        struct Scanning {
+            bool& flag;
+            bool was;
+            ~Scanning() noexcept { flag = was; }
+        } scanning{self.mutating_, self.mutating_};
+        self.mutating_ = true;
 
         auto load = [](const auto& chunk) {
             return ctr::detail::SharedFrame<FrameT>(FrameT::make(FrameT::request_all().without_prefixes(), [&](FrameRequest q, FrameABI& abi) {
@@ -360,6 +383,8 @@ struct MEMORIA_PART(bt::Access::write) WPart {
             }
             LOGOS_TRY(auto jj, found->entry->iter_key_end());
             const uint64_t w = found->weight;
+            // Released before the mutation, as remove()'s (its leaf changes).
+            found->entry.reset();
             LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(jj), [&](CtrInputBuffer& buff) {
                 buff.rowid_begin(false);
                 buff.rowid_entry(w, row);
@@ -387,6 +412,30 @@ struct MEMORIA_PART(bt::Access::write) WPart {
         }, 2);
     }
 
+    // The tail gap grown: the terminal entry's weight (made, of weight
+    // `next`, in an empty container).
+    void advance_next_rid(this MyType& self, Rid next)
+    {
+        const Rid current = value_or_throw(self.ctr_next_rid());
+        if (next <= current) {
+            return;
+        }
+        self.ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY(CtrSizeT entries, self.rid_entries());
+            if (entries == 0) {
+                LOGOS_TRY(auto ii, self.ctr_seek_key(CtrSizeT{}));
+                LOGOS_TRY_VOID(self.ctr_insert_batch(std::move(ii), [&](CtrInputBuffer& buff) {
+                    buff.rowid_begin(false);
+                    buff.rowid_entry(next, Span<const ValueView>{});
+                    return true;
+                }));
+                return {};
+            }
+            LOGOS_TRY(auto last, self.ctr_seek_key(entries - 1));
+            return self.rid_add_weight(std::move(last), next - current);
+        });
+    }
+
     CtrSizeT remove(this MyType& self, Rid from, Rid to)
     {
         if (from == 0) {
@@ -395,7 +444,7 @@ struct MEMORIA_PART(bt::Access::write) WPart {
         if (to <= from) {
             return 0;
         }
-        return self.ctr_mutate([&]() -> Expected<CtrSizeT> {
+        return self.ctr_mutate_freeing([&]() -> Expected<CtrSizeT> {
             LOGOS_TRY(CtrSizeT entries, self.rid_entries());
             if (entries == 0) {
                 return CtrSizeT{};
@@ -456,6 +505,9 @@ struct ReadApi: Base {
     CtrSizeT scan(Rid from, ScanFn fn) const override {
         return this->adapted().rid_scan(from, fn);
     }
+    CtrSizeT scan_at(CtrSizeT row, ScanFn fn) const override {
+        return this->adapted().rid_scan_at(row, fn);
+    }
 };
 
 template <typename Ctx, typename Base>
@@ -477,6 +529,9 @@ struct WriteApi: Base {
     }
     CtrSizeT remove(Rid from, Rid to) override {
         return this->adapted().multimap::rowid::WPart<Ctx>::remove(from, to);
+    }
+    void advance_next_rid(Rid next) override {
+        this->adapted().multimap::rowid::WPart<Ctx>::advance_next_rid(next);
     }
 };
 

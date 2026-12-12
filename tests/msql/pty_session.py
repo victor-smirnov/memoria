@@ -129,4 +129,8 @@ check(os.WEXITSTATUS(status) == 0, "exit status 0")
 hist = open(os.path.join(workdir, "history")).read()
 check("SELECT 41 + 1 AS answer;" in hist, "the history file has the statements")
 check("SELECT 'a'\\n  AS x;" in hist, "a statement of two lines is one entry")
+# M-R10: owner-only, as psql's (it can hold passwords); no temporary left.
+check(os.stat(os.path.join(workdir, "history")).st_mode & 0o077 == 0, "the history file is readable by its owner only")
+check(sorted(os.listdir(workdir)).count("history") == 1 and not any(".tmp." in n for n in os.listdir(workdir)),
+      "no temporary history file is left")
 print("ok")

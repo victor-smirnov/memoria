@@ -32,6 +32,10 @@ import java.util.Properties;
 /** java.sql.Connection's implementation (behind Proxies) over an embedded database. */
 public final class JdbcConnection {
     final Native.Db db;
+    // Its open statements: closed with it (review Q-R10: a statement left
+    // open kept the native database alive after close()).
+    final java.util.Set<JdbcStatement> statements =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     final String url;
     final String path;
     Connection self;
@@ -132,6 +136,8 @@ public final class JdbcConnection {
 
     public void close() throws SQLException {
         if (db.closed()) return;
+        for (JdbcStatement st: new java.util.ArrayList<>(statements)) st.close();
+        statements.clear();
         db.close();
     }
 
@@ -256,6 +262,12 @@ public final class JdbcConnection {
 
     public Map<String, Class<?>> getTypeMap() {
         return new HashMap<>();
+    }
+
+    /** pgjdbc's PGConnection.getCopyAPI(): COPY to and from streams. */
+    public CopyManager getCopyAPI() throws SQLException {
+        check();
+        return new CopyManager(this);
     }
 
     /** Write the database to its file now (it is written at close too). */

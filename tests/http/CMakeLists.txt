@@ -41,6 +41,8 @@ set(HTTP_TESTS
   tls_bulk_transfer_allocations
   h1_round_trips
   h1_pipelining
+  h1_mr7_client_head_limit
+  h1_mr7_client_request_injection
   h1_one_byte_at_a_time
   h1_chunked_both_ways
   h1_unread_body
@@ -59,6 +61,10 @@ set(HTTP_TESTS
   h2_concurrent_streams
   h2_large_bodies
   h2_reset_returns_window
+  h2_mr7_connection_window_returned
+  h2_mr7_infinite_timeouts
+  h2_mr20_body_cut_after_early_response
+  h2_mr20_stream_outlives_client
   h2_trailers
   h2_rst_cancels_handler
   h2_goaway_drain
@@ -75,6 +81,9 @@ set(HTTP_TESTS
   h2_handler_stack
   h2_curl_interop
   h3_round_trips
+  h3_mr7_connection_window_returned
+  h3_mr20_body_cut_after_early_response
+  h3_mr20_stream_outlives_client
   h3_many_streams
   h3_large_bodies
   h3_trailers
@@ -105,6 +114,7 @@ set(HTTP_TESTS
   quic_alpn_dispatch
   quic_unknown_alpn
   quic_two_endpoints
+  reactor_mr14_shutdown_ready_fiber
 )
 
 foreach(name ${HTTP_TESTS})

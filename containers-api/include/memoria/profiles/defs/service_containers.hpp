@@ -24,6 +24,7 @@
 #include <memoria/profiles/descriptor.hpp>
 
 #include <memoria/core/datatypes/core.hpp>
+#include <memoria/profiles/common/child_ref.hpp>
 
 namespace memoria::profiles::defs {
 
@@ -42,6 +43,9 @@ inline constexpr std::span<const Term> cow_service_containers = rule::rules({
     // before the rules.
     rule::fixed(^^Sequence<2>),
     rule::fixed(^^Sequence<4>),
+    // The directory of SWMR and OLTP: a container's ID to its root and the
+    // root's hash (docs/merkle-design.md 2.3).
+    rule::apply(^^Map, {rule::fixed(^^UID256), rule::apply(^^ChildRef, {rule::slot("block_id")})}),
 });
 
 }

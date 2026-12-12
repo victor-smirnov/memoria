@@ -487,7 +487,7 @@ SELECT 1e15::float8 || ' ' || 1.5e-5::float8 || ' ' || 0.1::float8 + 0.2::float8
 ----
 1e+15 1.5e-05 0.30000000000000004 123456.79
 
-query T nosort
+query TTTT nosort
 SELECT 'ab' || NULL IS NULL, NULL::int + 1 IS NULL, NOT (NULL AND false), NULL OR true
 ----
 t
@@ -505,7 +505,7 @@ SELECT coalesce(NULL, NULL, 'z') || nullif(1, 1)::text IS NULL
 ----
 t
 
-query T nosort
+query TTTTT nosort
 SELECT 'abc' LIKE 'a%', 'abc' LIKE '_b_', 'abc' NOT LIKE '%d', 'ABC' ILIKE 'a%', 'a_c' LIKE 'a\_c'
 ----
 t
@@ -514,14 +514,14 @@ t
 t
 t
 
-query T nosort
+query TTT nosort
 SELECT 5 BETWEEN 1 AND 10, 5 NOT BETWEEN 6 AND 10, 5 BETWEEN SYMMETRIC 10 AND 1
 ----
 t
 t
 t
 
-query T nosort
+query TTTT nosort
 SELECT 1 IN (1, 2), 3 IN (1, NULL), 3 NOT IN (1, 2), NULL IN (1)
 ----
 t
@@ -529,14 +529,14 @@ NULL
 t
 NULL
 
-query T nosort
+query TTT nosort
 SELECT 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, 1 IS DISTINCT FROM 1
 ----
 t
 t
 f
 
-query T nosort
+query TTTTTTT nosort
 SELECT length('héllo'), upper('abc'), lower('ABC'), substr('hello', 2, 3), substr('hello', -1, 3), abs(-5), abs(-2.5)
 ----
 5
@@ -547,7 +547,7 @@ h
 5
 2.5
 
-query T nosort
+query TTTT nosort
 SELECT 'x'::char(3) || 'y', length('x '::char(3)), 'ab'::varchar(5), 'abc  '::char(3) = 'abc'::char(5)
 ----
 xy
@@ -555,7 +555,7 @@ xy
 ab
 t
 
-query T nosort
+query TTTTTTTT nosort
 SELECT 2 ^ 10, sqrt(16), ceil(1.2), floor(-1.2), sign(-3), mod(7, 3), greatest(1, 5, 3), least('b', 'a')
 ----
 1024
@@ -567,7 +567,7 @@ SELECT 2 ^ 10, sqrt(16), ceil(1.2), floor(-1.2), sign(-3), mod(7, 3), greatest(1
 5
 a
 
-query T nosort
+query TTT nosort
 SELECT 9223372036854775807::bigint::text, (-32768)::smallint::text, 12345678901234567890::numeric::text
 ----
 9223372036854775807

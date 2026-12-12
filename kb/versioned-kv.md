@@ -3,7 +3,7 @@
   id: "versioned-kv",
   title: "An ordered key-value map with snapshots and branches",
   status: "works",
-  reviewed: "2026-12-04",
+  reviewed: "2026-12-10",
 
   problem: "Keep an ordered map whose every committed state stays readable, and branch it into independent lines of history.",
   forces: ["reads of old states", "named branches", "point reads and range scans", "the data fits in memory"],
@@ -38,13 +38,14 @@
 
   anchors: {
     "store.memory.create": "fddc1d025200531e",
-    "store.memory.branch": "8faa9efcac1b0eae",
+    "store.memory.write": "95e68217bea144c5",
+    "store.memory.snapshot_write": "5828c6f8624e34c3",
     "store.memory.find_branch": "bc4b9bbf6fe4e103",
     "store.memory.load": "0a00228a1fb028dd",
-    "store.memory_cow.save_file": "d9b74242b965a901",
+    "store.memory_cow.save_file": "83c5758023373415",
     "ctr.map.find": "9bc356449fe3a82d"
   },
-  stamped_at: "78ce15fc0",
+  stamped_at: "4ff15fb84",
   docs: ["docs/ctr-api-design.md", "docs/packed-performance.md#5.14. The walker's state: C++26's zeroed locals; the paths it did not need"],
   examples: ["kb/examples/versioned-kv/branches.cpp"],
   evidence: [
@@ -62,8 +63,10 @@
 # An ordered key-value map with snapshots and branches
 
 The memory store (`create_memory_store()`) keeps containers in copy-on-write B+trees. A
-snapshot is a version of every container in the store. A writable snapshot is made from a
-committed one with `branch()`; after `commit()` it is read-only for good and stays readable
+snapshot is a version of every container in the store. A new version is a write transaction
+on a child of a committed snapshot, `write([&](auto& ctx) { ... })`: it commits when the
+lambda returns, and is rolled back when the lambda returns an error or throws
+(docs/write-transactions.md). A committed version is read-only for good and stays readable
 as long as the store holds it, whatever is committed after it. A new version shares every
 node it did not change with its parent, so a version costs the nodes it changed, not a copy.
 
@@ -71,24 +74,29 @@ node it did not change with its parent, so a version costs the nodes it changed,
 
 The example `kb/examples/versioned-kv/branches.cpp` runs as a test:
 
-1. `auto v1 = store->master()->branch();` makes a writable snapshot from the master (the
-   empty one at first). `create(v1, Map<Varchar, Varchar>(), id)` makes a container in it;
-   `upsert_key`, `remove_key` change it.
-2. `v1->commit(); v1->set_as_master();` freezes the version and moves the master to it.
-3. Another `store->master()->branch()` starts the next version; `find<Map<...>>(snp, id)`
-   opens the container in it.
-4. A branch: `v1->branch()` from any committed snapshot, committed and named with
-   `set_as_branch("what-if")`. `store->find_branch("what-if")` opens its head.
-5. An old version: `store->find(v1->uuid())`, read like any other.
-6. `store->store("file")` writes every version to a file; `load_memory_store("file")` reads it
-   back, branches included. `store()` first waits until no snapshot is being written.
+1. `store->write([&](auto& v1) { ... })` writes a child of the master (the empty one at
+   first). `create(v1, Map<Varchar, Varchar>(), id)` makes a container in it; `upsert_key`,
+   `remove_key` change it. `v1.set_as_master()` moves the master to it at the commit;
+   `v1.snapshot_id()` is its ID.
+2. The next `store->write(...)` starts from the new master; `find<Map<...>>(ctx, id)` opens
+   the container in it.
+3. A branch: `snapshot->write(...)` from any committed snapshot, named at its commit with
+   `ctx.set_as_branch("what-if")`. `store->find_branch("what-if")` opens its head.
+4. An old version: `store->find(id)`; a committed snapshot's containers are const.
+5. `store->store("file")` writes every version to a file; `load_memory_store("file")` reads it
+   back, branches included. `store()` first waits until no snapshot is being written (from
+   inside a write transaction it is refused). The
+   file is sealed with a CRC-32C trailer and verified before it is parsed: a damaged or cut
+   file is `CORRUPT_DATA`, not a crash (docs/memory-store-image.md).
 
 A point find in a map of 20K entries costs [ev:find-20k], of 1M entries [ev:find-1m]
 (callgrind, docs/packed-performance.md, 5.14).
 
 ## Limits
 
-- Everything is in memory; the file is a dump, written in place, not a journal.
+- Everything is in memory; the file is a dump, written in place, not a journal. Write to a
+  file of your own and rename it over the old one (the SQL engine's `Database` does) to keep
+  the old file through a crash.
 - Branches do not merge.
 - A writable snapshot is written by one thread at a time.
 - The container API throws on errors today; docs/error-model.md moves it to `Expected`.

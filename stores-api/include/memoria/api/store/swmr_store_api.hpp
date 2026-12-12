@@ -19,6 +19,7 @@
 
 #include <memoria/api/store/store_api_common.hpp>
 #include <memoria/api/store/store_inspect_api.hpp>
+#include <memoria/api/store/txn_ctx.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/checks.hpp>
 #include <memoria/core/tools/any_id.hpp>
@@ -81,11 +82,17 @@ struct ISWMRStoreWritableSnapshot: virtual ISWMRStoreSnapshotBase<Profile>, virt
 
     virtual void set_transient(bool transient) = 0;
 
-    virtual void prepare(ConsistencyPoint cp = ConsistencyPoint::AUTO) = 0;
-    virtual void rollback() = 0;
+    // The writer's end is write()'s (docs/write-transactions.md).
+    void prepare(ConsistencyPoint cp = ConsistencyPoint::AUTO) = delete(MEMORIA_WRITE_TXN_END_MSG);
+    void rollback() = delete(MEMORIA_WRITE_TXN_END_MSG);
 
     virtual bool remove_snapshot(const SnapshotID& snapshot_id) = 0;
     virtual bool remove_branch(U8StringView branch_name)  = 0;
+
+protected:
+    friend struct WriterAccess;
+    virtual void prepare_writer(ConsistencyPoint cp) = 0;
+    virtual void rollback_writer() = 0;
 };
 
 // Called by a scoped check before the checks of each part of what is checked:
@@ -198,11 +205,25 @@ struct IBasicSWMRStore {
     virtual ~IBasicSWMRStore() noexcept = default;
 
     virtual ReadOnlySnapshotPtr open()  = 0;
-    virtual WritableSnapshotPtr begin() = 0;
+    WritableSnapshotPtr begin() = delete(MEMORIA_WRITE_TXN_BEGIN_MSG);
+
+    // kb-anchor: store.swmr.write
+    // A write transaction on the main branch (docs/write-transactions.md):
+    // fn(TxnCtx&) runs on the calling fiber; the transaction commits when fn
+    // returns a value, rolls back when fn returns an error, aborts or throws
+    // (the exception is rethrown). Returns Expected of fn's value.
+    template <typename Fn>
+    auto write(Fn&& fn) {
+        return detail::run_write<Profile>([&] { return WriterAccess::begin(*this); }, std::forward<Fn>(fn));
+    }
 
     virtual Optional<SequenceID> check(const CheckResultConsumerFn& consumer) = 0;
 
     virtual U8String describe() const = 0;
+
+protected:
+    friend struct WriterAccess;
+    virtual WritableSnapshotPtr begin_writer() = 0;
 };
 
 
@@ -229,6 +250,10 @@ struct SWMRCacheStats {
     uint64_t read_transfers{};
     uint64_t merged{};
     uint64_t bytes_read{};
+    // The commits' sealing (docs/merkle-design.md 2.5), totals since the
+    // open: the blocks M1 sealed in the cache, the blocks it read again (M2).
+    uint64_t m1_sealed{};
+    uint64_t m2_rereads{};
 };
 
 // Inspection of an SWMR store's own structures (docs/datascope-design.md,
@@ -349,6 +374,25 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
 
     using Base::open;
     using Base::begin;
+    using Base::write;
+
+    // A write transaction continuing `branch` (a new branch starts from
+    // main's head), and one starting `new_branch` from `source`, a branch
+    // or a snapshot (docs/write-transactions.md).
+    template <typename Fn>
+    auto write(U8StringView branch, Fn&& fn) {
+        return detail::run_write<Profile>([&] { return WriterAccess::begin(*this, branch); }, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    auto write_branch_from(U8StringView source, U8StringView new_branch, Fn&& fn) {
+        return detail::run_write<Profile>([&] { return WriterAccess::branch_from(*this, source, new_branch); }, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    auto write_branch_from(const SnapshotID& source, U8StringView new_branch, Fn&& fn) {
+        return detail::run_write<Profile>([&] { return WriterAccess::branch_from(*this, source, new_branch); }, std::forward<Fn>(fn));
+    }
 
     virtual ReadOnlySnapshotPtr flush(FlushType ft = FlushType::DEFAULT) = 0;
 
@@ -356,11 +400,11 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     virtual ReadOnlySnapshotPtr open(U8StringView branch)  = 0;
     virtual ReadOnlySnapshotPtr open(const SnapshotID& snapshot_id, bool open_transient_snapshots = false) = 0;
 
-    virtual WritableSnapshotPtr begin(U8StringView branch) = 0;
+    WritableSnapshotPtr begin(U8StringView branch) = delete(MEMORIA_WRITE_TXN_BEGIN_MSG);
 
-    // kb-anchor: store.swmr.branch_from
-    virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) = 0;
-    virtual WritableSnapshotPtr branch_from(const SnapshotID& snapshot_id, U8StringView branch_name) = 0;
+    // A new branch is a write transaction too: write_branch_from().
+    WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) = delete(MEMORIA_WRITE_TXN_BEGIN_MSG);
+    WritableSnapshotPtr branch_from(const SnapshotID& snapshot_id, U8StringView branch_name) = delete(MEMORIA_WRITE_TXN_BEGIN_MSG);
 
     virtual int64_t count_volatile_snapshots() = 0;
 
@@ -413,6 +457,13 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     // The block counters the store has (see has_block_counters(); throws
     // without them), in no particular order.
     virtual InspectCursorPtr<SWMRBlockCounter> inspect_block_counters() = 0;
+
+protected:
+    friend struct WriterAccess;
+    using Base::begin_writer;
+    virtual WritableSnapshotPtr begin_writer(U8StringView branch) = 0;
+    virtual WritableSnapshotPtr branch_from_writer(U8StringView source, U8StringView branch_name) = 0;
+    virtual WritableSnapshotPtr branch_from_writer(const SnapshotID& snapshot_id, U8StringView branch_name) = 0;
 };
 
 
@@ -589,8 +640,8 @@ struct IOLTPStore: IBasicSWMRStore<Profile> {
     // A consistency point, if the head is not one.
     virtual void flush(bool force = true) = 0;
 
-    // A writer: fn() then commit; a throw rolls it back and is rethrown.
-    virtual void modify(std::function<void (WritableSnapshotPtr)> fn) = 0;
+    // modify(fn) is gone: write(fn) is the writer as a function
+    // (docs/write-transactions.md).
 
     // The thresholds of an asynchronous ConsistencyPoint::AUTO commit
     // (SWMR's): it is a consistency point once, since the last one, this

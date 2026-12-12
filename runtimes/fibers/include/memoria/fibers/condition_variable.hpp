@@ -98,7 +98,7 @@ public:
             return wait_until(lock, std::chrono::time_point_cast<std::chrono::steady_clock::duration>(deadline));
         }
         else {
-            return wait_until(lock, std::chrono::steady_clock::now() + (deadline - Clock::now()));
+            return wait_until(lock, detail::deadline_after(deadline - Clock::now()));
         }
     }
 
@@ -116,7 +116,7 @@ public:
     template <typename Rep, typename Period>
     cv_status wait_for(std::unique_lock<mutex>& lock, const std::chrono::duration<Rep, Period>& duration)
     {
-        return wait_until(lock, std::chrono::steady_clock::now() + std::chrono::ceil<std::chrono::steady_clock::duration>(duration));
+        return wait_until(lock, detail::deadline_after(duration));
     }
 
     template <typename Rep, typename Period, std::predicate Predicate>
@@ -124,7 +124,7 @@ public:
     {
         return wait_until(
             lock,
-            std::chrono::steady_clock::now() + std::chrono::ceil<std::chrono::steady_clock::duration>(duration),
+            detail::deadline_after(duration),
             std::move(pred)
         );
     }

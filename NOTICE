@@ -7,3 +7,22 @@ Check file headers to get the exact conditions those sources may be used under.
 Flat_hash_map/flat_hash_set is under Copyright Malte Skarupke 2017, see licences/LICENCE_1_0.txt
 
 Hermes Path is based on Jmespath.cpp code. Copyright (c) 2016 Róbert Márki 
+
+xxHash 0.8.3 (core/lib/third_party/xxhash/xxhash.h, XXH3-128 of blocks, docs/merkle-design.md)
+is under the BSD 2-Clause License, Copyright (c) 2012-2021 Yann Collet, see
+core/lib/third_party/xxhash/LICENSE.
+
+The SQL engine's regular expressions (dsl-engine/sql/lib/pg_regex/,
+docs/sql-regex-design.md) are PostgreSQL 19.0's src/backend/regex, compiled
+as C++ with stand-ins for the server's headers: Henry Spencer's package,
+Copyright (c) 1998, 1999 Henry Spencer, with parts under Tcl's license and
+the PostgreSQL License; the notices are in pg_regex/COPYRIGHT and in the
+files' headers. tests/unit/data/pg_regex holds PostgreSQL's test_regex
+corpus (from Tcl's reg.test) under the same terms.
+
+The SQL engine's numeric arithmetic (dsl-engine/sql/lib/pg_numeric.inc,
+docs/sql-numeric-design.md) is ported from PostgreSQL 19.0's
+src/backend/utils/adt/numeric.c and is under the PostgreSQL License,
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group,
+Portions Copyright (c) 1994, The Regents of the University of California;
+the license's text is in the file's header.

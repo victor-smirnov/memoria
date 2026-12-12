@@ -36,3 +36,10 @@ foreach(input ${PGDIFF_INPUTS})
             --expect ${CMAKE_CURRENT_SOURCE_DIR}/expected ${input})
   set_tests_properties(pgdiff.${name} PROPERTIES LABELS pgdiff TIMEOUT 600)
 endforeach()
+
+# V6 (docs/sql-testing-plan.md): random differential queries, a short run; long runs
+# by hand (tests/sqldiff/sqldiff.py --seeds A:B).
+add_test(NAME sqldiff
+  COMMAND ${PGDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/../sqldiff/sqldiff.py --msqld $<TARGET_FILE:msqld> --psql ${PGDIFF_PSQL}
+          --seeds 1:10 --queries 60)
+set_tests_properties(sqldiff PROPERTIES LABELS "pgdiff;sqldiff" TIMEOUT 900)

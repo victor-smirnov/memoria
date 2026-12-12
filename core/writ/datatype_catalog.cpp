@@ -14,7 +14,9 @@
 
 // The datatype catalog (datatypes/catalog.hpp).
 
+#include <cstring>
 #include <memoria/core/datatypes/catalog.hpp>
+#include <memoria/core/tools/writ_datatypes.hpp>
 #include <memoria/core/datatypes/writ_doc_dt.hpp>
 #include <memoria/core/datatypes/writ_key_dt.hpp>
 #include <memoria/core/tools/writ_keys.hpp>
@@ -337,7 +339,7 @@ const uint8_t* dt_user_bytes(AnyVal v, uint64_t code) noexcept
 
     const uint8_t* bytes = v.resolve();
     const logos::writ::UserDatatype* udt = logos::writ::find_user_datatype(code);
-    if (udt && udt->check && udt->check(bytes)) {
+    if (udt && writ_udt::run_check(*udt, bytes, udt->size)) {
         return nullptr;
     }
     return bytes;
@@ -355,8 +357,15 @@ Expected<AnyVal> dt_make_uint(logos::writ::Arena& arena, uint64_t v)
     return logos::writ::box_in<uint64_t>(arena, v, tc::U64);
 }
 
+// A boxed f32 8-aligned: every object a Ref reaches is (a document's image
+// check refuses a ref of less, "misaligned ref"); Writ's box_in<float>
+// aligns it to 4 (Q-R18: a document of a Real written, never read back).
 Expected<AnyVal> dt_make_f32(logos::writ::Arena& arena, float v) {
-    return logos::writ::box_in<float>(arena, v, tc::F32);
+    LOGOS_TRY(void* mem, arena.allocate(sizeof(float), 8, logos::writ::TypeTag(tc::F32)));
+    std::memcpy(mem, &v, sizeof(float));
+    AnyVal r;
+    r.set_ref(mem);
+    return r;
 }
 
 Expected<AnyVal> dt_make_f64(logos::writ::Arena& arena, double v) {

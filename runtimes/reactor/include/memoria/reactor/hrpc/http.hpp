@@ -74,6 +74,10 @@ struct HttpSessionOptions {
     // max_concurrent_calls(); 0: no limit). The session is one ordered
     // stream, as on TCP: the peer waits in call() at the limit.
     uint64_t max_concurrent_calls{ProtocolConfigDefaults::MAX_CONCURRENT_CALLS};
+    // The largest message this side reads, header included (at most
+    // MESSAGE_SIZE_LIMIT); a larger one ends the session with PARSE_ERROR
+    // before its body is read, as on TCP (docs/hrpc-transport.md).
+    uint64_t max_message_bytes{ProtocolConfigDefaults::MAX_MESSAGE_BYTES};
 };
 
 

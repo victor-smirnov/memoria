@@ -36,8 +36,11 @@ public:
 
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS(Timer)
 
-    // Runs fn in a new fiber of the calling reactor after start_after, then
-    // every repeat_after, count times. ErrorCode::IO if the timerfd can't be
+    // Runs fn in a new fiber of the calling reactor after start_after (0: at
+    // once), then every repeat_after, count times; firings missed while the
+    // reactor was busy run fn as many times, in one fiber. The fiber keeps fn
+    // alive: the timer may be destroyed while fn runs. INVALID_ARGUMENT for a
+    // negative time, or a repeat of 0 with count > 1. ErrorCode::IO if the timerfd can't be
     // set up.
     [[nodiscard]] static Expected<Timer> schedule(TimeUnit start_after, TimeUnit repeat_after, uint64_t count, TimerFn fn);
 

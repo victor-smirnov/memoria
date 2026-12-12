@@ -171,18 +171,6 @@ public:
         }
     }
 
-    void rename(const CtrID& old_id, const CtrID& new_id)
-    {
-        auto ii = instances_.find(old_id);
-        if (ii != instances_.end())
-        {
-            CtrRefHolder* holder = ii.second;
-            holder->rename(new_id);
-            instances_.erase(ii);
-            instances_[new_id] = holder;
-        }
-    }
-
     bool contains(const CtrID& ctr_id) const {
         return instances_.count(ctr_id);
     }

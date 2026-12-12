@@ -1,0 +1,89 @@
+# Review Q-R4 (docs/sql-ctr-review.md): long index keys are refused with
+# 54000, the statement changing nothing; keys under the limit repeated.
+hash-threshold 1000
+
+statement ok
+CREATE TABLE h(a integer, b text)
+
+statement ok
+CREATE INDEX hb ON h(b)
+
+statement ok
+INSERT INTO h SELECT g, repeat('q', 1500) FROM generate_series(1, 100) g
+
+query I
+SELECT count(*) FROM h WHERE b = repeat('q', 1500)
+----
+100
+
+statement error
+INSERT INTO h VALUES (1000, '1' || repeat('q', 4000))
+
+statement error
+INSERT INTO h VALUES (1001, '2' || repeat('q', 4000))
+
+query I
+SELECT count(*) FROM h
+----
+100
+
+statement ok
+CREATE TABLE u(b text)
+
+statement ok
+INSERT INTO u VALUES ('1' || repeat('q', 4000)), ('2' || repeat('q', 4000))
+
+statement error
+CREATE INDEX ub ON u(b)
+
+statement ok
+CREATE TABLE p(b text PRIMARY KEY)
+
+statement error
+INSERT INTO p VALUES (repeat('k', 5000))
+
+statement ok
+INSERT INTO p VALUES ('short')
+
+query T
+SELECT b FROM p
+----
+short
+
+# RETURNING's subqueries read the table as the statement found it.
+statement ok
+CREATE TABLE r(id integer PRIMARY KEY, a integer)
+
+statement ok
+INSERT INTO r SELECT g, g FROM generate_series(1, 5) g
+
+query II rowsort
+DELETE FROM r WHERE id <= 2 RETURNING id, (SELECT count(*) FROM r)
+----
+1
+5
+2
+5
+
+query II rowsort
+UPDATE r SET a = a + 100 RETURNING id, (SELECT sum(a) FROM r)
+----
+3
+12
+4
+12
+5
+12
+
+query II rowsort
+INSERT INTO r VALUES (10, 1), (11, 1) RETURNING id, (SELECT count(*) FROM r)
+----
+10
+3
+11
+3
+
+query I
+UPDATE r SET a = 2 WHERE id = 10 RETURNING (SELECT a FROM r r2 WHERE r2.id = r.id)
+----
+1

@@ -69,7 +69,9 @@ constexpr size_t MAX_REQUEST = PTRDIFF_MAX;
 
 [[gnu::cold, gnu::noinline]] void* heap_allocate_slow(CpuHeap* heap, size_t size, size_t align) noexcept
 {
-    if (size > MAX_REQUEST) {
+    // An alignment above a CPU's range no request of it can meet: a failed
+    // request, as on the global path, not an overrun of the reserve (M-R1).
+    if (size > MAX_REQUEST || align > (size_t{1} << heaps_layout.range_shift)) {
         return fail_enomem();
     }
     // nullptr only under the test hook of a limit overrun.

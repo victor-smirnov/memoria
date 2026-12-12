@@ -22,6 +22,7 @@
 #include <memoria/introspect/store/registry.hpp>
 #include <memoria/store/device/block_device.hpp>
 #include <memoria/store/swmr/device_swmr_store.hpp>
+#include <memoria/store/swmr/common/swmr_store_counters.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -51,25 +52,27 @@ CtrID map_id() {
 constexpr uint64_t REGION = 32ull << 20;
 constexpr uint64_t STORE = 4ull << 20;
 
-std::vector<uint8_t> make_image(SWMRProfileKind kind, uint64_t& store_size)
+std::vector<uint8_t> make_image(SWMRProfileKind kind, uint64_t& store_size, int cps = 3)
 {
     AlignedBuffer region(REGION);
     auto st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), STORE), kind);
     {
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        for (int64_t k = 0; k < 30000; k++) {
-            map->upsert_key(k, k);
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            for (int64_t k = 0; k < 30000; k++) {
+                map->upsert_key(k, k);
+            }
+        }));
     }
-    for (int c = 0; c < 3; c++) {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
-        for (int64_t k = 0; k < 3000; k++) {
-            map->upsert_key(k * 7 % 30000, c);
-        }
-        snp->commit(ConsistencyPoint::YES);
+    for (int c = 0; c < cps; c++) {
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
+            for (int64_t k = 0; k < 3000; k++) {
+                map->upsert_key(k * 7 % 30000, c);
+            }
+        }));
     }
     st->close();
     std::vector<uint8_t> image(region.span().begin(), region.span().end());
@@ -310,11 +313,19 @@ void put_word(std::vector<uint8_t>& image, uint64_t at, uint64_t value) {
     std::memcpy(image.data() + at, &value, sizeof(value));
 }
 
+// A counters block's seal made again over damaged bytes: the damage of a
+// writer's bug, past S3 (docs/merkle-design.md), for the checks behind it.
+constexpr uint64_t COUNTER_BLOCK_BYTES = 4096 << 4;
+
+void reseal_chain(std::vector<uint8_t>& image, uint64_t blk) {
+    memoria::seal_chain_block(std::span<uint8_t>(image.data() + blk, COUNTER_BLOCK_BYTES));
 }
 
-// Counter blocks are not sealed (the header vouches for their position and
-// count): a damaged size or next position is an error at the open, not a
-// read past the block, a loop or a panic on alignment.
+}
+
+// Counter blocks are sealed (S3): a damaged one is refused by its seal; one
+// sealed over the damage (a writer's bug) has a damaged size or next position
+// found at the open, not a read past the block, a loop or a panic on alignment.
 TEST_CASE("damaged images: counter blocks", "[store][swmr]")
 {
     introspect::store::init_memoria();
@@ -341,6 +352,12 @@ TEST_CASE("damaged images: counter blocks", "[store][swmr]")
             if (d.value == 0 && d.word == 8) {
                 put_word(damaged, blk, blk);
             }
+            {
+                std::string what;
+                CHECK_FALSE(try_open(damaged, size, kind, what));
+                CHECK(what.find("do not hash to its seal") != std::string::npos);
+            }
+            reseal_chain(damaged, blk);
             CHECK(survives([&] { std::string w; try_open(damaged, size, kind, w); }));
         }
     }
@@ -514,6 +531,7 @@ TEST_CASE("damaged images: a counters chain looping back", "[store][swmr]")
     auto damaged = image;
     put_word(damaged, blk, blk);              // next: itself
     put_word(damaged, blk + 8, total / k);    // its count: k reads make the total
+    reseal_chain(damaged, blk);               // past S3: the chain checks behind it
     std::string what;
     const bool opened = try_open(damaged, size, kind, what);
     INFO(what);
@@ -559,4 +577,45 @@ TEST_CASE("damaged images: a Cow root ID not in the BlockMap", "[store][swmr]")
     }
     INFO(what);
     CHECK(code == ErrorCode::CORRUPT_DATA);
+}
+
+
+// M-R12: the counters area of a consistency point's slot holds the sealed
+// blocks of the one two before it (the writes of its own were lost). The
+// chain checks refuse it only when the counts disagree (they did here: the
+// counts grow with the history); format 9 names the consistency point in each
+// block, and the open refuses them whatever the counts.
+TEST_CASE("damaged images: counters blocks of an older consistency point", "[store][swmr]")
+{
+    introspect::store::init_memoria();
+    for (SWMRProfileKind kind: {SWMRProfileKind::COW, SWMRProfileKind::COW_LITE})
+    {
+        INFO("kind " << static_cast<int>(kind));
+        uint64_t size_old = 0, size_new = 0;
+        auto older = make_image(kind, size_old, 3);
+        auto image = make_image(kind, size_new, 5);
+        size_old = size_new = REGION;   // make_image's size guess is for its default run
+        const uint64_t blk = first_counter_block(image, size_new, kind);
+        REQUIRE(first_counter_block(older, size_old, kind) == blk);   // the same slot's area
+        uint64_t area = 0;
+        {
+            AlignedBuffer region(size_new);
+            std::memcpy(region.span().data(), image.data(), size_new);
+            auto st = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind, true);
+            auto a = st->superblock_info(0);
+            REQUIRE(a.has_value());
+            area = a->counters_blocks / 2 * uint64_t(4096);
+            st->close();
+        }
+        std::string what;
+        REQUIRE(try_open(image, size_new, kind, what));
+
+        auto damaged = image;
+        std::memcpy(damaged.data() + blk, older.data() + blk, area);
+        CHECK(memoria::chain_block_sealed(std::span<const uint8_t>(damaged.data() + blk, COUNTER_BLOCK_BYTES)));
+        what.clear();
+        CHECK_FALSE(try_open(damaged, size_new, kind, what));
+        INFO(what);
+        CHECK(what.find("a lost write") != std::string::npos);
+    }
 }

@@ -21,7 +21,8 @@
  * bind's or a step's to the statement). A database and its statements are used
  * by one thread at a time. A statement keeps its database's engine alive: it
  * may outlive msql_close. A column's text and blob live until the statement's
- * next step, reset or finalize. */
+ * next step, reset or finalize. Out of memory terminates the process, as
+ * everywhere in Memoria (docs/error-model.md, rule 2): no call returns it. */
 
 // kb-anchor-file: sql.capi.header
 
@@ -144,11 +145,33 @@ MSQL_API int msql_column_bool(const msql_stmt* st, int i) MSQL_NOEXCEPT;
 
 /* The last run's rows changed (DML), PostgreSQL's command tag ("SELECT 3",
  * "INSERT 0 1", "CREATE TABLE"), and notices: field 'S' severity, 'C'
- * SQLSTATE, 'M' message, 'D' detail. */
+ * SQLSTATE, 'M' message, 'D' detail, 'W' context (empty: none). */
 MSQL_API int64_t msql_changes(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API const char* msql_tag(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API int msql_notice_count(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API const char* msql_notice(const msql_stmt* st, int i, char field) MSQL_NOEXCEPT;
+
+/* COPY ... FROM STDIN | TO STDOUT (docs/sql-copy-design.md).
+ *
+ * msql_copy_direction: 0 another statement (a COPY of a server file too), 1
+ * FROM STDIN, 2 TO STDOUT; msql_copy_binary: 1 for FORMAT binary. Known after
+ * msql_prepare.
+ *
+ * msql_copy_streams, before the statement's first msql_step: its data's
+ * source and sink, called during msql_step with `ctx`.
+ * - `in` gives the next chunk in *data and *len (valid until its next call; a
+ *   chunk need not end at a line's end) and returns MSQL_ROW, or returns
+ *   MSQL_DONE at the end.
+ * - `out` takes a chunk and returns MSQL_OK.
+ * - Either returns MSQL_ERROR to end the statement, with *error a message
+ *   (NULL: none; copied): 57014 "COPY from stdin failed: <message>" (a
+ *   client's CopyFail), "COPY to stdout failed: <message>".
+ * Without them such a COPY fails with 0A000. They stay for msql_reset's runs. */
+typedef int (*msql_copy_in_fn)(void* ctx, const char** data, size_t* len, const char** error);
+typedef int (*msql_copy_out_fn)(void* ctx, const char* data, size_t len, const char** error);
+MSQL_API int msql_copy_direction(const msql_stmt* st) MSQL_NOEXCEPT;
+MSQL_API int msql_copy_binary(const msql_stmt* st) MSQL_NOEXCEPT;
+MSQL_API int msql_copy_streams(msql_stmt* st, msql_copy_in_fn in, msql_copy_out_fn out, void* ctx) MSQL_NOEXCEPT;
 
 #ifdef __cplusplus
 }

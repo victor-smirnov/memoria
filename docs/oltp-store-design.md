@@ -403,7 +403,14 @@ between consistency points, and a reopened image has no young entries).
 ## Open
 
 - O1. A write-ahead log for durable commits cheaper than a consistency point (D4 at the cost
-  of a log append and one barrier instead of a header and two): after T5, with numbers.
+  of a log append and one barrier instead of a header and two). **Closed 2026-12-11, not
+  needed** (the user: «Там CoW, который выполняет функции WAL. Отдельный WAL не нужен»).
+  - Copy-on-write with an atomic header switch already does what a log does. A separate WAL
+    would write the data twice and add replay, truncation and a recovery path of its own.
+  - After O5 and O6 a steady durable commit costs 4.4 ms, LMDB's (also shadow paging, no
+    WAL) 5.7 ms.
+  - Frequent small commits take the non-durable commits with a periodic consistency point
+    (AUTO and its threshold).
 - O2. A reader in another thread (ADR 0040 B3): waits for the reactor-wide parallelism
   design.
 - O3. A faster `copy_to`: the walk by levels reading a level's blocks in batches, ahead of
@@ -503,7 +510,8 @@ between consistency points, and a reopened image has no young entries).
   their children's ids resolved to the copies (`cow_resolve_ids`). Both are written while the
   writer may hold an open snapshot (one thread: the copy is taken between its steps).
   `model.store.oltp` copies the head both ways, opens, checks, commits into the copy and checks
-  again. With T6 the stages are done; O1 and O2 stay open.
+  again. With T6 the stages are done; O2 stays open (O1 closed 2026-12-11: CoW does a log's
+  work).
 - Costs, 2026-12-07: the section above. The LMDB store's environment flags fixed
   (`MDB_CREATE` was `MDB_NOMETASYNC`); the commit table and the barriers analysis are after
   the fix. `swmr_io_bench` got the kinds `oltp` (through

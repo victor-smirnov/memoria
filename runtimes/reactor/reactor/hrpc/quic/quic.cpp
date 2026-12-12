@@ -2616,7 +2616,7 @@ public:
         }
         // The data in flight is acknowledged first, for at most the linger.
         fibers::fiber([core = core_, link = link_]() mutable {
-            auto until = Clock::now() + core->options_.linger;
+            auto until = fibers::detail::deadline_after(core->options_.linger);
             std::unique_lock<fibers::mutex> lock(core->mutex_);
             while (core->conn_ && !core->ended_ && !core->flushed() && Clock::now() < until) {
                 core->changed_.wait_until(lock, until);

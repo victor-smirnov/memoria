@@ -1,0 +1,71 @@
+# Review Q-R14 (docs/sql-ctr-review.md): an outer join's ON sees its sides
+# only (42P01); a common type of an untyped literal and a typed value has no
+# typmod. Checked against PostgreSQL 19.
+hash-threshold 1000
+
+statement ok
+create table a(s text, x int)
+
+statement ok
+create table b(k int)
+
+statement ok
+create table c(k int, w text)
+
+statement ok
+insert into a values ('hello',1),('world',2)
+
+statement ok
+insert into b values (1),(2)
+
+statement ok
+insert into c select g % 50, 'w'||g from generate_series(1,2000) g
+
+statement error
+select a.s, b.k, c.w from a, b left join c on c.k = b.k and length(a.s) > 0
+
+statement error
+select count(*) from a, b left join c on a.s = 'hello'
+
+statement error
+select count(*) from a, b left join c on c.k = b.k and c.k = a.x
+
+statement error
+select count(*) from a join (b left join c on c.k = a.x) on true
+
+statement error
+select count(*) from a, b join c on c.k = a.x
+
+query I
+select count(*) from a, b left join c on c.k = b.k
+----
+160
+
+query I
+select count(*) from a left join b on b.k = a.x left join c on c.k = b.k and a.x = 1
+----
+41
+
+query I
+select count(*) from a, lateral (select * from b left join c on c.k = b.k where b.k = a.x) q
+----
+80
+
+query TTTT
+select coalesce(null::varchar(1), 'abc'), case when false then 'a'::char(1) else 'xyz' end, greatest('a'::varchar(1), 'zzz'), array['ab'::char(2), 'a b']::text
+----
+abc
+xyz
+zzz
+{ab,"a b"}
+
+query T rowsort
+select x from (values ('a'::varchar(1)), ('abc')) v(x)
+----
+a
+abc
+
+query T
+select 'a' = any(array['ab'::char(2), 'a b'])
+----
+f

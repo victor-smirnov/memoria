@@ -31,14 +31,22 @@ struct ParamDef {
         any,        // any text is kept and shown (application_name, extra_float_digits, ...)
         fixed,      // read only: SET fails (server_version, ...)
         one_of,     // the values the engine follows, compared ignoring case; the first is shown
-        timezone,   // any zone is kept and shown; values are shown in UTC (msql-design M4)
+        timezone,   // PostgreSQL's zones (timezone.hpp); timestamptz is shown in UTC (msql-design M4)
         boolean,    // on or off, PostgreSQL's spellings of them (true, yes, 1, ...); the engine does not read it
+        // PostgreSQL's parse_int, parse_real, enum (Q-R27: any text was kept):
+        integer,    // an integer in [min, max], in `unit` (a number with a unit's name converted); shown in the largest unit that divides it
+        real,       // a number in [min, max]
+        enumeration,   // one of `accepted`, ignoring case; shown as written there
     };
+    // An integer's unit (GUC_UNIT_*): its base, the units a value may name.
+    enum class Unit { none, ms, kB, blocks };
     std::string_view name;          // as PostgreSQL spells it (DateStyle)
     std::string_view value;         // the default
     Kind kind{};
     bool reported{};                // in ParameterStatus
-    std::span<const std::string_view> accepted{};   // one_of's
+    std::span<const std::string_view> accepted{};   // one_of's, enumeration's
+    Unit unit{};
+    double min{}, max{};
 };
 
 // By name ignoring case; nothing for an unknown one.
@@ -47,5 +55,8 @@ std::span<const ParamDef> params();
 
 // The value SET stores (one_of's normalized), or the error PostgreSQL gives.
 Expected<std::string> check_setting(const ParamDef& p, std::string_view value);
+
+// application_name as PostgreSQL keeps it: non-printable bytes as \xNN, 63 bytes.
+std::string clean_application_name(std::string_view value);
 
 }

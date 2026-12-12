@@ -256,7 +256,11 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
     thread_pool_.stop_workers();
 
     // Fibers still blocked here are reported and leaked by the scheduler.
-    scheduler_.reset();
+    // Destroyed while scheduler_ still names it: its destructor runs the
+    // fibers that are still ready, and they may call the reactor
+    // (unique_ptr::reset() nulls the pointer before the deleter; M-R14).
+    delete scheduler_.get();
+    (void)scheduler_.release();
 
     // Frees queued to this CPU from now on are done by the freeing threads
     // (docs/memory-design.md, "Shutdown").

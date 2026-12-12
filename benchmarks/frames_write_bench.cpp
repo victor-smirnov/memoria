@@ -138,45 +138,47 @@ template <typename Name, typename Model>
 void run_lines(const std::string& head, const Model& model, double per, int rounds)
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    auto line = [&](const char* op, const char* variant, auto&& make) {
-        const auto text = fmt::format("{} {} {}", head, op, variant);
-        if (text.find(filter) == std::string::npos) {
-            return;
+        auto line = [&](const char* op, const char* variant, auto&& make) {
+            const auto text = fmt::format("{} {} {}", head, op, variant);
+            if (text.find(filter) == std::string::npos) {
+                return;
+            }
+            double best = std::numeric_limits<double>::max();
+            for (int r = 0; r < rounds; r++) {
+                auto t0 = Clock::now();
+                MEMORIA_BENCH_COLLECT();
+                auto ctr = make();
+                MEMORIA_BENCH_COLLECT();
+                best = std::min(best, ns_since(t0) / per);
+                ctr->drop();
+            }
+            fmt::println("{:28} {:8} {:8} {:9.2f}", head, op, variant, best);
+        };
+
+        auto src = ctr::build(snp, Name(), fresh_id(), model);
+
+        line("build", "range", [&] { return ctr::build(snp, Name(), fresh_id(), model); });
+        line("clone", "entries", [&] { return ctr::build(snp, Name(), fresh_id(), ctr::entries(src)); });
+        line("clone", "source", [&] { return ctr::clone(snp, src, fresh_id()); });
+
+        for (size_t block: {size_t{1}, size_t{1000}}) {
+            const auto [ma, mb] = split_model(model, block);
+            auto a = ctr::build(snp, Name(), fresh_id(), ma);
+            auto b = ctr::build(snp, Name(), fresh_id(), mb);
+            const char* op = block == 1 ? "merge/I" : "merge/B";
+            line(op, "entries", [&] {
+                auto m = ctr::set_union(a, b);
+                return ctr::build(snp, Name(), fresh_id(), AsRange<decltype(m)>{m});
+            });
+            line(op, "source", [&] { return ctr::merge(snp, a, b, fresh_id()); });
+            a->drop();
+            b->drop();
         }
-        double best = std::numeric_limits<double>::max();
-        for (int r = 0; r < rounds; r++) {
-            auto t0 = Clock::now();
-            MEMORIA_BENCH_COLLECT();
-            auto ctr = make();
-            MEMORIA_BENCH_COLLECT();
-            best = std::min(best, ns_since(t0) / per);
-            ctr->drop();
-        }
-        fmt::println("{:28} {:8} {:8} {:9.2f}", head, op, variant, best);
-    };
-
-    auto src = ctr::build(snp, Name(), fresh_id(), model);
-
-    line("build", "range", [&] { return ctr::build(snp, Name(), fresh_id(), model); });
-    line("clone", "entries", [&] { return ctr::build(snp, Name(), fresh_id(), ctr::entries(src)); });
-    line("clone", "source", [&] { return ctr::clone(snp, src, fresh_id()); });
-
-    for (size_t block: {size_t{1}, size_t{1000}}) {
-        const auto [ma, mb] = split_model(model, block);
-        auto a = ctr::build(snp, Name(), fresh_id(), ma);
-        auto b = ctr::build(snp, Name(), fresh_id(), mb);
-        const char* op = block == 1 ? "merge/I" : "merge/B";
-        line(op, "entries", [&] {
-            auto m = ctr::set_union(a, b);
-            return ctr::build(snp, Name(), fresh_id(), AsRange<decltype(m)>{m});
-        });
-        line(op, "source", [&] { return ctr::merge(snp, a, b, fresh_id()); });
-        a->drop();
-        b->drop();
-    }
-    src->drop();
+        src->drop();
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 template <typename DT>

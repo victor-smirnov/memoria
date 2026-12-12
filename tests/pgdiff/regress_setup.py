@@ -35,18 +35,13 @@ TABLES = {"char_tbl", "float8_tbl", "int2_tbl", "int4_tbl", "int8_tbl", "text_tb
           "onek", "onek2", "tenk1", "tenk2"}
 
 
-def quote(v):
-    return "NULL" if v == "\\N" else "'" + v.replace("'", "''") + "'"
-
-
 def copy_rows(table, path, out):
-    rows = []
-    for ln in open(path, encoding="utf-8"):
-        ln = ln.rstrip("\n")
-        if ln:
-            rows.append("(" + ", ".join(quote(v) for v in ln.split("\t")) + ")")
-    for i in range(0, len(rows), 500):
-        out.append("INSERT INTO %s VALUES\n  %s;" % (table, ",\n  ".join(rows[i:i + 500])))
+    """The table's rows as test_setup.sql loads them: COPY FROM its data file,
+    here inline (COPY FROM stdin; the server's file is not readable)."""
+    data = open(path, encoding="utf-8").read()
+    if data and not data.endswith("\n"):
+        data += "\n"
+    out.append("COPY %s FROM stdin;\n%s\\." % (table, data))
 
 
 def main():

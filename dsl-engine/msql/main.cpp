@@ -18,6 +18,7 @@
 #include "shell.hpp"
 #include "remote.hpp"
 
+#include <optional>
 #include <termios.h>
 
 #include <memoria/sql/parser.hpp>
@@ -215,7 +216,12 @@ int main(int argc, char** argv)
         // As psql's -W: the prompt before connecting, the answer as PGPASSWORD.
         termios old{};
         const bool tty = tcgetattr(0, &old) == 0;
-        std::cerr << "Password: " << std::flush;
+        // psql's: the user named when -U gave one.
+        std::string user;
+        for (const auto& [k, v]: remote) {
+            if (k == "user") user = v;
+        }
+        std::cerr << (user.empty() ? std::string("Password: ") : "Password for user " + user + ": ") << std::flush;
         if (tty) {
             termios t = old;
             t.c_lflag &= ~tcflag_t(ECHO);
@@ -243,17 +249,30 @@ int main(int argc, char** argv)
     if (tuples) sh.print.tuples_only = true;
     if (expanded) sh.print.expanded = true;
     if (!fieldsep.empty()) sh.print.field_sep = fieldsep;
+    // psql's -P and -1 say nothing of their own: \pset's messages and the
+    // BEGIN / COMMIT tags are not printed.
+    auto silently = [&](const std::string& cmd) {
+        const auto was = sh.vars.find("QUIET");
+        const std::optional<std::string> old = was == sh.vars.end() ? std::nullopt : std::optional(was->second);
+        sh.vars["QUIET"] = "on";
+        (void)sh.run_string(cmd);
+        if (old) sh.vars["QUIET"] = *old;
+        else sh.vars.erase("QUIET");
+    };
     for (auto& [k, v]: psets) {
-        (void)sh.run_string("\\pset " + k + (v.empty() ? "" : " '" + v + "'"));
+        silently("\\pset " + k + (v.empty() ? "" : " '" + v + "'"));
     }
     if (!output.empty()) (void)sh.run_string("\\o " + output);
 
+    // The database's last write failed: the commits are lost, the exit is 1
+    // (review Q-R15: 0).
     auto code = [&](Shell::End e) {
+        const bool written = sh.finish();
         if (e == Shell::End::error_stop) return 3;
-        return 0;
+        return written ? 0 : 1;
     };
     if (!actions.empty()) {
-        if (single) (void)sh.run_string("BEGIN");
+        if (single) silently("BEGIN");
         Shell::End e = Shell::End::done;
         for (const auto& act: actions) {
             if (act.kind == 'c') {
@@ -268,7 +287,7 @@ int main(int argc, char** argv)
             }
             if (e != Shell::End::done) break;
         }
-        if (single) (void)sh.run_string(e == Shell::End::error_stop ? "ROLLBACK" : "COMMIT");
+        if (single) silently(e == Shell::End::error_stop ? "ROLLBACK" : "COMMIT");
         return code(e);
     }
 

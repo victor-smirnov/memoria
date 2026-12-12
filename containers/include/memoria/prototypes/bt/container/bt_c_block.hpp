@@ -216,8 +216,10 @@ public:
                 }
                 else {
                     stats.branch_nodes++;
-                    for (const BlockID& child_id: self.ctr_get_child_ids(node)) {
-                        LOGOS_TRY(auto child, self.ctr_get_block(child_id));
+                    // Through the references' hashes (E1, M-R20).
+                    const size_t size = self.ctr_get_branch_node_size(node);
+                    for (size_t c = 0; c < size; c++) {
+                        LOGOS_TRY(auto child, self.ctr_get_node_child(node, c));
                         stack.push_back(std::move(child));
                     }
                 }

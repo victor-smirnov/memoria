@@ -18,6 +18,8 @@
 // records with PostgreSQL's outcomes).
 
 #include <memoria/sql/database.hpp>
+#include <memoria/sql/inspect.hpp>
+#include <memoria/api/store/memory_store_api.hpp>
 #include <memoria/sql/numeric.hpp>
 #include <memoria/sql/parser.hpp>
 #include <memoria/sql/value.hpp>
@@ -30,7 +32,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -99,18 +103,19 @@ bool has(const std::string& text, std::string_view part)
 
 TEST_CASE("sql: numeric's arithmetic and text are PostgreSQL's", "[sql]")
 {
-    auto n = [](std::string_view s) { return *Numeric::parse(s); };
+    TextPool pool;
+    auto n = [&](std::string_view s) { return *Numeric::parse(s, pool); };
     CHECK(n("1.50").text() == "1.50");
-    CHECK(add(n("1.5"), n("2.25"))->text() == "3.75");
-    CHECK(mul(n("1.5"), n("-2.25"))->text() == "-3.375");
+    CHECK(add(n("1.5"), n("2.25"), pool)->text() == "3.75");
+    CHECK(mul(n("1.5"), n("-2.25"), pool)->text() == "-3.375");
     // select_div_scale: at least 16 digits after the point, more for small quotients.
-    CHECK(div(n("3"), n("2"))->text() == "1.5000000000000000");
-    CHECK(div(n("1"), n("3.0"))->text() == "0.33333333333333333333");
-    CHECK(mod(n("-7"), n("3"))->text() == "-1");
+    CHECK(div(n("3"), n("2"), pool)->text() == "1.5000000000000000");
+    CHECK(div(n("1"), n("3.0"), pool)->text() == "0.33333333333333333333");
+    CHECK(mod(n("-7"), n("3"), pool)->text() == "-1");
     CHECK(compare(n("1.0"), n("1.00")) == 0);
     CHECK(hash(n("1.0")) == hash(n("1.00")));
-    CHECK_FALSE(div(n("1"), n("0")));
-    CHECK(has(to_string(div(n("1"), n("0")).error()), "SQLSTATE 22012"));
+    CHECK_FALSE(div(n("1"), n("0"), pool));
+    CHECK(has(to_string(div(n("1"), n("0"), pool).error()), "SQLSTATE 22012"));
 }
 
 TEST_CASE("sql: values' texts and casts", "[sql]")
@@ -123,7 +128,7 @@ TEST_CASE("sql: values' texts and casts", "[sql]")
     CHECK_FALSE(format(Value::null_of(TypeId::int4)));
     // Floats to integers round half to even, numerics half away from zero.
     CHECK(cast(Value::of_float(TypeId::float8, 2.5), SqlType{TypeId::int4}, pool)->i == 2);
-    CHECK(cast(Value::of_numeric(*Numeric::parse("2.5")), SqlType{TypeId::int4}, pool)->i == 3);
+    CHECK(cast(Value::of_numeric(*Numeric::parse("2.5", pool)), SqlType{TypeId::int4}, pool)->i == 3);
     auto over = cast(Value::of_int(TypeId::int4, 40000), SqlType{TypeId::int2}, pool);
     REQUIRE_FALSE(over);
     CHECK(has(to_string(over.error()), "smallint out of range"));
@@ -527,6 +532,107 @@ TEST_CASE("sql: dates and timestamps of the catalog's datatypes", "[sql]")
                                    "1999-12-31|1999-12-31 01:00:00+00", "2024-02-29|2024-02-29 01:00:00+00"});
 }
 
+TEST_CASE("sql: a damaged database file is refused, not parsed (review Q-R15)", "[sql]")
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("memoria-sql-q15-" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string path = (dir / "db.mdb").string();
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "CREATE TABLE t(id integer PRIMARY KEY, s text)");
+        exec(*db, "INSERT INTO t SELECT i, repeat('v', 50) || i FROM generate_series(1, 2000) i");
+        REQUIRE(db->close());
+    }
+    std::string image;
+    {
+        std::ifstream in(path, std::ios::binary);
+        image.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    REQUIRE(image.size() > 1000);
+    CHECK(image[7] == 4);   // sealed (docs/memory-store-image.md)
+    auto write = [&](const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), std::streamsize(bytes.size()));
+    };
+    // One bit anywhere, a cut, a byte more: refused.
+    for (size_t at: {size_t(20), image.size() / 3, image.size() / 2, image.size() - 30, image.size() - 1}) {
+        std::string b = image;
+        b[at] = char(b[at] ^ 0x10);
+        write(b);
+        INFO("bit at " << at << " of " << image.size());
+        CHECK_FALSE(Database::open(path));
+    }
+    for (size_t n: {size_t(17), size_t(100), image.size() / 2, image.size() - 1}) {
+        write(image.substr(0, n));
+        INFO("cut at " << n);
+        CHECK_FALSE(Database::open(path));
+    }
+    write(image + "x");
+    CHECK_FALSE(Database::open(path));
+    write(image);
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        CHECK(rows(*db, "SELECT count(*) FROM t") == std::vector<std::string>{"2000"});
+    }
+
+    // A symbolic link: the file it points to is written, the link kept.
+    const std::string link = (dir / "link.mdb").string();
+    fs::create_symlink(path, link);
+    {
+        auto db = Database::open(link);
+        REQUIRE(db);
+        exec(*db, "INSERT INTO t VALUES (5000, 'via link')");
+        REQUIRE(db->close());
+    }
+    CHECK(fs::is_symlink(link));
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        CHECK(rows(*db, "SELECT s FROM t WHERE id = 5000") == std::vector<std::string>{"via link"});
+    }
+
+    // Its mode kept; a file we may not write is not replaced; no file left
+    // beside it.
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "INSERT INTO t VALUES (5001, 'x')");
+        REQUIRE(db->close());
+    }
+    CHECK(fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    if (::geteuid() != 0) {
+        fs::permissions(path, fs::perms::owner_read);
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "INSERT INTO t VALUES (5002, 'x')");
+        CHECK_FALSE(db->close());
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    }
+    size_t files = 0;
+    for (const auto& e: fs::directory_iterator(dir)) {
+        (void)e;
+        files++;
+    }
+    CHECK(files == 2);   // the database and the link
+
+    // A relative path is the open's working directory's.
+    const fs::path cwd = fs::current_path();
+    fs::current_path(dir);
+    {
+        auto db = Database::open("rel.mdb");
+        REQUIRE(db);
+        exec(*db, "CREATE TABLE r(a int)");
+        fs::current_path(cwd);
+        REQUIRE(db->close());
+    }
+    CHECK(fs::exists(dir / "rel.mdb"));
+    fs::remove_all(dir);
+}
+
 TEST_CASE("sql: a database in a file, written at close and at a checkpoint", "[sql]")
 {
     namespace fs = std::filesystem;
@@ -728,4 +834,244 @@ TEST_CASE("sql: DEALLOCATE without a server's session", "[sql]")
     // The words stay names.
     exec(db, "CREATE TABLE prepare(deallocate int)");
     CHECK(rows(db, "SELECT deallocate FROM prepare") == std::vector<std::string>{});
+}
+
+// Q-R3 (docs/sql-ctr-review.md): a table rewritten by ALTER TABLE keeps its
+// rows' RIDs, and its next RID (T2: stable, never given twice).
+TEST_CASE("sql: ALTER TABLE keeps the rows' RIDs", "[sql]")
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("memoria-sql-rids-" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string path = (dir / "db.mdb").string();
+    auto rids_of = [&](std::string_view table) {
+        std::vector<int64_t> out;
+        auto store = load_memory_store(U8String(path));
+        auto in = sql::Inspection::open(store->master());
+        REQUIRE(in);
+        REQUIRE(*in);
+        for (const auto& r: (*in)->relations()) {
+            if (r.name == table && r.kind == "table") {
+                REQUIRE((*in)->rows(r.oid, [&](int64_t rid, std::string_view) {
+                    out.push_back(rid);
+                    return true;
+                }));
+            }
+        }
+        return out;
+    };
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "CREATE TABLE t(a integer, s text)");
+        exec(*db, "INSERT INTO t SELECT i, repeat('x', i % 7) FROM generate_series(1, 100) i");
+        exec(*db, "DELETE FROM t WHERE a % 10 <> 0 OR a = 100");
+        exec(*db, "CREATE TABLE e(a integer)");
+        exec(*db, "INSERT INTO e SELECT i FROM generate_series(1, 50) i");
+        exec(*db, "DELETE FROM e");
+        exec(*db, "CHECKPOINT");
+    }
+    const auto before = rids_of("t");
+    CHECK(before == std::vector<int64_t>{10, 20, 30, 40, 50, 60, 70, 80, 90});
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "ALTER TABLE t ADD COLUMN b integer DEFAULT 0");
+        exec(*db, "ALTER TABLE t DROP COLUMN s");
+        exec(*db, "INSERT INTO t VALUES (1000, 1)");
+        exec(*db, "ALTER TABLE e ADD COLUMN b integer DEFAULT 0");
+        exec(*db, "INSERT INTO e VALUES (1, 1)");
+        exec(*db, "CHECKPOINT");
+    }
+    const auto e = rids_of("e");
+    REQUIRE(e.size() == 1);
+    CHECK(e[0] > 50);
+    auto after = rids_of("t");
+    REQUIRE(after.size() == before.size() + 1);
+    CHECK(std::vector<int64_t>(after.begin(), after.end() - 1) == before);
+    CHECK(after.back() > 100);
+    fs::remove_all(dir);
+}
+
+// Q-R4: an index key longer than the index takes is PostgreSQL's 54000.
+TEST_CASE("sql: an index key too long is 54000", "[sql]")
+{
+    auto db = open_db();
+    exec(db, "CREATE TABLE h(b text); CREATE INDEX hb ON h(b)");
+    const auto [state, message] = error_of(db, "INSERT INTO h VALUES (repeat('q', 4000))");
+    INFO(message);
+    CHECK(state == "54000");
+    CHECK(rows(db, "SELECT count(*) FROM h") == std::vector<std::string>{"0"});
+}
+
+// Q-R5: transactions. A statement not parsed aborts one; its modes fixed
+// after a query and in a savepoint; SET undone by ROLLBACK and ROLLBACK TO;
+// CHECKPOINT in a block.
+TEST_CASE("sql: transactions' errors, modes and settings", "[sql]")
+{
+    auto db = open_db();
+    exec(db, "CREATE TABLE t(a int)");
+
+    exec(db, "BEGIN; INSERT INTO t VALUES (1)");
+    CHECK(error_of(db, "selec 1").first == "42601");
+    CHECK(db.transaction_status() == 'E');
+    CHECK(error_of(db, "INSERT INTO t VALUES (2)").first == "25P02");
+    exec(db, "COMMIT");
+    CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"0"});
+
+    exec(db, "BEGIN READ ONLY; SELECT 1");
+    CHECK(error_of(db, "SET TRANSACTION READ WRITE").first == "25001");
+    exec(db, "ROLLBACK");
+    exec(db, "BEGIN READ ONLY; SELECT 1");
+    CHECK(error_of(db, "SET transaction_read_only = off").first == "25001");
+    exec(db, "ROLLBACK");
+    exec(db, "BEGIN READ ONLY; SELECT 1");
+    CHECK(error_of(db, "SELECT set_config('transaction_read_only', 'off', false)").first == "25001");
+    exec(db, "ROLLBACK");
+    exec(db, "BEGIN READ ONLY; SAVEPOINT a");
+    CHECK(error_of(db, "SET TRANSACTION READ WRITE").first == "25001");
+    exec(db, "ROLLBACK");
+    exec(db, "BEGIN; SELECT 1");
+    CHECK(error_of(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").first == "25001");
+    exec(db, "ROLLBACK");
+    // Before a query: allowed.
+    exec(db, "BEGIN READ ONLY; SET TRANSACTION READ WRITE; INSERT INTO t VALUES (3); COMMIT");
+    CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+
+    exec(db, "BEGIN; SET work_mem = '1MB'; ROLLBACK");
+    CHECK(rows(db, "SHOW work_mem") == std::vector<std::string>{"4MB"});
+    exec(db, "BEGIN; SET work_mem = '1MB'; SAVEPOINT a; SET work_mem = '2MB'; ROLLBACK TO a");
+    CHECK(rows(db, "SHOW work_mem") == std::vector<std::string>{"1MB"});
+    exec(db, "COMMIT");
+    CHECK(rows(db, "SHOW work_mem") == std::vector<std::string>{"1MB"});
+    exec(db, "BEGIN; SAVEPOINT a; SET TRANSACTION READ ONLY; ROLLBACK TO a; INSERT INTO t VALUES (4); COMMIT");
+    CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+
+    exec(db, "BEGIN; CHECKPOINT; INSERT INTO t VALUES (5); COMMIT");
+    CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"3"});
+}
+
+TEST_CASE("sql: CHECKPOINT in a transaction block writes at its end", "[sql]")
+{
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+                             std::format("/sql_test_ckpt_{}.mdb", ::getpid());
+    std::filesystem::remove(path);
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "CREATE TABLE t(a int); CHECKPOINT");
+        exec(db, "BEGIN; INSERT INTO t VALUES (1); CHECKPOINT; INSERT INTO t VALUES (2); COMMIT");
+        // Not written at close: the CHECKPOINT's file is read back.
+        exec(db, "INSERT INTO t VALUES (3)");
+        auto copy = path + ".copy";
+        std::filesystem::copy_file(path, copy, std::filesystem::copy_options::overwrite_existing);
+        auto c = Database::open(copy);
+        REQUIRE(c);
+        CHECK(rows(*c, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".copy");
+}
+
+// Q-R7: a CHECK naming its table, after the table's rename, and keys' names,
+// in a database read back from its file.
+TEST_CASE("sql: a CHECK after a rename and keys' names, reopened", "[sql]")
+{
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+                             std::format("/sql_test_q7_{}.mdb", ::getpid());
+    std::filesystem::remove(path);
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "CREATE TABLE ck(a int, c int CHECK (ck.c > 0), UNIQUE(a), UNIQUE(a)); ALTER TABLE ck RENAME TO ck2; CHECKPOINT");
+    }
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "INSERT INTO ck2 VALUES (1, 3)");
+        CHECK(error_of(db, "INSERT INTO ck2 VALUES (2, -3)").first == "23514");
+        CHECK(rows(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'ck2'::regclass AND contype = 'u' ORDER BY 1") ==
+              std::vector<std::string>{"ck_a_key", "ck_a_key1"});
+    }
+    std::filesystem::remove(path);
+}
+
+// docs/sql-interrupt.md: a running statement stopped by its budget, by a
+// request from another thread, by statement_timeout (laws I1-I4). M-R20
+// (M-R10's open item: datascope's endless query blocked every session).
+TEST_CASE("sql: a running statement is interrupted", "[sql][interrupt]")
+{
+    using namespace std::chrono_literals;
+    auto db = open_db();
+    auto intr = db.interrupt();
+    const auto endless = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t";
+
+    SECTION("I1: a budget bounds an endless recursive query and a long series")
+    {
+        intr->set_budget(100ms);
+        for (auto q: {endless, "SELECT count(*) FROM generate_series(1, 4000000000) AS g",
+                      "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b"}) {
+            INFO(q);
+            const auto t0 = std::chrono::steady_clock::now();
+            auto [state, text] = error_of(db, q);
+            CHECK(state == "57014");
+            CHECK(has(text, "statement timeout"));
+            CHECK(std::chrono::steady_clock::now() - t0 < 5s);
+        }
+        intr->set_budget(0ms);
+        CHECK(rows(db, "SELECT count(*) FROM generate_series(1, 10)") == std::vector<std::string>{"10"});
+    }
+
+    SECTION("I2: a request from another thread")
+    {
+        std::thread canceller([intr] {
+            std::this_thread::sleep_for(100ms);
+            intr->request();
+        });
+        auto [state, text] = error_of(db, endless);
+        canceller.join();
+        CHECK(state == "57014");
+        CHECK(has(text, "user request"));
+    }
+
+    SECTION("I3: a request between statements fails the next one only; clear() drops it")
+    {
+        intr->request();
+        CHECK(error_of(db, "SELECT 1").first == "57014");
+        CHECK(rows(db, "SELECT 1") == std::vector<std::string>{"1"});
+        intr->request();
+        intr->clear();
+        CHECK(rows(db, "SELECT 2") == std::vector<std::string>{"2"});
+    }
+
+    SECTION("statement_timeout")
+    {
+        exec(db, "SET statement_timeout = '100ms'");
+        auto [state, text] = error_of(db, endless);
+        CHECK(state == "57014");
+        exec(db, "SET statement_timeout = 0");
+        CHECK(rows(db, "SELECT 2") == std::vector<std::string>{"2"});
+    }
+
+    SECTION("I4: a cancelled write leaves the data as a failed statement")
+    {
+        exec(db, "CREATE TABLE t(v bigint)");
+        exec(db, "INSERT INTO t VALUES (1)");
+        intr->set_budget(100ms);
+        auto [state, text] = error_of(db, "INSERT INTO t SELECT g FROM generate_series(1, 4000000000) AS g");
+        intr->set_budget(0ms);
+        CHECK(state == "57014");
+        CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+        exec(db, "BEGIN");
+        intr->set_budget(100ms);
+        auto in_txn = error_of(db, endless);
+        intr->set_budget(0ms);
+        CHECK(in_txn.first == "57014");
+        CHECK(error_of(db, "SELECT 1").first == "25P02");
+        exec(db, "ROLLBACK");
+        CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+    }
 }

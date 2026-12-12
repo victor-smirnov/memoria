@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/store/memory_cow/common/image_file.hpp>
 #include <memoria/core/error_adapters.hpp>
 #include <memoria/profiles/impl/cow_profile.hpp>
 #include <memoria/store/memory_cow/threads/threads_memory_store_cow_impl.hpp>
@@ -32,6 +33,7 @@ SharedPtr<IMemoryStore<ApiProfileT>> create_memory_store()
 }
 
 SharedPtr<IMemoryStore<ApiProfileT>> load_memory_store(U8String path) {
+    value_or_throw(store::memory_cow::verify_image_file(path.data()));
     auto fileh = value_or_throw(FileInputStreamHandler::create(path.data()));
     return store::memory_cow::ThreadsMemoryStoreImpl<Profile>::load(fileh.get());
 }

@@ -3,7 +3,7 @@
   id: "structured-documents",
   title: "Structured documents as values in containers",
   status: "works",
-  reviewed: "2026-12-04",
+  reviewed: "2026-12-11",
 
   problem: "Keep schema-free structured documents (maps, arrays, numbers, strings) under keys in a versioned store, small ones read without a copy, large ones of any size.",
   forces: ["documents of any size", "reads without parsing or copying", "documents checked when read from a store", "versions of the store"],
@@ -32,14 +32,16 @@
   ],
 
   anchors: {
-    "ctr.map_writ.upsert": "97a89c9d2d3a59d2",
-    "ctr.map_writ.find": "2922944d40f46b35",
-    "ctr.multimap_writ.upsert": "e6c4dd47ffb29968",
-    "ctr.multimap_writ.find": "5b66f08cd5aa9fde",
+    "ctr.map_writ.upsert": "fe8ff93758302342",
+    "ctr.map_writ.find": "43f4ea3b32e4a668",
+    "ctr.multimap_writ.upsert": "c5f0db2d919cae2a",
+    "ctr.multimap_writ.find": "b02a987c1854b509",
     "core.writ_documents.read_kind": "e9a2c1748fcc8ec0",
+    "core.writ_documents.borrowed_read_only": "a8cb96f7d712bae9",
+    "core.writ_documents.image_mode": "64258dff783360f3",
     "core.writ_doc.view": "df25792c07df9557"
   },
-  stamped_at: "4ccfbeed3",
+  stamped_at: "878ebe47c",
   examples: ["kb/examples/structured-documents/documents.cpp"],
   related: ["versioned-kv", "embedded-ordered-store", "rpc-service"]
 }
@@ -57,8 +59,23 @@ documents, with the same two calls, `writ_upsert(ctr, key, doc)` and
 | `Map<Key, WritDoc>` (BTSS) | in one leaf; one larger than a leaf is refused before any change | always in place |
 | `Multimap<Key, UBigInt>` or `<Key, UTinyInt>` (BTFL) | any size, over as many leaves as it takes | in place when in one leaf, else copied out |
 
-A document read in place holds the leaf; in a writable snapshot an update of its key
-changes it. Every image read from a store is checked (`writ_check_image()`) before it is
+A document in one chunk is written as its arena, together with what an edit left behind
+(values overwritten or removed). `writ_upsert(ctr, key, doc, WritImageMode::COMPACT)` writes
+only what the root reaches, so data removed by an edit does not reach the store. It costs a
+copy of the document: an edited 640-byte order takes 41.8 thousand instructions per upsert
+into a Map instead of 30.4 (`benchmarks/writ_upsert_bench`). The default, `AS_IS`, is the
+cheaper one, as SQLite's `secure_delete` is off by default.
+
+A document read in place holds and borrows its leaf: it must not live through a change of that leaf in a writable snapshot: an update of its key, an
+insert or removal of another key in the leaf. MEMORIA_PKD_CHECKS panics at the change ("zones
+shift while ... view(s) of the block are borrowed"), without the checks the document reads
+shifted bytes (Q-R18). It must not be modified either: `set_root()` and an object's setters
+write into the store's block, under its seal and shared by other snapshots
+(docs/writ-read-only-design.md); a Logos that defines `LOGOS_WRIT_BORROWED_READ_ONLY`
+(0.191.0 on) refuses such writes: an object's `put` / `push_back` fail with `read_only`,
+`set_root()` and a view's `set` / `pop_back` terminate (`memoria::writ_borrowed_read_only`).
+With an older Logos it is read-only by convention only. Copy it out (writ_load_image() of its bytes) to keep it across
+writes or to edit it. Every image read from a store is checked (`writ_check_image()`) before it is
 loaded: a damaged one is `CORRUPT_DATA`, not a crash.
 
 ## How

@@ -39,7 +39,7 @@ public:
         return Base::template get<Symbols, 1>();
     }
 
-    virtual void check()
+    void check() const override
     {
         Base::check();
 
@@ -55,11 +55,9 @@ public:
         for (size_t c = 0; c < Symbols; c++)
         {
             if (sums[c] != ranks[c]) {
-                MEMORIA_MAKE_GENERIC_ERROR(
-                    "BTFL input buffer Structure mismatch: expected {}, actual {} symbols",
-                    sums[c],
-                    ranks[c]
-                ).do_throw();
+                throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                    "a batch's structure does not match its columns: stream {} has {} elements, "
+                    "the structure {}", c, sums[c], ranks[c]));
             }
         }
     }

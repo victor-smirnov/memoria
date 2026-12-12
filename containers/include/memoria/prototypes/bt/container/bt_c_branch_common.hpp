@@ -281,7 +281,17 @@ Expected<void> bt::BranchCommonPart<Ctx>::ctr_split_node_raw(this MyType& self, 
     TreeNodeConstPtr left_node = path[level];
     // FIXME: must update the node here!!!
 
-    LOGOS_TRY(auto right_node, self.ctr_create_node(level, false, left_node->is_leaf(), left_node->header().memory_block_size()));
+    // A new leaf is at least the size the container's new leaves are: the
+    // entry pre-checks size their trial leaf so (ctr_entry_fits_empty_leaf()),
+    // and after set_new_block_size() grew it an entry that fits it came here
+    // and found only leaves of the old size (M-R11: it failed in the
+    // mutation, and the snapshot with it).
+    int32_t right_size = left_node->header().memory_block_size();
+    if (left_node->is_leaf()) {
+        LOGOS_TRY(int32_t new_leaf_size, self.ctr_new_leaf_size());
+        right_size = std::max(right_size, new_leaf_size);
+    }
+    LOGOS_TRY(auto right_node, self.ctr_create_node(level, false, left_node->is_leaf(), right_size));
 
     split_fn(left_node.as_mutable(), right_node);
 
@@ -375,9 +385,16 @@ Expected<void> bt::BranchCommonPart<Ctx>::ctr_remove_branch_content(this MyType&
     LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
     LOGOS_TRY_VOID(self.ctr_update_block_guard(path[level]));
 
+    // Each unref's error fails the removal (M-R11: ctr_for_all_ids() takes
+    // a void function, the errors were dropped, and the subtrees leaked or
+    // kept their references while the entries went).
+    std::vector<BlockID> ids;
     self.ctr_for_all_ids(path[level], start, end, [&](const BlockID& id) {
-        return self.ctr_unref_block(id);
+        ids.push_back(id);
     });
+    for (const BlockID& id: ids) {
+        LOGOS_TRY_VOID(self.ctr_unref_block(id));
+    }
 
     PkdUpdateStatus status = self.branch_dispatcher().dispatch(path[level].as_mutable(), RemoveSpaceFn(), start, end);
     assert_success(status);

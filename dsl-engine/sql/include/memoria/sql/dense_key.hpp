@@ -25,10 +25,17 @@
 //              0x80 - n, then the complement of its magnitude's), n the fewest
 //   floats     0x30, then the double's bits big-endian, the sign flipped (a
 //              negative: all bits); -0 as 0, NaN above +inf
-//   numeric    0x40, the floor as an integer, then 0x00 (no fraction) or 0x01
-//              and the fraction times 10^38 in 16 bytes
+//   numeric    0x40, a class (0x10 -Infinity, 0x20 negative, 0x30 zero, 0x40
+//              positive, 0x50 Infinity, 0x60 NaN); a non-zero value's decimal
+//              exponent as an integer and its digits in pairs (+ 1), ended by
+//              0x00; a negative's exponent negated, its bytes complemented
 //   strings    0x20, the bytes with 0x00 as 0x00 0xFF, then 0x00 0x00
 //              (char(n) without its pad; bytea as its bytes)
+//   arrays     0x50, the elements' keys, then 0x00 (docs/sql-gin-design.md, G1)
+//   jsonb      0x60, the tokens of compareJsonbContainers' walk: an array's 0x90,
+//              its count, 0x00 raw scalar / 0x01; an object's 0x91, its count; a
+//              key 0x82 and its string; a scalar its rank (null 0x80, string 0x82,
+//              number 0x83, boolean 0x84) and its value (G1)
 //   NULL       0xF0: after every value (PostgreSQL's NULLS LAST)
 //
 // Equal SQL values give equal bytes. Every row is in an index, NULLs or not
@@ -55,6 +62,8 @@ void key_append(const Value& v, std::string& out);
 
 // An integer's key bytes, appended (the RID's, an interval's span).
 void key_append_int(__int128 x, std::string& out);
+// A numeric's key, after its type's code (its order is the values').
+void key_append_numeric(const Numeric& n, std::string& out);
 
 // The bytes of the column that starts at `at`, or 0 when they are not a
 // column (a key cut short, corrupt).

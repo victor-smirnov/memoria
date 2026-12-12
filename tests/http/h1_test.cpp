@@ -22,6 +22,8 @@
 #include <memoria/http/server.hpp>
 
 #include <memoria/reactor/reactor.hpp>
+#include <memoria/reactor/socket.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 #include <optional>
 
@@ -616,4 +618,52 @@ HTTP_TEST(h1_fallback_route)
     CHECK(r4.status == 200 && r4.body == "PUT /hello", "and a known path with another method");
     REQUIRE_OK(client->close());
     stop(*server);
+}
+
+// M-R7 (docs/memoria-review.md): a server's response head was kept without
+// a limit (1 MiB of header lines here); it fails with OUT_OF_SPACE past the
+// client's max_head_bytes.
+HTTP_TEST(h1_mr7_client_head_limit)
+{
+    auto listener = REQUIRE_OK(reactor::ServerSocket::create(reactor::IPAddress(127, 0, 0, 1), 0));
+    REQUIRE_OK(listener.listen());
+    fibers::fiber server([&]() -> Expected<void> {
+        LOGOS_TRY(auto data, listener.accept());
+        LOGOS_TRY(auto conn, reactor::ServerSocketConnection::create(std::move(data)));
+        auto in = conn.input();
+        auto out = conn.output();
+        char buf[1024];
+        LOGOS_TRY_VOID(in.read(reinterpret_cast<uint8_t*>(buf), sizeof(buf)));
+        std::string head = "HTTP/1.1 200 OK\r\n";
+        const std::string line = "X-Fill: " + std::string(100, 'f') + "\r\n";
+        for (int i = 0; i < 10'000; i++) {
+            head += line;
+        }
+        head += "Content-Length: 0\r\n\r\n";
+        (void)out.write_fully(reinterpret_cast<const uint8_t*>(head.data()), head.size());
+        return conn.close();
+    });
+
+    auto client = REQUIRE_OK(Client::connect(LOCALHOST, listener.port()));
+    auto r = client->get("/");
+    CHECK(!r && error_code(r.error()) == ErrorCode::OUT_OF_SPACE, "a head of 1 MiB is refused");
+    client.reset();
+    (void)server.join();
+    (void)listener.close();
+}
+
+// M-R7: CR LF in a request's field value or target wrote a field, or a
+// second request, of the caller's; the client refuses it.
+HTTP_TEST(h1_mr7_client_request_injection)
+{
+    auto server = REQUIRE_OK(Server::start(ServerConfig{}, test_routes()));
+    auto client = REQUIRE_OK(Client::connect(LOCALHOST, server->port()));
+    auto injected = client->request(ClientRequest{.target = "/hello", .headers = {{"X-A", "1\r\nX-Injected: 1"}}});
+    CHECK(!injected && error_code(injected.error()) == ErrorCode::INVALID_ARGUMENT, "CR LF in a value");
+    auto target = client->request(ClientRequest{.target = "/hello HTTP/1.1\r\nX-B: 2\r\n\r\nGET /"});
+    CHECK(!target && error_code(target.error()) == ErrorCode::INVALID_ARGUMENT, "CR LF in the target");
+    auto own = client->request(ClientRequest{.target = "/hello", .headers = {{"Content-Length", "0"}}});
+    CHECK(!own && error_code(own.error()) == ErrorCode::INVALID_ARGUMENT, "the client's own field");
+    CHECK(REQUIRE_OK(client->get("/hello")).status == 200, "the connection goes on");
+    REQUIRE_OK(server->stop());
 }

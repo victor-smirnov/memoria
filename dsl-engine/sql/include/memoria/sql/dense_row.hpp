@@ -27,7 +27,9 @@
 //
 // The values: boolean 0/1; integers int64; real a float's bits, double precision
 // a double's; dates, times and timestamps int64 in the catalog's units (C18);
-// numeric 3 words (the 128-bit coefficient, the scale); interval 2 words (months
+// numeric 3 words (the 128-bit coefficient; the scale, the kind, the long form
+// and its sign: docs/sql-numeric-design.md), a long one's first word its
+// digits' size and the digits after the 3 words; interval 2 words (months
 // and days as two int32, microseconds); text, varchar, char and bytea a Writ
 // string's body (the varint of the length, then the bytes).
 //

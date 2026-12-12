@@ -272,6 +272,12 @@ public:
     [[nodiscard]] virtual Expected<void> close() = 0;
     virtual bool is_closed() = 0;
 
+    // Closes the transport without telling the peer: for one that stopped
+    // reading, whose close message would wait for it (a server's stop()
+    // past its drain deadline). The calls still waiting fail with
+    // ErrorCode::CLOSED, `why` in the message.
+    virtual void terminate(std::string_view why) = 0;
+
     // Begins the graceful end of this side: tells the peer (SESSION_DRAIN,
     // when the peer announced it understands it) that its calls not yet
     // received will be refused, refuses them as they arrive (the caller's

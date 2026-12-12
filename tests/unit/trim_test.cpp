@@ -92,13 +92,14 @@ std::string check(const StorePtr& st)
 
 void fill(const StorePtr& st, uint64_t n, int64_t entries, std::map<uint64_t, Entries>& model)
 {
-    auto snp = st->begin();
-    auto map = create(snp, MapT(), map_id(n));
-    for (int64_t k = 0; k < entries; k++) {
-        map->upsert_key(k, k * 3 + static_cast<int64_t>(n));
-        model[n][k] = k * 3 + static_cast<int64_t>(n);
-    }
-    snp->commit(ConsistencyPoint::YES);
+    value_or_throw(st->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto map = create(snp, MapT(), map_id(n));
+        for (int64_t k = 0; k < entries; k++) {
+            map->upsert_key(k, k * 3 + static_cast<int64_t>(n));
+            model[n][k] = k * 3 + static_cast<int64_t>(n);
+        }
+    }));
 }
 
 }
@@ -126,26 +127,28 @@ TEST_CASE("trim: explicit passes discard free space only", "[store][discard]")
 
                 // With a writer active: refused, in the user's terms.
                 {
-                    auto w = st->begin();
-                    try {
-                        st->trim(4096);
-                        FAIL("trim() with an active writer");
-                    }
-                    catch (const std::exception& ex) {
-                        CHECK(std::string(ex.what()).find("between transactions") != std::string::npos);
-                    }
-                    w->rollback();
+                    (void)(st->write([&](auto& w) {
+                        try {
+                            st->trim(4096);
+                            FAIL("trim() with an active writer");
+                        }
+                        catch (const std::exception& ex) {
+                            CHECK(std::string(ex.what()).find("between transactions") != std::string::npos);
+                        }
+                        w.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                    }));
                 }
 
                 // A container dropped: its blocks are freed, and discarded.
                 {
-                    auto snp = st->begin();
-                    snp->drop_ctr(map_id(2));
-                    model.erase(2);
-                    snp->commit(ConsistencyPoint::YES);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        snp.drop_ctr(map_id(2));
+                        model.erase(2);
+                    }));
                 }
                 for (int c = 0; c < 3; c++) {
-                    st->begin()->commit(ConsistencyPoint::YES);
+                    value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
                 }
                 CHECK(st->trim(4096) > 0);
                 CHECK(read_all(st, model) == model);
@@ -178,27 +181,28 @@ TEST_CASE("trim: the policy's passes at consistency points", "[store][discard]")
                 st->set_trim(SWMRTrimPolicy{.mode = SWMRTrimMode::ON, .min_run = 4096, .after = 0});
                 fill(st, 1, 20000, model);
                 for (int c = 0; c < 60; c++) {
-                    auto snp = st->begin();
-                    auto map = find<MapT>(snp, map_id(1));
-                    for (int k = 0; k < 300; k++) {
-                        int64_t key = static_cast<int64_t>(rng() % 40000);
-                        if (rng() % 3 == 0) {
-                            map->remove_key(key);
-                            model[1].erase(key);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(c % 4 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                        auto map = find<MapT>(snp, map_id(1));
+                        for (int k = 0; k < 300; k++) {
+                            int64_t key = static_cast<int64_t>(rng() % 40000);
+                            if (rng() % 3 == 0) {
+                                map->remove_key(key);
+                                model[1].erase(key);
+                            }
+                            else {
+                                map->upsert_key(key, key + c);
+                                model[1][key] = key + c;
+                            }
                         }
-                        else {
-                            map->upsert_key(key, key + c);
-                            model[1][key] = key + c;
-                        }
-                    }
-                    snp->commit(c % 4 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    }));
                     if (c % 10 == 9) {
                         REQUIRE(read_all(st, model) == model);
                         REQUIRE(check(st).empty());
                     }
                 }
                 // The passes have run: nothing larger than a block is left.
-                st->begin()->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
                 CHECK(st->trim(4096) == 0);
                 st->close();
             }
@@ -255,7 +259,7 @@ TEST_CASE("trim: AUTO trims a partition, not a file", "[store][discard][partitio
     auto st = create_lite_swmr_store(part, SWMRParams(16).trim(SWMRTrimPolicy{.min_run = 4096, .after = 0}));
     std::map<uint64_t, Entries> model;
     fill(st, 1, 20000, model);
-    st->begin()->commit(ConsistencyPoint::YES);
+    value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
     // The passes at the consistency points have discarded everything free.
     CHECK(st->trim(4096) == 0);
     CHECK(read_all(st, model) == model);
@@ -279,14 +283,15 @@ TEST_CASE("cache: freed blocks are forgotten", "[store][cache]")
             std::mt19937_64 rng(5);
             uint64_t resident_at_100{};
             for (int c = 0; c < 300; c++) {
-                auto snp = st->begin();
-                auto map = find<MapT>(snp, map_id(1));
-                for (int k = 0; k < 50; k++) {
-                    int64_t key = static_cast<int64_t>(rng() % 20000);
-                    map->upsert_key(key, key + c);
-                    model[1][key] = key + c;
-                }
-                snp->commit(c % 10 == 9 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(c % 10 == 9 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    auto map = find<MapT>(snp, map_id(1));
+                    for (int k = 0; k < 50; k++) {
+                        int64_t key = static_cast<int64_t>(rng() % 20000);
+                        map->upsert_key(key, key + c);
+                        model[1][key] = key + c;
+                    }
+                }));
                 if (c == 99) {
                     resident_at_100 = st->cache_stats()->resident_bytes;
                 }
@@ -316,14 +321,15 @@ TEST_CASE("QUEUE: young blocks are released before the next consistency point", 
     fill(st, 1, 20000, model);
 
     auto upsert = [&](int c) {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id(1));
-        for (int k = 0; k < 20; k++) {
-            int64_t key = (c * 977 + k * 131) % 20000;
-            map->upsert_key(key, key + c);
-            model[1][key] = key + c;
-        }
-        snp->commit(ConsistencyPoint::NO);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::NO);
+            auto map = find<MapT>(snp, map_id(1));
+            for (int k = 0; k < 20; k++) {
+                int64_t key = (c * 977 + k * 131) % 20000;
+                map->upsert_key(key, key + c);
+                model[1][key] = key + c;
+            }
+        }));
     };
     for (int c = 0; c < 5; c++) {
         upsert(c);
@@ -404,21 +410,23 @@ TEST_CASE("trim: discards among readers, transient commits and a small cache", "
                 held.erase(held.begin() + static_cast<ptrdiff_t>(rng() % held.size()));
             }
             else {
-                auto snp = st->begin();
-                auto map = find<MapT>(snp, map_id(1));
-                const int64_t base = static_cast<int64_t>(rng() % 20000);
-                if (rng() % 3 == 0) {
-                    const int64_t n = std::min<int64_t>(static_cast<int64_t>(model[1].size()), 3000);
-                    const int64_t from = static_cast<int64_t>(rng() % static_cast<uint64_t>(model[1].size() - n + 1));
-                    map->remove(from, from + n);
-                    model[1].erase(std::next(model[1].begin(), from), std::next(model[1].begin(), from + n));
-                }
-                for (int64_t k = 0; k < 1500; k++) {
-                    map->upsert_key(base + k, k + c);
-                    model[1][base + k] = k + c;
-                }
-                const bool cp = rng() % 3 == 0 || kind.kind == SWMRProfileKind::OLTP;
-                snp->commit(cp ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                bool cp = false;
+                value_or_throw(st->write([&](auto& snp) {
+                    auto map = find<MapT>(snp, map_id(1));
+                    const int64_t base = static_cast<int64_t>(rng() % 20000);
+                    if (rng() % 3 == 0) {
+                        const int64_t n = std::min<int64_t>(static_cast<int64_t>(model[1].size()), 3000);
+                        const int64_t from = static_cast<int64_t>(rng() % static_cast<uint64_t>(model[1].size() - n + 1));
+                        map->remove(from, from + n);
+                        model[1].erase(std::next(model[1].begin(), from), std::next(model[1].begin(), from + n));
+                    }
+                    for (int64_t k = 0; k < 1500; k++) {
+                        map->upsert_key(base + k, k + c);
+                        model[1][base + k] = k + c;
+                    }
+                    cp = rng() % 3 == 0 || kind.kind == SWMRProfileKind::OLTP;
+                    snp.set_consistency_point(cp ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                }));
                 if (cp) {
                     durable = model;
                 }

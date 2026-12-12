@@ -18,7 +18,9 @@
 // equal bytes; a prefix orders before its extensions; a column's size is its
 // bytes'; the RID reads back.
 
+#include <memoria/sql/array.hpp>
 #include <memoria/sql/dense_key.hpp>
+#include <memoria/sql/json.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -178,6 +180,76 @@ TEST_CASE("sql dense key: NULL after every value, a column of its own", "[sql-de
             std::string kr = key_of(with_null);
             dense::key_append_int(42, kr);
             CHECK(dense::key_rid(kr, 0) == std::optional<int64_t>(42));
+        }
+    }
+}
+
+// docs/sql-gin-design.md, G1: jsonb's and arrays' keys, the same laws.
+TEST_CASE("sql dense key: jsonb and arrays order as compareJsonbContainers and array_cmp", "[sql-dense]")
+{
+    if (!jsonb_supported()) SKIP("jsonb needs a newer Logos");
+    std::mt19937_64 rng(5);
+    std::deque<std::string> keep;
+    // A JSON text: few keys and values, nested, empty containers, numbers of several scales.
+    auto json = [&](this auto& self, int depth) -> std::string {
+        const int k = int(rng() % (depth > 2 ? 6 : 9));
+        const char* nums[] = {"0", "1", "1.0", "-1", "2.50", "100", "-0.001", "1e3"};
+        const char* strs[] = {"\"\"", "\"a\"", "\"b\"", "\"ab\"", "\"a\\u00ff\""};
+        const char* keys[] = {"a", "b", "aa", "c"};
+        switch (k) {
+            case 0: return "null";
+            case 1: return rng() & 1 ? "true" : "false";
+            case 2: case 3: return nums[rng() % std::size(nums)];
+            case 4: case 5: return strs[rng() % std::size(strs)];
+            case 6: case 7: {
+                std::string s = "[";
+                const size_t n = rng() % 4;
+                for (size_t i = 0; i < n; i++) s += (i ? ", " : "") + self(depth + 1);
+                return s + "]";
+            }
+            default: {
+                std::string s = "{";
+                const size_t n = rng() % 4;
+                for (size_t i = 0; i < n; i++) s += std::string(i ? ", " : "") + "\"" + keys[rng() % std::size(keys)] + "\": " + self(depth + 1);
+                return s + "}";
+            }
+        }
+    };
+    auto jsonb = [&]() {
+        auto image = jsonb_in(json(0));
+        REQUIRE(image);
+        return Value::of_text(TypeId::jsonb, keep.emplace_back(std::move(*image)));
+    };
+    for (int i = 0; i < 20000; i++) {
+        const Value a = jsonb(), b = jsonb();
+        const auto ka = key_of(std::span<const Value>(&a, 1)), kb = key_of(std::span<const Value>(&b, 1));
+        INFO(*format(a) << " vs " << *format(b));
+        REQUIRE(sign(ka.compare(kb)) == sign(compare(a, b)));
+        CHECK(dense::key_column_size(ka, 0) == ka.size());
+        // A tuple of (jsonb, int): the jsonb column is skipped exactly.
+        std::string kt = ka;
+        dense::key_append_int(i, kt);
+        CHECK(dense::key_rid(kt, dense::key_column_size(kt, 0)) == i);
+    }
+    // Arrays of integers and of text with NULLs: element-wise, NULL after every value, a
+    // prefix first.
+    Gen g{std::mt19937_64(7), {}};
+    auto array = [&](TypeId elem) {
+        ArrayBuilder ab(elem);
+        const size_t n = g.rng() % 4;
+        for (size_t i = 0; i < n; i++) {
+            if (g.rng() % 5 == 0) ab.push(Value::null_of(elem));
+            else ab.push(elem == TypeId::int4 ? Value::of_int(TypeId::int4, int32_t(g.rng() % 5) - 2) : g.value(TypeId::text));
+        }
+        return Value::of_text(TypeId::array, keep.emplace_back(std::move(ab).finish()));
+    };
+    for (TypeId elem: {TypeId::int4, TypeId::text}) {
+        for (int i = 0; i < 20000; i++) {
+            const Value a = array(elem), b = array(elem);
+            const auto ka = key_of(std::span<const Value>(&a, 1)), kb = key_of(std::span<const Value>(&b, 1));
+            INFO(*format(a) << " vs " << *format(b));
+            REQUIRE(sign(ka.compare(kb)) == sign(compare(a, b)));
+            CHECK(dense::key_column_size(ka, 0) == ka.size());
         }
     }
 }

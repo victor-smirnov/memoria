@@ -24,6 +24,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,6 +59,16 @@ using WaitQueue = List<FiberContext, QueueHook>;
 using Registry  = List<FiberContext, RegistryHook>;
 
 using TimerQueue = std::multimap<std::chrono::steady_clock::time_point, FiberContext*>;
+
+// What a wakeup from another thread reaches a scheduler through: it outlives
+// a scheduler that leaks blocked fibers (M-R20, M-R14's open item: a future
+// completed after its scheduler was destroyed woke freed memory). `scheduler`
+// is null once the scheduler is gone; a wakeup then finds a leaked fiber and
+// does nothing.
+struct Lifeline {
+    std::mutex mutex;
+    Scheduler* scheduler;
+};
 
 // The two words of the C++ ABI's per-thread exception state
 // (__cxa_eh_globals in libsupc++ and libc++abi): the chain of caught
@@ -129,6 +140,7 @@ private:
     void* sp_{};                    // saved stack pointer while not RUNNING
     Stack stack_;                   // empty for a main context
     Scheduler* scheduler_;
+    detail::Lifeline* lifeline_;    // the scheduler's, for wakeups from other threads
     FiberId id_;
     FiberState state_{FiberState::READY};
     bool detached_{false};

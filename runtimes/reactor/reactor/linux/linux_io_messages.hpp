@@ -35,7 +35,7 @@ namespace reactor {
 
 class EPollIOMessage: public Message {
 protected:
-    uint32_t flags_;
+    uint32_t flags_{};
 
 public:
     EPollIOMessage(int cpu):

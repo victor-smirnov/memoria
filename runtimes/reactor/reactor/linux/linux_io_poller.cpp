@@ -31,6 +31,8 @@
 #include <string.h>
 #include <stdint.h>
 
+#include <cstring>
+
 
 
 namespace memoria {
@@ -75,7 +77,7 @@ IOPoller::IOPoller(int cpu, IOBuffer& buffer):
         std::terminate();
     }
     
-    epoll_fd_ = epoll_create(BATCH_SIZE);
+    epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
     
     assert_ok(epoll_fd_, "Can't initialize file EPOLL subsystem");
     
@@ -130,7 +132,7 @@ IOPoller::~IOPoller()
         tools::report_perror(SBuf() << "Can't stop watching file AIO events");
     }
     
-    //FIXME: How to close/destroy epoll_fd_?
+    ::close(epoll_fd_);    // M-R5: it leaked, one per reactor
 }
 
 void IOPoller::poll(int timeout)
@@ -231,11 +233,12 @@ int IOPoller::poll_file_events(int buffer_capacity, int other_events)
     
     timespec timeout{0, 0};
     int e_num;
-    // A signal handled by the process interrupts the call (libaio returns
-    // -EINTR, not -1 with errno): asked again.
+    // A signal handled by the process interrupts the call: asked again. The
+    // call is the raw syscall (-1 and errno; M-R5: it compared with -EINTR,
+    // libaio's convention).
     do {
         e_num = io_getevents(aio_context_, 1, max_events, events, &timeout);
-    } while (e_num == -EINTR);
+    } while (e_num < 0 && errno == EINTR);
     
     if (e_num >= 0)
     {
@@ -249,8 +252,7 @@ int IOPoller::poll_file_events(int buffer_capacity, int other_events)
         return e_num;
     }
     else {
-        std::cout << "io_getevents failed: " << e_num << std::endl;
-        std::terminate();
+        panic("io_getevents failed: {}", std::strerror(errno));
     }
 }
     

@@ -124,6 +124,7 @@ struct StreamState {
     std::unique_ptr<StreamPort> port;       // null once the stream is gone
     U8String peer;
     std::size_t owned_write_bytes{};
+    std::size_t max_message_bytes{};
 
     fibers::mutex mutex;
     fibers::condition_variable changed;
@@ -252,20 +253,42 @@ Expected<RawMessagePtr> HttpMessageProvider::read_message()
 
     MessageHeader* header = ptr_cast<MessageHeader>(header_buf);
     size_t message_size = header->message_size();
-    if (message_size < basic_header_size || message_size > MESSAGE_SIZE_LIMIT) {
+    // The session's limit, and a buffer that grows with what arrives, as on
+    // TCP (M-R6: the stream took MESSAGE_SIZE_LIMIT, not the configured
+    // limit, and allocated the whole declared size for a header alone,
+    // unchecked).
+    if (message_size < basic_header_size || message_size > s.max_message_bytes) {
         return make_error(ErrorCode::PARSE_ERROR,
-            "HRPC: a message from {} has size {}, outside [{}, {}]", s.peer, message_size, basic_header_size, MESSAGE_SIZE_LIMIT);
+            "HRPC: a message from {} has size {}, outside [{}, {}]", s.peer, message_size, basic_header_size, s.max_message_bytes);
     }
 
-    auto buffer = allocate_system<uint8_t>(message_size);
+    constexpr size_t INITIAL_BYTES = 1024 * 1024;
+    size_t capacity = std::min(message_size, INITIAL_BYTES);
+    auto buffer = allocate_system<uint8_t>(capacity);
+    if (!buffer) {
+        panic("HRPC: out of memory for a message of {} bytes", capacity);
+    }
     std::memcpy(buffer.get(), header_buf, basic_header_size);
 
-    size_t rest = message_size - basic_header_size;
-    MEMORIA_TRY_CONTEXT(size_t sz2, take(buffer.get() + basic_header_size, rest),
-        "HRPC: reading a message of {} bytes from {}", message_size, s.peer);
-    if (sz2 < rest) {
-        return make_error(ErrorCode::END_OF_FILE,
-            "HRPC: {} ended the stream inside a message ({} of {} bytes)", s.peer, sz2 + basic_header_size, message_size);
+    size_t fill = basic_header_size;
+    while (fill < message_size)
+    {
+        if (fill == capacity) {
+            capacity = std::min(message_size, capacity * 2);
+            auto grown = reallocate_system<uint8_t>(buffer.get(), capacity);
+            if (!grown) {
+                panic("HRPC: out of memory for a message of {} bytes", capacity);
+            }
+            (void)buffer.release();
+            buffer = std::move(grown);
+        }
+        MEMORIA_TRY_CONTEXT(size_t got, take(buffer.get() + fill, capacity - fill),
+            "HRPC: reading a message of {} bytes from {}", message_size, s.peer);
+        if (got == 0) {
+            return make_error(ErrorCode::END_OF_FILE,
+                "HRPC: {} ended the stream inside a message ({} of {} bytes)", s.peer, fill, message_size);
+        }
+        fill += got;
     }
     return std::move(buffer);
 }
@@ -324,7 +347,7 @@ Expected<void> HttpMessageProvider::close()
         // A reader may wait for the server's end of the stream; one that
         // does not come in time is a reset.
         fibers::fiber([state = s_, linger = linger_] {
-            auto until = Clock::now() + linger;
+            auto until = fibers::detail::deadline_after(linger);
             {
                 std::unique_lock<fibers::mutex> lock(state->mutex);
                 while (!state->read_ended && state->port && Clock::now() < until) {
@@ -391,6 +414,7 @@ Expected<void> serve_session(const std::shared_ptr<ServerState>& server, http::R
     state->port = std::make_unique<ServerPort>(stream);
     state->peer = format_u8("{} {} stream {}", stream.protocol(), stream.address(), stream.stream_id());
     state->owned_write_bytes = options.owned_write_bytes;
+    state->max_message_bytes = std::min<uint64_t>(options.max_message_bytes, MESSAGE_SIZE_LIMIT);
 
     auto provider = make_pooled<HttpMessageProvider>(state, options.linger, false);
     PoolSharedPtr<st::Session> session = make_pooled<ReactorHRPCSession>(
@@ -534,7 +558,7 @@ public:
         }
         // The sessions drain first: their running calls finish, new ones
         // are refused.
-        auto until = Clock::now() + drain;
+        auto until = fibers::detail::deadline_after(drain);    // saturated (M-R6)
         std::vector<PoolSharedPtr<st::Session>> live;
         for (auto& weak: s.sessions) {
             if (auto session = weak.lock(); !session.is_null()) {
@@ -546,7 +570,9 @@ public:
         if (!server_) {
             return {};
         }
-        auto left = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()), std::chrono::milliseconds(0));
+        auto left = until == Clock::time_point::max()
+            ? std::chrono::milliseconds::max()
+            : std::max(std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()), std::chrono::milliseconds(0));
         auto stopped = server_->stop(left);
         server_.reset();
         return stopped;
@@ -638,6 +664,7 @@ Expected<PoolSharedPtr<st::Session>> open_http_session(
 
     auto state = std::make_shared<StreamState>();
     state->owned_write_bytes = options.owned_write_bytes;
+    state->max_message_bytes = std::min<uint64_t>(options.max_message_bytes, MESSAGE_SIZE_LIMIT);
     if (http::Http2Client* h2 = connection->h2())
     {
         MEMORIA_TRY_CONTEXT(auto stream, h2->open(request),

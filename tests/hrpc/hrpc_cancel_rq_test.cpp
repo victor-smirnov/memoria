@@ -28,16 +28,23 @@ Expected<Response> cancel_rq_handler(ContextPtr context)
         cancelled = true;
     });
 
+    // A cancelled call's inputs end in an error, not a clean end (M-R20,
+    // M-R6's open item): the handler can't take them for the whole input.
     auto ch = context->input_channel(0);
     Message msg;
-    while (true) {
-        LOGOS_TRY(bool got, ch->pop(msg));
-        if (!got) {
-            break;
-        }
+    Expected<bool> got = true;
+    while (got && *got) {
+        got = ch->pop(msg);
+    }
+    if (got) {
+        return make_error(ErrorCode::INTERNAL, "a cancelled call's input ended clean");
+    }
+    if (!has_error_code(got.error(), ErrorCode::CLOSED)
+            || describe(got.error()).find("cancellation") == std::string::npos) {
+        return make_error(ErrorCode::INTERNAL, "unexpected input error: {}", describe(got.error()));
     }
 
-    println("Input Stream closed");
+    println("Input Stream failed as cancelled");
 
     if (!context->is_cancelled()) {
         return make_error(ErrorCode::INTERNAL, "'cancelled' flag must be set here");

@@ -322,7 +322,7 @@ TEST_CASE("store: written and read back, the container is the same", "[proto][bl
     const Model m = f.model();
     const CtrID name = f.ctr().name();
     auto snp_id = f.snapshot()->uuid();
-    f.snapshot()->commit();
+    ::memoria::store::internal::commit(f.snapshot());
 
     auto path = std::filesystem::temp_directory_path() / fmt::format("memoria-proto-{}.mma", ::getpid());
     f.store()->store(U8String(path.string()));
@@ -340,12 +340,14 @@ TEST_CASE("store: written and read back, the container is the same", "[proto][bl
     CHECK(c->get_ctr_property("p").value() == "v");
 
     // A branch of the loaded store changes it.
-    auto br = snp->branch();
-    auto ref2 = br->find(name);
-    auto* c2 = dynamic_cast<Ctr*>(ref2.get());
-    REQUIRE(c2);
-    c2->ctr_mutate([&]() -> Expected<void> {
-        return c2->ctr_remove_ss_positions(0, 100);
-    });
-    CHECK(Fl::contents(*c2).size() == m.size() - 100);
+    (void)(snp->write([&](auto& br) {
+        auto ref2 = br.find(name);
+        auto* c2 = dynamic_cast<Ctr*>(ref2.get());
+        REQUIRE(c2);
+        c2->ctr_mutate([&]() -> Expected<void> {
+            return c2->ctr_remove_ss_positions(0, 100);
+        });
+        CHECK(Fl::contents(*c2).size() == m.size() - 100);
+        br.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

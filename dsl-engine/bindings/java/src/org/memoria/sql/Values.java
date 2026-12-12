@@ -226,7 +226,12 @@ final class Values {
             case 20: case 26: return integer(t, oid);
             case 700: return (float) real(t);
             case 701: return real(t);
-            case 1700: return new BigDecimal(t);
+            case 1700:
+                // NaN and the infinities as a Double, as pgjdbc's getObject.
+                if (t.equals("NaN")) return Double.NaN;
+                if (t.equals("Infinity")) return Double.POSITIVE_INFINITY;
+                if (t.equals("-Infinity")) return Double.NEGATIVE_INFINITY;
+                return new BigDecimal(t);
             case 1082: return date(t, oid);
             case 1083: return time(t);
             case 1114: case 1184: return timestamp(t, oid);
@@ -242,6 +247,10 @@ final class Values {
         if (t == null) return null;
         if (oid == 17) return HexFormat.of().parseHex(t.startsWith("\\x") ? t.substring(2) : t);
         if (oid == 21) return (short) integer(t, oid);   // pgjdbc's Short[] of an int2[]
+        if (oid == 1700 && (t.equals("NaN") || t.equals("Infinity") || t.equals("-Infinity"))) {
+            // pgjdbc's BigDecimal[] holds no NaN or infinity.
+            throw new SQLException("Bad value for type BigDecimal : " + t, "22003");
+        }
         return object(t, oid);
     }
 

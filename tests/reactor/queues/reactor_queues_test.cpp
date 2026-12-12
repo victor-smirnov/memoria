@@ -794,6 +794,40 @@ void mixed_senders()
     check_overflow(name, reactors, before, reactors.size() * PER_REACTOR);
 }
 
+// M-R20 (M-R14's open item): a message left in a queue that goes away is
+// undelivered(): a one-way one disposed, a call's left to its sender, a CPU
+// task run.
+struct CountedMessage final: Message {
+    int& disposed;
+    int& undelivered_calls;
+    CountedMessage(int cpu, bool one_way, int& d, int& u): Message(cpu, one_way), disposed(d), undelivered_calls(u) {}
+    void process() noexcept override {}
+    void finish() override {}
+    void dispose() noexcept override { disposed++; }
+    void undelivered() noexcept override {
+        undelivered_calls++;
+        Message::undelivered();
+    }
+    std::string describe() override { return "CountedMessage"; }
+};
+
+void undelivered_messages()
+{
+    const std::string name = "undelivered";
+    int disposed = 0, undelivered_calls = 0;
+    std::vector<std::unique_ptr<CountedMessage>> msgs;
+    for (int i = 0; i < 5; i++) {
+        msgs.push_back(std::make_unique<CountedMessage>(0, i % 2 == 0, disposed, undelivered_calls));
+    }
+    {
+        auto inbox = std::make_unique<ThreadInbox>();
+        for (auto& m: msgs) inbox->send(m.get());
+        inbox->close();
+    }
+    check(undelivered_calls == 5, name + ": every left message undelivered (" + std::to_string(undelivered_calls) + ")");
+    check(disposed == 3, name + ": the one-way ones disposed (" + std::to_string(disposed) + ")");
+}
+
 struct Scenario {
     const char* name;
     int cpus;
@@ -811,6 +845,7 @@ const Scenario scenarios[] = {
     {"wake", 3, wake_sleeping},
     {"mixed", 6, mixed_senders},
     {"idle", 3, idle_sleep},
+    {"undelivered", 1, undelivered_messages},
 };
 
 }

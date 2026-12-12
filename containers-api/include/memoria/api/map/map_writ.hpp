@@ -17,8 +17,11 @@
 // Writ documents in a Map (BTSS): Map<Key, WritDoc>, a document under a key
 // (writ_doc_dt.hpp). A value is in one leaf, as 64-bit words, 8-aligned: a
 // document is always read in place (WritCtr::over_bytes(), the document
-// holds the leaf's memory). It is valid while the leaf is: in a writable
-// snapshot, an update of the key changes it (as for any chunk).
+// holds the leaf's memory). It borrows the leaf and
+// must not live through a change of that leaf in a writable snapshot: an update of its key, an
+// insert or removal of another key in the leaf. MEMORIA_PKD_CHECKS panics at the change ("zones
+// shift while ... view(s) of the block are borrowed"), without the checks the document reads
+// shifted bytes (Q-R18). Copy it out (writ_load_image() of its bytes) to keep it across writes.
 
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/core/datatypes/writ_doc_dt.hpp>
@@ -35,13 +38,13 @@
 namespace memoria {
 
 // Puts `doc` under `key`, replacing a document there: true when there was
-// one.
+// one. `mode`: whether the arena's dead content goes too (WritImageMode).
 // kb-anchor: ctr.map_writ.upsert
 template <typename Key, typename Profile>
 Expected<bool> writ_upsert(ICtrApi<Map<Key, WritDoc>, Profile>& ctr, const DTTViewType<Key>& key,
-                           const logos::writ::WritCtr& doc)
+                           const logos::writ::WritCtr& doc, WritImageMode mode = WritImageMode::AS_IS)
 {
-    LOGOS_TRY(auto image, writ_image(doc));
+    LOGOS_TRY(auto image, writ_image(doc, mode));
     std::span<const uint8_t> bytes = writ_image_bytes(image);
 
     // The image as words (whole words: writ_image()), aligned.
@@ -62,6 +65,10 @@ Expected<bool> writ_upsert(ICtrApi<Map<Key, WritDoc>, Profile>& ctr, const DTTVi
 // nullopt when the key is not there. `how`, when given, says how it was
 // read (copied only if the value is not 8-aligned in the leaf, which a leaf
 // of words does not do).
+// A document read in place is the store's block: it must not be modified
+// (set_root(), an object's setters write into the block, under its seal and
+// shared by other snapshots; docs/writ-read-only-design.md, open). To edit
+// it, copy it: writ_load_image(writ_image_bytes(*doc)).
 // kb-anchor: ctr.map_writ.find
 template <typename Key, typename Profile>
 Expected<std::optional<logos::writ::WritCtr>> writ_find(const ICtrApi<Map<Key, WritDoc>, Profile>& ctr,
@@ -90,8 +97,10 @@ Expected<std::optional<logos::writ::WritCtr>> writ_find(const ICtrApi<Map<Key, W
 
     LOGOS_TRY_VOID(writ_check_image(bytes));
 
-    // The document keeps the value, and the value the leaf's memory.
-    std::shared_ptr<const void> keep(nullptr, [value](const void*) {});
+    // The document keeps the value, and the value the leaf's memory. The
+    // pointer is the bytes, not null: Logos sees a chunk with a `keep` that is
+    // not null as borrowed and refuses writes into it (M-R16).
+    std::shared_ptr<const void> keep(bytes.data(), [value](const void*) {});
     LOGOS_TRY(auto doc, logos::writ::WritCtr::over_bytes(
         bytes.data(), bytes.size(), std::move(keep), logos::writ::ArenaMode::MultiChunk));
     if (how) {

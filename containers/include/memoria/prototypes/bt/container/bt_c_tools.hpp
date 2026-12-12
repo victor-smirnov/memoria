@@ -80,6 +80,11 @@ public:
             root = self.root_node_;
         }
         else {
+            // A dropped container's handle (Q-R17: a null root dereferenced).
+            if (MMA_UNLIKELY(!self.root().isSet())) {
+                self.root_node_ = {};
+                return make_error(ErrorCode::NOT_FOUND, "Container {} has been dropped", self.name());
+            }
             LOGOS_TRY(auto block, self.ctr_get_block(self.root()));
             root = std::move(block);
         }
@@ -197,10 +202,16 @@ public:
         uint64_t streams = Ctx::layout::Streams;
         uint64_t blocks = paths * streams * (3 * height + 2);
 
+        // New nodes are the container's new node size when it is larger than
+        // the root (set_new_block_size() grew it; a split's new leaf is that
+        // size, M-R11).
+        LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
+        const int32_t block_size = std::max<int32_t>(root->header().memory_block_size(), metadata.memory_block_size());
+
         if (frees) {
-            return self.store().reserve_blocks_to_free(self.name(), blocks, root->header().memory_block_size());
+            return self.store().reserve_blocks_to_free(self.name(), blocks, block_size);
         }
-        return self.store().reserve_blocks(self.name(), blocks, root->header().memory_block_size());
+        return self.store().reserve_blocks(self.name(), blocks, block_size);
     }
 
 
@@ -434,11 +445,14 @@ public:
     // `child` may be `node`.
     Expected<void> ctr_get_node_child_into(this const MyType& self, const TreeNodeConstPtr& node, size_t idx, TreeNodeConstPtr& child)
     {
-        BlockID child_id = self.ctr_get_child_id(node, idx);
+        const ChildRef<BlockID> ref = self.ctr_get_child_ref(node, idx);
+        const BlockID& child_id = ref.id();
         auto parent_level = node->level();
         auto parent_id = node->id();
 
-        auto block = self.store().getBlock(child_id);
+        // E1 (docs/merkle-design.md 2.4): the store checks the child's seal
+        // against the reference's hash when it loads the block.
+        auto block = self.store().getChildBlock(child_id, ref.hash());
         if (MMA_UNLIKELY(!block)) {
             return with_context(std::move(block.error()),
                 "while reading node {} of container {}", child_id, self.name()
@@ -498,6 +512,17 @@ public:
     BlockID ctr_get_child_id(this const MyType& self, const TreeNodeConstPtr& node, size_t idx)
     {
         return self.branch_dispatcher().dispatch(node, GetINodeDataFn(), idx);
+    }
+
+    struct GetINodeRefFn {
+        ChildRef<BlockID> treeNode(auto&& node, auto&&... args) const {
+            return node.value(std::forward<decltype(args)>(args)...);
+        }
+    };
+    // The child's ID and hash (docs/merkle-design.md 2.3).
+    ChildRef<BlockID> ctr_get_child_ref(this const MyType& self, const TreeNodeConstPtr& node, size_t idx)
+    {
+        return self.branch_dispatcher().dispatch(node, GetINodeRefFn(), idx);
     }
 
 

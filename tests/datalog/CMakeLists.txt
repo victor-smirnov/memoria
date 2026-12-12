@@ -38,3 +38,22 @@ foreach(dir ${MEMORIA_DATALOG_CASES})
                          ENVIRONMENT MEMORIA_SQL_JIT=on)
   endif()
 endforeach()
+
+# --expect sees a tuple whose text is empty: it passes with the empty line and
+# fails without it (M-R20).
+set(dir ${CMAKE_CURRENT_SOURCE_DIR}/expect_empty)
+add_test(NAME datalog.expect.empty_line COMMAND mdatalog ${dir}/empty.dl -F ${dir} --expect ${dir})
+add_test(NAME datalog.expect.empty_line_missing COMMAND mdatalog ${dir}/empty.dl -F ${dir} --expect ${dir}/missing)
+set_tests_properties(datalog.expect.empty_line datalog.expect.empty_line_missing PROPERTIES LABELS datalog TIMEOUT 60)
+set_tests_properties(datalog.expect.empty_line_missing PROPERTIES WILL_FAIL TRUE)
+
+# V7 (docs/sql-engine-design.md, 5.2.1): random programs against Soufflé and the
+# DBSP law on each, a short run; long runs by hand (dldiff.py --seeds A:B).
+find_program(DLDIFF_PYTHON python3)
+find_program(DLDIFF_SOUFFLE souffle)
+if(DLDIFF_PYTHON AND DLDIFF_SOUFFLE)
+  add_test(NAME dldiff
+           COMMAND ${DLDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/dldiff.py --mdatalog $<TARGET_FILE:mdatalog>
+                   --souffle ${DLDIFF_SOUFFLE} --seeds 1:200)
+  set_tests_properties(dldiff PROPERTIES LABELS "datalog;dldiff" TIMEOUT 900)
+endif()

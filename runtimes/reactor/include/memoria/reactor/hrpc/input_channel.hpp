@@ -46,6 +46,7 @@ protected:
         fibers::condition_variable waiter_;
         bool closed_{};
         bool failed_{};
+        bool cancelled_{};
     public:
 
         void push(Message&& msg, uint64_t size) {
@@ -76,10 +77,14 @@ protected:
 
         bool failed() const {return failed_;}
 
-        // Closed because the session ended before the peer closed it.
-        void fail() {
+        bool cancelled() const {return cancelled_;}
+
+        // Closed because the session ended, or the call was cancelled,
+        // before the peer closed it.
+        void fail(bool cancelled = false) {
             if (!closed_) {
                 failed_ = true;
+                cancelled_ = cancelled;
                 closed_ = true;
             }
             waiter_.notify_all();
@@ -159,6 +164,7 @@ public:
     void new_message(Message&& msg, uint64_t size) override;
     void do_close_channel() override;
     void do_fail_channel() override;
+    void do_cancel_channel() override;
 private:
 };
 

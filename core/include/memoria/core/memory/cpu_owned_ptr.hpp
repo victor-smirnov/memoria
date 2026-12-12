@@ -110,9 +110,13 @@ public:
     CpuOwnedPtr& operator=(CpuOwnedPtr&& other) noexcept
     {
         if (this != &other) {
+            // Taken before the old object is deleted: `other` may live in it
+            // (M-R1).
+            T* ptr = std::exchange(other.ptr_, nullptr);
+            int cpu = std::exchange(other.cpu_, -1);
             reset();
-            ptr_ = std::exchange(other.ptr_, nullptr);
-            cpu_ = std::exchange(other.cpu_, -1);
+            ptr_ = ptr;
+            cpu_ = cpu;
         }
         return *this;
     }

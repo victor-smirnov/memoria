@@ -77,8 +77,7 @@ struct FieldFactoryBase {
 
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field) {
-        std::memcpy(&field, data.buf, sizeof(Type));
-        data.buf += sizeof(Type);
+        data.copy(&field, sizeof(Type));
     }
 
     template <typename SerializationData>
@@ -90,8 +89,7 @@ struct FieldFactoryBase {
 
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field, int32_t count) {
-        std::memcpy(&field, data.buf, count*sizeof(Type));
-        data.buf += count*sizeof(Type);
+        data.copy(&field, data.bytes(count, sizeof(Type)));
     }
 
     template <typename SerializationData>
@@ -103,8 +101,7 @@ struct FieldFactoryBase {
 
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type* field, int32_t count) {
-        std::memcpy(field, data.buf, count*sizeof(Type));
-        data.buf += count*sizeof(Type);
+        data.copy(field, data.bytes(count, sizeof(Type)));
     }
 };
 

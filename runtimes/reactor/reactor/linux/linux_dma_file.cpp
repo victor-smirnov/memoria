@@ -19,6 +19,7 @@
 #include <memoria/reactor/linux/linux_io_poller.hpp>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/message/fiber_io_message.hpp>
+#include <memoria/fibers/fiber.hpp>
 #include <memoria/reactor/file_streams.hpp>
 
 #include <memoria/core/memory/ptr_cast.hpp>
@@ -155,6 +156,15 @@ Expected<size_t> DMAFileImpl::process_single_io(uint8_t* buffer, uint64_t offset
             if (err != EINTR && err != EAGAIN) {
                 return make_io_error(err, "can't submit AIO {} for file {}", opname, path_.string());
             }
+            if (err == EAGAIN) {
+                // The AIO context is full: its slots come back when the
+                // event loop reaps completions, which a retry at once never
+                // let it do (M-R5: the reactor spun forever).
+                fibers::this_fiber::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+        else {
+            fibers::this_fiber::sleep_for(std::chrono::microseconds(100));    // nothing submitted: as on EAGAIN
         }
     }
 }
@@ -268,6 +278,9 @@ Expected<size_t> DMAFileImpl::process_batch(IOBatchBase& batch)
             int err = errno;
             if (err != EINTR && err != EAGAIN) {
                 return make_io_error(err, "can't submit a batch of {} AIO operations for file {}", to_submit, path_.string());
+            }
+            if (err == EAGAIN) {
+                fibers::this_fiber::sleep_for(std::chrono::microseconds(100));    // as above
             }
         }
         else {

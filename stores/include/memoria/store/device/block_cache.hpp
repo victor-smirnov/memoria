@@ -106,6 +106,15 @@ struct CacheEntry {
     // On the cache's dirty list (DIRTY or WRITING, not discarded), oldest
     // first.
     bool listed{false};
+    // What the store's sealer makes of the block before each write (0:
+    // nothing; docs/merkle-design.md S2).
+    uint8_t seal_kind{0};
+    // Sealed by the store since it was last marked dirty (the commit's M1):
+    // its write does not seal it again.
+    bool sealed{false};
+    // Checked against a parent's reference (E1, docs/merkle-design.md 2.4):
+    // a block loaded by its ID alone is checked when first got through one.
+    bool attested{false};
     CacheEntry* dirty_prev{};
     CacheEntry* dirty_next{};
     size_t ring_index{};       // in the ring, for CLOCK
@@ -145,6 +154,17 @@ public:
     std::span<uint8_t> span() const noexcept { return {data(), size()}; }
     bool dirty() const noexcept;
 
+    // The block is sealed by the cache's sealer, as `kind`, before each of
+    // its writes (docs/merkle-design.md S2).
+    void set_seal_kind(uint8_t kind) const noexcept { entry_->seal_kind = kind; }
+    uint8_t seal_kind() const noexcept { return entry_->seal_kind; }
+    // The store sealed the block's bytes (M1) and changes them no more
+    // without marking it dirty: its writes skip the sealer.
+    void mark_sealed() const noexcept { entry_->sealed = true; }
+    // The block was checked against a parent's reference (E1).
+    bool attested() const noexcept { return entry_->attested; }
+    void mark_attested() const noexcept { entry_->attested = true; }
+
     // Another pin on the same block.
     CachePin clone() const noexcept;
     void reset() noexcept;
@@ -169,6 +189,7 @@ struct BlockCacheStats {
     uint64_t throttled{};       // create() calls that waited past dirty_limit
     uint64_t prefetches{};      // prefetch() loads started
     uint64_t prefetch_hits{};   // get()s of a prefetched block
+    uint64_t sealed{};          // seals made before writes (S2)
 };
 
 class BlockCache {
@@ -176,6 +197,10 @@ public:
     // Called on every load, before the block is visible; an error fails the
     // get() (and the block is not cached).
     using Validator = std::function<Expected<void>(uint64_t pos, std::span<const uint8_t> bytes)>;
+
+    // Called before every write of a block whose seal kind is not 0 (S2):
+    // writes the block's seal into its bytes. Never fails.
+    using Sealer = std::function<void(uint8_t kind, std::span<uint8_t> bytes)>;
 
     // bound: bytes (0: keep nothing unpinned, the zero-bound oracle).
     BlockCache(BlockDevice& device, size_t bound, Validator validator = {}, size_t max_block_size = 1 << 20);
@@ -259,6 +284,8 @@ public:
     // nothing that reader resumes into (ER4).
     void clear() noexcept;
 
+    void set_sealer(Sealer sealer) { sealer_ = std::move(sealer); }
+
     void set_bound(size_t bound) noexcept { bound_ = bound; }
     size_t bound() const noexcept { return bound_; }
     size_t resident_bytes() const noexcept { return resident_; }
@@ -290,6 +317,8 @@ private:
     struct PrefetchRead;
 
     void insert(detail::CacheEntry* entry) noexcept;
+    // S2: the entry's seal, before its bytes go to a write.
+    void seal_for_write(detail::CacheEntry* entry) noexcept;
     void list_dirty(detail::CacheEntry* entry) noexcept;
     void unlist_dirty(detail::CacheEntry* entry) noexcept;
     // Marks a resident entry dirty (redirtied when WRITING).
@@ -329,6 +358,7 @@ private:
 
     IoQueue queue_;
     Validator validator_;
+    Sealer sealer_;
     size_t max_block_size_;
 
     // The calls that may suspend (get, create, read_through, flush, shrink)
@@ -367,6 +397,7 @@ private:
 
     uint64_t hits_{0}, misses_{0}, creates_{0}, evictions_{0}, write_backs_{0}, write_back_batches_{0}, flushed_{0};
     uint64_t background_{0}, throttled_{0}, prefetches_{0}, prefetch_hits_{0};
+    uint64_t sealed_{0};
 };
 
 }

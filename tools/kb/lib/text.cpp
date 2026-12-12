@@ -15,6 +15,7 @@
 // The text pieces of kb: comments, normalization, stamps, the extent of a C++
 // declaration, the entries of a Writ map.
 
+#include <vector>
 #include <memoria/kb/kb.hpp>
 
 #include <memoria/core/tools/sha256.hpp>
@@ -157,12 +158,18 @@ std::size_t line_of(std::string_view text, std::size_t offset) {
 // closes its body. A '{' at depth 0 right after `name` preceded by ':' or ','
 // (a member initializer, `: x{1}, y{2}`, or an enum's base, `enum E : T {`) is
 // not taken for the body: the scan goes on, and an enum or a class still ends at
-// its ';'. Preprocessor lines are skipped.
+// its ';'. Nor is the braces of a requires-expression (`requires { ... }`,
+// `requires (T t) { ... }`): M-R10, the covered text ended at their '}', and a
+// constrained function's body or a concept's rest went unstamped. Preprocessor
+// lines are skipped.
 std::size_t declaration_end(std::string_view text, std::size_t offset) {
     const std::string t = blank_comments(text, true);
     std::size_t i = offset;
-    int depth = 0;
+    // The open groups: '(' and '[', 'R' a requires-expression's parameters,
+    // 'b' the body, 'o' other braces (initializers, requires-expressions).
+    std::vector<char> open;
     bool body = false;
+    bool after_requires_params = false;
     std::string prev, prevprev;   // the last two tokens at any depth
     bool line_start = true;
 
@@ -181,6 +188,8 @@ std::size_t declaration_end(std::string_view text, std::size_t offset) {
             continue;
         }
         line_start = false;
+        const bool requires_params_before = after_requires_params;
+        after_requires_params = false;
         if (c == '"') { i = literal_end(t, i, raw_string_at(t, i)); push("\"\""); continue; }
         if (c == '\'' && !digit_separator_at(t, i)) { i = literal_end(t, i, false); push("''"); continue; }
         if (ident_char(c)) {
@@ -191,22 +200,40 @@ std::size_t declaration_end(std::string_view text, std::size_t offset) {
         }
         if (c == ':' && i + 1 < t.size() && t[i + 1] == ':') { i += 2; push("::"); continue; }
 
-        if (c == '(' || c == '[') { depth++; }
-        else if (c == ')' || c == ']') { if (depth > 0) depth--; }
+        if (c == '(' || c == '[') {
+            // `requires (T t) { ... }` is a requires-expression where an
+            // expression starts (after `requires`, `=`, `&&`, `||`, `(`, `!`,
+            // `,`); `f() requires (C<T>) { ... }` is a clause and its body.
+            const bool expr_start = prevprev == "requires" || prevprev == "=" || prevprev == "&" ||
+                                    prevprev == "|" || prevprev == "(" || prevprev == "!" || prevprev == ",";
+            open.push_back(c == '(' && prev == "requires" && expr_start ? 'R' : c);
+        }
+        else if (c == ')' || c == ']') {
+            if (!open.empty()) {
+                after_requires_params = open.back() == 'R';
+                open.pop_back();
+            }
+        }
         else if (c == '{') {
-            if (depth == 0 && !body) {
+            char kind = 'o';
+            if (open.empty() && !body) {
                 const bool name_before = !prev.empty() && ident_char(prev[0]);
                 const bool initializer = name_before && (prevprev == ":" || prevprev == ",");
-                if (!initializer) body = true;
+                const bool requires_expr = prev == "requires" || requires_params_before;
+                if (!initializer && !requires_expr) {
+                    body = true;
+                    kind = 'b';
+                }
             }
-            depth++;
+            open.push_back(kind);
         }
         else if (c == '}') {
-            if (depth == 0) return i;   // the enclosing scope ends: nothing more
-            depth--;
-            if (depth == 0 && body) return i + 1;
+            if (open.empty()) return i;   // the enclosing scope ends: nothing more
+            const char kind = open.back();
+            open.pop_back();
+            if (kind == 'b' && open.empty()) return i + 1;
         }
-        else if (c == ';' && depth == 0) {
+        else if (c == ';' && open.empty()) {
             return i + 1;
         }
         push(std::string(1, c));

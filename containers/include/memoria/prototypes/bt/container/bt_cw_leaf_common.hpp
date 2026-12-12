@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/api/common/ordered_batch.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
 #include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/prototypes/bt/nodes/leaf_node_so.hpp>
@@ -26,6 +27,14 @@
 namespace memoria {
 
 namespace bt {
+
+// The bytes of a view's data (ordered_batch.hpp).
+template <typename DT>
+inline size_t ctr_view_data_size(const typename DataTypeTraits<DT>::ViewType& view)
+{
+    return dt_view_data_size<DT>(view);
+}
+
 
 template <typename Ctx>
 struct MEMORIA_PART(bt::Access::write) LeafWCommonPart {
@@ -159,7 +168,10 @@ public:
 
         LOGOS_TRY_VOID(self.ctr_split_leaf(path, Position::create(0, split_idx)));
 
-        if (target_idx > split_idx)
+        // The entry at split_idx is the right half's first (M-R11: `>` kept
+        // it in the left half, of split_idx entries, and its only caller,
+        // the removal, removed past the end).
+        if (target_idx >= split_idx)
         {
             LOGOS_TRY_VOID(self.ctr_expect_next_node(path, 0));
             return SplitResultT(bt::SplitStatus::RIGHT, target_idx - split_idx);

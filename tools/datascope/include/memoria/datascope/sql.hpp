@@ -20,6 +20,7 @@
 
 #include <memoria/introspect/catalog.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -59,6 +60,20 @@ public:
     void add(const introspect::Catalog& catalog);
 
     const introspect::Catalog& catalog() const noexcept { return catalog_; }
+
+    // Stops the statements running (docs/sql-interrupt.md): request() from any
+    // thread, also after the database is gone. The statement fails with
+    // SqlError (57014), and so does each later statement of the same run() or
+    // stream() until reset(), which a new request makes.
+    class Interrupt {
+    public:
+        virtual ~Interrupt() = default;
+        virtual void request() noexcept = 0;
+        virtual void reset() noexcept = 0;
+    };
+    std::shared_ptr<Interrupt> interrupt() const;
+    // Each following statement stops after `budget` from its start (0: none).
+    void set_budget(std::chrono::milliseconds budget);
 
     // Runs every statement of `sql` in order and returns one ResultSet per statement
     // with result columns, at most `limit` rows each. Throws SqlError.

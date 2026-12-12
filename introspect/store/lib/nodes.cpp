@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unordered_set>
 #include <memoria/introspect/row_relation.hpp>
 #include <memoria/introspect/store/nodes.hpp>
 
@@ -30,6 +31,31 @@
 namespace memoria::introspect::store {
 
 namespace {
+
+// A node read as the file has it (docs/store-spec.md ST5): a block that failed
+// its load validation is given here, to show it, and to no other read.
+template <typename F>
+auto raw_read(F&& f) {
+    InspectRawReads raw;
+    return f();
+}
+
+// A node's children as a walk takes them: of a damaged node (one that fails
+// its validation) too, no more than its block can hold IDs (a damaged count),
+// and a child is one level down (else the tree is damaged: a child that is an
+// ancestor made the walks endless, Q-R20).
+template <typename NodeP>
+std::size_t children_to_walk(const NodeP& node) {
+    std::size_t n = node->children_count();
+    return std::min<std::size_t>(n, node->size_bytes() / 8);
+}
+
+template <typename NodeP>
+std::optional<std::string> wrong_level(const NodeP& parent, const NodeP& child) {
+    if (static_cast<int64_t>(child->level()) == static_cast<int64_t>(parent->level()) - 1) return std::nullopt;
+    return "the child is at level " + std::to_string(child->level()) + ", its parent at " +
+           std::to_string(parent->level()) + ": a damaged tree";
+}
 
 using NodePtr = CtrBlockPtr<Profile>;
 
@@ -120,7 +146,7 @@ std::shared_ptr<const NodeIndex> node_index(Snapshot& snp) {
             try {
                 auto ctr = snp.find(ctrs[c].ctr_id);
                 if (!ctr) continue;
-                root = ctr->root_block();
+                root = raw_read([&]{ return ctr->root_block(); });
             }
             catch (...) {
                 continue;
@@ -138,12 +164,14 @@ std::shared_ptr<const NodeIndex> node_index(Snapshot& snp) {
                     std::vector<std::size_t> branch_children;
                     node->for_each_child_id([&](std::size_t i, AnyID child) {
                         auto child_id = to_text(child);
-                        idx->loc.emplace(child_id, NodeLoc{c, std::move(child), id, static_cast<std::int64_t>(i)});
-                        if (!leaves) branch_children.push_back(i);
+                        // A node reached again (a cycle of a damaged tree) is not walked again.
+                        const bool fresh = idx->loc.emplace(child_id, NodeLoc{c, std::move(child), id, static_cast<std::int64_t>(i)}).second;
+                        if (!leaves && fresh) branch_children.push_back(i);
                     });
                     for (auto i: branch_children) {
                         try {
-                            stack.push_back(node->child(i));
+                            auto child = raw_read([&]{ return node->child(i); });
+                            if (!wrong_level(node, child)) stack.push_back(std::move(child));
                         }
                         catch (...) {
                         }
@@ -208,7 +236,7 @@ std::generator<Visit> walk_tree(StorePtr st, SnapshotPtr snp, const ContainerEnt
     try {
         auto ctr = snp->find(e->ctr_id);
         if (!ctr) err = "the container is listed but not found";
-        else root = ctr->root_block();
+        else root = raw_read([&]{ return ctr->root_block(); });
     }
     catch (...) {
         err = "cannot read the root: " + error_text(std::current_exception());
@@ -227,6 +255,10 @@ std::generator<Visit> walk_tree(StorePtr st, SnapshotPtr snp, const ContainerEnt
         NodePtr node;                     // the root, or read when popped
     };
     std::vector<Item> stack{Item{nullptr, std::nullopt, 0, root}};
+    // A damaged tree may reach a node twice (a child that is an ancestor:
+    // Q-R20, a walk that never ended): a node is walked once, and a node that
+    // fails its validation is not walked into.
+    std::unordered_set<std::string> seen;
     while (!stack.empty()) {
         auto it = std::move(stack.back());
         stack.pop_back();
@@ -236,7 +268,7 @@ std::generator<Visit> walk_tree(StorePtr st, SnapshotPtr snp, const ContainerEnt
         NodePtr node = it.node;
         if (!node) {
             try {
-                node = it.parent->child(it.idx);
+                node = raw_read([&]{ return it.parent->child(it.idx); });
             }
             catch (...) {
                 v.error = "cannot read the child: " + error_text(std::current_exception());
@@ -256,8 +288,22 @@ std::generator<Visit> walk_tree(StorePtr st, SnapshotPtr snp, const ContainerEnt
         v.block_id = to_text(node->block_id());
         v.node = node;
         std::size_t children = 0;
+        if (!seen.insert(*v.block_id).second) {
+            v.error = "the node is reached again: the tree has a cycle";
+            v.node = nullptr;
+            co_yield v;
+            continue;
+        }
         try {
-            children = node->children_count();
+            if (it.parent) {
+                if (auto wrong = wrong_level(it.parent, node)) {
+                    v.error = *wrong;
+                    v.node = nullptr;
+                    co_yield v;
+                    continue;
+                }
+            }
+            children = children_to_walk(node);
         }
         catch (...) {
             v.error = "cannot read the child ids: " + error_text(std::current_exception());
@@ -281,7 +327,7 @@ std::optional<Visit> lookup(const StorePtr& st, const SnapshotPtr& snp, const st
     try {
         auto ctr = ctrs.get(loc->ctr);
         if (!ctr) v.error = "the container is listed but not found";
-        else v.node = ctr->find_block(loc->id);
+        else v.node = raw_read([&]{ return ctr->find_block(loc->id); });
     }
     catch (...) {
         v.error = "cannot read the block: " + error_text(std::current_exception());
@@ -518,7 +564,7 @@ std::generator<NodeRow> node_rows(std::shared_ptr<const Registry> reg, const Bin
                         auto ctr = snp->find(e.ctr_id);
                         if (!ctr) v.error = "the container is listed but not found";
                         else {
-                            v.node = ctr->root_block();
+                            v.node = raw_read([&]{ return ctr->root_block(); });
                             v.block_id = to_text(v.node->block_id());
                         }
                     }
@@ -534,7 +580,7 @@ std::generator<NodeRow> node_rows(std::shared_ptr<const Registry> reg, const Bin
             if (!pv || !pv->node) continue;   // no such node, or the node's own row has the error
             std::size_t n = 0;
             try {
-                n = pv->node->children_count();
+                n = children_to_walk(pv->node);
             }
             catch (...) {
                 continue;
@@ -545,14 +591,26 @@ std::generator<NodeRow> node_rows(std::shared_ptr<const Registry> reg, const Bin
                 v.parent = parent.text;
                 v.child_idx = static_cast<std::int64_t>(c);
                 try {
-                    v.node = pv->node->child(c);
+                    v.node = raw_read([&]{ return pv->node->child(c); });
                     v.block_id = to_text(v.node->block_id());
+                    // A child one level down, or the tree is damaged: a child
+                    // that is an ancestor made a WITH RECURSIVE walk endless
+                    // (Q-R20). Its id in the error, not as a node to walk.
+                    if (auto wrong = wrong_level(pv->node, v.node)) {
+                        v.error = "the child " + *v.block_id + ": " + *wrong;
+                        v.node = nullptr;
+                        v.block_id.reset();
+                    }
                 }
                 catch (...) {
                     v.error = "cannot read the child: " + error_text(std::current_exception());
-                    pv->node->for_each_child_id([&](std::size_t i, AnyID id) {
-                        if (i == c) v.block_id = to_text(id);
-                    });
+                    try {
+                        pv->node->for_each_child_id([&](std::size_t i, AnyID id) {
+                            if (i == c) v.block_id = to_text(id);
+                        });
+                    }
+                    catch (...) {
+                    }
                 }
                 co_yield node_row(v, pi);
             }
@@ -952,7 +1010,13 @@ public:
 bool counts_handles(const InspectedStore& st) { return st.kind() == StoreKind::memory; }
 
 // The node's event stream to `h`; on the memory store as its file has it.
+// A node that fails its validation is not read: its structures' offsets are
+// not to be trusted (Q-R20: a crash of block_fields, edges, dump_block on a
+// node nodes.validation and checks reported).
 void node_events(const Visit& v, IBlockDataEventHandler& h) {
+    if (auto valid = v.node->validate(); !valid) {
+        throw std::runtime_error("the node is damaged: " + memoria::to_string(valid.error()));
+    }
     if (counts_handles(*v.st)) {
         auto ids = uid_index(v.st, v.snp);
         MemoryStoreView f(h, *ids);
@@ -1229,7 +1293,7 @@ class ContainerToNode final: public EdgeLevel {
             try {
                 auto ctr = snp->find(e.ctr_id);
                 if (!ctr) continue;
-                auto root = key_of_node(*st, ctr->root_block());
+                auto root = key_of_node(*st, raw_read([&]{ return ctr->root_block(); }));
                 co_yield EdgeRow{st->name(), "container", Identifier{container_object_id(snp->id(), e.ctr_id_text)},
                                  "node", Identifier{node_object_id(snp->id(), root)}, 0};
             }

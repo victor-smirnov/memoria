@@ -40,9 +40,34 @@ using Content = std::map<uint64_t, Entries>;   // container number -> entries
 constexpr uint64_t MaxCtrs = 6;
 constexpr uint64_t CtrNumbers = 32;
 
-inline CtrPtr<MapT> find_map(Trace& trace, const WSnapshotPtr& snp, uint64_t n)
+// The container operations of a writer: a write transaction's context is
+// them itself; a writer pointer (the internal handle) is cast.
+template <typename Snp>
+decltype(auto) find_ops(Snp& snp)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+    if constexpr (requires { snp.is_aborted(); }) {
+        return (snp);
+    }
+    else {
+        return memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+    }
+}
+
+template <typename Snp>
+decltype(auto) create_ops(Snp& snp)
+{
+    if constexpr (requires { snp.is_aborted(); }) {
+        return (snp);
+    }
+    else {
+        return memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp);
+    }
+}
+
+template <typename Snp>
+CtrPtr<MapT> find_map(Trace& trace, Snp& snp, uint64_t n)
+{
+    auto&& ro = find_ops(snp);
     auto ctr = memoria::find<MapT>(ro, ctr_id(n));
     trace.expect(static_cast<bool>(ctr), "container " + std::to_string(n) + " is not found in the writer");
     return ctr;
@@ -70,14 +95,16 @@ inline uint64_t some_number(Rng& rng, const Content& cur)
 // One change of a writable snapshot, the same in `cur`: create or drop a
 // Map, append a run after its last key, upsert or remove keys, remove a
 // range. `begin` names the step.
-inline void map_operation(Trace& trace, Rng& rng, const WSnapshotPtr& snp, Content& cur,
+template <typename Snp>
+void map_operation(Trace& trace, Rng& rng, Snp& snp, Content& cur,
                       const std::function<void (const std::string&)>& begin)
 {
     uint64_t r = rng(100);
     if (cur.empty() || (r < 8 && cur.size() < MaxCtrs)) {
         uint64_t n = free_number(rng, cur);
         begin("create map " + std::to_string(n));
-        auto ctr = memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(n));
+        auto&& ops = create_ops(snp);
+        auto ctr = memoria::create(ops, MapT(), ctr_id(n));
         (void)ctr;
         cur[n] = {};
         return;

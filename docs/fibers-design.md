@@ -64,9 +64,13 @@ runs in fibers still throws (docs/error-model.md), and goes once nothing does.
 ## Stacks
 
 Stacks are allocated with `mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS |
-MAP_NORESERVE | MAP_STACK)`, and the lowest page is turned into a guard page with
-`mprotect(PROT_NONE)`. A fiber that overflows its stack writes into the guard page and gets
+MAP_NORESERVE | MAP_STACK)`, and the lowest 64 KiB (`Stack::GUARD_SIZE`) are turned into guard
+pages with `mprotect(PROT_NONE)`. A fiber that overflows its stack writes into the guard and gets
 SIGSEGV at the faulting instruction, instead of overwriting the neighbouring allocation. The
+guard is larger than a page because a frame larger than the guard jumps it (the code is not
+built with `-fstack-clash-protection`), and C++26 zeroes large local arrays from their bottom
+(docs/memoria-review.md, M-R4). A fiber's function, kept at the top of the stack, may take half
+of it at most; a larger one panics at creation. The
 mapping only reserves address space; pages are committed when touched, so a 16 MiB stack that
 uses 20 KiB costs 20 KiB of memory.
 

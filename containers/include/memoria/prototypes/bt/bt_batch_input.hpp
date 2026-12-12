@@ -209,6 +209,19 @@ private:
         reindex_ctr_batch_input(input_buffer_);
 
         if constexpr (HasStructureStream) {
+            // The structure is checked against the columns (Q-R1): symbols
+            // that the columns do not have were read past the columns' ends.
+            // Refused as the producer's error.
+            try {
+                input_buffer_.check();
+            }
+            catch (...) {
+                producer_error_ = std::current_exception();
+                finished_ = true;
+                clear_ctr_batch_input(input_buffer_);
+                reindex_ctr_batch_input(input_buffer_);
+                return;
+            }
             const auto& seq = input_buffer_.symbols();
             seq.rank_to(seq.size(), size_.span());
         }

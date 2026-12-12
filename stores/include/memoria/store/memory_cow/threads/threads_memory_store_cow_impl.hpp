@@ -26,9 +26,13 @@
 #include <memoria/core/memory/memory.hpp>
 
 #include <memoria/store/memory_cow/common/store_base_cow.hpp>
+#include <memoria/store/memory_cow/common/image_file.hpp>
 #include <memoria/store/memory_cow/threads/threads_snapshot_cow_impl.hpp>
 
+#include <chrono>
 #include <filesystem>
+#include <mutex>
+#include <utility>
 
 #include <cstdlib>
 #include <memory>
@@ -326,7 +330,9 @@ public:
             const SnapshotID& stop_id
     )
     {
-        std::lock(mutex_, store_mutex_);
+        // Guarded (M-R19: both mutexes stayed locked for good, as M-R9's
+        // memory_stat()); store_mutex_ is not needed.
+        LockGuardT lock_guard(mutex_);
 
         std::vector<SnapshotID> snps;
 
@@ -485,19 +491,19 @@ public:
 
     SnapshotApiPtr master()
     {
-        std::lock(mutex_, master_->snapshot_mutex());
-
-    	LockGuardT lock_guard(mutex_, std::adopt_lock);
-    	SnapshotLockGuardT snapshot_lock_guard(master_->snapshot_mutex(), std::adopt_lock);
+        // master_ is read under mutex_ (M-R19: its node's mutex was taken
+        // from the old master_, which another thread's drop() and pack()
+        // could free). Order: mutex_, then the node's.
+    	LockGuardT lock_guard(mutex_);
+    	SnapshotLockGuardT snapshot_lock_guard(master_->snapshot_mutex());
 
         return upcast(make_snapshot<SnapshotT>(master_, this->shared_from_this()));
     }
 
     SnapshotMetadata<ApiProfileT> describe_master() const
     {
-    	std::lock(mutex_, master_->snapshot_mutex());
-    	LockGuardT lock_guard2(mutex_, std::adopt_lock);
-    	SnapshotLockGuardT snapshot_lock_guard(master_->snapshot_mutex(), std::adopt_lock);
+    	LockGuardT lock_guard2(mutex_);
+    	SnapshotLockGuardT snapshot_lock_guard(master_->snapshot_mutex());
 
         std::vector<SnapshotID> children;
 
@@ -590,6 +596,7 @@ private:
 
         char signature[16] = "MEMORIA";
         for (size_t c = 7; c < sizeof(signature); c++) signature[c] = 0;
+        signature[7] = static_cast<char>(ImageMerkle);
 
         *ptr_cast<uint64_t>(signature + 8) = Base::PROFILE_HASH;
 
@@ -611,21 +618,55 @@ private:
         output->close();
         value_or_throw(output->take_status());
     }
+    // The store's mutexes, taken when no snapshot is active. Waited for
+    // without mutex_ (M-R19: an active snapshot's drop() and its
+    // destructor take mutex_ to end, and store() waited holding it: two
+    // threads hung for good). A snapshot becomes active under mutex_, so
+    // none can between the count seen 0 and the locks.
+    std::pair<std::unique_lock<std::remove_reference_t<decltype(mutex_)>>,
+              std::unique_lock<std::remove_reference_t<decltype(store_mutex_)>>>
+    lock_for_store(int64_t wait_duration)
+    {
+        // W4 (docs/write-transactions.md): a snapshot active on this thread
+        // ends only after this call; waiting for it hung (M-R17).
+        {
+            LockGuardT lock_guard(mutex_);
+            const auto this_thread = std::this_thread::get_id();
+            for (const auto& [id, node]: snapshot_map_) {
+                SnapshotLockGuardT node_guard(node->snapshot_mutex());
+                if (node->is_active() && node->owner().thread == this_thread) {
+                    throw_error(make_error(ErrorCode::CONFLICT,
+                        "The store can't be stored while this thread's snapshot {} is active (a write transaction in progress)", id));
+                }
+            }
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_duration);
+        for (;;)
+        {
+            if (wait_duration == 0) {
+                active_snapshots_.wait(0);
+            }
+            else {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0 || !active_snapshots_.waitFor(0, left)) {
+                    MEMORIA_MAKE_GENERIC_ERROR("Active snapshots commit/drop waiting timeout: {} ms", wait_duration).do_throw();
+                }
+            }
+            std::unique_lock<std::remove_reference_t<decltype(mutex_)>> l1(mutex_, std::defer_lock);
+            std::unique_lock<std::remove_reference_t<decltype(store_mutex_)>> l2(store_mutex_, std::defer_lock);
+            std::lock(l1, l2);
+            if (active_snapshots_.get() == 0) {
+                return {std::move(l1), std::move(l2)};
+            }
+        }
+    }
+
 public:
 
     virtual void store(OutputStreamHandler *output, int64_t wait_duration)
     {
-        std::lock(mutex_, store_mutex_);
-
-        LockGuardT lock_guard2(mutex_, std::adopt_lock);
-        StoreLockGuardT lock_guard1(store_mutex_, std::adopt_lock);
-
-        if (wait_duration == 0) {
-            active_snapshots_.wait(0);
-        }
-        else if (!active_snapshots_.waitFor(0, wait_duration)) {
-            MEMORIA_MAKE_GENERIC_ERROR("Active snapshots commit/drop waiting timeout: {} ms", wait_duration).do_throw();
-        }
+        auto locks = lock_for_store(wait_duration);
 
         return do_store(output);
     }
@@ -644,31 +685,27 @@ public:
     // kb-anchor: store.memory_cow.save_file
     virtual void store(const char* file, int64_t wait_duration)
     {
-        std::lock(mutex_, store_mutex_);
-
-        LockGuardT lock_guard2(mutex_, std::adopt_lock);
-        StoreLockGuardT lock_guard1(store_mutex_, std::adopt_lock);
-
-        if (wait_duration == 0) {
-            active_snapshots_.wait(0);
-        }
-        else if (!active_snapshots_.waitFor(0, wait_duration)){
-            MEMORIA_MAKE_GENERIC_ERROR("Active snapshots commit/drop waiting timeout: {} ms", wait_duration).do_throw();
-        }
+        auto locks = lock_for_store(wait_duration);
 
     	auto fileh = value_or_throw(FileOutputStreamHandler::create(file));
-        return do_store(fileh.get());
+        do_store(fileh.get());
+        fileh.reset();
+        // Sealed with a CRC-32C trailer, verified at load before it is
+        // parsed (docs/memory-store-image.md).
+        value_or_throw(seal_image_file(file));
     }
 
 
     static AllocSharedPtr<IMemoryStore<ApiProfileT>> load(const char* file)
     {
+        value_or_throw(verify_image_file(file));
         auto fileh = value_or_throw(FileInputStreamHandler::create(U8String(file).data()));
         return Base::load(fileh.get());
     }
 
     static AllocSharedPtr<IMemoryStore<ApiProfileT>> load(const U8String& file)
     {
+        value_or_throw(verify_image_file(file.data()));
         auto fileh = value_or_throw(FileInputStreamHandler::create(file.data()));
         return Base::load(fileh.get());
     }
@@ -684,7 +721,11 @@ public:
         auto history_visitor = [&](HistoryNode* node) {
             SnapshotLockGuardT snapshot_lock_guard(node->snapshot_mutex());
 
-            if (node->is_committed() || node->is_dropped())
+            // A dropped node no one holds is its last holder's to free: its
+            // destructor decided so under this mutex and frees the blocks
+            // after (M-R19: this walk read them as they were freed, and its
+            // own snapshot's release dropped the node a second time).
+            if (node->is_committed() || (node->is_dropped() && node->references() > 0))
             {
                 auto snp = make_snapshot<SnapshotT>(node, this->shared_from_this());
                 auto snp_stat = snp->do_compute_memory_stat(visited_blocks);
@@ -700,48 +741,79 @@ public:
 
 protected:
     
+    // The walks of the history tree keep their own stacks (M-R20, M-R18's
+    // open item: they recursed once per generation, and a deep history
+    // overflowed the thread's stack). Pre-order, children in their order.
+    static void preorder(HistoryNode* node, const std::function<void (HistoryNode*)>& fn)
+    {
+        std::vector<HistoryNode*> stack{node};
+        while (!stack.empty())
+        {
+            HistoryNode* n = stack.back();
+            stack.pop_back();
+            fn(n);
+            const auto& children = n->children();
+            for (auto ii = children.rbegin(); ii != children.rend(); ++ii) {
+                stack.push_back(*ii);
+            }
+        }
+    }
+
+    // The nodes with each one's children before it.
+    static std::vector<HistoryNode*> postorder(HistoryNode* node)
+    {
+        std::vector<HistoryNode*> order;
+        preorder(node, [&](HistoryNode* n) { order.push_back(n); });
+        std::reverse(order.begin(), order.end());
+        return order;
+    }
+
     void walk_version_tree(HistoryNode* node, std::function<void (HistoryNode*, SnapshotT*)> fn)
     {
-        if (node->is_committed())
-        {
-            auto txn = make_snapshot<SnapshotT>(node, this, false);
-            fn(node, txn.get());
-        }
-
-        for (auto child: node->children())
-        {
-            walk_version_tree(child, fn);
-        }
+        preorder(node, [&](HistoryNode* n) {
+            if (n->is_committed())
+            {
+                auto txn = make_snapshot<SnapshotT>(n, this, false);
+                fn(n, txn.get());
+            }
+        });
     }
 
     virtual void walk_version_tree(HistoryNode* node, std::function<void (HistoryNode*)> fn)
     {
-        fn(node);
-
-        for (auto child: node->children())
-        {
-            walk_version_tree(child, fn);
-        }
+        preorder(node, fn);
     }
 
     void walk_containers(HistoryNode* node, ContainerWalker<Profile>* walker)
     {
-    	SnapshotLockGuardT snapshot_lock_guard(node->snapshot_mutex());
-
-        if (node->is_committed())
+        // A null entry ends a set of branches.
+        std::vector<HistoryNode*> stack{node};
+        while (!stack.empty())
         {
-            auto txn = make_snapshot<SnapshotT>(node, this, false);
-            txn->walkContainers(walker, get_labels_for(node));
-        }
-
-        if (node->children().size())
-        {
-            walker->beginSnapshotSet("Branches", node->children().size());
-            for (auto child: node->children())
-            {
-                walk_containers(child, walker);
+            HistoryNode* n = stack.back();
+            stack.pop_back();
+            if (!n) {
+                walker->endSnapshotSet();
+                continue;
             }
-            walker->endSnapshotSet();
+
+            SnapshotLockGuardT snapshot_lock_guard(n->snapshot_mutex());
+
+            if (n->is_committed())
+            {
+                auto txn = make_snapshot<SnapshotT>(n, this, false);
+                txn->walkContainers(walker, get_labels_for(n));
+            }
+
+            const auto& children = n->children();
+            if (children.size())
+            {
+                walker->beginSnapshotSet("Branches", children.size());
+                stack.push_back(nullptr);
+                for (auto ii = children.rbegin(); ii != children.rend(); ++ii) {
+                    stack.push_back(*ii);
+                }
+            }
         }
     }
 
@@ -750,18 +822,17 @@ protected:
     {
         if (node)
         {
-            for (auto child: node->children())
+            // Children first, without recursion (M-R20).
+            for (HistoryNode* n: postorder(node))
             {
-                free_memory(child);
-            }
+                if (n->root_id().isSet())
+                {
+                    auto txn = make_snapshot<SnapshotT>(n, this, true);
+                    txn->do_drop();
+                }
 
-            if (node->root_id().isSet())
-            {
-                auto txn = make_snapshot<SnapshotT>(node, this, true);
-                txn->do_drop();
+                delete n;
             }
-
-            delete node;
         }
     }
     
@@ -805,26 +876,26 @@ protected:
     
     virtual void do_pack(HistoryNode* node, int32_t depth, const std::unordered_set<HistoryNode*>& branches)
     {
-    	// FIXME: use dedicated stack data structure
-
-        auto children = node->children();
-        for (auto child: children)
+        // Children first, without recursion (M-R20, M-R18's open item).
+        (void)depth;
+        for (HistoryNode* n: postorder(node))
         {
-            do_pack(child, depth + 1, branches);
-        }
-
-        bool remove_node = false;
-        {
-            SnapshotLockGuardT lock_guard(node->snapshot_mutex());
-
-            if (node->root_id().is_null() && node->references() == 0 && branches.find(node) == branches.end())
+            bool remove_node = false;
             {
-                remove_node = true;
-            }
-        }
+                SnapshotLockGuardT lock_guard(n->snapshot_mutex());
 
-        if (remove_node) {
-            do_remove_history_node(node);
+                // Not an active node: its destructor's rollback nulls the root,
+                // then forgets the node (M-R19: pack() deleted it in between,
+                // and the destructor deleted it again).
+                if (!n->is_active() && n->root_id().is_null() && n->references() == 0 && branches.find(n) == branches.end())
+                {
+                    remove_node = true;
+                }
+            }
+
+            if (remove_node) {
+                do_remove_history_node(n);
+            }
         }
     }
 

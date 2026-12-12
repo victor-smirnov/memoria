@@ -121,8 +121,10 @@ shallow_text_clone(UText * dest, const UText * src, UErrorCode * status)
 template <typename PtrT>
 void u16string_close(UText *ut)
 {
-    PtrT* shared_ptr = ptr_cast<PtrT>(ut->q);
-    shared_ptr->~PtrT();
+    // Made by new (make_utext(), u16string_clone()): deleted, not only
+    // destroyed (M-R2: the holder leaked).
+    PtrT* shared_ptr = ptr_cast<PtrT>(const_cast<void*>(ut->q));
+    delete shared_ptr;
     ut->context = nullptr;
     ut->q = nullptr;
 }
@@ -343,7 +345,8 @@ public:
     virtual int64_t read_to(int64_t position, char16_t* data, size_t size)
     {
         UErrorCode status = U_ZERO_ERROR;
-        int64_t processed = utext_extract(utext_.get(), position, size, ptr_cast<UChar>(data), size, &status);
+        // utext_extract() takes the native limit, not a size (M-R2).
+        int64_t processed = utext_extract(utext_.get(), position, position + static_cast<int64_t>(size), ptr_cast<UChar>(data), size, &status);
         icu_assert_ok(status);
         return processed;
     }

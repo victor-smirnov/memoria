@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <format>
 #include <memoria/pgwire/messages.hpp>
 
 namespace memoria::pgwire {
@@ -138,12 +139,19 @@ void FrameBuffer::compact()
     }
 }
 
-std::optional<Frame> FrameBuffer::next()
+std::optional<Frame> FrameBuffer::next(size_t max_len, std::string_view types)
 {
-    if (!error_.empty() || buffered() < 5) return std::nullopt;
+    if (!error_.empty() || buffered() < 1) return std::nullopt;
+    // A type not expected now: refused before its body is read (Q-R9: an
+    // unknown type's 1 GB body was buffered whole).
+    if (!types.empty() && types.find(buf_[at_]) == std::string_view::npos) {
+        error_ = std::format("an unexpected message type '{}'", buf_[at_] >= 32 && buf_[at_] < 127 ? buf_[at_] : '?');
+        return std::nullopt;
+    }
+    if (buffered() < 5) return std::nullopt;
     Reader r(std::string_view(buf_).substr(at_ + 1, 4));
     const auto len = uint32_t(r.i32());
-    if (len < 4 || len > MaxMessage) {
+    if (len < 4 || len > max_len) {
         error_ = "a message's length out of bounds: " + std::to_string(len);
         return std::nullopt;
     }
@@ -208,9 +216,9 @@ std::optional<Parse> decode_parse(std::string_view body)
     Parse p;
     p.name = r.str();
     p.query = r.str();
-    const int16_t n = r.i16();
-    if (n < 0) return std::nullopt;
-    for (int i = 0; i < n; i++) p.param_types.push_back(uint32_t(r.i32()));
+    // Counts are unsigned 16-bit: up to 65535 (PostgreSQL's; Q-R9).
+    const int n = uint16_t(r.i16());
+    for (int i = 0; i < n && r.ok(); i++) p.param_types.push_back(uint32_t(r.i32()));
     return r.done() ? std::optional(p) : std::nullopt;
 }
 
@@ -220,20 +228,17 @@ std::optional<Bind> decode_bind(std::string_view body)
     Bind b;
     b.portal = r.str();
     b.statement = r.str();
-    const int16_t nf = r.i16();
-    if (nf < 0) return std::nullopt;
-    for (int i = 0; i < nf; i++) b.param_formats.push_back(r.i16());
-    const int16_t np = r.i16();
-    if (np < 0) return std::nullopt;
+    const int nf = uint16_t(r.i16());
+    for (int i = 0; i < nf && r.ok(); i++) b.param_formats.push_back(r.i16());
+    const int np = uint16_t(r.i16());
     for (int i = 0; i < np && r.ok(); i++) {
         const int32_t len = r.i32();
         if (len == -1) b.params.emplace_back();
         else if (len < 0) return std::nullopt;
         else b.params.emplace_back(std::string(r.bytes(size_t(len))));
     }
-    const int16_t nr = r.i16();
-    if (nr < 0) return std::nullopt;
-    for (int i = 0; i < nr; i++) b.result_formats.push_back(r.i16());
+    const int nr = uint16_t(r.i16());
+    for (int i = 0; i < nr && r.ok(); i++) b.result_formats.push_back(r.i16());
     return r.done() ? std::optional(b) : std::nullopt;
 }
 
@@ -402,6 +407,11 @@ void backend_key_data(std::string& out, int32_t pid, int32_t key)
     Writer(out).begin('K').i32(pid).i32(key).end();
 }
 
+void notification_response(std::string& out, int32_t pid, std::string_view channel, std::string_view payload)
+{
+    Writer(out).begin('A').i32(pid).str(channel).str(payload).end();
+}
+
 void ready_for_query(std::string& out, char status)
 {
     Writer(out).begin('Z').i8(uint8_t(status)).end();
@@ -434,6 +444,22 @@ void command_complete(std::string& out, std::string_view tag)
 }
 
 void empty_query_response(std::string& out) { Writer(out).begin('I').end(); }
+
+namespace {
+void copy_response(std::string& out, char type, bool binary, size_t columns)
+{
+    Writer w(out);
+    w.begin(type).i8(binary ? 1 : 0).i16(int16_t(columns));
+    for (size_t i = 0; i < columns; i++) w.i16(binary ? 1 : 0);
+    w.end();
+}
+}
+
+void copy_in_response(std::string& out, bool binary, size_t columns) { copy_response(out, 'G', binary, columns); }
+void copy_out_response(std::string& out, bool binary, size_t columns) { copy_response(out, 'H', binary, columns); }
+void copy_data(std::string& out, std::string_view bytes) { Writer(out).begin('d').bytes(bytes).end(); }
+void copy_done(std::string& out) { Writer(out).begin('c').end(); }
+void copy_fail(std::string& out, std::string_view message) { Writer(out).begin('f').str(message).end(); }
 
 namespace {
 

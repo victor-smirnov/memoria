@@ -56,19 +56,29 @@ static Expected<UID64> UID64_parse(std::string_view text)
         return make_error(ErrorCode::PARSE_ERROR, "invalid UID64 text: {}", text);
     }
 
-    UID64 uuid;
-
-    if (content.value > 0)
-    {
-        uuid.set_value(content.value);
-
-        auto& metadata = content.metadata;
-
-        if (metadata) {
-            uuid.set_metadata(metadata.value());
-        }
+    // A field that does not fit is an error, as is metadata on the null UID
+    // (M-R20: both were truncated, {2^60} read as the null UID and {1|42} as
+    // {1|10}). parse(text of u) == u for every UID.
+    constexpr uint64_t meta_limit = uint64_t{1} << UID64::METADATA_BITSIZE;
+    constexpr uint64_t value_limit = uint64_t{1} << (UID64::ATOM_BITSIZE - UID64::METADATA_BITSIZE);
+    if (content.value >= value_limit) {
+        return make_error(ErrorCode::PARSE_ERROR, "UID64 value {} does not fit {} bits: {}",
+                          content.value, UID64::ATOM_BITSIZE - UID64::METADATA_BITSIZE, text);
+    }
+    const uint64_t metadata = content.metadata ? content.metadata.value() : uint64_t{0};
+    if (metadata >= meta_limit) {
+        return make_error(ErrorCode::PARSE_ERROR, "UID64 metadata {} does not fit {} bits: {}",
+                          metadata, UID64::METADATA_BITSIZE, text);
+    }
+    if (content.value == 0 && metadata != 0) {
+        return make_error(ErrorCode::PARSE_ERROR, "the null UID64 has no metadata: {}", text);
     }
 
+    UID64 uuid;
+    if (content.value > 0) {
+        uuid.set_value(content.value);
+        uuid.set_metadata(metadata);
+    }
     return uuid;
 }
 

@@ -75,70 +75,74 @@ TEST_CASE("container frames: a map's", "[ctr-frame]")
 {
     using MapT = Map<Varchar, Varchar>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    std::map<std::string, std::string> model;
-    for (int c = 0; c < 5000; c++) {
-        model[skey(c) + std::string(c % 13, 'x')] = fmt::format("v{}", c * 3);
-    }
-    auto map = ctr::build(snp, MapT(), ctr_id(1), model);
-
-    std::vector<std::pair<std::string, std::string>> joined;
-    uint64_t prefix = 0;
-    const auto frames = frames_of<MapT>(map, Frame<MapT>::request_all());
-    REQUIRE(frames.size() > 3);
-    for (const auto& f: frames) {
-        const auto keys = f.column<"key">();
-        const auto values = f.column<"value">();
-        CHECK(keys.kind() == ColumnKind::var);
-        CHECK(keys.size() == values.size());
-        CHECK(f.stream<"entries">().size == keys.size());
-        CHECK(f.stream<"entries">().prefix == prefix);
-        prefix += keys.size();
-        for (size_t c = 0; c < keys.size(); c++) {
-            joined.emplace_back(std::string(keys[c]), std::string(values[c]));
+        std::map<std::string, std::string> model;
+        for (int c = 0; c < 5000; c++) {
+            model[skey(c) + std::string(c % 13, 'x')] = fmt::format("v{}", c * 3);
         }
-    }
-    CHECK(joined == std::vector<std::pair<std::string, std::string>>(model.begin(), model.end()));
+        auto map = ctr::build(snp, MapT(), ctr_id(1), model);
 
-    // Only what is asked for.
-    const auto keys_only = frames_of<MapT>(map, Frame<MapT>::request<"key">());
-    CHECK(!keys_only[0].request().column(1));
-    CHECK(keys_only[0].column<"key">().size() == frames[0].column<"key">().size());
+        std::vector<std::pair<std::string, std::string>> joined;
+        uint64_t prefix = 0;
+        const auto frames = frames_of<MapT>(map, Frame<MapT>::request_all());
+        REQUIRE(frames.size() > 3);
+        for (const auto& f: frames) {
+            const auto keys = f.template column<"key">();
+            const auto values = f.template column<"value">();
+            CHECK(keys.kind() == ColumnKind::var);
+            CHECK(keys.size() == values.size());
+            CHECK(f.template stream<"entries">().size == keys.size());
+            CHECK(f.template stream<"entries">().prefix == prefix);
+            prefix += keys.size();
+            for (size_t c = 0; c < keys.size(); c++) {
+                joined.emplace_back(std::string(keys[c]), std::string(values[c]));
+            }
+        }
+        CHECK(joined == std::vector<std::pair<std::string, std::string>>(model.begin(), model.end()));
+
+        // Only what is asked for.
+        const auto keys_only = frames_of<MapT>(map, Frame<MapT>::request<"key">());
+        CHECK(!keys_only[0].request().column(1));
+        CHECK(keys_only[0].template column<"key">().size() == frames[0].template column<"key">().size());
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("container frames: a set's and a vector's", "[ctr-frame]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    std::vector<std::string> keys;
-    for (int c = 0; c < 4000; c++) {
-        keys.push_back(skey(c));
-    }
-    auto set = ctr::build(snp, Set<Varchar>(), ctr_id(2), keys);
-    std::vector<std::string> joined;
-    for (const auto& f: frames_of<Set<Varchar>>(set, Frame<Set<Varchar>>::request_all())) {
-        f.column<"key">().visit([&](const auto& col) {
-            for (auto k: col) {
-                joined.emplace_back(k);
-            }
-        });
-    }
-    CHECK(joined == keys);
+        std::vector<std::string> keys;
+        for (int c = 0; c < 4000; c++) {
+            keys.push_back(skey(c));
+        }
+        auto set = ctr::build(snp, Set<Varchar>(), ctr_id(2), keys);
+        std::vector<std::string> joined;
+        for (const auto& f: frames_of<Set<Varchar>>(set, Frame<Set<Varchar>>::request_all())) {
+            f.template column<"key">().visit([&](const auto& col) {
+                for (auto k: col) {
+                    joined.emplace_back(k);
+                }
+            });
+        }
+        CHECK(joined == keys);
 
-    std::vector<uint8_t> bytes;
-    for (int c = 0; c < 100000; c++) {
-        bytes.push_back(static_cast<uint8_t>(c * 7));
-    }
-    auto vec = ctr::build(snp, Vector<UTinyInt>(), ctr_id(3), bytes);
-    std::vector<uint8_t> vjoined;
-    for (const auto& f: frames_of<Vector<UTinyInt>>(vec, Frame<Vector<UTinyInt>>::request_all())) {
-        const auto values = f.column<"value">();
-        static_assert(rng::contiguous_range<decltype(values)>);
-        vjoined.insert(vjoined.end(), values.begin(), values.end());
-    }
-    CHECK(vjoined == bytes);
+        std::vector<uint8_t> bytes;
+        for (int c = 0; c < 100000; c++) {
+            bytes.push_back(static_cast<uint8_t>(c * 7));
+        }
+        auto vec = ctr::build(snp, Vector<UTinyInt>(), ctr_id(3), bytes);
+        std::vector<uint8_t> vjoined;
+        for (const auto& f: frames_of<Vector<UTinyInt>>(vec, Frame<Vector<UTinyInt>>::request_all())) {
+            const auto values = f.template column<"value">();
+            static_assert(rng::contiguous_range<decltype(values)>);
+            vjoined.insert(vjoined.end(), values.begin(), values.end());
+        }
+        CHECK(vjoined == bytes);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("container frames: a multimap's, runs across leaves", "[ctr-frame]")
@@ -146,84 +150,88 @@ TEST_CASE("container frames: a multimap's, runs across leaves", "[ctr-frame]")
     using MMap = Multimap<Varchar, Varchar>;
     using Model = std::map<std::string, std::vector<std::string>>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    Model model;
-    for (int c = 0; c < 1500; c++) {
-        auto& run = model[skey(2 * c)];
-        const int n = c == 100 ? 6000 : c == 700 ? 20000 : c % 7;
-        for (int v = 0; v < n; v++) {
-            run.push_back(fmt::format("v{}-{}", c, v));
-        }
-    }
-    auto mm = ctr::build(snp, MMap(), ctr_id(4), model);
-
-    using F = Frame<MMap>;
-    const auto frames = frames_of<MMap>(mm, F::request_all() | F::request_tails<"values">());
-    std::vector<std::pair<std::string, std::vector<std::string>>> joined;
-    size_t keyless = 0;
-    uint64_t key_prefix = 0;
-    for (const auto& f: frames) {
-        const auto keys = f.column<"key">();
-        const auto values = f.column<"value">();
-        const auto runs = f.runs<"values">();
-
-        // The laws of runs, on a container's leaves.
-        REQUIRE(runs.size() == keys.size() + 1);
-        CHECK(rng::is_sorted(runs));
-        CHECK(runs.back() == values.size());
-        CHECK(f.stream<"keys">().prefix == key_prefix);
-        key_prefix += keys.size();
-        keyless += keys.empty();
-
-        for (uint32_t c = 0; c < runs[0]; c++) {
-            REQUIRE(!joined.empty());
-            joined.back().second.emplace_back(values[c]);
-        }
-        for (size_t k = 0; k < keys.size(); k++) {
-            std::vector<std::string> run;
-            for (uint32_t c = runs[k]; c < runs[k + 1]; c++) {
-                run.emplace_back(values[c]);
+        Model model;
+        for (int c = 0; c < 1500; c++) {
+            auto& run = model[skey(2 * c)];
+            const int n = c == 100 ? 6000 : c == 700 ? 20000 : c % 7;
+            for (int v = 0; v < n; v++) {
+                run.push_back(fmt::format("v{}-{}", c, v));
             }
-            joined.emplace_back(std::string(keys[k]), std::move(run));
         }
+        auto mm = ctr::build(snp, MMap(), ctr_id(4), model);
 
-        // The tail: the last key's run after the leaf.
-        if (!keys.empty()) {
-            const auto& last = model.at(std::string(keys[keys.size() - 1]));
-            CHECK(runs.back() - runs[runs.size() - 2] + f.tail<"values">() == last.size());
+        using F = Frame<MMap>;
+        const auto frames = frames_of<MMap>(mm, F::request_all() | F::request_tails<"values">());
+        std::vector<std::pair<std::string, std::vector<std::string>>> joined;
+        size_t keyless = 0;
+        uint64_t key_prefix = 0;
+        for (const auto& f: frames) {
+            const auto keys = f.template column<"key">();
+            const auto values = f.template column<"value">();
+            const auto runs = f.template runs<"values">();
+
+            // The laws of runs, on a container's leaves.
+            REQUIRE(runs.size() == keys.size() + 1);
+            CHECK(rng::is_sorted(runs));
+            CHECK(runs.back() == values.size());
+            CHECK(f.template stream<"keys">().prefix == key_prefix);
+            key_prefix += keys.size();
+            keyless += keys.empty();
+
+            for (uint32_t c = 0; c < runs[0]; c++) {
+                REQUIRE(!joined.empty());
+                joined.back().second.emplace_back(values[c]);
+            }
+            for (size_t k = 0; k < keys.size(); k++) {
+                std::vector<std::string> run;
+                for (uint32_t c = runs[k]; c < runs[k + 1]; c++) {
+                    run.emplace_back(values[c]);
+                }
+                joined.emplace_back(std::string(keys[k]), std::move(run));
+            }
+
+            // The tail: the last key's run after the leaf.
+            if (!keys.empty()) {
+                const auto& last = model.at(std::string(keys[keys.size() - 1]));
+                CHECK(runs.back() - runs[runs.size() - 2] + f.template tail<"values">() == last.size());
+            }
         }
-    }
-    CHECK(keyless > 0);     // the long runs fill leaves of no keys
-    CHECK(joined == std::vector<std::pair<std::string, std::vector<std::string>>>(model.begin(), model.end()));
+        CHECK(keyless > 0);     // the long runs fill leaves of no keys
+        CHECK(joined == std::vector<std::pair<std::string, std::vector<std::string>>>(model.begin(), model.end()));
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("container frames: a multimap of numbers", "[ctr-frame]")
 {
     using NMap = Multimap<UBigInt, UBigInt>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    std::map<uint64_t, std::vector<uint64_t>> model;
-    for (uint64_t c = 0; c < 3000; c++) {
-        auto& run = model[c * 3];
-        for (uint64_t v = 0; v < (c % 11 == 3 ? 900 : c % 3); v++) {
-            run.push_back(c * 100000 + v);
+        std::map<uint64_t, std::vector<uint64_t>> model;
+        for (uint64_t c = 0; c < 3000; c++) {
+            auto& run = model[c * 3];
+            for (uint64_t v = 0; v < (c % 11 == 3 ? 900 : c % 3); v++) {
+                run.push_back(c * 100000 + v);
+            }
         }
-    }
-    auto mm = ctr::build(snp, NMap(), ctr_id(5), model);
+        auto mm = ctr::build(snp, NMap(), ctr_id(5), model);
 
-    std::map<uint64_t, std::vector<uint64_t>> joined;
-    uint64_t last = 0;
-    for (const auto& f: frames_of<NMap>(mm, Frame<NMap>::request_all())) {
-        const auto keys = f.column<"key">();
-        const auto values = f.column<"value">();
-        const auto runs = f.runs<"values">();
-        joined[last].insert(joined[last].end(), values.begin(), values.begin() + runs[0]);
-        for (size_t k = 0; k < keys.size(); k++) {
-            last = keys[k];
-            joined[last].assign(values.begin() + runs[k], values.begin() + runs[k + 1]);
+        std::map<uint64_t, std::vector<uint64_t>> joined;
+        uint64_t last = 0;
+        for (const auto& f: frames_of<NMap>(mm, Frame<NMap>::request_all())) {
+            const auto keys = f.template column<"key">();
+            const auto values = f.template column<"value">();
+            const auto runs = f.template runs<"values">();
+            joined[last].insert(joined[last].end(), values.begin(), values.begin() + runs[0]);
+            for (size_t k = 0; k < keys.size(); k++) {
+                last = keys[k];
+                joined[last].assign(values.begin() + runs[k], values.begin() + runs[k + 1]);
+            }
         }
-    }
-    CHECK(joined == model);
+        CHECK(joined == model);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

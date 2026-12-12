@@ -15,6 +15,7 @@
 // EXPLAIN (docs/sql-engine-design.md 6.5, R4): the plan's tree, a line a node.
 
 #include "engine.hpp"
+#include "gin.hpp"
 
 #include <memoria/tables/relation.hpp>
 
@@ -53,6 +54,10 @@ std::string line(const Plan& p)
         case PK::scan: {
             if (!p.table) return std::string("Scan ?");
             if (!p.index) return std::format("Scan {}", p.table->name);
+            if (p.gin) {
+                return std::format("Bitmap Heap Scan {} (gin {}: {} {})", p.table->name, p.gin->index, p.table->cols[p.gin->col].name,
+                                   gin_strategy_op(GinStrategy(p.gin->strategy)));
+            }
             std::string cols;
             for (size_t i = 0; i < p.exprs.size(); i++) cols += (i ? ", " : "") + p.table->cols[p.bind_cols[i]].name;
             if (!p.in_items.empty()) {

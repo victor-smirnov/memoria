@@ -23,13 +23,15 @@
 
 #include <sys/timerfd.h>
 
+#include <algorithm>
+
 
 namespace memoria {
 namespace reactor {
 
 
 TimerImpl::TimerImpl(Error& err, Timer::TimeUnit start_after, Timer::TimeUnit repeat_after, uint64_t count, TimerFn timer_fn):
-    timer_fn_(timer_fn),
+    timer_fn_(std::make_shared<TimerFn>(std::move(timer_fn))),
     epoll_message_(engine().cpu(), -1, this),
     count_(count)
 {
@@ -52,6 +54,12 @@ Expected<void> TimerImpl::start(Timer::TimeUnit start_after, Timer::TimeUnit rep
 
     ts.it_value.tv_sec  = start_after.count() / 1000;
     ts.it_value.tv_nsec = (start_after.count() % 1000) * 1000000;
+
+    // An it_value of 0 disarms a timerfd (M-R4: a timer of start 0 never
+    // fired and stayed running): the earliest expiry instead.
+    if (ts.it_value.tv_sec == 0 && ts.it_value.tv_nsec == 0) {
+        ts.it_value.tv_nsec = 1;
+    }
 
     if (timerfd_settime(timer_fd_, 0, &ts, nullptr) < 0) {
         int err = errno;
@@ -94,18 +102,19 @@ void TimerImpl::cancel()
 
 void TimerImpl::on_firing(uint64_t fired_times)
 {
-    if (!stopped_ && (count_ > 0))
+    if (!stopped_ && (count_ > 0) && fired_times > 0)
     {
-        fibers::fiber([&]{
-            timer_fn_();
+        // Firings missed while the reactor was busy come as one count: fn
+        // runs for each, up to the timer's count (M-R4: it ran once for
+        // them all, and the timer stopped short).
+        const uint64_t runs = std::min(fired_times, count_);
+        fibers::fiber([fn = timer_fn_, runs]{
+            for (uint64_t c = 0; c < runs; c++) {
+                (*fn)();
+            }
         }).detach();
 
-        if (fired_times <= count_) {
-            count_ -= fired_times;
-        }
-        else {
-            count_ = 0;
-        }
+        count_ -= runs;
 
         if (count_ == 0) {
             cancel();

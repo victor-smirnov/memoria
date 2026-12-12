@@ -22,3 +22,11 @@ catch_discover_tests(memoria_capi_tests
   TEST_PREFIX "capi."
   PROPERTIES LABELS "capi;unit"
 )
+
+# The export map: msql_* only.
+find_program(CAPI_PYTHON python3)
+find_program(CAPI_READELF readelf)
+if (CAPI_PYTHON AND CAPI_READELF)
+  add_test(NAME capi.exports COMMAND ${CAPI_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/exports.py $<TARGET_FILE:MemoriaSqlC>)
+  set_tests_properties(capi.exports PROPERTIES LABELS "capi;unit")
+endif()

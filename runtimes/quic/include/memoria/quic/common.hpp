@@ -77,7 +77,16 @@ inline ngtcp2_tstamp quic_system_now() noexcept
         std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+// Saturated: a negative time is 0; one past ngtcp2's range is UINT64_MAX
+// (M-R7: milliseconds::max() wrapped to a near-UINT64_MAX value, which
+// ngtcp2 adds to timestamps).
 inline ngtcp2_duration to_quic_duration(std::chrono::milliseconds ms) noexcept {
+    if (ms.count() <= 0) {
+        return 0;
+    }
+    if (static_cast<uint64_t>(ms.count()) > UINT64_MAX / NGTCP2_MILLISECONDS / 4) {
+        return UINT64_MAX;
+    }
     return static_cast<ngtcp2_duration>(ms.count()) * NGTCP2_MILLISECONDS;
 }
 

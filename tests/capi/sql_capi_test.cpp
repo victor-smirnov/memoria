@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -338,4 +339,262 @@ TEST_CASE("capi: a file database written at close", "[capi]")
     Db mem;
     CHECK(msql_checkpoint(mem.db) == MSQL_OK);   // nothing to write
     CHECK(std::string(msql_version()) == "0.1.0");
+}
+
+// Review Q-R10 (docs/sql-ctr-review.md): parameters across a re-plan, a
+// parse error in a transaction, nested comments, stale errors, an unwritable
+// path.
+TEST_CASE("capi: review Q-R10", "[capi]")
+{
+    {
+        // A value bound as text, the statement re-planned by DDL to an array
+        // parameter: converted, not read as an array.
+        Db db;
+        REQUIRE(msql_exec(db.db, "CREATE TABLE t(c text); INSERT INTO t VALUES ('{1}')") == MSQL_OK);
+        Stmt st(db.db, "SELECT coalesce($1, c) FROM t");
+        REQUIRE(msql_bind_text(st.st, 1, "{1,2}", size_t(-1)) == MSQL_OK);
+        REQUIRE(msql_step(st.st) == MSQL_ROW);
+        CHECK(text_of(st.st, 0) == "{1,2}");
+        msql_reset(st.st);
+        REQUIRE(msql_exec(db.db, "DROP TABLE t; CREATE TABLE t(c int4[]); INSERT INTO t VALUES ('{1}')") == MSQL_OK);
+        REQUIRE(msql_step(st.st) == MSQL_ROW);
+        CHECK(text_of(st.st, 0) == "{1,2}");
+    }
+    {
+        // A statement that does not parse aborts the transaction.
+        Db db;
+        REQUIRE(msql_exec(db.db, "CREATE TABLE t(a int); BEGIN; INSERT INTO t VALUES (1)") == MSQL_OK);
+        msql_stmt* st = nullptr;
+        CHECK(msql_prepare(db.db, "SELEC 1", size_t(-1), &st, nullptr) == MSQL_ERROR);
+        CHECK(msql_transaction_status(db.db) == 'E');
+        REQUIRE(msql_exec(db.db, "ROLLBACK") == MSQL_OK);
+        // A misuse's message is its own, not the last error's.
+        CHECK(msql_prepare(db.db, nullptr, 0, &st, nullptr) == MSQL_MISUSE);
+        CHECK(std::string(msql_sqlstate(db.db)) == "");
+        CHECK(std::string(msql_errmsg(db.db)) == "no SQL text");
+    }
+    {
+        // PostgreSQL's comments nest: the prepare/tail loop and msql_exec
+        // see the same statements.
+        Db db;
+        const std::string script = "SELECT 1 /* /* */; SELECT 2; */; SELECT 3";
+        std::vector<std::string> got;
+        const char* at = script.c_str();
+        const char* end = at + script.size();
+        while (at < end) {
+            msql_stmt* st = nullptr;
+            const char* tail = nullptr;
+            REQUIRE(msql_prepare(db.db, at, size_t(end - at), &st, &tail) == MSQL_OK);
+            if (st) {
+                REQUIRE(msql_step(st) == MSQL_ROW);
+                got.push_back(text_of(st, 0));
+                msql_finalize(st);
+            }
+            at = tail;
+        }
+        CHECK(got == std::vector<std::string>{"1", "3"});
+        CHECK(msql_exec(db.db, script.c_str()) == MSQL_OK);
+    }
+    {
+        // A path whose directory cannot take the file: refused at open.
+        msql_db* db = nullptr;
+        CHECK(msql_open("/nonexistent-q10/dir/x.mdb", &db) != MSQL_OK);
+        msql_close(db);
+    }
+}
+
+// Review Q-R10: databases on threads of their own are independent, the JIT
+// they share too (compiles at once crashed in LLVM).
+TEST_CASE("capi: databases on eight threads compile at once", "[capi]")
+{
+    std::vector<int> failures(8);
+    std::vector<std::thread> threads;
+    for (int id = 0; id < 8; id++) {
+        threads.emplace_back([id, &failures] {
+            msql_db* db = nullptr;
+            if (msql_open(nullptr, &db) != MSQL_OK) { failures[id]++; return; }
+            msql_exec(db, "CREATE TABLE t(a int, b int); INSERT INTO t SELECT g, g % 7 FROM generate_series(1, 2000) g");
+            for (int r = 0; r < 60; r++) {
+                const std::string q = "SELECT sum(a * " + std::to_string(r) + ") FROM t WHERE b <> " + std::to_string(r % 7);
+                msql_stmt* x = nullptr;
+                if (msql_prepare(db, q.c_str(), q.size(), &x, nullptr) != MSQL_OK) { failures[id]++; continue; }
+                if (msql_step(x) != MSQL_ROW) failures[id]++;
+                msql_reset(x);
+                if (msql_step(x) != MSQL_ROW) failures[id]++;
+                msql_finalize(x);
+            }
+            msql_close(db);
+        });
+    }
+    for (auto& t: threads) t.join();
+    CHECK(failures == std::vector<int>(8, 0));
+}
+
+// F58 C4: COPY through the C callbacks.
+namespace {
+
+struct Source {
+    std::vector<std::string> chunks;
+    size_t at{};
+    const char* fail{};   // returned as the error at the end, instead of MSQL_DONE
+    static int read(void* ctx, const char** data, size_t* len, const char** error)
+    {
+        auto& s = *static_cast<Source*>(ctx);
+        if (s.at == s.chunks.size()) {
+            if (s.fail) {
+                *error = s.fail;
+                return MSQL_ERROR;
+            }
+            return MSQL_DONE;
+        }
+        *data = s.chunks[s.at].data();
+        *len = s.chunks[s.at].size();
+        s.at++;
+        return MSQL_ROW;
+    }
+};
+
+struct Sink {
+    std::string data;
+    int calls{};
+    int fail_at{-1};
+    static int write(void* ctx, const char* data, size_t len, const char** error)
+    {
+        auto& s = *static_cast<Sink*>(ctx);
+        if (s.calls++ == s.fail_at) {
+            *error = "disk full";
+            return MSQL_ERROR;
+        }
+        s.data.append(data, len);
+        return MSQL_OK;
+    }
+};
+
+}
+
+TEST_CASE("capi: COPY FROM STDIN and TO STDOUT through callbacks", "[capi]")
+{
+    Db d;
+    REQUIRE(msql_exec(d.db, "CREATE TABLE t(a int, b text)") == MSQL_OK);
+    {
+        Stmt s(d.db, "COPY t FROM STDIN");
+        CHECK(msql_copy_direction(s.st) == 1);
+        CHECK(msql_copy_binary(s.st) == 0);
+        // Chunks split inside lines and fields, an empty one between.
+        Source src{{"1\tx\n2\t", "", "y\n3", "\t\\N\n"}};
+        REQUIRE(msql_copy_streams(s.st, &Source::read, nullptr, &src) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_DONE);
+        CHECK(std::string(msql_tag(s.st)) == "COPY 3");
+        CHECK(msql_changes(s.st) == 3);
+    }
+    {
+        Stmt s(d.db, "COPY (SELECT * FROM t ORDER BY a) TO STDOUT (FORMAT csv)");
+        CHECK(msql_copy_direction(s.st) == 2);
+        Sink out;
+        REQUIRE(msql_copy_streams(s.st, nullptr, &Sink::write, &out) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_DONE);
+        CHECK(out.data == "1,x\n2,y\n3,\n");
+        // The streams stay for a reset's run.
+        msql_reset(s.st);
+        REQUIRE(msql_step(s.st) == MSQL_DONE);
+        CHECK(out.data == "1,x\n2,y\n3,\n1,x\n2,y\n3,\n");
+    }
+    {
+        // Binary out, then in again: the same rows.
+        Stmt o(d.db, "COPY t TO STDOUT (FORMAT binary)");
+        CHECK(msql_copy_binary(o.st) == 1);
+        Sink out;
+        REQUIRE(msql_copy_streams(o.st, nullptr, &Sink::write, &out) == MSQL_OK);
+        REQUIRE(msql_step(o.st) == MSQL_DONE);
+        CHECK(out.data.starts_with(std::string("PGCOPY\n\377\r\n\0", 11)));
+        REQUIRE(msql_exec(d.db, "CREATE TABLE u(a int, b text)") == MSQL_OK);
+        Stmt i(d.db, "COPY u FROM STDIN (FORMAT binary)");
+        Source src{{out.data}};
+        REQUIRE(msql_copy_streams(i.st, &Source::read, nullptr, &src) == MSQL_OK);
+        REQUIRE(msql_step(i.st) == MSQL_DONE);
+        Stmt n(d.db, "SELECT count(*) FROM (SELECT * FROM t EXCEPT SELECT * FROM u) x");
+        REQUIRE(msql_step(n.st) == MSQL_ROW);
+        CHECK(msql_column_int64(n.st, 0) == 0);
+    }
+    {
+        // The source's error: 57014 with its message; nothing written.
+        Stmt s(d.db, "COPY t FROM STDIN");
+        Source src{{"9\tz\n"}, 0, "the client went away"};
+        REQUIRE(msql_copy_streams(s.st, &Source::read, nullptr, &src) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_ERROR);
+        CHECK(std::string(msql_stmt_sqlstate(s.st)) == "57014");
+        CHECK(std::string(msql_stmt_errmsg(s.st)) == "COPY from stdin failed: the client went away");
+        Stmt n(d.db, "SELECT count(*) FROM t");
+        REQUIRE(msql_step(n.st) == MSQL_ROW);
+        CHECK(msql_column_int64(n.st, 0) == 3);
+    }
+    {
+        Stmt s(d.db, "COPY t TO STDOUT");
+        Sink out;
+        out.fail_at = 0;
+        REQUIRE(msql_copy_streams(s.st, nullptr, &Sink::write, &out) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_ERROR);
+        CHECK(std::string(msql_stmt_sqlstate(s.st)) == "57014");
+        CHECK(std::string(msql_stmt_errmsg(s.st)) == "COPY to stdout failed: disk full");
+    }
+    {
+        // No streams: 0A000; another statement's direction is 0.
+        Stmt s(d.db, "COPY t FROM STDIN");
+        REQUIRE(msql_step(s.st) == MSQL_ERROR);
+        CHECK(std::string(msql_stmt_sqlstate(s.st)) == "0A000");
+        Stmt q(d.db, "SELECT 1");
+        CHECK(msql_copy_direction(q.st) == 0);
+        CHECK(msql_copy_direction(nullptr) == 0);
+        CHECK(msql_copy_streams(nullptr, nullptr, nullptr, nullptr) == MSQL_MISUSE);
+    }
+    {
+        // Q-R21: the connection's statements inside the stream's callback are
+        // refused (a DROP TABLE of the COPY's table crashed); after it they run.
+        struct Reenter {
+            msql_db* db;
+            msql_stmt* self;
+            int calls{};
+            std::vector<std::pair<int, std::string>> seen;
+            static int read(void* ctx, const char** data, size_t* len, const char**)
+            {
+                auto& r = *static_cast<Reenter*>(ctx);
+                if (r.calls++ > 0) return MSQL_DONE;
+                r.seen.emplace_back(msql_exec(r.db, "DROP TABLE t"), msql_sqlstate(r.db));
+                msql_stmt* other = nullptr;
+                r.seen.emplace_back(msql_prepare(r.db, "SELECT 1", size_t(-1), &other, nullptr), msql_sqlstate(r.db));
+                r.seen.emplace_back(msql_step(r.self), msql_stmt_sqlstate(r.self));
+                r.seen.emplace_back(msql_finalize(r.self), "");
+                r.seen.emplace_back(msql_checkpoint(r.db), "");
+                r.seen.emplace_back(msql_close(r.db), "");
+                *data = "7\tq\n";
+                *len = 4;
+                return MSQL_ROW;
+            }
+        };
+        Stmt s(d.db, "COPY t FROM STDIN");
+        Reenter r{d.db, s.st};
+        REQUIRE(msql_copy_streams(s.st, &Reenter::read, nullptr, &r) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_DONE);
+        CHECK(std::string(msql_tag(s.st)) == "COPY 1");
+        REQUIRE(r.seen.size() == 6);
+        for (const auto& [rc, state]: r.seen) CHECK(rc == MSQL_ERROR);
+        CHECK(r.seen[0].second == "55000");
+        CHECK(r.seen[1].second == "55000");
+        CHECK(r.seen[2].second == "55000");
+        CHECK(std::string(msql_errmsg(d.db)) == "another command is already in progress");
+        Stmt n(d.db, "SELECT count(*) FROM t");
+        REQUIRE(msql_step(n.st) == MSQL_ROW);
+        CHECK(msql_column_int64(n.st, 0) == 4);
+    }
+    {
+        // A notice's context: field 'W'.
+        Stmt s(d.db, "COPY t FROM STDIN (ON_ERROR ignore, LOG_VERBOSITY verbose)");
+        Source src{{"5\tok\nx\tbad\n"}};
+        REQUIRE(msql_copy_streams(s.st, &Source::read, nullptr, &src) == MSQL_OK);
+        REQUIRE(msql_step(s.st) == MSQL_DONE);
+        REQUIRE(msql_notice_count(s.st) == 2);
+        CHECK(std::string(msql_notice(s.st, 0, 'M')).starts_with("skipping row due to data type incompatibility at line 2"));
+        CHECK(std::string(msql_notice(s.st, 1, 'M')) == "1 row was skipped due to data type incompatibility");
+        CHECK(std::string(msql_notice(s.st, 1, 'W')).empty());
+    }
 }

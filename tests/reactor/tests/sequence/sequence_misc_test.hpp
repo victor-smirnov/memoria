@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/core/tools/time.hpp>
 
 #include <memory>
@@ -122,7 +124,7 @@ public:
 
         assert_spans_equal(seq_data, runs);
 
-        snp->commit();
+        ::memoria::store::internal::commit(snp);
     }
 
 
@@ -178,7 +180,7 @@ public:
         size_t queries = symbol_runs / 2;
         doQueries(seq, syms1, size_index, queries);
 
-        snp->commit();
+        ::memoria::store::internal::commit(snp);
     }
 
 
@@ -259,7 +261,7 @@ public:
             doQueries(ctr, syms, size_index, queries);
         }
 
-        snp->commit();
+        ::memoria::store::internal::commit(snp);
     }
 
 };

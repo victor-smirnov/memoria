@@ -31,10 +31,22 @@ add_executable(reactor_bench)
 target_link_libraries(reactor_bench PRIVATE ReactorLib)
 target_sources(reactor_bench PRIVATE reactor_bench.cpp)
 
+# The cost of a block's seal (docs/merkle-design.md, section 3).
+add_executable(block_hash_bench)
+target_link_libraries(block_hash_bench PRIVATE Core)
+target_sources(block_hash_bench PRIVATE block_hash_bench.cpp)
+set_target_properties(block_hash_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
 add_executable(block_read_bench)
 target_link_libraries(block_read_bench PRIVATE AppInit Stores Containers)
 target_sources(block_read_bench PRIVATE block_read_bench.cpp)
 set_target_properties(block_read_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
+# The memory store's commits (docs/merkle-design.md 2.6, the M1 probe).
+add_executable(memory_commit_bench)
+target_link_libraries(memory_commit_bench PRIVATE AppInit Stores Containers)
+target_sources(memory_commit_bench PRIVATE memory_commit_bench.cpp)
+set_target_properties(memory_commit_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
 
 # The SWMR store's I/O costs on a real disk (docs/swmr-aio-design.md, S6).
 add_executable(swmr_io_bench)
@@ -110,3 +122,7 @@ add_executable(cep_bench)
 target_link_libraries(cep_bench PRIVATE MemoriaSql)
 target_sources(cep_bench PRIVATE cep_bench.cpp)
 target_compile_definitions(cep_bench PRIVATE MEMORIA_CEP_RULES="${CMAKE_CURRENT_SOURCE_DIR}/cep/alerts.dl")
+
+add_executable(writ_upsert_bench)
+target_link_libraries(writ_upsert_bench PRIVATE AppInit Stores Containers)
+target_sources(writ_upsert_bench PRIVATE writ_upsert_bench.cpp)

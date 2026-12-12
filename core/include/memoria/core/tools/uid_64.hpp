@@ -190,7 +190,7 @@ public:
 
     static UID64 from_raw(AtomT atom) {
         UID64 v;
-        v.atom_ = v;
+        v.atom_ = atom;   // M-R2: was `v`, the null UID by operator bool
         return v;
     }
 };

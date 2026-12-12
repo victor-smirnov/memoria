@@ -56,7 +56,13 @@ struct AnyStore {
     SharedPtr<ISWMRStore<CoreApiProfile>> swmr;
     SharedPtr<IOLTPStore<CoreApiProfile>> oltp;
 
-    auto begin() { return swmr ? swmr->begin() : oltp->begin(); }
+    // A write transaction on either (docs/write-transactions.md).
+    template <typename Fn>
+    void write(ConsistencyPoint cp, Fn&& fn) {
+        auto body = [&](auto& ctx) { ctx.set_consistency_point(cp); fn(ctx); };
+        if (swmr) value_or_throw(swmr->write(body));
+        else value_or_throw(oltp->write(body));
+    }
     auto head() { return swmr ? swmr->open() : oltp->open(); }
 
     std::string check() {
@@ -130,21 +136,19 @@ TEST_CASE("stores on a raw partition: Cow, CowLite, OLTP", "[store][partition]")
         std::mt19937_64 rng(17 + static_cast<int>(kind));
         {
             auto st = create(kind, part, SWMRParams(2));
-            {
-                auto snp = st.begin();
+            st.write(ConsistencyPoint::YES, [&](auto& snp) {
                 create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
-            }
+            });
             // Past the initial 2 MiB: the store grows within the partition.
             for (int c = 0; c < 40; c++) {
-                auto snp = st.begin();
-                auto map = find<MapT>(snp, map_id());
-                for (int k = 0; k < 2000; k++) {
-                    int64_t key = static_cast<int64_t>(rng() % 1'000'000);
-                    map->upsert_key(key, key + c);
-                    model[key] = key + c;
-                }
-                snp->commit(c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                st.write(c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO, [&](auto& snp) {
+                    auto map = find<MapT>(snp, map_id());
+                    for (int k = 0; k < 2000; k++) {
+                        int64_t key = static_cast<int64_t>(rng() % 1'000'000);
+                        map->upsert_key(key, key + c);
+                        model[key] = key + c;
+                    }
+                });
             }
             REQUIRE(read_all(st) == model);
             REQUIRE(st.check().empty());
@@ -157,12 +161,10 @@ TEST_CASE("stores on a raw partition: Cow, CowLite, OLTP", "[store][partition]")
         auto st = open(kind, part);
         REQUIRE(read_all(st) == model);
         REQUIRE(st.check().empty());
-        {
-            auto snp = st.begin();
+        st.write(ConsistencyPoint::YES, [&](auto& snp) {
             find<MapT>(snp, map_id())->upsert_key(-1, -1);
             model[-1] = -1;
-            snp->commit(ConsistencyPoint::YES);
-        }
+        });
         st.close();
         st = open(kind, part);
         REQUIRE(read_all(st) == model);
@@ -199,12 +201,13 @@ TEST_CASE("OLTP copy_to() a partition it may not overwrite", "[store][partition]
     const uint8_t magic[2] = {0x53, 0xEF};
     {
         auto st = create_oltp_store(U8String(src), SWMRParams(4));
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        for (int64_t k = 0; k < 1000; k++) {
-            map->upsert_key(k, k);
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            for (int64_t k = 0; k < 1000; k++) {
+                map->upsert_key(k, k);
+            }
+        }));
         for (bool compaction: {false, true}) {
             INFO("compaction " << compaction);
             write_at(0x438, magic, 2);

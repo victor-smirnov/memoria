@@ -25,7 +25,8 @@
 // is greater than every RID given before by the container, across commits
 // and reopens (monotone); read(rid) is the row of a live RID and nothing for
 // 0, a deleted or a never given one; scan() gives the live rows in increasing
-// RID order with their RIDs; update() keeps the RID; next_rid() is the RID the
+// RID order with their RIDs; scan_at(n) gives them from the n-th on, the
+// rows scan() gives after its first n; update() keeps the RID; next_rid() is the RID the
 // next append gives; no RID is 0.
 
 #include <memoria/api/multimap/multimap_api.hpp>
@@ -166,6 +167,14 @@ public:
     // false: the rows given to fn.
     virtual CtrSizeT scan(Rid from, ScanFn fn) const = 0;
 
+    // The live rows from the row number `row` (0: the first, in RID order)
+    // on, as scan()'s: a reader resumes where it stopped without the RID
+    // (seek(N), as every container's cursor). A row number names a row of
+    // this state only: an insert or a removal renumbers the rows after it,
+    // so a reader resuming by number reads a container that does not change
+    // (a committed snapshot); fn's mutations are refused (CONFLICT).
+    virtual CtrSizeT scan_at(CtrSizeT row, ScanFn fn) const = 0;
+
     // The rows the producer adds (buff.add_row()), at the end: the RID of
     // the first (next_rid() before), the next ones following by 1.
     virtual Rid append_rows(CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
@@ -187,6 +196,11 @@ public:
 
     // The live rows of RIDs [from, to) removed: how many.
     virtual CtrSizeT remove(Rid from, Rid to) MEMORIA_READ_ONLY_API
+
+    // next_rid() becomes `next` when it is greater: the RIDs before it are
+    // never given (a rewrite of a table appends its rows at their RIDs,
+    // docs/sql-tables-design.md, T2). Nothing when it is not greater.
+    virtual void advance_next_rid(Rid next) MEMORIA_READ_ONLY_API
 
     MMA_DECLARE_ICTRAPI();
 };

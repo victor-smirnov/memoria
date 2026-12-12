@@ -98,13 +98,14 @@ TEST_CASE("remove_from and remove_up_to copy a committed tree's paths", "[store]
 
         Entries full;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < SIZE; k++) {
-                map->upsert_key(k * 2, k);
-                full[k * 2] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < SIZE; k++) {
+                    map->upsert_key(k * 2, k);
+                    full[k * 2] = k;
+                }
+            }));
         }
 
         const auto cuts = positions(st->open(), SIZE);
@@ -116,17 +117,18 @@ TEST_CASE("remove_from and remove_up_to copy a committed tree's paths", "[store]
                 auto reader = st->open();
                 Entries expected = full;
                 {
-                    auto snp = st->begin();
-                    auto map = find<MapT>(snp, map_id());
-                    if (tail) {
-                        map->remove_from(cut);
-                        expected.erase(std::next(expected.begin(), cut), expected.end());
-                    }
-                    else {
-                        map->remove_up_to(cut);
-                        expected.erase(expected.begin(), std::next(expected.begin(), cut));
-                    }
-                    snp->commit(ConsistencyPoint::NO);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::NO);
+                        auto map = find<MapT>(snp, map_id());
+                        if (tail) {
+                            map->remove_from(cut);
+                            expected.erase(std::next(expected.begin(), cut), expected.end());
+                        }
+                        else {
+                            map->remove_up_to(cut);
+                            expected.erase(expected.begin(), std::next(expected.begin(), cut));
+                        }
+                    }));
                 }
                 CHECK(read(st->open()) == expected);
                 CHECK(read(reader) == full);
@@ -136,14 +138,15 @@ TEST_CASE("remove_from and remove_up_to copy a committed tree's paths", "[store]
                 REQUIRE(errors.empty());
 
                 // Back to the full map for the next cut.
-                auto snp = st->begin();
-                auto map = find<MapT>(snp, map_id());
-                for (auto [k, v]: full) {
-                    if (!expected.count(k)) {
-                        map->upsert_key(k, v);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    auto map = find<MapT>(snp, map_id());
+                    for (auto [k, v]: full) {
+                        if (!expected.count(k)) {
+                            map->upsert_key(k, v);
+                        }
                     }
-                }
-                snp->commit(ConsistencyPoint::NO);
+                }));
             }
         }
         REQUIRE(read(st->open()) == full);
@@ -170,13 +173,14 @@ TEST_CASE("ranges and batches at the leaves' boundaries of a committed tree", "[
 
         Entries full;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < SIZE; k++) {
-                map->upsert_key(k * 4 + 100, k);
-                full[k * 4 + 100] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < SIZE; k++) {
+                    map->upsert_key(k * 4 + 100, k);
+                    full[k * 4 + 100] = k;
+                }
+            }));
         }
         const auto cuts = positions(st->open(), SIZE);
 
@@ -186,10 +190,11 @@ TEST_CASE("ranges and batches at the leaves' boundaries of a committed tree", "[
             auto reader = st->open();
             Entries expected = full;
             {
-                auto snp = st->begin();
-                auto map = find<MapT>(snp, map_id());
-                op(map, expected);
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    auto map = find<MapT>(snp, map_id());
+                    op(map, expected);
+                }));
             }
             CHECK(read(st->open()) == expected);
             CHECK(read(reader) == full);
@@ -198,20 +203,21 @@ TEST_CASE("ranges and batches at the leaves' boundaries of a committed tree", "[
             INFO(errors);
             REQUIRE(errors.empty());
 
-            auto snp = st->begin();
-            auto map = find<MapT>(snp, map_id());
-            for (auto [k, v]: expected) {
-                if (!full.count(k)) {
-                    map->remove_key(k);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                auto map = find<MapT>(snp, map_id());
+                for (auto [k, v]: expected) {
+                    if (!full.count(k)) {
+                        map->remove_key(k);
+                    }
                 }
-            }
-            for (auto [k, v]: full) {
-                auto ii = expected.find(k);
-                if (ii == expected.end() || ii->second != v) {
-                    map->upsert_key(k, v);
+                for (auto [k, v]: full) {
+                    auto ii = expected.find(k);
+                    if (ii == expected.end() || ii->second != v) {
+                        map->upsert_key(k, v);
+                    }
                 }
-            }
-            snp->commit(ConsistencyPoint::NO);
+            }));
         };
 
         for (int64_t a: cuts) {
@@ -312,50 +318,55 @@ TEST_CASE("range removals with degenerate arguments", "[ctr][store]")
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < size; k++) {
-                map->upsert_key(k * 2, k);
-                model[k * 2] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < size; k++) {
+                    map->upsert_key(k * 2, k);
+                    model[k * 2] = k;
+                }
+            }));
         }
 
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
-        // Positions from N on count from the tree's end.
-        auto at = [&](int64_t p) { return p >= N ? p - N + size : p; };
-        const int64_t a = at(cs.a), b = at(cs.b);
-        const bool valid = cs.kind == 0 ? (a >= 0 && a <= b && b <= size) : (a >= 0 && a <= size);
-        bool threw = false;
-        try {
-            if (cs.kind == 0) { map->remove(a, b); }
-            else if (cs.kind == 1) { map->remove_from(a); }
-            else { map->remove_up_to(a); }
-        }
-        catch (const std::exception& ex) {
-            threw = true;
-            // The message names the call and the range.
-            const std::string what = ex.what();
-            INFO(what);
-            CHECK(what.find("remove: the range [") != std::string::npos);
-        }
-        INFO("a " << a << ", b " << b);
-        CHECK(threw == !valid);
-        CHECK_FALSE(snp->is_failed());
-        if (snp->is_failed()) {
-            snp->rollback();
+        auto done = st->write([&](auto& snp) -> Expected<void> {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
+            // Positions from N on count from the tree's end.
+            auto at = [&](int64_t p) { return p >= N ? p - N + size : p; };
+            const int64_t a = at(cs.a), b = at(cs.b);
+            const bool valid = cs.kind == 0 ? (a >= 0 && a <= b && b <= size) : (a >= 0 && a <= size);
+            bool threw = false;
+            try {
+                if (cs.kind == 0) { map->remove(a, b); }
+                else if (cs.kind == 1) { map->remove_from(a); }
+                else { map->remove_up_to(a); }
+            }
+            catch (const std::exception& ex) {
+                threw = true;
+                // The message names the call and the range.
+                const std::string what = ex.what();
+                INFO(what);
+                CHECK(what.find("remove: the range [") != std::string::npos);
+            }
+            INFO("a " << a << ", b " << b);
+            CHECK(threw == !valid);
+            CHECK_FALSE(snp.is_failed());
+            if (snp.is_failed()) {
+                return make_error(ErrorCode::CONFLICT, "the mutation failed");
+            }
+
+            if (valid) {
+                auto lo = std::next(model.begin(), cs.kind == 2 ? 0 : a);
+                auto hi = cs.kind == 0 ? std::next(model.begin(), b) : cs.kind == 1 ? model.end() : std::next(model.begin(), a);
+                model.erase(lo, hi);
+            }
+            map->upsert_key(-10, -10);
+            model[-10] = -10;
+            return {};
+        });
+        if (!done) {
             continue;
         }
-
-        if (valid) {
-            auto lo = std::next(model.begin(), cs.kind == 2 ? 0 : a);
-            auto hi = cs.kind == 0 ? std::next(model.begin(), b) : cs.kind == 1 ? model.end() : std::next(model.begin(), a);
-            model.erase(lo, hi);
-        }
-        map->upsert_key(-10, -10);
-        model[-10] = -10;
-        snp->commit(ConsistencyPoint::YES);
 
         CHECK(read(st->open()) == model);
         const std::string errors = check(st);

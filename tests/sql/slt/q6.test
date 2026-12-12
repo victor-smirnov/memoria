@@ -644,7 +644,7 @@ fay
 eve
 5
 
-query IT nosort
+query ITT nosort
 SELECT * FROM (SELECT id, name, row_number() OVER (PARTITION BY dept ORDER BY salary DESC NULLS LAST) AS rn FROM emp) s WHERE rn = 1 ORDER BY id
 ----
 1

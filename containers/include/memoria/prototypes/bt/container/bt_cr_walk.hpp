@@ -108,8 +108,11 @@ public:
 
         if (!node->is_leaf())
         {
-            for (const BlockID& id: self.ctr_get_child_ids(node)) {
-                LOGOS_TRY(auto child, self.ctr_get_block(id));
+            // Through the references' hashes (E1), as a descent loads them
+            // (M-R20, M-R12's open item: by ID only, S3).
+            const size_t size = self.ctr_get_branch_node_size(node);
+            for (size_t c = 0; c < size; c++) {
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node, c));
                 LOGOS_TRY_VOID(self.ctr_traverse_tree(child, walker));
             }
         }

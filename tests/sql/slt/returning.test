@@ -41,7 +41,7 @@ UPDATE t SET a = coalesce(a, 0) + 1 WHERE id > 2 RETURNING id, a::text || '!' AS
 3
 31!
 
-query III rowsort
+query IIIT rowsort
 UPDATE t AS u SET a = -a WHERE u.id = 1 RETURNING u.*, (SELECT count(*) FROM t)
 ----
 1

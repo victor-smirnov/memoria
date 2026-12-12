@@ -23,6 +23,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <unistd.h>
+
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -71,7 +76,8 @@ TEST_CASE("datalog: syntax errors name the place", "[datalog]")
 {
     CHECK_THAT(error_of(".decl a(x: number)\na(1) :- .\n"), ContainsSubstring("t.dl:2:"));
     CHECK_THAT(error_of(".decl a(x: number)\na(1) :- .\n"), ContainsSubstring("syntax error"));
-    CHECK_THAT(error_of(".decl a(x: number) eqrel\n"), ContainsSubstring("relation qualifier 'eqrel' is not supported"));
+    CHECK_THAT(error_of(".decl a(x: number) frobnicate\n"), ContainsSubstring("relation qualifier 'frobnicate' is not supported"));
+    CHECK_THAT(error_of(".decl a(x: number) eqrel\n"), ContainsSubstring("an eqrel relation has two attributes of one type"));
     CHECK_THAT(error_of(".type t = a | b\n"), ContainsSubstring("type 'a' is not declared"));
 }
 
@@ -255,4 +261,219 @@ TEST_CASE("datalog: incremental steps (8.2)", "[datalog]")
     CHECK(in.lines("tc") == Lines{"1\t2", "1\t3", "2\t3"});
     REQUIRE(in.step(std::vector<C>{{"e", {num(3), num(4)}, 1}}));
     CHECK(in.size("tc") == 6);
+}
+
+
+// ---------------------------------------------------------------- M-R13 (docs/memoria-review.md)
+
+TEST_CASE("M-R13: an aggregate in a rule's head is an error", "[datalog][memoria-review]")
+{
+    // It was not resolved: the type check read relation -1 (a segfault).
+    CHECK_THAT(error_of(".decl a(x: number)\n.decl e(x: number)\ne(1).\na(count : { e(_) }).\n"),
+               ContainsSubstring("an aggregate in the head"));
+}
+
+TEST_CASE("M-R13: deep nesting and huge bodies are errors, not crashes", "[datalog][memoria-review]")
+{
+    const std::string head = ".decl r(x: number)\n";
+    CHECK_THAT(error_of(head + "r(" + std::string(20000, '(') + "1" + std::string(20000, ')') + ").\n"),
+               ContainsSubstring("nests deeper"));
+    CHECK_THAT(error_of(head + "r(" + std::string(20000, '-') + "1).\n"), ContainsSubstring("nests deeper"));
+    std::string sum = "1";
+    for (int i = 0; i < 200000; i++) sum += "+1";
+    CHECK_THAT(error_of(head + "r(x) :- x = " + sum + ".\n"), ContainsSubstring("operators"));
+    std::string body;
+    for (int i = 0; i < 26; i++) body += std::string(i ? ", " : "") + "(x = 0 ; x = 0)";
+    CHECK_THAT(error_of(head + "r(x) :- x = range(0, 1), " + body + ".\n"), ContainsSubstring("alternatives"));
+    // Within the bounds: fine.
+    CHECK(error_of(head + "r(x) :- x = ((((1)))) + -(-2).\n").empty());
+}
+
+TEST_CASE("M-R13: '_' in an expression is an error", "[datalog][memoria-review]")
+{
+    // It was taken for 0 or "".
+    const std::string decl = ".decl e(x: number)\n.decl r(x: number)\ne(1).\n";
+    CHECK_THAT(error_of(decl + "r(x) :- e(x), x != _.\n"), ContainsSubstring("'_' in an expression"));
+    CHECK_THAT(error_of(decl + "r(y) :- e(x), y = _ + 5.\n"), ContainsSubstring("'_' in an expression"));
+    // As an argument, and for an aggregate's witnesses: fine.
+    CHECK(error_of(decl + "r(x) :- e(x), e(_).\n").empty());
+    CHECK(error_of(decl + "r(c) :- c = count : { e(_) }.\n").empty());
+}
+
+TEST_CASE("M-R13: ranges at the edges of their types", "[datalog][memoria-review]")
+{
+    auto in = run(".decl r(x: number)\nr(x) :- x = range(-9223372036854775807, 9223372036854775807, 9223372036854775807).\n"
+                  ".decl s(x: number)\ns(x) :- x = range(3, -9223372036854775807, -9223372036854775807).\n");
+    CHECK(in.lines("r") == Lines{"-9223372036854775807", "0"});
+    CHECK(in.lines("s") == Lines{"-9223372036854775804", "3"});
+    // A float step that does not change the value: an error, not a hang.
+    CHECK_THAT(error_of(".decl f(x: float)\nf(x) :- x = range(1.0e16, 1.0e16 + 10.0, 1.0).\n"),
+               ContainsSubstring("does not change"));
+}
+
+TEST_CASE("M-R13: integers out of range and conversions", "[datalog][memoria-review]")
+{
+    // A literal out of its type's range is an error (it wrapped).
+    CHECK_FALSE(error_of(".decl r(x: number)\nr(9223372036854775808).\n").empty());
+    CHECK_FALSE(error_of(".decl r(x: unsigned)\nr(-1).\n").empty());
+    auto in = run(".decl r(x: number)\nr(-9223372036854775808).\nr(0xFFFFFFFFFFFFFFFF).\n"
+                  ".decl p(x: number)\np(3 ^ 4). p(2 ^ 62). p(2 ^ -1). p((-1) ^ 3).\n"
+                  ".decl c(x: number)\nc(to_number(1.0e300)). c(to_number(-1.0 / 0.0)). c(to_number(2.5)).\n"
+                  ".decl u(x: unsigned)\nu(to_unsigned(-2.0)). u(to_unsigned(7.9)).\n");
+    CHECK(in.lines("r") == Lines{"-9223372036854775808", "-1"});
+    CHECK(in.lines("p") == Lines{"-1", "0", "81", "4611686018427387904"});
+    // Out of range: the tuple fails, as a division by zero.
+    CHECK(in.lines("c") == Lines{"2"});
+    CHECK(in.lines("u") == Lines{"7"});
+}
+
+TEST_CASE("M-R13: an empty .input delimiter is an error", "[datalog][memoria-review]")
+{
+    // It was found at 0 for ever: a loop until memory ran out.
+    const auto dir = std::filesystem::temp_directory_path() / std::format("mr13-dl-{}", ::getpid());
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream f(dir / "e.facts");
+        f << "1\n";
+    }
+    auto p = sql::parse_datalog(".decl e(x: number)\n.input e(delimiter=\"\")\n", "t.dl");
+    REQUIRE(p);
+    auto a = ee::analyse(std::move(*p));
+    REQUIRE(a);
+    sql::DatalogEngine in(std::move(*a));
+    auto r = in.load_inputs(dir.string());
+    REQUIRE_FALSE(r);
+    CHECK_THAT(to_string(r.error()), ContainsSubstring("empty .input delimiter"));
+    std::filesystem::remove(dir / "e.facts");
+    std::filesystem::remove(dir);
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7.1: components and the preprocessor's #define.
+TEST_CASE("datalog: components", "[datalog][components]")
+{
+    // Names resolve from the innermost instance out; a nested instance's
+    // relations are its parent's under its name; type arguments replace parameters.
+    auto in = run(".decl g(x: number)\ng(7).\n"
+                  ".comp Pair<T> { .decl p(a: T, b: T)\n p(x, x) :- g(x). }\n"
+                  ".comp Outer { .decl o(a: number)\n .init in = Pair<number>\n o(x) :- in.p(x, _). }\n"
+                  ".init w = Outer\n");
+    CHECK(in.lines("w.in.p") == Lines{"7\t7"});
+    CHECK(in.lines("w.o") == Lines{"7"});
+    // .override drops the inherited clauses of its relation, only those.
+    auto ov = run(".comp A { .decl r(x: number) overridable\n r(1).\n .comp N { r(0). }\n .init n = N }\n"
+                  ".comp B : A { .override r\n r(2). }\n.init a = A\n.init b = B\n");
+    CHECK(ov.lines("a.r") == Lines{"0", "1"});
+    CHECK(ov.lines("b.r") == Lines{"0", "2"});
+    // The errors name the place.
+    CHECK_THAT(error_of(".init x = Nope\n"), ContainsSubstring("t.dl:1:11: component 'Nope' is not defined"));
+    CHECK_THAT(error_of(".comp C<T> { }\n.init x = C\n"), ContainsSubstring("component 'C' takes 1 type arguments, given 0"));
+    CHECK_THAT(error_of(".comp C { .init y = C }\n.init x = C\n"), ContainsSubstring("deeper than 64"));
+    CHECK_THAT(error_of(".comp C : C { }\n.init x = C\n"), ContainsSubstring("deeper than 64"));
+    CHECK_THAT(error_of(".comp C { }\n.comp C { }\n"), ContainsSubstring("component 'C' is defined twice"));
+}
+
+TEST_CASE("datalog: the preprocessor's #define", "[datalog][components]")
+{
+    auto in = run("#define ONE 1\n#define PAIR ONE, 2\n.decl a(x: number, y: number)\na(PAIR).\n"
+                  ".decl s(t: symbol)\ns(\"ONE stays\").\n");
+    CHECK(in.lines("a") == Lines{"1\t2"});
+    CHECK(in.lines("s") == Lines{"ONE stays"});
+    CHECK_THAT(error_of("#include \"x.dl\"\n"), ContainsSubstring("t.dl:1:1: the preprocessor's directive is not supported"));
+    CHECK_THAT(error_of("#define F(x) x\n"), ContainsSubstring("only an object-like #define"));
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7.2: records, as references interned by their fields.
+TEST_CASE("datalog: records", "[datalog][records]")
+{
+    // A list built in heads and read in bodies; nil; a record bound by
+    // `v = [...]` read the other way when v is bound.
+    auto in = run(".type L = [h: number, t: L]\n.decl l(x: L)\n.decl n(x: number)\nn(1). n(2).\n"
+                  "l(nil).\nl([x, r]) :- n(x), l(r), r = nil.\n"
+                  ".decl heads(x: number)\nheads(h) :- l(r), r = [h, _].\n"
+                  ".decl same(x: number)\nsame(1) :- [1, nil] = v, l(v).\n");
+    CHECK(in.lines("l") == Lines{"nil", "[1, nil]", "[2, nil]"});
+    CHECK(in.lines("heads") == Lines{"1", "2"});
+    CHECK(in.lines("same") == Lines{"1"});
+
+    // The records' text read back (facts) in this engine's table.
+    std::vector<std::string_view> f{"[5, [6, nil]]"};
+    auto t = in.parse_tuple("l", f);
+    REQUIRE(t);
+    CHECK(in.field_text("l", 0, (*t)[0]) == "[5, [6, nil]]");
+    std::vector<std::string_view> bad{"[5]"};
+    CHECK_FALSE(in.parse_tuple("l", bad));
+
+    CHECK_THAT(error_of(".type R = [a: number]\n.decl r(x: R)\nr([1, 2]).\n"),
+               ContainsSubstring("t.dl:3:3: record type 'R' has 1 fields, not 2"));
+    CHECK_THAT(error_of(".decl r(x: number)\n.decl s(x: number)\ns(1) :- r([x]).\n"),
+               ContainsSubstring("attribute 1 of 'r' is not a record"));
+    CHECK_THAT(error_of(".type R = [a: number]\n.decl r(x: R)\nr([_]).\n"),
+               ContainsSubstring("'_' in a record that is made"));
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7.3: ADTs, as records of their branch's tag and fields.
+TEST_CASE("datalog: algebraic data types", "[datalog][records]")
+{
+    auto in = run(".type E = Leaf {v: number} | Node {l: E, r: E}\n.decl t(x: E)\n"
+                  "t($Node($Leaf(1), $Leaf(2))).\n.decl leaf(x: number)\n"
+                  "leaf(v) :- t($Node(l, _)), l = $Leaf(v).\n"
+                  ".type C = Red {} | Green {}\n.decl c(x: C)\nc($Red). c($Green()).\n"
+                  ".decl first(x: C)\nfirst(x) :- c(x), c(y), x < y.\n");
+    CHECK(in.lines("t") == Lines{"$Node($Leaf(1), $Leaf(2))"});
+    CHECK(in.lines("leaf") == Lines{"1"});
+    // An enumeration's order is its branches' names' (Soufflé's).
+    CHECK(in.lines("first") == Lines{"$Green"});
+    std::vector<std::string_view> f{"$Node($Leaf(3), $Leaf(4))"};
+    auto t = in.parse_tuple("t", f);
+    REQUIRE(t);
+    CHECK(in.field_text("t", 0, (*t)[0]) == "$Node($Leaf(3), $Leaf(4))");
+
+    CHECK_THAT(error_of(".type E = A {x: number}\n.decl t(x: E)\nt($B(1)).\n"),
+               ContainsSubstring("t.dl:3:3: constructor '$B' is not declared"));
+    CHECK_THAT(error_of(".type E = A {x: number}\n.decl t(x: E)\nt($A(1, 2)).\n"),
+               ContainsSubstring("branch '$A' has 1 fields, given 2"));
+    CHECK_THAT(error_of(".type E = A {x: number}\n.type F = B {x: number}\n.decl t(x: E)\nt($B(1)).\n"),
+               ContainsSubstring("'$B' is a branch of 'F', not of 'E'"));
+    CHECK_THAT(error_of(".type E = A {x: number}\n.type F = A {x: number}\n"),
+               ContainsSubstring("branch 'A' is declared twice"));
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7.4: eqrel, the closure of its pairs.
+TEST_CASE("datalog: equivalence relations", "[datalog]")
+{
+    auto in = run(".decl e(x: symbol, y: symbol) eqrel\ne(\"a\", \"b\"). e(\"c\", \"b\"). e(\"d\", \"d\").\n"
+                  ".decl n(x: symbol)\nn(x) :- e(x, \"a\").\n");
+    CHECK(in.size("e") == 10);   // {a, b, c}²: 9, (d, d)
+    CHECK(in.lines("n") == Lines{"a", "b", "c"});
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7.5: choice-domain, the first tuple of a key stays.
+TEST_CASE("datalog: choice-domain", "[datalog]")
+{
+    auto in = run(".decl s(x: number, y: number)\ns(1, 1). s(1, 2). s(2, 1). s(3, 3).\n"
+                  ".decl one(x: number, y: number) choice-domain x\none(x, y) :- s(x, y).\n"
+                  ".decl both(x: number, y: number) choice-domain x, y\nboth(x, y) :- s(x, y).\n");
+    CHECK(in.size("one") == 3);
+    CHECK(in.size("both") == 2);   // (1, ?) takes a y, then (2, 1) or the other is out, (3, 3)
+    auto e = sql::DatalogEngine(*ee::analyse(*sql::parse_datalog(".decl a(x: number, y: number) choice-domain x\n", "t.dl")));
+    REQUIRE(e.run());
+    CHECK_THAT(to_string(e.step({}).error()), ContainsSubstring("relation 'a' is choice-domain: it is not incremental"));
+    CHECK_THAT(error_of(".decl a(x: number, y: number) choice-domain z\n"),
+               ContainsSubstring("choice-domain: relation 'a' has no attribute z"));
+}
+
+// docs/sql-engine-design.md, 5.2.1, V7: a sum of floats is exact (correctly
+// rounded), the same in any order of the rows, as the incremental mode needs.
+TEST_CASE("datalog: float sums do not depend on the order", "[datalog]")
+{
+    auto in = run(".decl f(x: float)\nf(0.1). f(3.0). f(0.2). f(-1.5).\n"
+                  ".decl s(x: float)\ns(x) :- x = sum y : { f(y) }.\n"
+                  ".decl m(x: float)\nm(x) :- x = mean y : { f(y) }.\n"
+                  ".decl g(x: float)\ng(1.0e308). g(0.9e308). g(-1.0e308).\n"
+                  ".decl gs(x: float)\ngs(x) :- x = sum y : { g(y) }.\n");
+    // Naively, in this order: 1.8000000000000003, 0.45000000000000007.
+    CHECK(in.lines("s") == Lines{"1.8"});
+    CHECK(in.lines("m") == Lines{"0.45000000000000001"});
+    // An overflow on the way: the naive sum's, inf (as Soufflé's in this order).
+    CHECK(in.lines("gs") == Lines{"inf"});
 }

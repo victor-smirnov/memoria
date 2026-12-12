@@ -94,13 +94,9 @@ public:
                 const auto& substream = std::get<substream_idx>(std::get<stream_idx>(streams_));
 
                 if (substream.size() != size0) {
-                    MEMORIA_MAKE_GENERIC_ERROR(
-                        "Substream size check failure: expected: {}, actual: {}, stream: {}, substream {}",
-                        size0,
-                        substream.size(),
-                        stream_idx,
-                        substream_idx
-                    ).do_throw();
+                    throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                        "a batch's columns differ in size: stream {}, column {} has {} elements, column 0 {}",
+                        stream_idx, substream_idx, substream.size(), size0));
                 }
             });
 

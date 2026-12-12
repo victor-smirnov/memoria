@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -78,26 +79,27 @@ struct UnsignedAccumulator<64> {
         return *this;
     }
 
-    UnsignedAccumulator operator++() {
+    // Prefix: the new value; postfix: the old one (M-R2: swapped).
+    UnsignedAccumulator& operator++() {
+        value_ += 1;
+        return *this;
+    }
+
+    UnsignedAccumulator operator++(int) {
         ValueT tmp = value_;
         value_++;
         return UnsignedAccumulator{tmp};
     }
 
-    UnsignedAccumulator& operator++(int) {
-        value_ += 1;
+    UnsignedAccumulator& operator--() {
+        value_ -= 1;
         return *this;
     }
 
-    UnsignedAccumulator operator--() {
+    UnsignedAccumulator operator--(int) {
         ValueT tmp = value_;
         value_--;
         return UnsignedAccumulator{tmp};
-    }
-
-    UnsignedAccumulator& operator--(int) {
-        value_ -= 1;
-        return *this;
     }
 
     UnsignedAccumulator operator+(const UnsignedAccumulator& other) const {

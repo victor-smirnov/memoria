@@ -19,6 +19,7 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/container/bt_cw_leaf_common.hpp>
 #include <memoria/api/common/ordered_batch.hpp>
 #include <memoria/containers/map/map_names.hpp>
 #include <memoria/containers/map/map_tools.hpp>
@@ -85,26 +86,6 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     // through ctr_mutate(), which reserves space first and fails the
     // snapshot if the B-tree returns an error halfway.
 
-    // The bytes of a view's data, for a variable-size datatype (0 for a
-    // fixed-size one).
-    template <typename DT>
-    static size_t ctr_view_data_size(const typename DataTypeTraits<DT>::ViewType& view)
-    {
-        using Traits = DataTypeTraits<DT>;
-        if constexpr (Traits::isFixedSize) {
-            return 0;
-        }
-        else if constexpr (requires { Traits::describe_data(view); }) {
-            size_t size = 0;
-            std::apply([&](const auto&... span) {
-                ((size += span.size() * sizeof(typename std::remove_cvref_t<decltype(span)>::value_type)), ...);
-            }, Traits::describe_data(view));
-            return size;
-        }
-        else {
-            return std::numeric_limits<size_t>::max();
-        }
-    }
 
     // A batch of Writ keys is converted to the declared key type as the
     // producer appends to it (writ_key_input.hpp).
@@ -129,11 +110,12 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
     Expected<void> ctr_check_map_entry(this const MyType& self, const KeyView& key, const ValueView& value)
     {
         LOGOS_TRY_VOID(self.ctr_check_key(key));
+        LOGOS_TRY_VOID(catch_as_error([&]{ self.template ctr_check_key_bytes<Key>(key); }));
 
         if constexpr (!(DataTypeTraits<Key>::isFixedSize && DataTypeTraits<Value>::isFixedSize))
         {
-            size_t data_size = ctr_view_data_size<Key>(key);
-            size_t value_size = ctr_view_data_size<Value>(value);
+            size_t data_size = bt::ctr_view_data_size<Key>(key);
+            size_t value_size = bt::ctr_view_data_size<Value>(value);
             data_size = value_size > std::numeric_limits<size_t>::max() - data_size
                     ? std::numeric_limits<size_t>::max() : data_size + value_size;
 
@@ -209,7 +191,8 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()));
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()),
+                                        self.template ctr_batch_key_bytes<Key>());
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto size, self.ctr_size());
@@ -222,7 +205,8 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0));
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0),
+                                        self.template ctr_batch_key_bytes<Key>());
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
@@ -232,14 +216,20 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
 
     ChunkSharedPtr insert(this MyType& self, KeyView before, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        // Q-R2: `before` checked (a Writ key of another type), and a found
+        // one refused with the API's error.
+        value_or_throw(self.ctr_check_key(before));
         producer = ordered_batches<Key>(std::move(producer),
-                                        self.ctr_key_bounds(self.find(before)->entry_offset()));
+                                        self.ctr_key_bounds(self.find(before)->entry_offset()),
+                                        self.template ctr_batch_key_bytes<Key>());
 
         auto iter = value_or_throw(self.ctr_map_find(before));
 
         if (iter->is_found(before))
         {
-            MEMORIA_MAKE_GENERIC_ERROR("Requested key is found. Can't insert enties this way.").do_throw();
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Map::insert(): {} is a key of the map; insert() takes the place of a key it has not "
+                "(upsert_key() a key it has)", before));
         }
         else {
             return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
@@ -318,23 +308,34 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
         if (new_value) {
           value_or_throw(self.ctr_check_map_entry(key, dt_view<Value>(new_value.value())));
         }
-        self.ctr_mutate([&]() -> Expected<void> {
-          if (new_value) {
+        if (new_value) {
+          self.ctr_mutate([&]() -> Expected<void> {
             return self.ctr_update_map_entry(std::move(iter), dt_view<Value>(new_value.value()));
-          }
-          else {
+          });
+        }
+        else {
+          // A removal: the store's removal room (as remove_key()).
+          self.ctr_mutate_freeing([&]() -> Expected<void> {
             return self.ctr_remove_map_entry(std::move(iter));
-          }
-        });
+          });
+        }
       }
       else {
         const uint64_t mutations = self.mutations_;
-        auto value = value_fn(OptionalValue{});
+        // Owned, as above (Q-R2: a view of the leaf the insert changes, of
+        // another key's value, was read after the leaf's data shifted).
+        Optional<DTValue<Value>> value;
+        {
+          auto fn_value = value_fn(OptionalValue{});
+          if (fn_value) {
+            value = dt_value<Value>(fn_value.value());
+          }
+        }
         self.ctr_check_unchanged_by(mutations, "with_value()");
         if (value) {
-          value_or_throw(self.ctr_check_map_entry(key, value.value()));
+          value_or_throw(self.ctr_check_map_entry(key, dt_view<Value>(value.value())));
           self.ctr_mutate([&]() -> Expected<void> {
-            return self.ctr_insert_map_entry(std::move(iter), key, value.value());
+            return self.ctr_insert_map_entry(std::move(iter), key, dt_view<Value>(value.value()));
           });
         }
       }

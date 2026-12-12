@@ -182,7 +182,10 @@ struct ValidatePackedStreamsFn {
     {
         if (*result) {
             using T = typename PackedStructOf<Tree>::Type;
-            *result = validate_packed_slot<T>(alloc, AllocIdx);
+            // Every stream slot holds its structure: a node's layout makes
+            // them all, readers take them without a check (M-R3: an empty
+            // one was skipped, then read as null).
+            *result = validate_packed_slot<T>(alloc, AllocIdx, true);
         }
     }
 };

@@ -40,6 +40,7 @@
 #include <memoria/datascope/json.hpp>
 #include <memoria/datascope/session.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <istream>
 #include <memory>
@@ -55,6 +56,9 @@ namespace memoria::datascope {
 struct McpOptions {
     std::size_t default_limit = 200;
     std::size_t max_limit = 10000;
+    // Each request's SQL statements stop after this (57014; docs/sql-interrupt.md);
+    // 0: no bound.
+    std::chrono::milliseconds query_budget{60000};
 };
 
 enum class McpEra { legacy, modern };
@@ -66,6 +70,9 @@ constexpr int invalid_request = -32600;
 constexpr int method_not_found = -32601;
 constexpr int invalid_params = -32602;
 constexpr int internal_error = -32603;
+// A request cancelled (notifications/cancelled) before it ran; LSP's code,
+// MCP defines none.
+constexpr int request_cancelled = -32800;
 // Revision 2026-07-28.
 constexpr int header_mismatch = -32020;
 constexpr int unsupported_protocol_version = -32022;
@@ -85,6 +92,9 @@ struct McpMessage {
     std::optional<std::string> meta_version;
     // params.name when it is a string (tools/call).
     std::optional<std::string> name;
+    // notifications/cancelled: params.requestId as JSON, when it is a string or
+    // an integer (the request to cancel).
+    std::optional<std::string> cancel_id_json;
     // Kind::invalid: the error response to send.
     std::string error_json;
 };

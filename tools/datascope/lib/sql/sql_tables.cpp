@@ -62,9 +62,10 @@ struct ColumnRow {
 struct DataRow {
     std::string store_id;
     Identifier snapshot_id;
-    std::int64_t table_oid;
-    std::int64_t rid;
-    std::string row;
+    std::optional<std::int64_t> table_oid;
+    std::optional<std::int64_t> rid;
+    std::optional<std::string> row;
+    std::optional<std::string> error;
 };
 
 std::optional<std::string> text_of(const Bindings& b, std::size_t col)
@@ -88,6 +89,7 @@ struct Visit {
     StorePtr st;
     SnapshotPtr snp;
     std::shared_ptr<const sql::Inspection> db;
+    std::string error;      // the catalog could not be read (db is null)
 };
 
 std::vector<Visit> databases(const RegistryPtr& reg, const Bindings& b)
@@ -107,12 +109,16 @@ std::vector<Visit> databases(const RegistryPtr& reg, const Bindings& b)
                 continue;   // the snapshots relation reports it
             }
             if (!snp || !snp->memory()) continue;
-            auto db = std::static_pointer_cast<const sql::Inspection>(snp->cached("sql.inspection", [&]() -> std::shared_ptr<void> {
+            // An unreadable catalog is not "no catalog" (M-R10: the database
+            // vanished); it is kept as its error, which sql_rows reports.
+            struct Opened { std::shared_ptr<const sql::Inspection> db; std::string error; };
+            auto opened = std::static_pointer_cast<const Opened>(snp->cached("sql.inspection", [&]() -> std::shared_ptr<void> {
                 auto in = sql::Inspection::open(snp->memory());
-                if (!in || !*in) return nullptr;
-                return std::const_pointer_cast<sql::Inspection>(std::make_shared<const sql::Inspection>(std::move(**in)));
+                if (!in) return std::make_shared<Opened>(Opened{nullptr, to_string(in.error())});
+                if (!*in) return std::make_shared<Opened>();
+                return std::make_shared<Opened>(Opened{std::make_shared<const sql::Inspection>(std::move(**in)), {}});
             }));
-            if (db) out.push_back(Visit{st, snp, std::move(db)});
+            if (opened->db || !opened->error.empty()) out.push_back(Visit{st, snp, opened->db, opened->error});
         }
     }
     return out;
@@ -141,6 +147,7 @@ void add_sql_table_relations(Catalog& c, RegistryPtr reg)
         .pattern({}, 200, 60)
         .build([reg](const Bindings& b) -> std::generator<RelationRow> {
             for (auto& v: databases(reg, b)) {
+                if (!v.db) continue;    // sql_rows reports its error
                 for (const auto& r: v.db->relations()) {
                     std::string ids;
                     for (auto n: r.containers) {
@@ -170,6 +177,7 @@ void add_sql_table_relations(Catalog& c, RegistryPtr reg)
         .build([reg](const Bindings& b) -> std::generator<ColumnRow> {
             const auto oid = int_of(b, 2);
             for (auto& v: databases(reg, b)) {
+                if (!v.db) continue;
                 for (const auto& r: v.db->relations()) {
                     if (r.kind != "table" || (oid && std::int64_t(r.oid) != *oid)) continue;
                     for (std::size_t i = 0; i < r.cols.size(); i++) {
@@ -188,21 +196,44 @@ void add_sql_table_relations(Catalog& c, RegistryPtr reg)
         .column("table_oid", &DataRow::table_oid, "The table's OID (sql_relations.oid).")
         .column("rid", &DataRow::rid, "The row's id.")
         .column("row", &DataRow::row, "The row: a JSON object, numbers and booleans as JSON's, the rest as strings.")
+        .column("error", &DataRow::error, "Why the table (or the database's catalog) could not be read, after the rows "
+                "read before the failure; NULL in rows.")
         .pattern({"store_id", "snapshot_id", "table_oid"}, 1000, 100)
         .pattern({"store_id", "table_oid"}, 3000, 300)
         .pattern({}, 100000, 10000)
         .build([reg](const Bindings& b) -> std::generator<DataRow> {
             const auto oid = int_of(b, 2);
             for (auto& v: databases(reg, b)) {
+                if (!v.db) {
+                    co_yield DataRow{v.st->name(), Identifier{v.snp->id()}, oid, {}, {}, v.error};
+                    continue;
+                }
                 for (const auto& r: v.db->relations()) {
                     if (r.kind != "table" || (oid && std::int64_t(r.oid) != *oid)) continue;
-                    std::vector<DataRow> rows;
-                    auto ok = v.db->rows(r.oid, [&](std::int64_t rid, std::string_view json) {
-                        rows.push_back(DataRow{v.st->name(), Identifier{v.snp->id()}, std::int64_t(r.oid), rid, std::string(json)});
-                        return true;
-                    });
-                    (void)ok;
-                    for (auto& row: rows) co_yield row;
+                    // A batch at a time, each from the row number after the
+                    // last (the snapshot does not change): a LIMIT bounds the
+                    // read (M-R20, M-R10's open item: the whole table was
+                    // collected before the first row).
+                    constexpr std::size_t BATCH = 256;
+                    std::uint64_t from = 0;
+                    while (true) {
+                        std::vector<DataRow> rows;
+                        bool more = false;
+                        auto ok = v.db->rows(r.oid, [&](std::int64_t rid, std::string_view json) {
+                            if (rows.size() == BATCH) {
+                                more = true;
+                                return false;
+                            }
+                            rows.push_back(DataRow{v.st->name(), Identifier{v.snp->id()}, std::int64_t(r.oid), rid, std::string(json), {}});
+                            return true;
+                        }, from);
+                        // A read error is a row, not the end of the table (M-R10:
+                        // it was dropped, and a damaged table looked short).
+                        if (!ok) rows.push_back(DataRow{v.st->name(), Identifier{v.snp->id()}, std::int64_t(r.oid), {}, {}, to_string(ok.error())});
+                        for (auto& row: rows) co_yield row;
+                        if (!ok || !more) break;
+                        from += BATCH;
+                    }
                 }
             }
         }));

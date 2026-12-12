@@ -22,6 +22,7 @@
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/cow.hpp>
 
+#include <algorithm>
 #include <filesystem>
 
 #include <fstream>
@@ -211,29 +212,52 @@ inline InputStreamHandler& operator>>(InputStreamHandler& in, double& value) {
     return in;
 }
 
+namespace detail {
+
+// A string's bytes, the size read before them from the stream: grown by
+// what was read, not by the size (M-R18: a damaged size zero-filled up to
+// 2^63 bytes before the short read was seen; a negative one threw; one past
+// 2^31 was truncated by read()).
+inline void read_sized_string(InputStreamHandler& in, std::string& out)
+{
+    out.clear();
+    const int64_t size = in.readInt64();
+    if (in.failed()) {
+        return;
+    }
+    if (size < 0) {
+        in.fail(make_error(ErrorCode::CORRUPT_DATA, "a string of {} bytes in the stream", size));
+        return;
+    }
+    constexpr int64_t Chunk = 1 << 20;
+    for (int64_t done = 0; done < size; ) {
+        const int64_t n = std::min(Chunk, size - done);
+        out.resize(size_t(done + n));
+        if (!in.read(out.data() + done, int32_t(n))) {
+            if (!in.failed()) {
+                in.fail(make_error(ErrorCode::END_OF_FILE, "end of stream in a string of {} bytes", size));
+            }
+            out.clear();
+            return;
+        }
+        done += n;
+    }
+}
+
+}
+
 inline InputStreamHandler& operator>>(InputStreamHandler& in, U8String& value)
 {
-    int64_t size = in.readInt64();
-
-    value.to_std_string().clear();
-    value.to_std_string().insert(0, size, 0);
-
-    in.read(&value[0], size);
-
+    detail::read_sized_string(in, value.to_std_string());
     return in;
 }
 
 
 inline InputStreamHandler& operator>>(InputStreamHandler& in, U16String& value)
 {
-    int64_t size = in.readInt64();
-
-    U8String u8_value(size, ' ');
-
-    in.read(u8_value.data(), size);
-
+    U8String u8_value;
+    detail::read_sized_string(in, u8_value.to_std_string());
     value = u8_value.to_u16();
-
     return in;
 }
 

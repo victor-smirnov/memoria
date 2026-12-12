@@ -13,12 +13,20 @@
 // limitations under the License.
 
 #include "settings.hpp"
+
+#include <memoria/sql/timezone.hpp>
 #include "engine.hpp"
+#include <memoria/sql/database.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <format>
+#include <optional>
 
 namespace memoria::sql {
 
@@ -41,6 +49,14 @@ constexpr std::array<std::string_view, 3> Off{"off", "false", "0"};
 constexpr std::array<std::string_view, 1> Hex{"hex"};
 constexpr std::array<std::string_view, 1> C{"C"};
 constexpr std::array<std::string_view, 4> Isolation{"serializable", "repeatable read", "read committed", "read uncommitted"};
+constexpr std::array<std::string_view, 9> MessageLevels{"debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"};
+constexpr std::array<std::string_view, 3> Exclusion{"partition", "on", "off"};
+constexpr std::array<std::string_view, 3> PlanCacheModes{"auto", "force_generic_plan", "force_custom_plan"};
+constexpr std::array<std::string_view, 2> Compressions{"pglz", "lz4"};
+constexpr std::array<std::string_view, 5> SyncCommit{"local", "remote_write", "remote_apply", "on", "off"};
+constexpr double IntMax = 2147483647.0;
+constexpr double DblMax = 1.79769313486231570815e+308;
+using U = ParamDef::Unit;
 
 // The planner's and the executor's settings of PostgreSQL (enable_*, costs,
 // memory, parallelism) are kept and shown, as scripts and tests set them; the
@@ -52,18 +68,18 @@ constexpr std::array Params{
     ParamDef{"application_name", "", K::any, true},
     ParamDef{"bytea_output", "hex", K::one_of, false, Hex},
     ParamDef{"client_encoding", "UTF8", K::one_of, true, Utf8},
-    ParamDef{"client_min_messages", "notice", K::any, false},
-    ParamDef{"constraint_exclusion", "partition", K::any, false},
-    ParamDef{"cpu_index_tuple_cost", "0.005", K::any, false},
-    ParamDef{"cpu_operator_cost", "0.0025", K::any, false},
-    ParamDef{"cpu_tuple_cost", "0.01", K::any, false},
+    ParamDef{"client_min_messages", "notice", K::enumeration, false, MessageLevels},
+    ParamDef{"constraint_exclusion", "partition", K::enumeration, false, Exclusion},
+    ParamDef{"cpu_index_tuple_cost", "0.005", K::real, false, {}, U::none, 0, DblMax},
+    ParamDef{"cpu_operator_cost", "0.0025", K::real, false, {}, U::none, 0, DblMax},
+    ParamDef{"cpu_tuple_cost", "0.01", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"DateStyle", "ISO, MDY", K::one_of, true, DateStyles},
-    ParamDef{"default_statistics_target", "100", K::any, false},
-    ParamDef{"default_toast_compression", "pglz", K::any, false},
+    ParamDef{"default_statistics_target", "100", K::integer, false, {}, U::none, 1, 10000},
+    ParamDef{"default_toast_compression", "pglz", K::enumeration, false, Compressions},
     ParamDef{"default_transaction_deferrable", "off", K::boolean, false},
-    ParamDef{"default_transaction_isolation", "serializable", K::any, false},
+    ParamDef{"default_transaction_isolation", "serializable", K::enumeration, false, Isolation},
     ParamDef{"default_transaction_read_only", "off", K::one_of, true, Off},
-    ParamDef{"effective_cache_size", "4GB", K::any, false},
+    ParamDef{"effective_cache_size", "4GB", K::integer, false, {}, U::blocks, 1, IntMax},
     ParamDef{"enable_async_append", "on", K::boolean, false},
     ParamDef{"enable_bitmapscan", "on", K::boolean, false},
     ParamDef{"enable_distinct_reordering", "on", K::boolean, false},
@@ -88,54 +104,156 @@ constexpr std::array Params{
     ParamDef{"enable_seqscan", "on", K::boolean, false},
     ParamDef{"enable_sort", "on", K::boolean, false},
     ParamDef{"enable_tidscan", "on", K::boolean, false},
-    ParamDef{"extra_float_digits", "1", K::any, false},
-    ParamDef{"from_collapse_limit", "8", K::any, false},
-    ParamDef{"geqo_threshold", "12", K::any, false},
-    ParamDef{"idle_in_transaction_session_timeout", "0", K::any, false},
+    ParamDef{"extra_float_digits", "1", K::integer, false, {}, U::none, -15, 3},
+    ParamDef{"from_collapse_limit", "8", K::integer, false, {}, U::none, 1, IntMax},
+    ParamDef{"geqo_threshold", "12", K::integer, false, {}, U::none, 2, IntMax},
+    ParamDef{"idle_in_transaction_session_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
     ParamDef{"in_hot_standby", "off", K::fixed, true},
     ParamDef{"integer_datetimes", "on", K::fixed, true},
     ParamDef{"IntervalStyle", "postgres", K::one_of, true, Postgres},
     ParamDef{"is_superuser", "on", K::fixed, true},
     ParamDef{"jit", "off", K::boolean, false},
-    ParamDef{"jit_above_cost", "100000", K::any, false},
-    ParamDef{"jit_inline_above_cost", "500000", K::any, false},
-    ParamDef{"jit_optimize_above_cost", "500000", K::any, false},
-    ParamDef{"join_collapse_limit", "8", K::any, false},
+    ParamDef{"jit_above_cost", "100000", K::real, false, {}, U::none, -1, DblMax},
+    ParamDef{"jit_inline_above_cost", "500000", K::real, false, {}, U::none, -1, DblMax},
+    ParamDef{"jit_optimize_above_cost", "500000", K::real, false, {}, U::none, -1, DblMax},
+    ParamDef{"join_collapse_limit", "8", K::integer, false, {}, U::none, 1, IntMax},
     ParamDef{"lc_messages", "C", K::one_of, false, C},
     ParamDef{"lc_monetary", "C", K::one_of, false, C},
     ParamDef{"lc_numeric", "C", K::one_of, false, C},
     ParamDef{"lc_time", "C", K::one_of, false, C},
-    ParamDef{"lock_timeout", "0", K::any, false},
-    ParamDef{"maintenance_work_mem", "64MB", K::any, false},
+    ParamDef{"lock_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
+    ParamDef{"maintenance_work_mem", "64MB", K::integer, false, {}, U::kB, 1024, IntMax},
     ParamDef{"max_identifier_length", "63", K::fixed, false},
-    ParamDef{"max_parallel_maintenance_workers", "2", K::any, false},
-    ParamDef{"max_parallel_workers", "8", K::any, false},
-    ParamDef{"max_parallel_workers_per_gather", "2", K::any, false},
-    ParamDef{"min_parallel_index_scan_size", "512kB", K::any, false},
-    ParamDef{"min_parallel_table_scan_size", "8MB", K::any, false},
+    ParamDef{"max_parallel_maintenance_workers", "2", K::integer, false, {}, U::none, 0, 1024},
+    ParamDef{"max_parallel_workers", "8", K::integer, false, {}, U::none, 0, 1024},
+    ParamDef{"max_parallel_workers_per_gather", "2", K::integer, false, {}, U::none, 0, 1024},
+    ParamDef{"min_parallel_index_scan_size", "512kB", K::integer, false, {}, U::blocks, 0, 715827882},
+    ParamDef{"min_parallel_table_scan_size", "8MB", K::integer, false, {}, U::blocks, 0, 715827882},
     ParamDef{"parallel_leader_participation", "on", K::boolean, false},
-    ParamDef{"parallel_setup_cost", "1000", K::any, false},
-    ParamDef{"parallel_tuple_cost", "0.1", K::any, false},
-    ParamDef{"plan_cache_mode", "auto", K::any, false},
-    ParamDef{"random_page_cost", "4", K::any, false},
+    ParamDef{"parallel_setup_cost", "1000", K::real, false, {}, U::none, 0, DblMax},
+    ParamDef{"parallel_tuple_cost", "0.1", K::real, false, {}, U::none, 0, DblMax},
+    ParamDef{"plan_cache_mode", "auto", K::enumeration, false, PlanCacheModes},
+    ParamDef{"random_page_cost", "4", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"restrict_nonsystem_relation_kind", "", K::any, false},
     ParamDef{"row_security", "on", K::boolean, false},
     ParamDef{"scram_iterations", "4096", K::fixed, true},
-    ParamDef{"seq_page_cost", "1", K::any, false},
+    ParamDef{"seq_page_cost", "1", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"server_encoding", "UTF8", K::fixed, true},
     ParamDef{"server_version", "17.0 (Memoria SQL)", K::fixed, true},
     ParamDef{"server_version_num", "170000", K::fixed, false},
     ParamDef{"session_authorization", "memoria", K::any, true},
     ParamDef{"standard_conforming_strings", "on", K::one_of, true, On},
-    ParamDef{"statement_timeout", "0", K::any, false},
-    ParamDef{"synchronous_commit", "on", K::boolean, false},
-    ParamDef{"temp_buffers", "8MB", K::any, false},
+    ParamDef{"statement_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
+    ParamDef{"synchronous_commit", "on", K::enumeration, false, SyncCommit},
+    ParamDef{"temp_buffers", "8MB", K::integer, false, {}, U::blocks, 100, 1073741823},
     ParamDef{"TimeZone", "UTC", K::timezone, true},
     ParamDef{"transaction_deferrable", "off", K::boolean, false},
-    ParamDef{"transaction_isolation", "serializable", K::any, false},
+    ParamDef{"transaction_isolation", "serializable", K::enumeration, false, Isolation},
     ParamDef{"transaction_read_only", "off", K::boolean, false},
-    ParamDef{"work_mem", "4MB", K::any, false},
+    ParamDef{"work_mem", "4MB", K::integer, false, {}, U::kB, 64, IntMax},
 };
+
+// A unit's name and its size in the base unit (PostgreSQL's memory_unit_conversion_table,
+// time_unit_conversion_table), largest first.
+struct UnitName {
+    std::string_view name;
+    double size;
+};
+constexpr std::array<UnitName, 6> TimeUnits{{{"d", 86400000}, {"h", 3600000}, {"min", 60000}, {"s", 1000}, {"ms", 1}, {"us", 0.001}}};
+constexpr std::array<UnitName, 5> MemoryUnits{{{"TB", 1073741824.0}, {"GB", 1048576}, {"MB", 1024}, {"kB", 1}, {"B", 1.0 / 1024}}};
+
+// The size of a unit's name in the parameter's base unit; none: not one of its units.
+std::optional<double> unit_size(ParamDef::Unit u, std::string_view name)
+{
+    if (u == ParamDef::Unit::ms) {
+        for (const auto& t: TimeUnits) {
+            if (t.name == name) return t.size;
+        }
+    }
+    else if (u == ParamDef::Unit::kB || u == ParamDef::Unit::blocks) {
+        for (const auto& m: MemoryUnits) {
+            if (m.name == name) return u == ParamDef::Unit::blocks ? m.size / 8 : m.size;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string_view base_unit_name(ParamDef::Unit u)
+{
+    switch (u) {
+        case ParamDef::Unit::ms: return "ms";
+        case ParamDef::Unit::kB: return "kB";
+        case ParamDef::Unit::blocks: return "8kB";
+        default: return "";
+    }
+}
+
+// An integer as SHOW gives it: in the largest unit that divides it (above 0).
+std::string show_integer(const ParamDef& p, int64_t v)
+{
+    if (p.unit == ParamDef::Unit::none || v <= 0) return std::to_string(v);
+    if (p.unit == ParamDef::Unit::ms) {
+        for (const auto& t: TimeUnits) {
+            if (t.size >= 1 && v % int64_t(t.size) == 0) return std::format("{}{}", v / int64_t(t.size), t.name);
+        }
+    }
+    const int64_t kb = p.unit == ParamDef::Unit::blocks ? v * 8 : v;
+    for (const auto& m: MemoryUnits) {
+        if (m.size >= 1 && kb % int64_t(m.size) == 0) return std::format("{}{}", kb / int64_t(m.size), m.name);
+    }
+    return std::to_string(v);
+}
+
+// PostgreSQL's parse_int: strtol's forms (0x..., a sign), a fraction or an
+// exponent through strtod, a unit after spaces, rounded; none: not a value.
+std::optional<int64_t> parse_int(const ParamDef& p, std::string_view value, std::string_view& hint)
+{
+    const std::string text(value);
+    const char* b = text.c_str();
+    char* end = nullptr;
+    errno = 0;
+    double v = double(std::strtol(b, &end, 0));
+    if (end == b || errno == ERANGE) return std::nullopt;
+    if (*end == '.' || *end == 'e' || *end == 'E') {
+        errno = 0;
+        v = std::strtod(b, &end);
+        if (end == b || errno == ERANGE) return std::nullopt;
+    }
+    if (std::isnan(v)) return std::nullopt;
+    while (std::isspace(uint8_t(*end))) end++;
+    if (*end) {
+        std::string unit;
+        while (*end && std::isalpha(uint8_t(*end)) && unit.size() < 3) unit += *end++;
+        while (std::isspace(uint8_t(*end))) end++;
+        if (*end) return std::nullopt;
+        auto size = unit_size(p.unit, unit);
+        if (!size) {
+            hint = p.unit == ParamDef::Unit::ms ? "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."
+                 : p.unit == ParamDef::Unit::none ? ""
+                 : "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".";
+            return std::nullopt;
+        }
+        v *= *size;
+    }
+    v = std::rint(v);
+    if (v > IntMax || v < -IntMax - 1) {
+        hint = "Value exceeds integer range.";
+        return std::nullopt;
+    }
+    return int64_t(v);
+}
+
+std::string show_real(double v)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%g", v);
+    return buf;
+}
+
+auto invalid_value(const ParamDef& p, std::string_view value, std::string_view hint = {})
+{
+    return sql_error_detail_hint("22023", std::format("invalid value for parameter \"{}\": \"{}\"", p.name, value), {}, hint);
+}
 
 }
 
@@ -152,12 +270,73 @@ const ParamDef* find_param(std::string_view name)
     return nullptr;
 }
 
+std::string clean_application_name(std::string_view value)
+{
+    // PostgreSQL's check_application_name: pg_clean_ascii (a byte outside
+    // printable ASCII as \xNN), then NAMEDATALEN - 1 bytes (Q-R27: kept whole).
+    std::string r;
+    for (char c: value) {
+        const auto b = uint8_t(c);
+        if (b < 32 || b > 126) r += std::format("\\x{:02x}", b);
+        else r += c;
+    }
+    if (r.size() > 63) r.resize(63);
+    return r;
+}
+
 Expected<std::string> check_setting(const ParamDef& p, std::string_view value)
 {
     switch (p.kind) {
         case K::any:
-        case K::timezone:
+            if (iequal(p.name, "application_name")) return clean_application_name(value);
             return std::string(value);
+        case K::integer: {
+            std::string_view hint;
+            auto v = parse_int(p, value, hint);
+            if (!v) return invalid_value(p, value, hint);
+            if (double(*v) < p.min || double(*v) > p.max) {
+                const auto u = base_unit_name(p.unit);
+                const std::string sp = u.empty() ? "" : " ";
+                return sql_error("22023", std::format("{}{}{} is outside the valid range for parameter \"{}\" ({}{}{} .. {}{}{})", *v, sp, u,
+                                                      p.name, int64_t(p.min), sp, u, int64_t(p.max), sp, u));
+            }
+            return show_integer(p, *v);
+        }
+        case K::real: {
+            const std::string text(value);
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(text.c_str(), &end);
+            const char* e = end;
+            while (e && std::isspace(uint8_t(*e))) e++;
+            if (end == text.c_str() || errno == ERANGE || std::isnan(v) || (e && *e)) return invalid_value(p, value);
+            if (v < p.min || v > p.max) {
+                return sql_error("22023", std::format("{} is outside the valid range for parameter \"{}\" ({} .. {})", show_real(v), p.name,
+                                                      show_real(p.min), show_real(p.max)));
+            }
+            return show_real(v);
+        }
+        case K::enumeration: {
+            std::string v(value);
+            for (char& c: v) c = char(std::tolower(uint8_t(c)));
+            if (v == "debug" && iequal(p.name, "client_min_messages")) return std::string("debug2");
+            for (auto a: p.accepted) {
+                if (a == v) return std::string(a);
+            }
+            // An enum with on and off takes the Boolean spellings (PostgreSQL's hidden entries).
+            if (std::ranges::find(p.accepted, std::string_view("on")) != p.accepted.end()) {
+                if (v == "true" || v == "yes" || v == "1") return std::string("on");
+                if (v == "false" || v == "no" || v == "0") return std::string("off");
+            }
+            std::string hint = "Available values: ";
+            for (size_t i = 0; i < p.accepted.size(); i++) hint += std::string(i ? ", " : "") + std::string(p.accepted[i]);
+            return invalid_value(p, value, hint + ".");
+        }
+        case K::timezone: {
+            // PostgreSQL's check_timezone; SHOW shows the zone's name.
+            LOGOS_TRY(auto z, TimeZone::parse(value));
+            return z.name();
+        }
         case K::fixed:
             return sql_error("55P02", std::format("parameter \"{}\" cannot be changed", p.name));
         case K::boolean: {

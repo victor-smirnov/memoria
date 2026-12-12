@@ -116,14 +116,24 @@ if (BUILD_TESTS AND NOT BUILD_CORE_ONLY)
       -DEXPECTED=${CMAKE_CURRENT_SOURCE_DIR}/tests/store_mcp_session.expected.jsonl
       -DARGS=mcp
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_store_session.cmake)
+  # Damaged stores (review Q-R20): no relation crashes, hangs or grows without bound.
+  find_program(DATASCOPE_PYTHON python3)
+  if (DATASCOPE_PYTHON)
+    add_test(NAME datascope.damaged_store
+      COMMAND ${DATASCOPE_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/damaged_store_test.py
+              $<TARGET_FILE:datascope> $<TARGET_FILE:datascope_make_test_store>)
+    set_tests_properties(datascope.damaged_store PROPERTIES TIMEOUT 600)
+  endif()
   # A SQL database made by msql (docs/sql-tables-design.md, T-i): its relations,
   # columns and rows.
   if (TARGET msql)
     set(DATASCOPE_SQL_ARGS open db=@STORE@
       -e "SELECT oid, schema, name, kind, table_name, clustered, ctr_ids IS NOT NULL AS has_ctrs FROM sql_relations ORDER BY oid"
       -e "SELECT r.name AS tbl, c.ordinal, c.name, c.type, c.not_null FROM sql_columns c JOIN sql_relations r ON r.store_id = c.store_id AND r.snapshot_id = c.snapshot_id AND r.oid = c.table_oid ORDER BY 1, 2"
-      -e "SELECT r.name AS tbl, d.rid, d.row FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.kind = 'table' AND r.name <> 'docs' ORDER BY 1, 2"
-      -e "SELECT r.name, length(d.row) AS bytes FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.name = 'docs'")
+      -e "SELECT r.name AS tbl, d.rid, d.row FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.kind = 'table' AND r.name NOT IN ('docs', 'many', 'many_c') ORDER BY 1, 2"
+      -e "SELECT r.name, length(d.row) AS bytes FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.name = 'docs'"
+      -e "SELECT r.name, count(*) AS n, min(d.rid) AS lo, max(d.rid) AS hi, sum(d.rid) AS s FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.name IN ('many', 'many_c') GROUP BY r.name ORDER BY 1"
+      -e "SELECT d.rid FROM sql_relations r JOIN sql_rows d ON d.store_id = r.store_id AND d.snapshot_id = r.snapshot_id AND d.table_oid = r.oid WHERE r.name = 'many_c' LIMIT 3")
     list(JOIN DATASCOPE_SQL_ARGS "$<SEMICOLON>" DATASCOPE_SQL_ARGS)
     add_test(NAME datascope.sql_database
       COMMAND ${CMAKE_COMMAND}
@@ -156,6 +166,7 @@ if (BUILD_TESTS AND NOT BUILD_CORE_ONLY)
       mcp_http_session_limits
       mcp_http_tls
       mcp_http_options
+      mcp_http_interrupt
       mcp_http_cli
     )
     foreach(name ${DATASCOPE_HTTP_TESTS})

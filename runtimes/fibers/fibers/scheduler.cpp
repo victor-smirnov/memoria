@@ -127,6 +127,7 @@ FiberId next_fiber_id() noexcept {
 
 FiberContext::FiberContext(Scheduler* scheduler, std::string_view name):
     scheduler_(scheduler),
+    lifeline_(scheduler->lifeline_),
     id_(next_fiber_id()),
     name_(name)
 {}
@@ -164,6 +165,7 @@ void FiberContext::set_exception(std::exception_ptr exception, const char* what)
 
 Scheduler::Scheduler(SchedulerOptions options):
     owner_(std::this_thread::get_id()),
+    lifeline_(new detail::Lifeline{{}, this}),
     options_(options),
     stack_pool_(options.default_stack_size, options.stack_cache_size),
     main_(this),
@@ -202,6 +204,7 @@ Scheduler::~Scheduler() noexcept
     // it. Unwinding a blocked fiber could block again, and a handle may still
     // point at a control block, so both are reported and leaked.
     bool reported{};
+    bool leaked{};
     registry_.for_each([&](FiberContext* ctx) {
         if (ctx == &main_) {
             return;
@@ -226,7 +229,19 @@ Scheduler::~Scheduler() noexcept
             detail::WaitQueue::erase(ctx);
         }
         ctx->stack_.abandon();
+        leaked = true;
     });
+
+    // Wakeups from other threads stop here. A leaked fiber may still be
+    // woken (a future completed later): the lifeline stays, as the fiber
+    // does, and the wakeup does nothing.
+    {
+        std::lock_guard<std::mutex> lock(lifeline_->mutex);
+        lifeline_->scheduler = nullptr;
+    }
+    if (!leaked) {
+        delete lifeline_;
+    }
 
     detail::Registry::erase(&main_);
     tl_scheduler = nullptr;
@@ -403,12 +418,16 @@ std::optional<std::chrono::steady_clock::time_point> Scheduler::next_deadline() 
 
 void Scheduler::wake(FiberContext* ctx)
 {
-    Scheduler* scheduler = ctx->scheduler_;
-    if (tl_scheduler == scheduler) {
-        scheduler->resume(ctx);
+    // By the lifeline, not the scheduler's address: a scheduler made later
+    // at the address of a destroyed one is not the fiber's.
+    detail::Lifeline* lifeline = ctx->lifeline_;
+    if (tl_scheduler && tl_scheduler->lifeline_ == lifeline) {
+        tl_scheduler->resume(ctx);
+        return;
     }
-    else {
-        scheduler->resume_remote(ctx);
+    std::lock_guard<std::mutex> lock(lifeline->mutex);
+    if (lifeline->scheduler) {
+        lifeline->scheduler->resume_remote(ctx);
     }
 }
 
@@ -449,6 +468,15 @@ void Scheduler::fire_timers()
     }
 }
 
+void Scheduler::function_does_not_fit(std::size_t size, std::size_t stack_size) noexcept
+{
+    panic(
+        "memoria::fibers: a fiber's function of {} bytes does not fit its stack of {} bytes "
+        "(it takes half of it at most): capture less by value, or give the fiber a larger stack_size",
+        size, stack_size
+    );
+}
+
 void Scheduler::idle_wait()
 {
     ++stats_.idle_waits;
@@ -483,8 +511,15 @@ FiberContext* Scheduler::pick_next()
             return ready_.pop_front();
         }
 
-        if (idle_hook_ && idle_hook_(timers_.empty())) {
-            continue;
+        if (idle_hook_) {
+            int64_t timeout_ns = -1;
+            if (!timers_.empty()) {
+                auto left = timers_.begin()->first - std::chrono::steady_clock::now();
+                timeout_ns = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(left).count());
+            }
+            if (idle_hook_(timeout_ns)) {
+                continue;
+            }
         }
 
         idle_wait();

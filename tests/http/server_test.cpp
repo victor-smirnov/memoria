@@ -21,7 +21,11 @@
 #include <memoria/http/server.hpp>
 
 #include <memoria/reactor/reactor.hpp>
+#include <memoria/reactor/application.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <optional>
 #include <set>
 
 using namespace memoria;
@@ -207,4 +211,34 @@ HTTP_TEST_THREADS(server_graceful_stop, 2)
 
     auto after = Client::connect(LOCALHOST, port);
     CHECK(!after, "nothing listens after stop()");
+}
+
+
+// ---------------------------------------------------------------- M-R14 (docs/memoria-review.md)
+
+namespace {
+std::atomic<bool> mr14_done{false};
+}
+
+// A fiber still READY when the event loop ends runs in ~Scheduler, which
+// unique_ptr::reset() called after it had set the reactor's scheduler to
+// null: the fiber's first call to the reactor dereferenced it (SIGSEGV).
+HTTP_TEST(reactor_mr14_shutdown_ready_fiber)
+{
+    fibers::fiber f([] {
+        // Until the event loop has ended (this CPU takes no more messages
+        // then), and a few turns after.
+        int after = 0;
+        while (after < 1000) {
+            fibers::this_fiber::yield();
+            // Used: a discarded call is optimized out with its dereference.
+            volatile void* running = reactor::engine().running_fiber();
+            (void)running;
+            if (mr14_done.load() && !reactor::app().accepting(reactor::engine().cpu())) {
+                after++;
+            }
+        }
+    });
+    f.detach();
+    mr14_done = true;
 }

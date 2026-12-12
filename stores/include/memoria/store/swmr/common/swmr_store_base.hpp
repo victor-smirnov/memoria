@@ -18,6 +18,8 @@
 #pragma once
 
 #include <memoria/store/swmr/common/swmr_store_counters.hpp>
+#include <memoria/store/device/execution_id.hpp>
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/store/swmr/common/swmr_store_smart_ptr.hpp>
 #include <memoria/store/swmr/common/swmr_store_readonly_snapshot_base.hpp>
 #include <memoria/store/swmr/common/swmr_store_writable_snapshot_base.hpp>
@@ -130,6 +132,9 @@ protected:
     // load even in an inspection (ST5 is about what is inspected after it):
     // a damaged node crashed the open.
     bool validating_open_{false};
+    // An inspection's blocks that failed their load validation, by file
+    // position: given only to InspectRawReads (ST5).
+    std::unordered_map<uint64_t, std::string> inspected_corrupt_;
     // B14: a consistency point loaded at an open (or made by the init) has
     // no start time; its timeout counts from the store's open.
     int64_t opened_at_{getTimeInMillis()};
@@ -148,6 +153,30 @@ protected:
     logos::writ::WritCtr store_params_;
 
     bool active_writer_{false};
+    // The fiber the active writer's mutations are allowed from: the one
+    // that began it, or the last that prepared, committed or rolled it back
+    // (docs/write-transactions.md, W3).
+    store::ExecutionId writer_owner_{};
+
+    // W1 (docs/merkle-design.md 2.5): the open writer that records the seals
+    // of its blocks the cache writes; null when none records.
+    WritableSnapshotT* seal_recorder_{};
+    // The commits' M1 and M2 counts, since the open (SWMRCacheStats).
+    uint64_t m1_sealed_total_{};
+    uint64_t m2_rereads_total_{};
+
+public:
+    void set_seal_recorder(WritableSnapshotT* writer) noexcept { seal_recorder_ = writer; }
+    void clear_seal_recorder(WritableSnapshotT* writer) noexcept {
+        if (seal_recorder_ == writer) {
+            seal_recorder_ = nullptr;
+        }
+    }
+    void note_sealing(uint64_t m1_sealed, uint64_t m2_rereads) noexcept {
+        m1_sealed_total_ += m1_sealed;
+        m2_rereads_total_ += m2_rereads;
+    }
+protected:
 
     std::unique_ptr<LiteAllocationMap<ApiProfileT>> allocations_;
 
@@ -585,7 +614,7 @@ public:
         if (!clean)
         {
             auto ii = create_system_snapshot();
-            ii->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(ii, ConsistencyPoint::YES);
             return DynamicPointerCast<ISWMRStoreReadOnlySnapshot<ApiProfileT>>(ii);
         }
         else {
@@ -811,14 +840,26 @@ public:
         return history_tree_.count_volatile_snapshots();
     }
 
-    virtual WritableSnapshotPtr begin() override {
+    // The writers (docs/write-transactions.md: write()'s, through
+    // WriterAccess; this class's own begin() and branch_from() for the
+    // store's code).
+    WritableSnapshotPtr begin_writer() override { return begin(); }
+    WritableSnapshotPtr begin_writer(U8StringView branch) override { return begin(branch); }
+    WritableSnapshotPtr branch_from_writer(U8StringView source, U8StringView branch_name) override {
+        return branch_from(source, branch_name);
+    }
+    WritableSnapshotPtr branch_from_writer(const SnapshotID& snapshot_id, U8StringView branch_name) override {
+        return branch_from(snapshot_id, branch_name);
+    }
+
+    WritableSnapshotPtr begin() {
         return begin("main");
     }
 
 
     // Continues the branch from its head. A branch that does not exist yet
     // starts from main's head.
-    virtual WritableSnapshotPtr begin(U8StringView branch) override
+    WritableSnapshotPtr begin(U8StringView branch)
     {
         check_if_open();
 
@@ -880,6 +921,10 @@ public:
     {
         if (MMA_UNLIKELY(active_writer_)) {
             writer_mutex_.unlock();
+            if (writer_owner_ == store::ExecutionId::current()) {
+                // W4: a write() inside a write() of the same store.
+                throw_error(make_error(ErrorCode::CONFLICT, "A write transaction of this store is already running on this fiber"));
+            }
             throw_error(make_error(ErrorCode::CONFLICT, "Another writer snapshot is still active. Commit/rollback it first."));
         }
         if (MMA_UNLIKELY(!writer_refusal_.empty())) {
@@ -887,6 +932,14 @@ public:
             throw_error(make_error(ErrorCode::CONFLICT, "The store takes no writers: {}", writer_refusal_));
         }
         active_writer_ = 1;
+        writer_owner_ = store::ExecutionId::current();
+    }
+
+
+    // A writer made without the lock (the store's creation, its own
+    // maintenance writers) has no owner to check.
+    bool is_writer_owner() const noexcept {
+        return !active_writer_ || writer_owner_ == store::ExecutionId::current();
     }
 
     // A rolled-back consistency point's header could not be invalidated: on
@@ -907,6 +960,7 @@ public:
     {
         if (active_writer_) {
             active_writer_ = 0;
+            writer_owner_ = store::ExecutionId{};
             writer_mutex_.adopt();
             writer_mutex_.unlock();
         }
@@ -919,11 +973,12 @@ public:
     void adopt_writer() noexcept
     {
         if (active_writer_) {
+            writer_owner_ = store::ExecutionId::current();
             writer_mutex_.adopt();
         }
     }
 
-    virtual WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) override {
+    WritableSnapshotPtr branch_from(U8StringView source, U8StringView branch_name) {
         return branch_from_impl(source, branch_name, false);
     }
 
@@ -972,7 +1027,7 @@ public:
         }
     }
 
-    virtual WritableSnapshotPtr branch_from(const SnapshotID& snapshot_id, U8StringView branch_name) override
+    WritableSnapshotPtr branch_from(const SnapshotID& snapshot_id, U8StringView branch_name)
     {
         check_if_open();
         throw_if_read_only();
@@ -1789,29 +1844,35 @@ protected:
             ));
         }
 
-        // The counters don't change in an inspection open; a writable open
-        // must not commit while the cursor is read.
+        // A copy (M-R17: the cursor's iterators into the live map dangled
+        // after close() cleared it, or a commit rehashed it).
+        std::vector<SWMRBlockCounter> counters;
+        counters.reserve(block_counters_.size());
+        for (const auto& [id, counter]: block_counters_) {
+            counters.push_back(SWMRBlockCounter{
+                .block_id = id.as_any_id().to_u8(),
+                .refcount = static_cast<uint64_t>(counter.value)
+            });
+        }
+
         class Cursor final: public IInspectCursor<SWMRBlockCounter> {
-            SharedPtr<SWMRStoreBase> keep_;
-            decltype(std::declval<const SWMRBlockCounters<Profile>&>().begin()) ii_;
-            decltype(std::declval<const SWMRBlockCounters<Profile>&>().end()) end_;
+            std::vector<SWMRBlockCounter> counters_;
+            size_t pos_{};
         public:
-            Cursor(SharedPtr<SWMRStoreBase> keep, const SWMRBlockCounters<Profile>& counters):
-                keep_(std::move(keep)), ii_(counters.begin()), end_(counters.end())
+            explicit Cursor(std::vector<SWMRBlockCounter> counters):
+                counters_(std::move(counters))
             {}
 
             bool next(SWMRBlockCounter& out) override {
-                if (ii_ == end_) {
+                if (pos_ == counters_.size()) {
                     return false;
                 }
-                out.block_id = ii_->first.as_any_id().to_u8();
-                out.refcount = static_cast<uint64_t>(ii_->second.value);
-                ++ii_;
+                out = std::move(counters_[pos_++]);
                 return true;
             }
         };
 
-        return std::make_unique<Cursor>(self_ptr(), block_counters_);
+        return std::make_unique<Cursor>(std::move(counters));
     }
 
     void traverse(SWMRStoreGraphVisitor<ApiProfileT>& visitor) override
@@ -1906,7 +1967,7 @@ protected:
             }
 
             auto blk = new_counter_block(counters_block_pos);
-            blk->init(counter_block_size);
+            blk->init(counter_block_size, superblock->consistency_point_sequence_id());
 
             while (blk->available() && cntr_ii != block_counters.end())
             {
@@ -1960,7 +2021,7 @@ protected:
                 }
                 last = next;
                 blk = ptr_cast<SWMREvictionBlock>(next.get());
-                blk->init(COUNTER_BLOCK_SIZE);
+                blk->init(COUNTER_BLOCK_SIZE, superblock->consistency_point_sequence_id());
                 pos += COUNTER_BLOCK_SIZE;
             }
             blk->add(alc.raw_data());
@@ -2010,6 +2071,7 @@ protected:
             check_chain_block(superblock, slot, pos, visited, blk->size(),
                               std::min<uint64_t>(blk->capacity(), SWMREvictionBlock::capacity_for(COUNTER_BLOCK_SIZE)),
                               "An eviction queue");
+            check_chain_cp(superblock, pos, blk->cp(), "An eviction queue");
             if (MMA_UNLIKELY(blk->size() > size - cnt)) {
                 throw_error(make_error(ErrorCode::CORRUPT_DATA,
                     "Eviction queue block at {} has {} entries, {} are left of {}", pos, blk->size(), size - cnt, size
@@ -2057,7 +2119,7 @@ protected:
             }
             if (!clean_history || !clean_header) {
                 auto snp = create_system_snapshot();
-                snp->commit(is_queue_mode() ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
+                ::memoria::store::internal::commit(snp, is_queue_mode() ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
             }
             block_counters_.clear();
         }
@@ -2362,6 +2424,17 @@ protected:
     // CR2: a chain is written forward through its area: a next block at or
     // before the current one is damage (a chain looping back to itself read
     // a block twice, and the count still matched).
+    // A chain block of another consistency point (format 9; review M-R12):
+    // its write was lost, the area kept an older one.
+    static void check_chain_cp(const SuperblockT* header, uint64_t pos, uint64_t cp, const char* what)
+    {
+        if (MMA_UNLIKELY(cp != header->consistency_point_sequence_id())) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "{} block at {} is of consistency point {}, its header's is {}: a lost write",
+                what, pos, cp, header->consistency_point_sequence_id()));
+        }
+    }
+
     static void check_chain_forward(uint64_t pos, uint64_t next, bool more, const char* what)
     {
         if (more && next <= pos) {
@@ -2383,6 +2456,7 @@ protected:
             auto blk = get_counter_block(ctr_file_pos);
             check_chain_block(head_sb.get(), slot, ctr_file_pos, visited, blk->size(),
                               std::min<uint64_t>(blk->capacity(), CounterBlockT::capacity_for(COUNTER_BLOCK_SIZE)), "A counters");
+            check_chain_cp(head_sb.get(), ctr_file_pos, blk->cp(), "A counters");
             if (blk->size() > size - cnt) {
                 throw_error(make_error(ErrorCode::CORRUPT_DATA,
                     "A counters block at {} has {} counters, {} are left of {}", ctr_file_pos, blk->size(), size - cnt, size));

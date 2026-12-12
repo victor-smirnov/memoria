@@ -155,6 +155,13 @@ struct SnapshotRecord {
     std::vector<std::size_t> children;     // indices into InspectedStore::snapshots()
 };
 
+// Orders `snapshots` in preorder of their parent links, children by sequence
+// id (by id where there is none), and sets their `children` and `child_idx`;
+// `roots` gets the roots' indices. Snapshots whose parent links form a cycle
+// (a damaged store) are each made a root where the cycle is cut, at the least
+// of them: none is lost and the result is a forest (M-R10).
+void index_snapshot_tree(std::vector<SnapshotRecord>& snapshots, std::vector<std::size_t>& roots);
+
 struct BranchRecord {
     std::string name;
     std::string head_snapshot_id;

@@ -55,33 +55,35 @@ int main() {
     const CtrID prices_id = CtrID::make_random();
     auto store = create_memory_store();
 
-    // Version 1: a writable snapshot from the (empty) master, committed and
-    // made the master.
-    auto v1 = store->master()->branch();
-    auto prices = create(v1, Prices(), prices_id);
-    prices->upsert_key("apple", "10");
-    prices->upsert_key("pear", "7");
-    v1->commit();
-    v1->set_as_master();
+    // Version 1: a write transaction on a child of the (empty) master: it
+    // commits when the lambda returns, and becomes the master.
+    auto v1_id = value_or_throw(store->write([&](auto& v1) {
+        auto prices = create(v1, Prices(), prices_id);
+        prices->upsert_key("apple", "10");
+        prices->upsert_key("pear", "7");
+        v1.set_as_master();
+        return v1.snapshot_id();
+    }));
+    auto v1 = store->find(v1_id);
 
     // Version 2 on the master: a change of version 1. Its unchanged nodes are
     // shared with version 1 (copy on write).
-    auto v2 = store->master()->branch();
-    auto p2 = find<Prices>(v2, prices_id);
-    p2->upsert_key("apple", "12");
-    p2->remove_key("pear");
-    v2->commit();
-    v2->set_as_master();
+    value_or_throw(store->write([&](auto& v2) {
+        auto p2 = find<Prices>(v2, prices_id);
+        p2->upsert_key("apple", "12");
+        p2->remove_key("pear");
+        v2.set_as_master();
+    }));
 
     // A branch from version 1: another line of history, named.
-    auto what_if = v1->branch();
-    auto p3 = find<Prices>(what_if, prices_id);
-    p3->upsert_key("pear", "5");
-    what_if->commit();
-    what_if->set_as_branch("what-if");
+    value_or_throw(v1->write([&](auto& what_if) {
+        auto p3 = find<Prices>(what_if, prices_id);
+        p3->upsert_key("pear", "5");
+        what_if.set_as_branch("what-if");
+    }));
 
     // Every committed state stays readable.
-    auto old = store->find(v1->uuid());
+    auto old = store->find(v1_id);
     auto p_old = find<Prices>(old, prices_id);
     expect(has(p_old, "apple", "10") && has(p_old, "pear", "7"), "version 1 is as it was committed");
 

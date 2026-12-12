@@ -20,17 +20,33 @@
 // beyond a call of a sink is kept in Writ batches (6.3): `Rows`, `RowSet`.
 
 #include "engine.hpp"
+#include "gin.hpp"
+#include "pg_regex.hpp"
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
 #include "relation.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <format>
 
 namespace memoria::sql {
 
 namespace {
+
+// generate_series_step_numeric's checks: NaN and the infinities are no bound
+// or step (22023).
+Expected<void> series_bounds(const Numeric& from, const Numeric& to, const Numeric& step)
+{
+    const std::pair<const Numeric*, const char*> parts[] = {{&from, "start value"}, {&to, "stop value"}, {&step, "step size"}};
+    for (const auto& [n, what]: parts) {
+        if (n->is_special()) {
+            return sql_error("22023", std::format("{} cannot be {}", what, n->is_nan() ? "NaN" : "infinity"));
+        }
+    }
+    return {};
+}
 
 // An interval's direction: its span's sign (a month 30 days).
 int interval_sign(Interval v) noexcept
@@ -54,7 +70,54 @@ struct AggState {
     double fsum2{};     // of floats: Youngs-Cramer's Sxx, as PostgreSQL's float8_accum
     bool flag{};        // bool_and, bool_or
     std::string text;   // string_agg; array_agg: the array's bytes (its header kept current)
+    std::string skipped;   // json_object_agg_unique_strict's: the keys of the NULLs skipped
+    // Datalog's sums of floats (sum, mean): exact, Shewchuk's partials (Python's
+    // math.fsum), so the result does not depend on the rows' order, which the
+    // incremental mode changes (docs/sql-engine-design.md, 5.2.1, V7).
+    std::vector<double> fparts;
 };
+
+namespace {
+
+void fsum_add(std::vector<double>& parts, double& naive, double x)
+{
+    naive += x;
+    if (!std::isfinite(x) || !std::isfinite(naive)) return;   // the naive sum is the result then
+    size_t i = 0;
+    for (double y: parts) {
+        if (std::abs(x) < std::abs(y)) std::swap(x, y);
+        const double hi = x + y;
+        const double lo = y - (hi - x);
+        if (lo != 0.0) parts[i++] = lo;
+        x = hi;
+    }
+    parts.resize(i);
+    parts.push_back(x);
+}
+
+// The partials' sum, correctly rounded (half to even).
+double fsum_result(const std::vector<double>& parts, double naive)
+{
+    if (!std::isfinite(naive)) return naive;
+    size_t n = parts.size();
+    if (n == 0) return 0.0;
+    double hi = parts[--n], lo = 0.0;
+    while (n > 0) {
+        const double x = hi;
+        const double y = parts[--n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if (lo != 0.0) break;
+    }
+    if (n > 0 && ((lo < 0 && parts[n - 1] < 0) || (lo > 0 && parts[n - 1] > 0))) {
+        const double y = lo * 2;
+        const double x = hi + y;
+        if (y == x - hi) hi = x;
+    }
+    return hi;
+}
+
+}
 
 // A DISTINCT aggregate's seen values: (group, value) pairs of all its groups.
 struct Seen {
@@ -75,11 +138,11 @@ Expected<bool> accumulate_dl(const AggSpec& a, AggState& s, const Value& v, Text
     switch (a.fn) {
         case AggFn::dl_count: return false;
         case AggFn::dl_sum:
-            if (is_float(v.type)) s.fsum += v.f;
+            if (is_float(v.type)) fsum_add(s.fparts, s.fsum, v.f);
             else s.usum += uint64_t(v.i);
             return false;
         case AggFn::dl_mean:
-            s.fsum += is_float(v.type) ? v.f : v.type == TypeId::ubigint ? double(uint64_t(v.i)) : double(v.i);
+            fsum_add(s.fparts, s.fsum, is_float(v.type) ? v.f : v.type == TypeId::ubigint ? double(uint64_t(v.i)) : double(v.i));
             return false;
         case AggFn::dl_min:
         case AggFn::dl_max: {
@@ -108,18 +171,24 @@ Expected<bool> accumulate_dl(const AggSpec& a, AggState& s, const Value& v, Text
 }
 
 Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* seen, int64_t group, TextPool& pool,
-                          const Value* v2 = nullptr)
+                          const Value* v2 = nullptr, std::span<const Value> raw = {})
 {
     if (a.fn == AggFn::count_star) {
         s.count++;
         return {};
     }
     if (v.null) {
-        if (a.fn != AggFn::array_agg) return {};
+        if (a.fn != AggFn::array_agg && a.fn != AggFn::json_agg && a.fn != AggFn::json_object_agg) return {};
     }
     if (a.distinct) {
-        const Value pair[2] = {Value::of_int(TypeId::int8, group), v};
-        LOGOS_TRY(bool fresh, seen->set.insert(pair));
+        // A json aggregate's DISTINCT is of its arguments (AggSpec::raw).
+        Value key[3] = {Value::of_int(TypeId::int8, group), v, Value{}};
+        size_t n = 2;
+        if (!raw.empty()) {
+            for (size_t i = 0; i < raw.size(); i++) key[1 + i] = raw[i];
+            n = 1 + raw.size();
+        }
+        LOGOS_TRY(bool fresh, seen->set.insert(std::span<const Value>(key, n)));
         if (!fresh) {
             return {};
         }
@@ -132,10 +201,15 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
                 s.isum += v.i;
             }
             else if (is_float(v.type)) {
-                s.fsum += v.f;
+                // PostgreSQL's float8pl: an overflow of finite values (Q-R6).
+                const double n = s.fsum + v.f;
+                if (std::isinf(n) && std::isfinite(s.fsum) && std::isfinite(v.f)) {
+                    return sql_error("22003", "value out of range: overflow");
+                }
+                s.fsum = n;
             }
             else {
-                LOGOS_TRY(s.nsum, add(s.nsum, v.n));
+                LOGOS_TRY(s.nsum, accum_add(s.nsum, v.n, pool));
             }
             break;
         case AggFn::min:
@@ -145,12 +219,28 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
             if (s.best.null || compare(v, s.best) > 0) s.best = own(v, pool);
             break;
         case AggFn::string_agg:
+            // PostgreSQL's StringInfo bound, MaxAllocSize (Q-R8).
+            if (s.text.size() + v.s.size() + (v2 && !v2->null ? v2->s.size() : 0) > (size_t(1) << 30) - 1) {
+                return sql_error("54000", "out of memory: string_agg's result is larger than 1 GB");
+            }
             if (s.count > 1 && v2 && !v2->null) s.text.append(v2->s);
             s.text.append(v.s);
             break;
         case AggFn::array_agg:
             array_agg_push(s.text, a.type.elem, v, s.count);
             break;
+        case AggFn::json_agg: {
+            // a.arg is to_json(x): x's type its args[1]'s.
+            const TypeId xt = a.arg->args.size() > 1 ? a.arg->args[1]->type.id : TypeId::unknown;
+            json_agg_step(s.text, v, xt == TypeId::array || xt == TypeId::record, a.json_flags & JsonAggStrict);
+            break;
+        }
+        case AggFn::json_object_agg: {
+            LOGOS_TRY_VOID(json_object_agg_step(s.text, v, v2 ? *v2 : Value::null_of(TypeId::json), a.json_flags & JsonAggStrict,
+                                                a.type.id == TypeId::jsonb,
+                                                (a.json_flags & JsonAggUnique) ? &s.skipped : nullptr));
+            break;
+        }
         case AggFn::bool_and: s.flag = s.count == 1 ? v.b : s.flag && v.b; break;
         case AggFn::bool_or: s.flag = s.count == 1 ? v.b : s.flag || v.b; break;
         case AggFn::var_samp:
@@ -159,7 +249,11 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
         case AggFn::stddev_pop:
             if (is_float(v.type)) {
                 // PostgreSQL's float8_accum (Youngs-Cramer).
-                s.fsum += v.f;
+                const double n = s.fsum + v.f;
+                if (std::isinf(n) && std::isfinite(s.fsum) && std::isfinite(v.f)) {
+                    return sql_error("22003", "value out of range: overflow");
+                }
+                s.fsum = n;
                 if (s.count > 1) {
                     const double t = v.f * double(s.count) - s.fsum;
                     s.fsum2 += t * t / (double(s.count) * double(s.count - 1));
@@ -170,9 +264,8 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
                 s.isum2 += __int128(v.i) * v.i;
             }
             else {
-                LOGOS_TRY(s.nsum, add(s.nsum, v.n));
-                LOGOS_TRY(auto sq, mul(v.n, v.n));
-                LOGOS_TRY(s.nsum2, add(s.nsum2, sq));
+                LOGOS_TRY(s.nsum, accum_add(s.nsum, v.n, pool));
+                LOGOS_TRY(s.nsum2, accum_add_square(s.nsum2, v.n, pool));
             }
             break;
         default: break;
@@ -180,34 +273,7 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
     return {};
 }
 
-// The square root of a non-negative numeric at its scale, rounded (PostgreSQL's
-// sqrt_var at the variance's scale).
-Expected<Numeric> numeric_sqrt(Numeric x)
-{
-    using u128 = unsigned __int128;
-    if (x.sign() <= 0) return Numeric{0, x.scale};
-    // sqrt(c / 10^s) * 10^s = sqrt(c * 10^s), one more digit for the rounding.
-    const int32_t s = x.scale;
-    u128 v = u128(x.coef);
-    int up = s + 2;
-    while (up > 0) {
-        if (v > ~u128(0) / 10) return Numeric::of_double(std::sqrt(x.to_double()));
-        v *= 10;
-        up--;
-    }
-    // Newton's integer square root.
-    u128 r = u128(std::sqrt(double(v)));
-    while (r * r > v) r--;
-    while ((r + 1) * (r + 1) <= v) r++;
-    // r = sqrt(c * 10^(s+2)) = the root at scale s+1: round to s.
-    const u128 q = r / 10, d = r % 10;
-    Numeric out;
-    out.coef = __int128(q + (d >= 5 ? 1 : 0));
-    out.scale = s;
-    return out;
-}
-
-Expected<Value> variance_of(const AggSpec& a, const AggState& s)
+Expected<Value> variance_of(const AggSpec& a, const AggState& s, TextPool& pool)
 {
     const bool samp = a.fn == AggFn::var_samp || a.fn == AggFn::stddev_samp;
     const bool root = a.fn == AggFn::stddev_samp || a.fn == AggFn::stddev_pop;
@@ -218,39 +284,23 @@ Expected<Value> variance_of(const AggSpec& a, const AggState& s)
     }
     Numeric sx = s.nsum, sx2 = s.nsum2;
     if (is_integer(a.arg->type.id)) {
-        sx = Numeric{s.isum, 0};
-        sx2 = Numeric{s.isum2, 0};
+        sx = Numeric::of_i128(s.isum, pool);
+        sx2 = Numeric::of_i128(s.isum2, pool);
     }
-    const Numeric n = Numeric::of_int(s.count);
-    LOGOS_TRY(auto nsx2, mul(n, sx2));
-    LOGOS_TRY(auto sxsx, mul(sx, sx));
-    LOGOS_TRY(auto num, sub(nsx2, sxsx));
-    if (num.sign() < 0) num = Numeric{0, num.scale};
-    LOGOS_TRY(auto den, mul(n, samp ? Numeric::of_int(s.count - 1) : n));
-    LOGOS_TRY(auto var, div(num, den));
-    if (!root) return Value::of_numeric(var);
-    LOGOS_TRY(auto sd, numeric_sqrt(var));
-    return Value::of_numeric(sd);
+    LOGOS_TRY(auto r, variance(s.count, sx, sx2, samp, root, pool));
+    return Value::of_numeric(r);
 }
 
-Expected<Numeric> numeric_of(__int128 x)
-{
-    Numeric n;
-    n.coef = x;
-    n.scale = 0;
-    return n;
-}
-
-Expected<Value> result(const AggSpec& a, const AggState& s)
+Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
 {
     switch (a.fn) {
         case AggFn::dl_count: return Value::of_int(TypeId::int8, s.count);
         case AggFn::dl_sum:
-            if (is_float(a.type.id)) return Value::of_float(TypeId::float8, s.fsum);
+            if (is_float(a.type.id)) return Value::of_float(TypeId::float8, fsum_result(s.fparts, s.fsum));
             return Value::of_int(a.type.id, int64_t(s.usum));
         case AggFn::dl_mean:
             if (!s.count) return Value::null_of(TypeId::float8);
-            return Value::of_float(TypeId::float8, s.fsum / double(s.count));
+            return Value::of_float(TypeId::float8, fsum_result(s.fparts, s.fsum) / double(s.count));
         case AggFn::dl_min:
         case AggFn::dl_max:
             return s.count ? s.best : Value::null_of(a.type.id);
@@ -260,6 +310,10 @@ Expected<Value> result(const AggSpec& a, const AggState& s)
         case AggFn::string_agg:
             if (!s.count) return Value::null_of(TypeId::text);
             return Value::of_text(TypeId::text, s.text);   // a view into the state: owned by the caller's copy
+        case AggFn::json_agg:
+        case AggFn::json_object_agg:
+            if (!s.count) return Value::null_of(a.type.id);
+            return json_agg_result(s.text, a.fn == AggFn::json_object_agg, a.json_flags & JsonAggUnique, a.type.id, pool, s.skipped);
         case AggFn::array_agg:
             if (!s.count) return Value::null_of(TypeId::array);
             return Value::of_text(TypeId::array, s.text);   // a view into the state, as string_agg's
@@ -270,7 +324,7 @@ Expected<Value> result(const AggSpec& a, const AggState& s)
         case AggFn::var_pop:
         case AggFn::stddev_samp:
         case AggFn::stddev_pop:
-            return variance_of(a, s);
+            return variance_of(a, s, pool);
         case AggFn::min:
         case AggFn::max:
             return s.count ? s.best : Value::null_of(a.type.id);
@@ -282,11 +336,11 @@ Expected<Value> result(const AggSpec& a, const AggState& s)
                     if (s.isum > INT64_MAX || s.isum < INT64_MIN) return sql_error("22003", "bigint out of range");
                     return Value::of_int(TypeId::int8, int64_t(s.isum));
                 }
-                LOGOS_TRY(auto n, numeric_of(s.isum));
-                return Value::of_numeric(n);
+                return Value::of_numeric(Numeric::of_i128(s.isum, pool));
             }
             if (is_float(at)) return Value::of_float(a.type.id, a.type.id == TypeId::float4 ? double(float(s.fsum)) : s.fsum);
-            return Value::of_numeric(s.nsum);
+            LOGOS_TRY(auto sum, checked(s.nsum, pool));   // the running sum is unbounded
+            return Value::of_numeric(sum);
         }
         case AggFn::avg: {
             if (!s.count) return Value::null_of(a.type.id);
@@ -294,9 +348,9 @@ Expected<Value> result(const AggSpec& a, const AggState& s)
             if (is_float(at)) return Value::of_float(TypeId::float8, s.fsum / double(s.count));
             Numeric sum = s.nsum;
             if (is_integer(at)) {
-                LOGOS_TRY(sum, numeric_of(s.isum));
+                sum = Numeric::of_i128(s.isum, pool);
             }
-            LOGOS_TRY(auto r, div(sum, Numeric::of_int(s.count)));
+            LOGOS_TRY(auto r, div(sum, Numeric::of_int(s.count), pool));
             return Value::of_numeric(r);
         }
     }
@@ -329,18 +383,29 @@ std::vector<SqlType> types_of(std::span<const BExprP> b)
 
 // A RANGE frame's bound: the order key moved by the offset; nullopt when
 // beyond the type's range (every row is on its side).
-Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir)
+Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir, bool& every, TextPool& pool)
 {
+    every = false;
     if (is_integer(v.type)) {
         const __int128 t = __int128(v.i) + __int128(dir) * n.i;
         if (t > INT64_MAX || t < INT64_MIN) return std::optional<Value>{};
         return std::optional<Value>{Value::of_int(TypeId::int8, int64_t(t))};
     }
     if (is_float(v.type)) {
-        return std::optional<Value>{Value::of_float(TypeId::float8, v.f + double(dir) * (is_float(n.type) ? n.f : double(n.i)))};
+        const double t = v.f + double(dir) * (is_float(n.type) ? n.f : double(n.i));
+        // An infinite key moved by an infinite offset against it: every
+        // row is in the frame on this side (PostgreSQL's
+        // in_range_float8_float8; Q-R11: NaN, no rows).
+        if (std::isnan(t) && !std::isnan(v.f)) {
+            every = true;
+            return std::optional<Value>{};
+        }
+        return std::optional<Value>{Value::of_float(TypeId::float8, t)};
     }
-    LOGOS_TRY(auto r, dir > 0 ? add(v.n, n.n) : sub(v.n, n.n));
-    return std::optional<Value>{Value::of_numeric(r)};
+    // Past numeric's range: every row, as an integer's (Q-R11: 22003).
+    auto r = dir > 0 ? add(v.n, n.n, pool) : sub(v.n, n.n, pool);
+    if (!r) return std::optional<Value>{};
+    return std::optional<Value>{Value::of_numeric(*r)};
 }
 
 Expected<Value> frame_offset(const WinBound& b, Ctx& ctx, bool start)
@@ -350,7 +415,7 @@ Expected<Value> frame_offset(const WinBound& b, Ctx& ctx, bool start)
     if (v.null) {
         return sql_error("22004", std::format("frame {} offset must not be null", which));
     }
-    const bool neg = is_integer(v.type) ? v.i < 0 : is_float(v.type) ? v.f < 0 : v.n.sign() < 0;
+    const bool neg = is_integer(v.type) ? v.i < 0 : is_float(v.type) ? v.f < 0 || std::isnan(v.f) : v.n.sign() < 0;
     if (neg) {
         return sql_error("22013", std::format("frame {} offset must not be negative", which));
     }
@@ -417,11 +482,13 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
             const Value key = kv.cell(part[pos], np);
             if (key.null) return size_t(after ? ge[pos] : gs[pos]);
             const int dir = ws.desc[0] ? -1 : 1;
-            LOGOS_TRY(auto t, moved(key, n, sign * dir));
+            bool every = false;
+            LOGOS_TRY(auto t, moved(key, n, sign * dir, every, ctx.pool));
             // The non-null rows' span of the partition.
             size_t lo = 0, hi = m;
             while (lo < m && kv.cell(part[lo], np).null) lo++;
             while (hi > lo && kv.cell(part[hi - 1], np).null) hi--;
+            if (every) return after ? hi : lo;
             if (!t) return size_t(sign * dir > 0 ? (after ? hi : hi) : lo);
             // The first row past the bound: dir*cmp(key, t) > 0 (after) or >= 0.
             size_t a = lo, b = hi;
@@ -480,7 +547,9 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
                     break;
                 case WinFn::cume_dist: r = Value::of_float(TypeId::float8, double(ge[pos]) / double(m)); break;
                 case WinFn::ntile: {
-                    const Value k = arg(pos, 0);
+                    // PostgreSQL's: the count is the partition's first row's
+                    // (Q-R11: it was read on every row).
+                    const Value k = arg(0, 0);
                     if (k.null) {
                         r = Value::null_of(TypeId::int4);
                         break;
@@ -538,7 +607,11 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
                         const Value v = ws.agg.arg ? arg(added, 0) : Value{};
                         LOGOS_TRY_VOID(accumulate(ws.agg, st, v, nullptr, 0, ctx.pool));
                     }
-                    LOGOS_TRY(r, result(ws.agg, st));
+                    // The result may view the state (array_agg's, string_agg's
+                    // text), which grows and is reset: the row's own copy
+                    // (Q-R11: dangling views, a crash).
+                    LOGOS_TRY(auto v, result(ws.agg, st, ctx.pool));
+                    r = own(v, ctx.pool);
                     break;
                 }
             }
@@ -552,9 +625,30 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
 // order as a scan would give them.
 Expected<bool> run_index_scan(const Plan& p, RowRef outer, Ctx& ctx, const Sink& sink)
 {
-    LOGOS_TRY(auto ids, index_row_ids(*ctx.st, p.index, p.exprs, p.lo, p.lo_strict, p.hi, p.hi_strict, p.in_items, outer, ctx));
+    std::vector<int64_t> ids;
     bool stopped = false;
+    if (p.gin) {
+        // GIN (docs/sql-gin-design.md, G3): the query's entries' rows; with no entry
+        // that restricts, every row (the table's scan).
+        LOGOS_TRY(auto q, eval(*p.gin->query, outer, ctx));
+        LOGOS_TRY(auto gq, gin_query(GinOpclass(p.gin->opclass), GinStrategy(p.gin->strategy), q));
+        if (gq.mode == GinQuery::Mode::none) return true;
+        if (gq.mode == GinQuery::Mode::scan) {
+            LOGOS_TRY_VOID(ctx.st->stream(*p.table, [&](int64_t, RowRef row) -> Expected<bool> {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+                LOGOS_TRY(bool more, sink(row));
+                stopped = !more;
+                return more;
+            }, p.cols_used.get()));
+            return !stopped;
+        }
+        LOGOS_TRY(ids, ctx.st->gin_lookup(p.index, gq));
+    }
+    else {
+        LOGOS_TRY(ids, index_row_ids(*ctx.st, p.index, p.exprs, p.lo, p.lo_strict, p.hi, p.hi_strict, p.in_items, outer, ctx));
+    }
     LOGOS_TRY_VOID(ctx.st->fetch(*p.table, ids, [&](int64_t, RowRef row) -> Expected<bool> {
+        if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         LOGOS_TRY(bool more, sink(row));
         stopped = !more;
         return more;
@@ -613,6 +707,23 @@ Expected<int64_t> count_of(const BExprP& e, Ctx& ctx, std::string_view what)
 
 }
 
+// docs/sql-interrupt.md: 57014 once the statement's interrupt was
+// requested or its deadline passed.
+Expected<void> Ctx::poll_interrupt()
+{
+    if (!interrupt) {
+        return {};
+    }
+    if (interrupt->requested()) {
+        interrupt->clear();   // consumed (docs/sql-interrupt.md, I3)
+        return sql_error("57014", "canceling statement due to user request");
+    }
+    if (deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline) {
+        return sql_error("57014", "canceling statement due to statement timeout");
+    }
+    return {};
+}
+
 Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
 {
     if (p.jit) [[unlikely]] {
@@ -625,6 +736,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             if (p.index) return run_index_scan(p, RowRef{}, ctx, sink);
             bool stopped = false;
             LOGOS_TRY_VOID(ctx.st->stream(*p.table, [&](int64_t, RowRef row) -> Expected<bool> {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 LOGOS_TRY(bool more, sink(row));
                 stopped = !more;
                 return more;
@@ -635,6 +747,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
         case PK::values: {
             Row row;
             for (const auto& r: p.rows) {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 row.clear();
                 for (const auto& e: r) {
                     LOGOS_TRY(auto v, eval(*e, RowRef{}, ctx));
@@ -715,6 +828,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             Row key(p.exprs.size());
             const std::span<Value> joined_right(joined.data() + lw, rw);
             auto try_pair = [&](size_t ri, bool& any) -> Expected<bool> {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 right.decode(ri, joined_right);
                 if (p.pred) {
                     LOGOS_TRY(bool ok, eval_pred(*p.pred, joined, ctx));
@@ -775,8 +889,14 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             std::vector<AggState> states;
             std::vector<Seen> seen(p.aggs.size());
             for (size_t a = 0; a < p.aggs.size(); a++) {
-                if (p.aggs[a].distinct) {
-                    const SqlType t[2] = {SqlType{TypeId::int8}, p.aggs[a].arg->type};
+                const AggSpec& sp = p.aggs[a];
+                if (sp.distinct && sp.raw) {
+                    std::vector<SqlType> t{SqlType{TypeId::int8}, sp.raw->type};
+                    if (sp.raw2) t.push_back(sp.raw2->type);
+                    seen[a].set = RowSet(t);
+                }
+                else if (sp.distinct) {
+                    const SqlType t[2] = {SqlType{TypeId::int8}, sp.arg->type};
                     seen[a].set = RowSet(t);
                 }
             }
@@ -792,6 +912,8 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 for (const auto& k: sp.order) t.push_back(k->type);
                 t.push_back(sp.arg ? sp.arg->type : SqlType{TypeId::int8});
                 t.push_back(sp.arg2 ? sp.arg2->type : SqlType{TypeId::int8});
+                if (sp.raw) t.push_back(sp.raw->type);
+                if (sp.raw2) t.push_back(sp.raw2->type);
                 ordered[a] = Rows(t);
             }
             Row okeys;
@@ -818,13 +940,19 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                         LOGOS_TRY(v2, eval(*spec.arg2, r, ctx));
                     }
                     if (!spec.order.empty()) {
-                        okeys.assign(spec.order.size() + 3, Value{});
+                        okeys.assign(spec.order.size() + 3 + (spec.raw ? 1 : 0) + (spec.raw2 ? 1 : 0), Value{});
                         okeys[0] = Value::of_int(TypeId::int8, int64_t(g.first));
                         for (size_t k = 0; k < spec.order.size(); k++) {
                             LOGOS_TRY(okeys[k + 1], eval(*spec.order[k], r, ctx));
                         }
                         okeys[spec.order.size() + 1] = spec.arg ? v : Value::null_of(TypeId::int8);
                         okeys[spec.order.size() + 2] = spec.arg2 ? v2 : Value::null_of(TypeId::int8);
+                        if (spec.raw) {
+                            LOGOS_TRY(okeys[spec.order.size() + 3], eval(*spec.raw, r, ctx));
+                        }
+                        if (spec.raw2) {
+                            LOGOS_TRY(okeys[spec.order.size() + 4], eval(*spec.raw2, r, ctx));
+                        }
                         LOGOS_TRY(uint32_t x, ordered[a].append(okeys));
                         (void)x;
                         continue;
@@ -865,12 +993,13 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     }
                     return false;
                 });
-                Row cells(nk + 3);
+                const size_t nraw = (spec.raw ? 1 : 0) + (spec.raw2 ? 1 : 0);
+                Row cells(nk + 3 + nraw);
                 for (uint32_t i: idx) {
                     rs.decode(i, cells);
                     const int64_t g = cells[0].i;
                     LOGOS_TRY_VOID(accumulate(spec, states[size_t(g) * na + a], cells[nk + 1], &seen[a], g, ctx.pool,
-                                              &cells[nk + 2]));
+                                              &cells[nk + 2], std::span<const Value>(cells.data() + nk + 3, nraw)));
                 }
             }
             size_t ngroups = groups.size();
@@ -888,7 +1017,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 size_t at = p.exprs.size();
                 for (size_t a = 0; a < na; a++) {
                     const AggState& st = states[g * na + a];
-                    LOGOS_TRY(out[at++], result(p.aggs[a], st));
+                    LOGOS_TRY(out[at++], result(p.aggs[a], st, ctx.pool));
                     for (size_t w = 0; w < p.aggs[a].witnesses.size(); w++) {
                         out[at++] = w < st.witness.size() ? st.witness[w] : Value::null_of(p.aggs[a].witnesses[w]->type.id);
                     }
@@ -1037,6 +1166,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             Rows log(p.types);
             bool stopped = false;
             auto add = [&](RowRef r) -> Expected<bool> {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 if (!p.all) {
                     LOGOS_TRY(bool fresh, seen.insert(r));
                     if (!fresh) return true;
@@ -1054,6 +1184,8 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             (void)r1;
             size_t from = 0;
             while (!stopped && from < log.size()) {
+                // An iteration that adds nothing new still counts (I1).
+                LOGOS_TRY_VOID(ctx.poll_interrupt());
                 const size_t to = log.size();
                 ctx.worktables[p.cte] = Ctx::WorkTable{&log, from, to};
                 LOGOS_TRY(bool r2, run(*p.in2, ctx, add));
@@ -1071,6 +1203,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
             const auto w = it->second;
             Row out(w.rows->arity());
             for (size_t i = w.from; i < w.to; i++) {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 w.rows->decode(i, out);
                 LOGOS_TRY(bool m, sink(out));
                 if (!m) return false;
@@ -1227,6 +1360,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 if (from.null || to.null || (has_step && step.null)) return true;
                 std::copy(r.begin(), r.end(), out.begin());
                 auto emit = [&](Value v) -> Expected<bool> {
+                    if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                     out[w] = v;
                     return sink(out);
                 };
@@ -1245,11 +1379,14 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 }
                 if (p.series && t == TypeId::numeric) {
                     const Numeric d = has_step ? step.n : Numeric::of_int(1);
+                    LOGOS_TRY_VOID(series_bounds(from.n, to.n, d));
                     if (d.sign() == 0) return sql_error("22023", "step size cannot equal zero");
                     for (Numeric x = from.n; d.sign() > 0 ? compare(x, to.n) <= 0 : compare(x, to.n) >= 0;) {
                         LOGOS_TRY(bool m, emit(Value::of_numeric(x)));
                         if (!m) return false;
-                        LOGOS_TRY(x, add(x, d));
+                        auto nx = add(x, d, ctx.pool);
+                        if (!nx) break;   // past numeric's range: past the stop too
+                        x = *nx;
                     }
                     return true;
                 }
@@ -1265,11 +1402,20 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 }
                 if (t == TypeId::float8) {
                     const double a = from.f, b = to.f, d = has_step ? step.f : (a <= b ? 1.0 : -1.0);
+                    // A step below the spacing of doubles at x leaves x as it is
+                    // (M-R13: an endless range): an error, as a step of zero.
+                    auto stuck = [&](double x) { return x + d == x; };
                     if (d > 0) {
-                        for (double x = a; x < b; x += d) { LOGOS_TRY(bool m, emit(Value::of_float(t, x))); if (!m) return false; }
+                        for (double x = a; x < b; x += d) {
+                            if (stuck(x)) return sql_error("22023", "the range's step does not change its value");
+                            LOGOS_TRY(bool m, emit(Value::of_float(t, x))); if (!m) return false;
+                        }
                     }
                     else if (d < 0) {
-                        for (double x = a; x > b; x += d) { LOGOS_TRY(bool m, emit(Value::of_float(t, x))); if (!m) return false; }
+                        for (double x = a; x > b; x += d) {
+                            if (stuck(x)) return sql_error("22023", "the range's step does not change its value");
+                            LOGOS_TRY(bool m, emit(Value::of_float(t, x))); if (!m) return false;
+                        }
                     }
                     else if (a == b) {
                         return emit(Value::of_float(t, a));
@@ -1293,16 +1439,18 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     }
                 }
                 else {
-                    const int64_t a = from.i, b = to.i, d = has_step ? step.i : (a <= b ? 1 : -1);
+                    // In 128 bits: `b - x` and `-d` overflowed for far bounds or
+                    // a step of INT64_MIN (M-R13: values were dropped).
+                    const __int128 a = from.i, b = to.i, d = has_step ? step.i : (a <= b ? 1 : -1);
                     if (d > 0) {
-                        for (int64_t x = a; x < b; x = (b - x > d) ? x + d : b) {
-                            LOGOS_TRY(bool m, emit(Value::of_int(t, x)));
+                        for (__int128 x = a; x < b; x += d) {
+                            LOGOS_TRY(bool m, emit(Value::of_int(t, int64_t(x))));
                             if (!m) return false;
                         }
                     }
                     else if (d < 0) {
-                        for (int64_t x = a; x > b; x = (x - b > -d) ? x + d : b) {
-                            LOGOS_TRY(bool m, emit(Value::of_int(t, x)));
+                        for (__int128 x = a; x > b; x += d) {
+                            LOGOS_TRY(bool m, emit(Value::of_int(t, int64_t(x))));
                             if (!m) return false;
                         }
                     }
@@ -1328,6 +1476,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 std::optional<ArrayView::Iterator> it;
                 int32_t pos{};
                 std::string rec;   // _pg_expandarray's record, the current row's
+                std::shared_ptr<const std::vector<std::vector<Value>>> rows;   // json's
             };
             std::vector<Gen> gens(n);   // not resized: `it` points into its `av`
             Row out(w + n);
@@ -1337,7 +1486,22 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     Gen& g = gens[k];
                     g.live = false;
                     g.pos = 0;
-                    Value a[3];
+                    if (c.jtable) {
+                        // JSON_TABLE (J4.3): its rows once, a column each SrfCall.
+                        if (k > 0 && c.col > 0) g.rows = gens[k - 1].rows;
+                        else {
+                            std::vector<Value> av;
+                            for (const auto& x: c.args) {
+                                LOGOS_TRY(auto v, eval(*x, r, ctx));
+                                av.push_back(v);
+                            }
+                            LOGOS_TRY(auto rows, json_table_rows(*c.jtable, av, ctx));
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        }
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
+                    Value a[5];
                     bool null = false;
                     for (size_t j = 0; j < c.args.size(); j++) {
                         LOGOS_TRY(a[j], eval(*c.args[j], r, ctx));
@@ -1345,6 +1509,26 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     }
                     if (null) continue;
                     if (c.kind == SrfCall::Kind::none) {
+                        continue;
+                    }
+                    if (c.kind == SrfCall::Kind::regexp_matches) {
+                        LOGOS_TRY(auto rows, pgre::matches_rows(std::span<const Value>(a, c.args.size()), ctx));
+                        g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
+                    if (c.kind == SrfCall::Kind::json) {
+                        // A FROM's function of columns: one SrfCall a column, the
+                        // rows made once.
+                        const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::json && prev->args[0] == c.args[0]) {
+                            g.rows = gens[k - 1].rows;
+                        }
+                        else {
+                            LOGOS_TRY(auto rows, json_rows(c.jsrf, std::span<const Value>(a, c.args.size()), ctx.pool, JsonEnv{&ctx.zone(), ctx.notices}));
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        }
+                        g.live = !g.rows->empty();
                         continue;
                     }
                     if (c.kind != SrfCall::Kind::series) {
@@ -1357,6 +1541,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                         g.nx = a[0].n;
                         g.nto = a[1].n;
                         g.nd = c.args.size() == 3 ? a[2].n : Numeric::of_int(1);
+                        LOGOS_TRY_VOID(series_bounds(g.nx, g.nto, g.nd));
                         if (g.nd.sign() == 0) return sql_error("22023", "step size cannot equal zero");
                         g.live = g.nd.sign() > 0 ? compare(g.nx, g.nto) <= 0 : compare(g.nx, g.nto) >= 0;
                     }
@@ -1378,6 +1563,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                 }
                 std::copy(r.begin(), r.end(), out.begin());
                 for (;;) {
+                    if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                     bool any = false;
                     for (size_t k = 0; k < n; k++) {
                         const SrfCall& c = p.srfs[k];
@@ -1392,8 +1578,12 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                             case SrfCall::Kind::series:
                                 if (c.type.id == TypeId::numeric) {
                                     o = Value::of_numeric(g.nx);
-                                    LOGOS_TRY(g.nx, add(g.nx, g.nd));
-                                    g.live = g.nd.sign() > 0 ? compare(g.nx, g.nto) <= 0 : compare(g.nx, g.nto) >= 0;
+                                    // A step past numeric's range ends the series: the
+                                    // stop is within it (PostgreSQL's NumericVar has no
+                                    // bound there).
+                                    auto nx = add(g.nx, g.nd, ctx.pool);
+                                    g.live = nx && (g.nd.sign() > 0 ? compare(*nx, g.nto) <= 0 : compare(*nx, g.nto) >= 0);
+                                    if (nx) g.nx = *nx;
                                 }
                                 else if (c.type.id == TypeId::timestamp || c.type.id == TypeId::timestamptz) {
                                     o = Value::of_int(c.type.id, int64_t(g.x));
@@ -1413,6 +1603,18 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                                 g.live = *g.it != g.av->end();
                                 break;
                             case SrfCall::Kind::none: break;
+                            case SrfCall::Kind::regexp_matches:
+                            case SrfCall::Kind::json: {
+                                const auto& row = (*g.rows)[size_t(g.pos++)];
+                                if (c.col >= 0) o = row[size_t(c.col)];
+                                else if (row.size() == 1) o = row[0];
+                                else {
+                                    g.rec = make_record(row);
+                                    o = Value::of_text(TypeId::record, g.rec);
+                                }
+                                g.live = size_t(g.pos) < g.rows->size();
+                                break;
+                            }
                             case SrfCall::Kind::expand_array: {
                                 const Value fs[2] = {**g.it, Value::of_int(TypeId::int4, ++g.pos)};
                                 g.rec = make_record(fs);

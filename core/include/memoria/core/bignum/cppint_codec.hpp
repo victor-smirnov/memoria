@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,9 +27,25 @@ template <typename> class ValueCodec;
 
 namespace mp = boost::multiprecision;
 
+// (M-R20: the specialization took `unsigned` bit counts where Boost's
+// backend takes std::size_t, so it matched no cpp_int at all.)
+//
+// The encoding (M-R20: the old one wrote one length byte for up to 256
+// magnitude bytes, so 2^2047 decoded as 0, and length() read a 4-byte length
+// in another byte order than decode()):
+//
+//   header h < 126           the value h (0..125)
+//   126 <= h < 252           the value -(h - 125) (-1..-126)
+//   252 / 253, n, n bytes    a positive / negative magnitude of n <= 255 bytes
+//   254 / 255, n (4 bytes),  a positive / negative magnitude of n bytes
+//   n bytes
+//
+// Magnitudes and the 4-byte length are little-endian. `limit` is the end of
+// the buffer: an encoding that does not fit before it has length 0 and
+// decodes to nothing.
 template <
-        unsigned MinDigits,
-        unsigned MaxDigits,
+        std::size_t MinDigits,
+        std::size_t MaxDigits,
         mp::cpp_integer_type SignType,
         mp::cpp_int_check_type Checked,
         class Allocator,
@@ -50,113 +67,79 @@ public:
         return ValuePtr(buffer + idx, length(buffer, idx, -1ull));
     }
 
-    size_t length(const T* buffer, size_t idx, size_t limit) const
+    size_t length(const T* buffer, size_t idx, size_t limit = -1ull) const
     {
-        auto head = buffer[idx];
-        if (head < 252) {
-            return 1;
+        if (idx >= limit) {
+            return 0;
         }
-        else if (head < 254) {
-            return buffer[idx + 1] + 2;
+        const auto head = buffer[idx];
+        size_t n;
+        if (head < 252u) {
+            n = 1;
+        }
+        else if (head < 254u) {
+            if (limit - idx < 2) {
+                return 0;
+            }
+            n = 2 + size_t(buffer[idx + 1]);
         }
         else {
-            size_t len = 0;
-            for (size_t c = idx + 1; c < idx + 4; c++)
-            {
-                len |= buffer[c];
-                len <<= 8;
+            if (limit - idx < 5) {
+                return 0;
             }
-
-            return len + 5;
+            n = 5 + size_t(read_u32(buffer, idx + 1));
         }
+        return n <= limit - idx ? n : 0;
     }
 
     size_t length(const V& value) const
     {
-        auto size       = value.backend().size();
-        auto limbs      = value.backend().limbs();
-        bool negative   = value.sign() == -1;
-
-        using LimbType  = decltype(*limbs);
-
-        if (size == 1u)
-        {
-            if (!negative)
-            {
-                if (limbs[0] < 126ul)
-                {
-                    return 1;
-                }
-                else {
-                    return 2 + byte_length(limbs, size);
-                }
-            }
-            else {
-                if (limbs[0] < 127ul)
-                {
-                    return 1;
-                }
-                else {
-                    return 2 + byte_length(limbs, size);
-                }
-            }
+        if (value >= 0 && value < 126) {
+            return 1;
         }
-        else if (size <= 256u / sizeof(LimbType))
-        {
-            return 2 + byte_length(limbs, size);
+        if (value < 0 && value > -127) {
+            return 1;
         }
-        else {
-            return 5 + byte_length(limbs, size);
-        }
+        const size_t n = magnitude_bytes(value);
+        return n <= 255 ? 2 + n : 5 + n;
     }
 
     size_t decode(const T* buffer, V& value, size_t idx, size_t limit) const
     {
+        if (length(buffer, idx, limit) == 0) {
+            return 0;
+        }
         return decode(buffer, value, idx);
     }
 
     size_t decode(const T* buffer, V& value, size_t idx) const
     {
-        auto header = buffer[idx];
-
-        if (header < 126u)
-        {
-            value = (unsigned long long)header;
+        const auto head = buffer[idx];
+        if (head < 126u) {
+            value = static_cast<unsigned>(head);
             return 1;
         }
-        else if (header < 252u)
-        {
-            value = -(header - 125);
+        if (head < 252u) {
+            value = -static_cast<int>(head - 125u);
             return 1;
         }
-        else if (header < 254u)
-        {
-            idx++;
-
-            size_t len = buffer[idx++];
-
-            deserialize(buffer, value, idx, len);
-
-            value.backend().sign(header == 253u);
-
-            return len + 2;
+        size_t header, n;
+        if (head < 254u) {
+            header = 2;
+            n = buffer[idx + 1];
         }
         else {
-            idx++;
-
-            size_t len = 0;
-
-            for (uint32_t c = 0; c < 4; c++)
-            {
-                len |= ((size_t)buffer[idx++]) << (c << 3);
-            }
-
-            deserialize(buffer, value, idx, len);
-
-            value.backend().sign(header == 255u);
-
-            return len + 5;
+            header = 5;
+            n = read_u32(buffer, idx + 1);
         }
+        value = 0;
+        if (n > 0) {
+            mp::import_bits(value, buffer + idx + header, buffer + idx + header + n, 8, false);
+        }
+        if (head == 253u || head == 255u) {
+            value = -value;
+        }
+        return header + n;
     }
 
     size_t encode(T* buffer, const ValuePtr& value, size_t idx) const
@@ -172,68 +155,31 @@ public:
 
     size_t encode(T* buffer, const V& value, size_t idx) const
     {
-        auto size       = value.backend().size();
-        auto limbs      = value.backend().limbs();
-        bool negative   = value.sign() == -1;
-        using LimbType  = decltype(*limbs);
-
-        if (size == 1u)
-        {
-            if (!negative)
-            {
-                if (limbs[0] < 126ul)
-                {
-                    buffer[idx] = limbs[0];
-                    return 1;
-                }
-                else {
-                    buffer[idx]     = 252u;
-
-                    size_t len = serialize_limb(buffer, limbs[0], idx + 2);
-
-                    buffer[idx + 1] = len;
-
-                    return 2 + len;
-                }
-            }
-            else {
-                if (limbs[0] < 127ul)
-                {
-                    buffer[idx] = limbs[0] + 125u;
-                    return 1;
-                }
-                else {
-                    buffer[idx] = 253u;
-
-                    size_t len = serialize_limb(buffer, limbs[0], idx + 2);
-
-                    buffer[idx + 1] = len;
-
-                    return 2 + len;
-                }
-            }
+        if (value >= 0 && value < 126) {
+            buffer[idx] = static_cast<T>(value.template convert_to<unsigned>());
+            return 1;
         }
-        else if (size <= 256u/sizeof(LimbType))
-        {
-            size_t len = serialize(buffer, value, idx + 2);
-
+        if (value < 0 && value > -127) {
+            buffer[idx] = static_cast<T>(125 + (-value).template convert_to<unsigned>());
+            return 1;
+        }
+        const bool negative = value < 0;
+        const V magnitude = negative ? V(-value) : value;
+        const size_t n = magnitude_bytes(magnitude);
+        const size_t header = n <= 255 ? 2 : 5;
+        if (header == 2) {
             buffer[idx] = negative ? 253u : 252u;
-            buffer[idx + 1] = len;
-
-            return 2 + len;
+            buffer[idx + 1] = static_cast<T>(n);
         }
         else {
-            size_t len = serialize(buffer, value, idx + 5);
-
-            buffer[idx++] = negative ? 255u : 254u;
-
-            for (size_t c = 0; c < 4; c++)
-            {
-                buffer[idx++] = len >> (c << 3);
+            buffer[idx] = negative ? 255u : 254u;
+            for (size_t c = 0; c < 4; c++) {
+                buffer[idx + 1 + c] = static_cast<T>(n >> (c * 8));
             }
-
-            return 5 + len;
         }
+        auto end = mp::export_bits(magnitude, buffer + idx + header, 8, false);
+        (void)end;
+        return header + n;
     }
 
     void move(T* buffer, size_t from, size_t to, size_t size) const
@@ -247,68 +193,23 @@ public:
     }
 
 private:
-
-    static size_t serialize_limb(T* buffer, unsigned long value, size_t idx)
+    static size_t read_u32(const T* buffer, size_t idx)
     {
-        uint32_t len = bytes(value);
-
-        for (uint32_t c = 0; c < len; c++)
-        {
-            buffer[idx++] = value >> (c << 3);
+        size_t len = 0;
+        for (size_t c = 0; c < 4; c++) {
+            len |= size_t(buffer[idx + c]) << (c * 8);
         }
-
         return len;
     }
 
-    static size_t serialize_limb(T* buffer, unsigned long long value, size_t idx)
+    // The bytes of |value|'s magnitude, 1 for 0.
+    static size_t magnitude_bytes(const V& value)
     {
-        uint32_t len = bytes(value);
-
-        for (uint32_t c = 0; c < len; c++)
-        {
-            buffer[idx++] = value >> (c << 3);
+        const V m = value < 0 ? V(-value) : value;
+        if (m == 0) {
+            return 1;
         }
-
-        return len;
-    }
-
-    static size_t serialize(T* buffer, const V& value, size_t idx)
-    {
-        auto end = mp::export_bits(value, buffer + idx, 8, false);
-        return (size_t)(end - (buffer + idx));
-    }
-
-    static void deserialize(const T* buffer, V& value, size_t idx, size_t len)
-    {
-        mp::import_bits(value, buffer + idx, buffer + idx + len, 8, false);
-    }
-
-    constexpr static uint32_t msb(unsigned digits)
-    {
-        return 31 - __builtin_clz(digits);
-    }
-
-    constexpr static    uint32_t msb(unsigned long digits)
-    {
-        return 63 - __builtin_clzl(digits);
-    }
-
-    constexpr static uint32_t msb(unsigned long long digits)
-    {
-        return 63 - __builtin_clzll(digits);
-    }
-
-    template <typename T>
-    constexpr static uint32_t bytes(T digits)
-    {
-        uint32_t v = msb(digits) + 1;
-        return (v >> 3) + ((v & 0x7) != 0);
-    }
-
-    template <typename T>
-    constexpr static uint32_t byte_length(const T* data, unsigned size)
-    {
-        return bytes(data[size - 1]) + (size - 1) * sizeof(T);
+        return (mp::msb(m) / 8) + 1;
     }
 };
 

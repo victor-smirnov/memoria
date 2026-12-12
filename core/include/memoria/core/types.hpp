@@ -25,6 +25,8 @@
 #include <sstream>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 #include <exception>
 #include <stdint.h>
 
@@ -134,8 +136,62 @@ struct SerializationData {
     SerializationData(): buf(nullptr), total(0) {}
 };
 
+// The reader of a serialized block (a memory image's). Bounded (M-R20,
+// M-R18's open item: a bare pointer, and the sizes a block's own bytes gave
+// were written into the block unchecked): `end` ends the source, `dst_begin`
+// and `dst_end` the block written into; a copy past either is not made, and
+// `overrun` says so (the loader refuses the block: CORRUPT_DATA). Null bounds
+// are no bounds. The packed allocators check that their layouts lie in the
+// block, so no pointer the bytes give leads out of it.
 struct DeserializationData {
-    const char* buf;
+    const char* buf{};
+    const char* end{};
+    const char* dst_begin{};
+    const char* dst_end{};
+    bool overrun{false};
+    const char* why{};   // what overran
+    // The packed allocators read so far, in the block: a nested one's parent
+    // is one of them (its offset is the bytes', and leads anywhere).
+    std::vector<const void*> allocators;
+
+    void refuse(const char* reason) noexcept
+    {
+        if (!overrun) {
+            overrun = true;
+            why = reason;
+        }
+    }
+
+    // `n` bytes from the source to `dst`; false (nothing copied) past a bound.
+    bool copy(void* dst, size_t n) noexcept
+    {
+        const char* d = static_cast<const char*>(dst);
+        if (overrun) {
+            return false;
+        }
+        if (end && n > static_cast<size_t>(end - buf)) {
+            refuse("a read past the bytes");
+            return false;
+        }
+        // A write into the block stays in it. A destination outside it is
+        // a reader's local (an ID's atoms); the packed structures' pointers
+        // into the block come from layouts checked to lie in it.
+        const uintptr_t ud = reinterpret_cast<uintptr_t>(d);
+        if (dst_end && ud >= reinterpret_cast<uintptr_t>(dst_begin) && ud <= reinterpret_cast<uintptr_t>(dst_end)
+            && n > static_cast<size_t>(reinterpret_cast<uintptr_t>(dst_end) - ud))
+        {
+            refuse("a write past the block");
+            return false;
+        }
+        std::memmove(dst, buf, n);
+        buf += n;
+        return true;
+    }
+
+    // A count from the source, as a byte size: a negative one overruns.
+    static size_t bytes(int64_t count, size_t size) noexcept {
+        return count < 0 ? SIZE_MAX : static_cast<size_t>(count) * size;
+    }
 };
 
 enum class WalkDirection {

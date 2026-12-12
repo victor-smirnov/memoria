@@ -23,6 +23,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <bit>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -236,4 +238,26 @@ TEST_CASE("sql dense row: large values moved out read the same", "[sql-dense]")
         // Without a table to read from: refused, not read past.
         if (moved) CHECK(!dense::decode(types, bytes, back));
     }
+}
+
+// M-R18 (docs/memoria-review.md): the null map's words were read before the
+// row's size was checked: an 8-byte row declaring 65535 columns read 1023
+// words past it. The row ends at a page that cannot be read.
+TEST_CASE("M-R18: a dense row declaring more map words than it has", "[sql-dense][memoria-review]")
+{
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    void* mem = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(mem != MAP_FAILED);
+    REQUIRE(mprotect(static_cast<uint8_t*>(mem) + page, page, PROT_NONE) == 0);
+    uint8_t* row = static_cast<uint8_t*>(mem) + page - 8;
+    const uint64_t w0 = uint64_t(0xFFFF) << 48;
+    std::memcpy(row, &w0, 8);
+
+    std::vector<SqlType> types(4, SqlType{TypeId::int8});
+    std::vector<Value> back(types.size());
+    auto r = dense::decode(types, std::span<const uint8_t>(row, 8), back);
+    CHECK(!r);
+    std::vector<uint64_t> rids;
+    CHECK(!dense::moved_values(types, std::span<const uint8_t>(row, 8), rids));
+    munmap(mem, 2 * page);
 }

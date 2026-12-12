@@ -37,6 +37,12 @@
 
 namespace memoria::sql {
 
+// Whether `bytes` are an array's: a known element type, and every element
+// inside them, the last ending at their end. Arrays read from a store or a
+// file are checked with it (M-R18: their element count and lengths were
+// trusted, and read past the cell); ArrayView reads without bounds.
+bool valid_array(std::string_view bytes) noexcept;
+
 class ArrayView {
 public:
     // An array's bytes (Value::s); nullopt when they are not one.

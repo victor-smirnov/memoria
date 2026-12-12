@@ -17,6 +17,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <cerrno>
+#include <sys/stat.h>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -28,10 +31,58 @@
 #include <sstream>
 
 #include <unistd.h>
+#include <utility>
 
 namespace memoria::msql {
 
 namespace {
+
+// The statement is a COPY ... FROM STDIN: its words outside quotes and
+// comments, "copy" first and "from stdin" after.
+bool copy_from_stdin(std::string_view sql)
+{
+    std::vector<std::string> words, last;   // the statement's; the one before a ";"
+    std::string w;
+    auto end_word = [&] {
+        if (!w.empty()) words.push_back(std::exchange(w, {}));
+    };
+    for (size_t i = 0; i < sql.size(); i++) {
+        const char c = sql[i];
+        if (c == '\'' || c == '"') {
+            end_word();
+            const auto close = sql.find(c, i + 1);
+            if (close == std::string_view::npos) break;
+            words.push_back(std::string(1, c));
+            i = close;
+        }
+        else if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+            end_word();
+            const auto nl = sql.find('\n', i);
+            if (nl == std::string_view::npos) break;
+            i = nl;
+        }
+        else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+            end_word();
+            const auto close = sql.find("*/", i + 2);
+            if (close == std::string_view::npos) break;
+            i = close + 1;
+        }
+        else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+            w += char(std::tolower(static_cast<unsigned char>(c)));
+        }
+        else {
+            end_word();
+            if (c == ';' && !words.empty()) last = std::exchange(words, {});
+        }
+    }
+    end_word();
+    if (words.empty()) words = std::move(last);
+    if (words.empty() || words[0] != "copy") return false;
+    for (size_t k = 1; k + 1 < words.size(); k++) {
+        if (words[k] == "from" && words[k + 1] == "stdin") return true;
+    }
+    return false;
+}
 
 std::string trim(std::string_view s)
 {
@@ -116,6 +167,7 @@ const char* HelpText =
     "  \\e                     edit the query buffer (or the last query) with $EDITOR\n"
     "\n"
     "Input/Output\n"
+    "  \\copy ...              COPY with the client's file: \\copy t FROM 'f' (CSV), \\copy (query) TO 'f'\n"
     "  \\i FILE                run the commands of the file\n"
     "  \\ir FILE               as \\i, the path relative to the script it is in\n"
     "  \\o [FILE]              send results to the file (none: to the terminal)\n"
@@ -212,6 +264,7 @@ void Shell::report(const RunError& e, const std::string& where)
     text += error_position_text(e.query, e.position);
     if (!e.detail.empty()) text += "DETAIL:  " + e.detail + "\n";
     if (!e.hint.empty()) text += "HINT:  " + e.hint + "\n";
+    if (!e.context.empty()) text += "CONTEXT:  " + e.context + "\n";
     std::cout.flush();
     std::cerr << text;
     std::cerr.flush();
@@ -269,8 +322,9 @@ bool Shell::query_rows(const std::string& sql, ResultSet& rs, const std::string&
     return got;
 }
 
-Shell::End Shell::statement(const std::string& sql, const std::string& where)
+Shell::End Shell::statement(const std::string& sql, const std::string& where_given)
 {
+    std::string where = where_given;
     if (!conn_) {
         report(RunError{"ERROR", "08003", "no connection to the database (\\c TARGET)", {}, {}}, where);
         return on_error_stop() ? End::error_stop : End::done;
@@ -280,7 +334,35 @@ Shell::End Shell::statement(const std::string& sql, const std::string& where)
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::string out;
+    // COPY TO STDOUT's data: the query output's, before its tag. COPY FROM
+    // STDIN's: the source's lines up to "\." (psql's handleCopyIn).
+    // psql prints no tag for a COPY whose data went to the query output.
+    bool copied_out = false;
+    conn_->copy_io.out = [&](std::string_view b) {
+        out.append(b);
+        copied_out = true;
+    };
+    // A COPY that began reading and failed: the rest of its data read up to
+    // "\." (psql sends it all before the server's error).
+    enum class Copying: uint8_t { no, reading, ended } copying = Copying::no;
+    conn_->copy_io.in = [this, &copying]() -> std::optional<std::string> {
+        std::string l;
+        copying = Copying::reading;
+        if (!copy_lines_ || !copy_lines_(l) || l == "\\." || l == "\\.\r") {
+            copying = Copying::ended;
+            return std::nullopt;
+        }
+        return l + "\n";
+    };
+    copy_banner_ = false;
+    if (copy_override_.in) conn_->copy_io.in = copy_override_.in;
+    if (copy_override_.out) conn_->copy_io.out = copy_override_.out;
+    struct ResetCopy {
+        Connection& c;
+        ~ResetCopy() { c.copy_io = {}; }
+    } reset_copy{*conn_};
     auto err = conn_->run(sql, [&](ResultSet&& rs) {
+        if (copying != Copying::no && !copy_override_.in && where_now_) where = where_now_();
         print_notices(where);
         std::ostringstream ss;
         if (rs.has_rows) {
@@ -295,11 +377,36 @@ Shell::End Shell::statement(const std::string& sql, const std::string& where)
             print_result(rs, o, ss);
         }
         const bool dml = rs.tag.starts_with("INSERT") || rs.tag.starts_with("UPDATE") || rs.tag.starts_with("DELETE");
-        if ((!rs.has_rows || dml) && !quiet() && !rs.tag.empty()) ss << rs.tag << "\n";
+        // Q-R21: one that wrote nothing printed its tag.
+        const bool copy_to_output = (copied_out || rs.copy_out) && !copy_override_.out && rs.tag.starts_with("COPY ");
+        if ((!rs.has_rows || dml) && !quiet() && !rs.tag.empty() && !copy_to_output) ss << rs.tag << "\n";
+        copied_out = false;
         out += ss.str();
     });
+    // A COPY FROM STDIN that failed before it read (no table, a bad option,
+    // an aborted transaction): its data is skipped up to "\." as psql does
+    // (Q-R21: the lines ran as SQL, "\." was an invalid command, and the
+    // statement after it was lost).
+    const bool unread = err && copying == Copying::no && !copy_override_.in && copy_from_stdin(sql);
+    if (copying == Copying::reading && !copy_override_.in) {
+        while (conn_->copy_io.in()) {}
+    }
+    if (copying != Copying::no && !copy_override_.in && where_now_) where = where_now_();
+    if (unread) {
+        while (conn_->copy_io.in()) {}   // its error is at the statement's line
+    }
     print_notices(where);
     emit(out);
+    // psql's, after the command's output.
+    for (const auto& n: conn_->notifications()) {
+        if (n.payload.empty()) {
+            emit(std::format("Asynchronous notification \"{}\" received from server process with PID {}.\n", n.channel, n.pid));
+        }
+        else {
+            emit(std::format("Asynchronous notification \"{}\" with payload \"{}\" received from server process with PID {}.\n",
+                             n.channel, n.payload, n.pid));
+        }
+    }
     if (timing) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         emit(std::format("Time: {:.3f} ms\n", ms));
@@ -637,8 +744,120 @@ Shell::End Shell::meta(const std::string& line, const std::string& where, Scanne
         if (a.size() > 1) vars.erase(a[1]);
         return End::done;
     }
+    if (cmd == "\\copy") return copy_meta(arg_rest(), where);
     report(RunError{"ERROR", "", "invalid command " + cmd + "\nTry \\? for help.", {}, {}}, where);
     return End::done;
+}
+
+// psql's \copy: COPY with STDIN or STDOUT, the file the client's.
+//   \copy { table [(cols)] | (query) } { from | to } { 'file' | stdin | stdout | pstdin | pstdout } [rest]
+Shell::End Shell::copy_meta(const std::string& args, const std::string& where)
+{
+    // psql's client-side errors (pg_log_error): "error: ", not a server's ERROR.
+    auto client_error = [&](const std::string& m) {
+        had_error_ = true;
+        std::cout.flush();
+        std::cerr << (where.empty() ? std::string() : "msql:" + where + ": ") << "error: " << m << "\n";
+        std::cerr.flush();
+        return on_error_stop() ? End::error_stop : End::done;
+    };
+    auto fail = [&](const std::string& m) { return client_error("\\copy: " + m); };
+    // do_copy's: the file's name and strerror, a directory refused (Q-R21:
+    // COPY 0 from a directory).
+    auto file_error = [&](const std::string& path, int err) { return client_error(path + ": " + std::strerror(err)); };
+    auto is_directory = [](const std::string& path) {
+        struct stat sb;
+        return ::stat(path.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode);
+    };
+    // The direction: the first FROM or TO outside parentheses and quotes.
+    size_t at = std::string::npos, depth = 0;
+    bool from = false;
+    for (size_t i = 0; i < args.size(); i++) {
+        const char c = args[i];
+        if (c == '\'' || c == '"') {
+            const size_t e = args.find(c, i + 1);
+            if (e == std::string::npos) break;
+            i = e;
+            continue;
+        }
+        if (c == '(') depth++;
+        else if (c == ')') depth = depth ? depth - 1 : 0;
+        if (depth || (i > 0 && !std::isspace(static_cast<unsigned char>(args[i - 1])))) continue;
+        auto word = [&](std::string_view w) {
+            if (args.size() < i + w.size()) return false;
+            for (size_t k = 0; k < w.size(); k++) {
+                if (std::tolower(static_cast<unsigned char>(args[i + k])) != w[k]) return false;
+            }
+            return i + w.size() == args.size() || std::isspace(static_cast<unsigned char>(args[i + w.size()]));
+        };
+        if (word("from") || word("to")) {
+            from = word("from");
+            at = i;
+            break;
+        }
+    }
+    if (at == std::string::npos || at == 0) return fail("parse error at end of line");
+    const std::string head = trim(std::string_view(args).substr(0, at));
+    size_t p = at + (from ? 4 : 2);
+    while (p < args.size() && std::isspace(static_cast<unsigned char>(args[p]))) p++;
+    std::string target;
+    if (p < args.size() && args[p] == '\'') {
+        for (p++; p < args.size(); p++) {
+            if (args[p] == '\'') {
+                if (p + 1 < args.size() && args[p + 1] == '\'') {
+                    target += '\'';
+                    p++;
+                    continue;
+                }
+                p++;
+                break;
+            }
+            target += args[p];
+        }
+    }
+    else {
+        while (p < args.size() && !std::isspace(static_cast<unsigned char>(args[p]))) target += args[p++];
+    }
+    if (target.empty()) return fail("parse error at end of line");
+    const std::string tail = trim(std::string_view(args).substr(std::min(p, args.size())));
+    std::string lower = target;
+    for (auto& c: lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "program") return fail("PROGRAM is not supported by msql");
+    const std::string sql = "COPY " + head + (from ? " FROM STDIN " : " TO STDOUT ") + tail;
+    struct Reset {
+        CopyIO& c;
+        ~Reset() { c = {}; }
+    } reset{copy_override_};
+    if (lower == "stdin" || lower == "stdout" || lower == "pstdout") return statement(sql, where);
+    if (lower == "pstdin") {
+        copy_override_.in = []() -> std::optional<std::string> {
+            std::string l;
+            if (!std::getline(std::cin, l) || l == "\\.") return std::nullopt;
+            return l + "\n";
+        };
+        return statement(sql, where);
+    }
+    if (from) {
+        if (is_directory(target)) return client_error(target + ": cannot copy from/to a directory");
+        errno = 0;
+        auto f = std::make_shared<std::ifstream>(target, std::ios::binary);
+        if (!*f) return file_error(target, errno ? errno : ENOENT);
+        copy_override_.in = [f]() -> std::optional<std::string> {
+            std::string b(65536, '\0');
+            f->read(b.data(), std::streamsize(b.size()));
+            b.resize(size_t(f->gcount()));
+            if (b.empty()) return std::nullopt;
+            return b;
+        };
+    }
+    else {
+        if (is_directory(target)) return client_error(target + ": cannot copy from/to a directory");
+        errno = 0;
+        auto f = std::make_shared<std::ofstream>(target, std::ios::binary | std::ios::trunc);
+        if (!*f) return file_error(target, errno ? errno : EACCES);
+        copy_override_.out = [f](std::string_view b) { f->write(b.data(), std::streamsize(b.size())); };
+    }
+    return statement(sql, where);
 }
 
 Shell::End Shell::run_lines(const std::function<bool (std::string&)>& next, const std::string& name)
@@ -646,6 +865,22 @@ Shell::End Shell::run_lines(const std::function<bool (std::string&)>& next, cons
     Scanner sc;
     std::string line;
     int n = 0;
+    auto saved = std::exchange(copy_lines_, [&](std::string& l) {
+        if (!next(l)) return false;
+        n++;
+        return true;
+    });
+    struct Restore {
+        std::function<bool (std::string&)>& f;
+        std::function<bool (std::string&)> v;
+        ~Restore() { f = std::move(v); }
+    } restore{copy_lines_, std::move(saved)};
+    auto saved_where = std::exchange(where_now_, [&]() { return name.empty() ? std::string() : name + ":" + std::to_string(n); });
+    struct RestoreWhere {
+        std::function<std::string ()>& f;
+        std::function<std::string ()> v;
+        ~RestoreWhere() { f = std::move(v); }
+    } restore_where{where_now_, std::move(saved_where)};
     while (next(line)) {
         n++;
         const std::string where = name.empty() ? std::string() : name + ":" + std::to_string(n);
@@ -670,6 +905,16 @@ Shell::End Shell::run_lines(const std::function<bool (std::string&)>& next, cons
     return End::done;
 }
 
+bool Shell::finish()
+{
+    if (!conn_) return true;
+    if (auto e = conn_->finish()) {
+        report(*e, {});
+        return false;
+    }
+    return true;
+}
+
 Shell::End Shell::run_string(const std::string& text)
 {
     // -c: a meta-command, or SQL (psql sends it whole; its statements in turn here).
@@ -678,6 +923,8 @@ Shell::End Shell::run_string(const std::string& text)
         return meta(trim(text), "", sc);
     }
     Scanner sc;
+    // psql -c's COPY FROM STDIN reads the process's stdin.
+    copy_lines_ = [](std::string& l) { return bool(std::getline(std::cin, l)); };
     for (auto& s: sc.feed(text)) {
         if (auto e = statement(s, ""); e != End::done) return e;
     }
@@ -713,6 +960,15 @@ Shell::End Shell::run_terminal(LineEditor& ed)
     }
     Scanner sc;
     std::string statement_text;   // the lines of the statement being written: one history entry
+    // psql's prompt for COPY FROM STDIN's lines.
+    copy_lines_ = [&](std::string& l) {
+        if (!copy_banner_) {
+            std::cout << "Enter data to be copied followed by a newline.\n"
+                         "End with a backslash and a period on a line by itself, or an EOF signal.\n";
+            copy_banner_ = true;
+        }
+        return ed.read(">> ", l) == LineEditor::Status::line;
+    };
     while (true) {
         std::string line;
         const auto st = ed.read(prompt(sc, sc.empty()), line);

@@ -131,6 +131,25 @@ protected:
     // whose counter gives the later IDs again), start it empty.
     BlockPlacementCache placement_cache_;
 
+public:
+    static void seal_bytes(uint8_t kind, std::span<uint8_t> bytes) noexcept
+    {
+        switch (kind) {
+        case SEAL_NODE:
+            ptr_cast<ProfileBlockType<Profile>>(bytes.data())->seal_block(bytes.size());
+            break;
+        case SEAL_SUPERBLOCK:
+            SuperblockT::seal(bytes);
+            break;
+        case SEAL_CHAIN:
+            seal_chain_block(bytes);
+            break;
+        default:
+            break;
+        }
+    }
+
+protected:
     void attach_device(store::BlockDevicePtr device, size_t cache_bound)
     {
         device_ = std::move(device);
@@ -145,6 +164,13 @@ protected:
             cache_ = std::make_unique<store::BlockCache>(*device_, cache_bound, store::BlockCache::Validator{},
                                                          MAX_BLOCK_SIZE);
         }
+        // W1: a node of the open writer's snapshot is recorded with its seal.
+        cache_->set_sealer([this](uint8_t kind, std::span<uint8_t> bytes) noexcept {
+            seal_bytes(kind, bytes);
+            if (kind == SEAL_NODE && this->seal_recorder_) {
+                this->seal_recorder_->record_written(bytes);
+            }
+        });
     }
 
     // Drops the cache (dirty blocks are lost: the store reopens at its last
@@ -193,16 +219,19 @@ public:
             .prefetch_hits = st.prefetch_hits, .resident_bytes = cache_->resident_bytes(),
             .dirty_bytes = cache_->dirty_bytes(), .read_transfers = qs.reads, .merged = qs.merged,
             .bytes_read = qs.bytes_read,
+            .m1_sealed = this->m1_sealed_total_, .m2_rereads = this->m2_rereads_total_,
         };
     }
 
     // A cache block of a snapshot's data, created (zeroed, dirty) or loaded.
     // `zero` false: the caller writes every byte (a copy of a block).
-    store::CachePin create_block_pin(uint64_t file_pos, size_t size, bool zero = true) {
+    store::CachePin create_block_pin(uint64_t file_pos, size_t size, bool zero = true, uint8_t seal_kind = SEAL_NONE) {
         if (MMA_UNLIKELY(!cache_)) {
             throw_closed();
         }
-        return ok_or_throw(cache_->create(file_pos, size, zero));
+        auto pin = ok_or_throw(cache_->create(file_pos, size, zero));
+        pin.set_seal_kind(seal_kind);
+        return pin;
     }
 
     // 0 after close(): a reader's walk then fails at its next load.
@@ -233,12 +262,15 @@ public:
         }
     }
 
-    store::CachePin load_block_pin(uint64_t file_pos, size_t size, const store::BlockCache::Validator& validator = {}) {
+    store::CachePin load_block_pin(uint64_t file_pos, size_t size, const store::BlockCache::Validator& validator = {},
+                                   uint8_t seal_kind = SEAL_NONE) {
         // A snapshot that outlived its store's close(): the device is gone.
         if (MMA_UNLIKELY(!cache_)) {
             throw_closed();
         }
-        return ok_or_throw(cache_->get(file_pos, size, validator));
+        auto pin = ok_or_throw(cache_->get(file_pos, size, validator));
+        pin.set_seal_kind(seal_kind);
+        return pin;
     }
 
     [[noreturn, gnu::cold]] static void throw_closed() {
@@ -411,10 +443,12 @@ public:
             ok_or_throw(out.barrier());
         }
 
-        // Whole device blocks (a superblock is shorter).
-        auto write = [&](uint64_t pos, const void* data, size_t size) {
+        // Whole device blocks (a superblock is shorter), sealed (S2: a
+        // source block may be dirty in the cache, not yet sealed).
+        auto write = [&](uint64_t pos, const void* data, size_t size, uint8_t seal_kind) {
             store::AlignedBuffer bytes(div_up(size, BASIC_BLOCK_SIZE) * BASIC_BLOCK_SIZE);
             std::memcpy(bytes.data(), data, size);
+            seal_bytes(seal_kind, bytes.span().first(seal_kind == SEAL_NODE ? size : bytes.size()));
             ok_or_throw(out.write(pos, bytes.span()));
         };
 
@@ -427,13 +461,13 @@ public:
         } writer;
         writer.fn = [&](const auto* block) {
             auto alc = snp->resolve_block_allocation(block->id());
-            write(alc.position() * BASIC_BLOCK_SIZE, block, block->memory_block_size());
+            write(alc.position() * BASIC_BLOCK_SIZE, block, block->memory_block_size(), SEAL_NODE);
         };
 
         auto sb = this->get_superblock(head->superblock_ptr());
         snp->traverse_ctr(sb->directory_root_id(), writer);
         snp->traverse_ctr(sb->allocator_root_id(), writer);
-        write(head->superblock_ptr(), sb.get(), sizeof(SuperblockT));
+        write(head->superblock_ptr(), sb.get(), sizeof(SuperblockT), SEAL_SUPERBLOCK);
 
         // The header: slot c % 2 vouches for the head and its queue, with
         // the head's own consistency point c (the copy's next one, c + 1,
@@ -452,9 +486,10 @@ public:
         auto* blk = ptr_cast<SWMREvictionBlock>(blk_bytes.data());
         auto flush_block = [&](uint64_t next) {
             blk->set_next_block_pos(next);
+            seal_chain_block(blk_bytes.span());
             ok_or_throw(out.write(pos, blk_bytes.span()));
         };
-        blk->init(COUNTER_BLOCK_SIZE);
+        blk->init(COUNTER_BLOCK_SIZE, header->consistency_point_sequence_id());
         for (const auto& alc: queue.span())
         {
             if (!blk->available()) {
@@ -464,7 +499,7 @@ public:
                 flush_block(pos + COUNTER_BLOCK_SIZE);
                 pos += COUNTER_BLOCK_SIZE;
                 std::memset(blk_bytes.data(), 0, COUNTER_BLOCK_SIZE);
-                blk->init(COUNTER_BLOCK_SIZE);
+                blk->init(COUNTER_BLOCK_SIZE, header->consistency_point_sequence_id());
             }
             blk->add(alc.raw_data());
         }
@@ -517,7 +552,13 @@ public:
             return SharedSBPtr<SuperblockT>{ptr_cast<SuperblockT>(shared->data()), shared};
         }
 
-        auto pin = load_block_pin(file_pos, BASIC_BLOCK_SIZE);
+        // A copy is sealed by its check word when the cache writes it (S2, S3).
+        auto pin = load_block_pin(file_pos, BASIC_BLOCK_SIZE, [&](uint64_t, std::span<const uint8_t> bytes) -> Expected<void> {
+            if (MMA_UNLIKELY(!SuperblockT::sealed(bytes))) {
+                return make_error(ErrorCode::CORRUPT_DATA, "The superblock at {} fails its check word", file_pos);
+            }
+            return {};
+        }, SEAL_SUPERBLOCK);
         SuperblockT* sb = ptr_cast<SuperblockT>(pin.data());
         if (auto problem = sb->id_problem(); MMA_UNLIKELY(!problem.empty())) {
             throw_error(make_error(ErrorCode::CORRUPT_DATA, "The superblock at {}: {}", file_pos, problem));
@@ -527,21 +568,26 @@ public:
 
     SharedSBPtr<SuperblockT> create_superblock(uint64_t file_pos)
     {
-        auto pin = create_block_pin(file_pos, BASIC_BLOCK_SIZE);
+        auto pin = create_block_pin(file_pos, BASIC_BLOCK_SIZE, true, SEAL_SUPERBLOCK);
         SuperblockT* sb = new (pin.data()) SuperblockT();
         return SharedSBPtr<SuperblockT>{sb, new detail::CacheSBPtrShared(std::move(pin), cache_.get())};
     }
 
     SharedSBPtr<CounterBlockT> get_counter_block(uint64_t file_pos) override
     {
-        auto pin = load_block_pin(file_pos, COUNTER_BLOCK_SIZE);
+        auto pin = load_block_pin(file_pos, COUNTER_BLOCK_SIZE, [&](uint64_t, std::span<const uint8_t> bytes) -> Expected<void> {
+            if (MMA_UNLIKELY(!chain_block_sealed(bytes))) {
+                return make_error(ErrorCode::CORRUPT_DATA, "The counters block at {}: its bytes do not hash to its seal", file_pos);
+            }
+            return {};
+        }, SEAL_CHAIN);
         CounterBlockT* blk = ptr_cast<CounterBlockT>(pin.data());
         return SharedSBPtr<CounterBlockT>{blk, new detail::CacheSBPtrShared(std::move(pin), cache_.get())};
     }
 
     SharedSBPtr<CounterBlockT> new_counter_block(uint64_t file_pos) override
     {
-        auto pin = create_block_pin(file_pos, COUNTER_BLOCK_SIZE);
+        auto pin = create_block_pin(file_pos, COUNTER_BLOCK_SIZE, true, SEAL_CHAIN);
         CounterBlockT* blk = ptr_cast<CounterBlockT>(pin.data());
         return SharedSBPtr<CounterBlockT>{blk, new detail::CacheSBPtrShared(std::move(pin), cache_.get())};
     }

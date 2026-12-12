@@ -97,6 +97,7 @@ struct McpHttpStats {
     uint64_t sessions_expired{};    // idle, or replaced past max_sessions
     uint64_t live_sessions{};
     uint64_t worker_tasks{};
+    uint64_t cancels{};             // notifications/cancelled taken
 };
 
 class McpHttpServer {

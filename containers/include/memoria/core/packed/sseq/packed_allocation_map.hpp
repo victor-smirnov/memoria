@@ -280,12 +280,17 @@ public:
         {
             size_t index_bytes = index_level_size(single_bitmap_size) * sizeof(IndexType);
             LOGOS_TRY_VOID(Base::validate_slot_size(INDEX + c, index_bytes, NAME, "level index"));
+            LOGOS_TRY_VOID(Base::validate_raw_slot(INDEX + c, NAME, "level index"));
+            LOGOS_TRY_VOID(Base::validate_raw_slot(SYMBOLS + c, NAME, "level bitmap"));
 
             size_t bitmap_bytes = div_up(single_bitmap_size, static_cast<size_t>(sizeof(BitmapType) * 8)) * sizeof(BitmapType);
             LOGOS_TRY_VOID(Base::validate_slot_size(SYMBOLS + c, bitmap_bytes, NAME, "level bitmap"));
         }
 
-        return {};
+        // The levels against each other and their indexes: select_fw() at a
+        // level reads that level only (M-R3: an upper bit 0 over allocated
+        // blocks handed them out again).
+        return check();
     }
 
     Expected<void> check() const
@@ -690,6 +695,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         Metadata* meta = this->metadata();
 

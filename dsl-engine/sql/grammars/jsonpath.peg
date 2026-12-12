@@ -1,0 +1,242 @@
+// jsonpath.peg: PostgreSQL's jsonpath (docs/sql-json-design.md, R7 and J3.1), its
+// jsonpath_gram.y and jsonpath_scan.l as the reference. peg_gen generates the parser in AST
+// mode, as sql.peg's; Memoria's reader of the tree is lib/jsonpath.cpp, which lowers it to
+// the jsonpath value (a Writ document) and checks what the grammar leaves loose:
+// - a predicate's operands (&&, ||, !, ?( ), is unknown) are predicates, not bare
+//   expressions (the grammar takes an expression where a predicate may stand);
+// - `@` only inside a filter, `last` only inside an array subscript.
+//
+// The lexer is PostgreSQL's: keywords in any case but null, true and false (lower case only),
+// a keyword after `.` a key; a name runs over any character that is not special, white space, a quote
+// or a backslash (escapes in it decoded by the reader); a number followed by a name
+// character is NUMJUNK ("trailing junk after numeric literal"), and the longest token wins
+// as flex's does (`1ab` is a name).
+
+%meta {
+    name:      "jsonpath"
+    version:   "1.0"
+    namespace: "memoria::sql::jsonpath_grammar"
+    output:    "jsonpath_parser"
+    prefix:    "Jsonpath"
+    quiet:     "true"
+    lexer:     "dfa"
+}
+
+%memo { expr predicate primary }
+
+%export { path }
+
+%fields {
+    CODE        = 0
+    VALUE       = 1     // the operand, the literal's token
+    OP          = 2     // an operator's or a method's token
+    LHS         = 3
+    RHS         = 4
+    ITEMS       = 5     // a chain's accessors, a subscript list, a method's arguments
+    FLAGS       = 6     // like_regex's flag string
+    SRC_LINE    = 50
+    SRC_SPAN    = 51
+}
+
+%nodes {
+    PATH            = 1     // OP: strict | lax | null, VALUE
+    BINOP           = 2     // OP, LHS, RHS
+    UNARY           = 3     // OP: + | - | !, VALUE
+    IS_UNKNOWN      = 4     // VALUE
+    EXISTS          = 5     // VALUE
+    STARTS_WITH     = 6     // LHS, RHS: STR or VAR
+    LIKE_REGEX      = 7     // LHS, VALUE: the pattern's STRING, FLAGS: STRING or null
+    CHAIN           = 8     // VALUE: a primary, ITEMS: accessors
+    ROOT            = 9
+    CURRENT         = 10
+    LAST            = 11
+    STR             = 12    // VALUE: STRING
+    NUM             = 13    // VALUE: a number token
+    NULL_LIT        = 14
+    TRUE_LIT        = 15
+    FALSE_LIT       = 16
+    VAR             = 17    // VALUE: VARIABLE or QVARIABLE
+    KEY             = 18    // VALUE: a name, a keyword or a STRING
+    ANY_KEY         = 19
+    ANY_ARRAY       = 20
+    INDEX_ARRAY     = 21    // ITEMS: SUBSCRIPTs
+    SUBSCRIPT       = 22    // LHS, RHS or null
+    ANY             = 23    // LHS, RHS: INT or `last` tokens (LHS alone: {n}; none: .** alone)
+    METHOD          = 24    // OP: the method's keyword; VALUE, or LHS and RHS, or ITEMS: its arguments
+    FILTER          = 25    // VALUE
+    PAREN           = 26    // VALUE: a parenthesized predicate or expression
+}
+
+%tokens {
+    // Keywords: any case, null, true and false only in lower case (checkKeyword); before IDENT.
+    KW_IS          = /[iI][sS]/
+    KW_TO          = /[tT][oO]/
+    KW_ABS         = /[aA][bB][sS]/
+    KW_LAX         = /[lL][aA][xX]/
+    KW_DATE        = /[dD][aA][tT][eE]/
+    KW_FLAG        = /[fF][lL][aA][gG]/
+    KW_LAST        = /[lL][aA][sS][tT]/
+    KW_NULL        = "null"
+    KW_SIZE        = /[sS][iI][zZ][eE]/
+    KW_TIME        = /[tT][iI][mM][eE]/
+    KW_TRUE        = "true"
+    KW_TYPE        = /[tT][yY][pP][eE]/
+    KW_WITH        = /[wW][iI][tT][hH]/
+    KW_BTRIM       = /[bB][tT][rR][iI][mM]/
+    KW_FALSE       = "false"
+    KW_FLOOR       = /[fF][lL][oO][oO][rR]/
+    KW_LOWER       = /[lL][oO][wW][eE][rR]/
+    KW_LTRIM       = /[lL][tT][rR][iI][mM]/
+    KW_RTRIM       = /[rR][tT][rR][iI][mM]/
+    KW_UPPER       = /[uU][pP][pP][eE][rR]/
+    KW_BIGINT      = /[bB][iI][gG][iI][nN][tT]/
+    KW_DOUBLE      = /[dD][oO][uU][bB][lL][eE]/
+    KW_EXISTS      = /[eE][xX][iI][sS][tT][sS]/
+    KW_NUMBER      = /[nN][uU][mM][bB][eE][rR]/
+    KW_STARTS      = /[sS][tT][aA][rR][tT][sS]/
+    KW_STRICT      = /[sS][tT][rR][iI][cC][tT]/
+    KW_STRING      = /[sS][tT][rR][iI][nN][gG]/
+    KW_BOOLEAN     = /[bB][oO][oO][lL][eE][aA][nN]/
+    KW_CEILING     = /[cC][eE][iI][lL][iI][nN][gG]/
+    KW_DECIMAL     = /[dD][eE][cC][iI][mM][aA][lL]/
+    KW_INITCAP     = /[iI][nN][iI][tT][cC][aA][pP]/
+    KW_INTEGER     = /[iI][nN][tT][eE][gG][eE][rR]/
+    KW_REPLACE     = /[rR][eE][pP][lL][aA][cC][eE]/
+    KW_TIME_TZ     = /[tT][iI][mM][eE]_[tT][zZ]/
+    KW_UNKNOWN     = /[uU][nN][kK][nN][oO][wW][nN]/
+    KW_DATETIME    = /[dD][aA][tT][eE][tT][iI][mM][eE]/
+    KW_KEYVALUE    = /[kK][eE][yY][vV][aA][lL][uU][eE]/
+    KW_TIMESTAMP   = /[tT][iI][mM][eE][sS][tT][aA][mM][pP]/
+    KW_LIKE_REGEX  = /[lL][iI][kK][eE]_[rR][eE][gG][eE][xX]/
+    KW_SPLIT_PART  = /[sS][pP][lL][iI][tT]_[pP][aA][rR][tT]/
+    KW_TIMESTAMP_TZ= /[tT][iI][mM][eE][sS][tT][aA][mM][pP]_[tT][zZ]/
+    // Numbers (numeric_in's: underscores between digits, 0x 0o 0b); a number run into a
+    // name character, and an exponent without digits, are errors.
+    REAL       = /(0|[1-9](_?[0-9])*|(0|[1-9](_?[0-9])*)\.([0-9](_?[0-9])*)?|\.[0-9](_?[0-9])*)[eE][-+]?[0-9](_?[0-9])*/
+    DECNUM     = /(0|[1-9](_?[0-9])*)\.([0-9](_?[0-9])*)?|\.[0-9](_?[0-9])*/
+    INT        = /0|[1-9](_?[0-9])*/
+    HEXINT     = /0[xX][0-9A-Fa-f](_?[0-9A-Fa-f])*/
+    OCTINT     = /0[oO][0-7](_?[0-7])*/
+    BININT     = /0[bB][01](_?[01])*/
+    REALFAIL   = /(0|[1-9](_?[0-9])*|(0|[1-9](_?[0-9])*)\.([0-9](_?[0-9])*)?|\.[0-9](_?[0-9])*)[eE][-+]/
+    NUMJUNK    = /(0|[1-9](_?[0-9])*|(0|[1-9](_?[0-9])*)\.([0-9](_?[0-9])*)?|\.[0-9](_?[0-9])*|(0|[1-9](_?[0-9])*|(0|[1-9](_?[0-9])*)\.([0-9](_?[0-9])*)?|\.[0-9](_?[0-9])*)[eE][-+]?[0-9](_?[0-9])*)[^?%$.\[\]{}()|&!=<>@#,*:\-+\/\\" \t\n\r\f]/
+    STRING     = /"([^"\\]|\\[^\n]|\\\n)*"/
+    QVARIABLE  = /\$"([^"\\]|\\[^\n]|\\\n)*"/
+    VARIABLE   = /\$[^?%$.\[\]{}()|&!=<>@#,*:\-+\/\\" \t\n\r\f]+/
+    IDENT      = /([^?%$.\[\]{}()|&!=<>@#,*:\-+\/\\" \t\n\r\f]|\\u\{[0-9A-Fa-f]*\}|\\[^\n])+/
+    AND        = "&&"
+    OR         = "||"
+    ANY        = "**"
+    LE         = "<="
+    GE         = ">="
+    NE         = "<>"
+    NE2        = "!="
+    EQ         = "=="
+    LT         = "<"
+    GT         = ">"
+    NOT        = "!"
+    DOLLAR     = "$"
+    AT         = "@"
+    DOT        = "."
+    LBRACKET   = "["
+    RBRACKET   = "]"
+    LBRACE     = "{"
+    RBRACE     = "}"
+    LPAREN     = "("
+    RPAREN     = ")"
+    COMMA      = ","
+    STAR       = "*"
+    PLUS       = "+"
+    MINUS      = "-"
+    SLASH      = "/"
+    PERCENT    = "%"
+    QMARK      = "?"
+    // PostgreSQL's other specials: tokens, so that an error names them.
+    PIPE       = "|"
+    AMP        = "&"
+    ASSIGN     = "="
+    HASH       = "#"
+    COLON      = ":"
+    %skip      = /[ \t\n\r\f]+/
+    %skip      = /\/\*([^*]|\*+[^*\/])*\*+\//
+}
+
+%rules {
+    path <- mode? predicate => { CODE: PATH, OP: $1, VALUE: $2 }
+    mode <- KW_STRICT / KW_LAX
+
+    // A predicate here takes a bare expression too (the reader's check).
+    predicate <- and_pred (OR and_pred => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 })*
+    and_pred <- not_pred (AND not_pred => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 })*
+    not_pred <- NOT delimited_pred => { CODE: UNARY, OP: $1, VALUE: $2 }
+              / LPAREN predicate RPAREN KW_IS KW_UNKNOWN => { CODE: IS_UNKNOWN, VALUE: $2 }
+              / KW_EXISTS LPAREN expr RPAREN => { CODE: EXISTS, VALUE: $3 }
+              / expr ( comp_op expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 }
+                     / KW_STARTS KW_WITH starts_init => { CODE: STARTS_WITH, LHS: $0, RHS: $3 }
+                     / KW_LIKE_REGEX STRING like_flag? => { CODE: LIKE_REGEX, LHS: $0, VALUE: $2, FLAGS: $3 }
+                     )?
+    delimited_pred <- LPAREN predicate RPAREN => { CODE: PAREN, VALUE: $2 }
+                    / KW_EXISTS LPAREN expr RPAREN => { CODE: EXISTS, VALUE: $3 }
+    like_flag <- KW_FLAG STRING
+    comp_op <- EQ / NE2 / NE / LE / GE / LT / GT
+    starts_init <- STRING => { CODE: STR, VALUE: $1 }
+                 / variable
+
+    expr <- add_expr
+    add_expr <- mul_expr ((PLUS / MINUS) mul_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 })*
+    mul_expr <- unary_expr ((STAR / SLASH / PERCENT) unary_expr => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 })*
+    unary_expr <- PLUS unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / MINUS unary_expr => { CODE: UNARY, OP: $1, VALUE: $2 }
+                / primary accessor_op* => { CODE: CHAIN, VALUE: $1, ITEMS: $2 }
+
+    primary <- STRING => { CODE: STR, VALUE: $1 }
+             / KW_NULL => { CODE: NULL_LIT }
+             / KW_TRUE => { CODE: TRUE_LIT }
+             / KW_FALSE => { CODE: FALSE_LIT }
+             / number => { CODE: NUM, VALUE: $1 }
+             / variable
+             / DOLLAR => { CODE: ROOT }
+             / AT => { CODE: CURRENT }
+             / KW_LAST => { CODE: LAST }
+             / LPAREN predicate RPAREN => { CODE: PAREN, VALUE: $2 }
+    number <- REAL / DECNUM / HEXINT / OCTINT / BININT / INT
+    variable <- VARIABLE => { CODE: VAR, VALUE: $1 }
+              / QVARIABLE => { CODE: VAR, VALUE: $1 }
+
+    // A method's arguments: VALUE (one), LHS and RHS (two), ITEMS (.decimal's list).
+    accessor_op <- DOT method LPAREN RPAREN => { CODE: METHOD, OP: $2 }
+                 / DOT KW_DECIMAL LPAREN RPAREN => { CODE: METHOD, OP: $2 }
+                 / DOT KW_DECIMAL LPAREN int_elem (COMMA int_elem)* RPAREN => { CODE: METHOD, OP: $2, ITEMS: $... }
+                 / DOT KW_DATETIME LPAREN str_arg? RPAREN => { CODE: METHOD, OP: $2, VALUE: $4 }
+                 / DOT time_method LPAREN uint_arg? RPAREN => { CODE: METHOD, OP: $2, VALUE: $4 }
+                 / DOT KW_REPLACE LPAREN str_arg COMMA str_arg RPAREN => { CODE: METHOD, OP: $2, LHS: $4, RHS: $6 }
+                 / DOT KW_SPLIT_PART LPAREN str_arg COMMA int_elem RPAREN => { CODE: METHOD, OP: $2, LHS: $4, RHS: $6 }
+                 / DOT trim_method LPAREN str_arg? RPAREN => { CODE: METHOD, OP: $2, VALUE: $4 }
+                 / DOT STAR => { CODE: ANY_KEY }
+                 / DOT ANY LBRACE any_level KW_TO any_level RBRACE => { CODE: ANY, LHS: $4, RHS: $6 }
+                 / DOT ANY LBRACE any_level RBRACE => { CODE: ANY, LHS: $4 }
+                 / DOT ANY => { CODE: ANY }
+                 / DOT key => { CODE: KEY, VALUE: $2 }
+                 / LBRACKET STAR RBRACKET => { CODE: ANY_ARRAY }
+                 / LBRACKET index_elem (COMMA index_elem)* RBRACKET => { CODE: INDEX_ARRAY, ITEMS: $... }
+                 / QMARK LPAREN predicate RPAREN => { CODE: FILTER, VALUE: $3 }
+    method <- KW_ABS / KW_SIZE / KW_TYPE / KW_FLOOR / KW_DOUBLE / KW_CEILING / KW_KEYVALUE / KW_BIGINT
+            / KW_BOOLEAN / KW_DATE / KW_INTEGER / KW_NUMBER / KW_STRING / KW_LOWER / KW_UPPER / KW_INITCAP
+    time_method <- KW_TIME_TZ / KW_TIMESTAMP_TZ / KW_TIMESTAMP / KW_TIME
+    trim_method <- KW_LTRIM / KW_RTRIM / KW_BTRIM
+    index_elem <- expr KW_TO expr => { CODE: SUBSCRIPT, LHS: $1, RHS: $3 }
+                / expr => { CODE: SUBSCRIPT, LHS: $1 }
+    any_level <- INT / KW_LAST
+    // A signed integer: OP its sign or null.
+    int_elem <- sign? INT => { CODE: NUM, OP: $1, VALUE: $2 }
+    sign <- PLUS / MINUS
+    uint_arg <- INT => { CODE: NUM, VALUE: $1 }
+    str_arg <- STRING => { CODE: STR, VALUE: $1 }
+
+    key <- IDENT / STRING / KW_TO / KW_NULL / KW_TRUE / KW_FALSE / KW_IS / KW_UNKNOWN / KW_EXISTS
+         / KW_STRICT / KW_LAX / KW_ABS / KW_SIZE / KW_TYPE / KW_FLOOR / KW_DOUBLE / KW_CEILING
+         / KW_DATETIME / KW_KEYVALUE / KW_LAST / KW_STARTS / KW_WITH / KW_LIKE_REGEX / KW_FLAG
+         / KW_BIGINT / KW_BOOLEAN / KW_DATE / KW_DECIMAL / KW_INTEGER / KW_NUMBER / KW_STRING
+         / KW_TIME / KW_TIME_TZ / KW_TIMESTAMP / KW_TIMESTAMP_TZ / KW_LOWER / KW_UPPER / KW_INITCAP
+         / KW_REPLACE / KW_SPLIT_PART / KW_LTRIM / KW_RTRIM / KW_BTRIM
+}

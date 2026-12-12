@@ -134,6 +134,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         keys()->deserialize(buf);
         return values()->deserialize(buf);

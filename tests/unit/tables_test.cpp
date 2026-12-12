@@ -37,6 +37,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -284,75 +287,77 @@ TEST_CASE("tables: row documents as a relation, and the laws' own faults", "[tab
 TEST_CASE("tables: containers as relations: the laws", "[tables]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    Values v;
+    (void)(store->write([&](auto& snp) {
+        Values v;
 
-    for (int64_t size: {0, 1, 5000}) {
-        INFO("size " << size);
-        const uint64_t base = 1000 + uint64_t(size) * 10;
+        for (int64_t size: {0, 1, 5000}) {
+            INFO("size " << size);
+            const uint64_t base = 1000 + uint64_t(size) * 10;
 
-        auto mii = create(snp, Map<BigInt, BigInt>(), ctr_id(base + 1));
-        RowSet mii_model(2);
-        for (int64_t c = 0; c < size; c++) {
-            mii->upsert_key(c * 2 - 100, c * c);
-            mii_model.add(std::vector<lw::AnyVal>{v.i(c * 2 - 100), v.i(c * c)});
-        }
-        auto mii_r = ctr_relation(mii, "Map<BigInt, BigInt>");
-        CHECK(mii_r->schema().keys == std::vector<ColumnSet>{ColumnSet{0}});
-        require_laws(check_relation(*mii_r, mii_model));
-
-        auto mss = create(snp, Map<Varchar, Varchar>(), ctr_id(base + 2));
-        std::map<std::string, std::string> mss_data;
-        for (int64_t c = 0; c < size; c++) {
-            mss_data[fmt::format("k{:06}", c * 3)] = fmt::format("v{}", c);
-        }
-        RowSet mss_model(2);
-        for (const auto& [key, val]: mss_data) {
-            mss->upsert_key(U8StringView(key), U8StringView(val));
-            mss_model.add(std::vector<lw::AnyVal>{v.s(key), v.s(val)});
-        }
-        require_laws(check_relation(*ctr_relation(mss, "Map<Varchar, Varchar>"), mss_model));
-
-        auto set = create(snp, Set<Varchar>(), ctr_id(base + 3));
-        RowSet set_model(1);
-        for (const auto& [key, val]: mss_data) {
-            set->upsert(U8StringView(key));
-            set_model.add(std::vector<lw::AnyVal>{v.s(key)});
-        }
-        require_laws(check_relation(*ctr_relation(set, "Set<Varchar>"), set_model));
-
-        // Runs of 0 to 2500 values: some longer than a batch.
-        auto mm = create(snp, Multimap<Varchar, Varchar>(), ctr_id(base + 4));
-        RowSet mm_model(2);
-        for (int64_t c = 0; c < size / 50; c++) {
-            const std::string key = fmt::format("m{:05}", c);
-            const int64_t n = c % 7 == 3 ? 2500 : c % 5;
-            std::vector<std::string> run;
-            for (int64_t j = 0; j < n; j++) {
-                run.push_back(fmt::format("{}:{}", c, j));
+            auto mii = create(snp, Map<BigInt, BigInt>(), ctr_id(base + 1));
+            RowSet mii_model(2);
+            for (int64_t c = 0; c < size; c++) {
+                mii->upsert_key(c * 2 - 100, c * c);
+                mii_model.add(std::vector<lw::AnyVal>{v.i(c * 2 - 100), v.i(c * c)});
             }
-            std::vector<U8StringView> views(run.begin(), run.end());
-            mm->upsert(U8StringView(key), Span<const U8StringView>(views.data(), views.size()));
-            for (const auto& val: run) {
-                mm_model.add(std::vector<lw::AnyVal>{v.s(key), v.s(val)});
-            }
-        }
-        auto mm_r = ctr_relation(mm, "Multimap<Varchar, Varchar>");
-        CHECK(mm_r->schema().keys.empty());
-        require_laws(check_relation(*mm_r, mm_model));
+            auto mii_r = ctr_relation(mii, "Map<BigInt, BigInt>");
+            CHECK(mii_r->schema().keys == std::vector<ColumnSet>{ColumnSet{0}});
+            require_laws(check_relation(*mii_r, mii_model));
 
-        auto vec = create(snp, Vector<UTinyInt>(), ctr_id(base + 5));
-        std::vector<uint8_t> bytes;
-        RowSet vec_model(2);
-        for (int64_t c = 0; c < size; c++) {
-            bytes.push_back(uint8_t(c * 7));
-            vec_model.add(std::vector<lw::AnyVal>{v.i(c), v.i(uint8_t(c * 7))});
+            auto mss = create(snp, Map<Varchar, Varchar>(), ctr_id(base + 2));
+            std::map<std::string, std::string> mss_data;
+            for (int64_t c = 0; c < size; c++) {
+                mss_data[fmt::format("k{:06}", c * 3)] = fmt::format("v{}", c);
+            }
+            RowSet mss_model(2);
+            for (const auto& [key, val]: mss_data) {
+                mss->upsert_key(U8StringView(key), U8StringView(val));
+                mss_model.add(std::vector<lw::AnyVal>{v.s(key), v.s(val)});
+            }
+            require_laws(check_relation(*ctr_relation(mss, "Map<Varchar, Varchar>"), mss_model));
+
+            auto set = create(snp, Set<Varchar>(), ctr_id(base + 3));
+            RowSet set_model(1);
+            for (const auto& [key, val]: mss_data) {
+                set->upsert(U8StringView(key));
+                set_model.add(std::vector<lw::AnyVal>{v.s(key)});
+            }
+            require_laws(check_relation(*ctr_relation(set, "Set<Varchar>"), set_model));
+
+            // Runs of 0 to 2500 values: some longer than a batch.
+            auto mm = create(snp, Multimap<Varchar, Varchar>(), ctr_id(base + 4));
+            RowSet mm_model(2);
+            for (int64_t c = 0; c < size / 50; c++) {
+                const std::string key = fmt::format("m{:05}", c);
+                const int64_t n = c % 7 == 3 ? 2500 : c % 5;
+                std::vector<std::string> run;
+                for (int64_t j = 0; j < n; j++) {
+                    run.push_back(fmt::format("{}:{}", c, j));
+                }
+                std::vector<U8StringView> views(run.begin(), run.end());
+                mm->upsert(U8StringView(key), Span<const U8StringView>(views.data(), views.size()));
+                for (const auto& val: run) {
+                    mm_model.add(std::vector<lw::AnyVal>{v.s(key), v.s(val)});
+                }
+            }
+            auto mm_r = ctr_relation(mm, "Multimap<Varchar, Varchar>");
+            CHECK(mm_r->schema().keys.empty());
+            require_laws(check_relation(*mm_r, mm_model));
+
+            auto vec = create(snp, Vector<UTinyInt>(), ctr_id(base + 5));
+            std::vector<uint8_t> bytes;
+            RowSet vec_model(2);
+            for (int64_t c = 0; c < size; c++) {
+                bytes.push_back(uint8_t(c * 7));
+                vec_model.add(std::vector<lw::AnyVal>{v.i(c), v.i(uint8_t(c * 7))});
+            }
+            if (size) {
+                vec->append(Span<const uint8_t>(bytes.data(), bytes.size()));
+            }
+            require_laws(check_relation(*ctr_relation(vec, "Vector<UTinyInt>"), vec_model));
         }
-        if (size) {
-            vec->append(Span<const uint8_t>(bytes.data(), bytes.size()));
-        }
-        require_laws(check_relation(*ctr_relation(vec, "Vector<UTinyInt>"), vec_model));
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("tables: datascope's relations: the laws", "[tables]")
@@ -438,4 +443,33 @@ TEST_CASE("tables: the laws catch a wrong pattern and a wrong type", "[tables]")
     auto type = check_relation(Faulty(Faulty::Fault::wrong_type, v));
     CHECK_FALSE(type.ok());
     CHECK(type.text().find("L1: column 'k' (BigInt, not null) holds \"2\"") != std::string::npos);
+}
+
+// M-R8 (docs/memoria-review.md): value_equal and value_hash took Writ's
+// equality, which compares an Interval by its bytes (1 mon != 30 days, which
+// the order makes equal) and a NaN as unequal to itself (the order: equal).
+// An equality binding and a range over the same value disagreed.
+TEST_CASE("M-R8: tables: equality and hash agree with the order", "[tables][memoria-review]")
+{
+    auto doc = *logos::writ::WritCtr::make(1024);
+    auto interval = [&](int64_t us, int32_t days, int32_t months) {
+        uint8_t b[16];
+        std::memcpy(b, &us, 8);
+        std::memcpy(b + 8, &days, 4);
+        std::memcpy(b + 12, &months, 4);
+        return ok(memoria::detail::dt_user_value(doc.arena(), WritUserCode<Interval>, b));
+    };
+    const auto month = interval(0, 0, 1);
+    const auto days30 = interval(0, 30, 0);
+    const auto itype = ColType::of<Interval>();
+    REQUIRE(value_order(itype, month, days30) == 0);
+    CHECK(value_equal(month, days30));
+    CHECK(value_hash(month) == value_hash(days30));
+
+    const auto nan1 = ok(memoria::detail::dt_make_f64(doc.arena(), std::numeric_limits<double>::quiet_NaN()));
+    const auto nan2 = ok(memoria::detail::dt_make_f64(doc.arena(), -std::numeric_limits<double>::quiet_NaN()));
+    const auto dtype = ColType::of<Double>();
+    REQUIRE(value_order(dtype, nan1, nan2) == 0);
+    CHECK(value_equal(nan1, nan2));
+    CHECK(value_hash(nan1) == value_hash(nan2));
 }

@@ -30,10 +30,49 @@
 #include <memoria/core/error_adapters.hpp>
 #include <memoria/core/tools/optional.hpp>
 
+#include <limits>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 namespace memoria {
+
+// The bytes of a view's data, for a variable-size datatype (0 for a
+// fixed-size one; the largest size_t when the datatype does not describe
+// its data).
+template <typename DT>
+inline size_t dt_view_data_size(const typename DataTypeTraits<DT>::ViewType& view)
+{
+    using Traits = DataTypeTraits<DT>;
+    if constexpr (Traits::isFixedSize) {
+        return 0;
+    }
+    else if constexpr (requires { Traits::describe_data(view); }) {
+        size_t size = 0;
+        std::apply([&](const auto&... span) {
+            ((size += span.size() * sizeof(typename std::remove_cvref_t<decltype(span)>::value_type)), ...);
+        }, Traits::describe_data(view));
+        return size;
+    }
+    else {
+        return std::numeric_limits<size_t>::max();
+    }
+}
+
+// A key longer than `max_bytes` (a container's: four of them fill a branch,
+// Q-R4) is refused, INVALID_ARGUMENT.
+template <typename KeyDT>
+void check_key_bytes(const typename DataTypeTraits<KeyDT>::ViewType& key, size_t max_bytes)
+{
+    if constexpr (!DataTypeTraits<KeyDT>::isFixedSize) {
+        const size_t bytes = dt_view_data_size<KeyDT>(key);
+        if (MMA_UNLIKELY(bytes > max_bytes)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "a key of {} bytes is longer than the container's largest, {} bytes (four fill a branch node)",
+                bytes, max_bytes));
+        }
+    }
+}
 
 template <typename KeyDT>
 struct KeyBounds {
@@ -93,12 +132,15 @@ size_t first_not_increasing(const Keys& keys, size_t n)
 }
 
 template <typename KeyDT, typename Buffer>
-CtrBatchInputFn<Buffer> ordered_batches(CtrBatchInputFn<Buffer> producer, KeyBounds<KeyDT> bounds)
+CtrBatchInputFn<Buffer> ordered_batches(CtrBatchInputFn<Buffer> producer, KeyBounds<KeyDT> bounds,
+                                        size_t max_key_bytes = std::numeric_limits<size_t>::max())
 {
     using View = DTViewT<KeyDT>;
 
+    // Keys ordered by < (Q-R2: three_way_comparable left FixedArray's keys,
+    // which have < and no <=>, unchecked).
     if constexpr (!requires(Buffer& b) { { batch_keys(b).get(0) } -> std::convertible_to<View>; } ||
-                  !std::three_way_comparable<View>) {
+                  !requires(const View& a, const View& b) { { a < b } -> std::convertible_to<bool>; }) {
         return producer;
     }
     else {
@@ -106,12 +148,19 @@ CtrBatchInputFn<Buffer> ordered_batches(CtrBatchInputFn<Buffer> producer, KeyBou
         auto last = std::make_shared<Optional<DTValue<KeyDT>>>(std::move(bounds.lower));
         auto upper = std::make_shared<Optional<DTValue<KeyDT>>>(std::move(bounds.upper));
 
-        return [producer = std::move(producer), last, upper](Buffer& b) {
+        return [producer = std::move(producer), last, upper, max_key_bytes](Buffer& b) {
             const bool done = producer(b);
             auto& keys = batch_keys(b);
             const size_t n = keys.size();
             if (n == 0) {
                 return done;
+            }
+            if constexpr (!DataTypeTraits<KeyDT>::isFixedSize) {
+                if (max_key_bytes != std::numeric_limits<size_t>::max()) {
+                    for (size_t c = 0; c < n; c++) {
+                        check_key_bytes<KeyDT>(View(keys.get(c)), max_key_bytes);
+                    }
+                }
             }
 
             // The first key out of order: after the key before the batch,

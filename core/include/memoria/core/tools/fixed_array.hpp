@@ -161,8 +161,7 @@ struct FieldFactory<FixedArray<Size> > {
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field)
     {
-        memmove(field.data(), data.buf, Size);
-        data.buf += Size;
+        data.copy(field.data(), Size);
     }
 
     template <typename SerializationData>
@@ -182,8 +181,7 @@ struct FieldFactory<FixedArray<Size> > {
     {
         for (int32_t c = 0; c < size; c++)
         {
-            memmove(field[c].data(), data.buf, Size);
-            data.buf += Size;
+            data.copy(field[c].data(), Size);
         }
     }
 };

@@ -27,6 +27,7 @@
 #include <sys/random.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -35,6 +36,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace memoria::datascope {
@@ -98,6 +100,17 @@ public:
 struct ConvState {
     std::unique_ptr<Session> session;
     McpPeer peer;
+
+    // notifications/cancelled (docs/sql-interrupt.md). The worker runs one
+    // request at a time: `running` is its id and `interrupt` its session's;
+    // `cancelled`, the ids cancelled before they ran. Shared by the reactor
+    // and the worker, under `mutex`.
+    std::mutex mutex;
+    std::string running;
+    std::shared_ptr<SqlDatabase::Interrupt> interrupt;
+    std::unordered_set<std::string> cancelled;
+    // The reactor's: the ids of the requests sent to the worker.
+    std::unordered_multiset<std::string> pending;
 
     std::string id;                         // legacy sessions
     std::string version;                    // the legacy version initialize negotiated
@@ -256,6 +269,8 @@ struct McpHttpServer::Impl {
     std::optional<std::array<unsigned char, 32>> token_digest;
     McpHttpStats stats;
     bool stopping{false};
+    // stop() began: the worker answers what is queued without running it.
+    std::atomic<bool> halted{false};
     fibers::fiber sweeper;
 
     // Runs fn() on the worker and blocks this fiber until it returns.
@@ -288,21 +303,68 @@ struct McpHttpServer::Impl {
     McpReply run(const std::shared_ptr<ConvState>& st, const McpMessage& m, McpEra era) {
         st->in_flight++;
         st->last_used = Clock::now();
+        const bool request = m.kind == McpMessage::Kind::request;
+        if (request) st->pending.insert(m.id_json);
         auto r = on_worker([&, st] {
             try {
                 if (!st->session) st->session = std::make_unique<Session>(options.session);
-                return McpServer::dispatch(m, era, *st->session, st->peer, options.mcp);
+                if (request) {
+                    if (auto stopped = begin(*st, m.id_json)) return std::move(*stopped);
+                }
+                auto r = McpServer::dispatch(m, era, *st->session, st->peer, options.mcp);
+                if (request) end(*st);
+                return r;
             }
             catch (const std::exception& e) {
+                if (request) end(*st);
                 McpReply r;
                 r.http_status = 500;
                 r.body = McpServer::error_response(m.id_json, mcp_error::internal_error, std::string("Internal error: ") + e.what());
                 return r;
             }
         });
+        if (request) st->pending.erase(st->pending.find(m.id_json));
         st->in_flight--;
         st->last_used = Clock::now();
         return r;
+    }
+
+    // On the worker: the request `id` starts (its session's interrupt reset),
+    // or is answered without running when it was cancelled or the server stops.
+    std::optional<McpReply> begin(ConvState& st, const std::string& id) {
+        std::lock_guard lock(st.mutex);
+        const bool cancelled = st.cancelled.erase(id) > 0;
+        if (cancelled || halted.load(std::memory_order_relaxed)) {
+            McpReply r;
+            r.body = McpServer::error_response(id, cancelled ? mcp_error::request_cancelled : mcp_error::internal_error,
+                                               cancelled ? "Request cancelled" : "Service Unavailable: the server is stopping");
+            return r;
+        }
+        st.running = id;
+        st.interrupt = st.session->db().interrupt();
+        st.interrupt->reset();
+        return std::nullopt;
+    }
+    void end(ConvState& st) {
+        std::lock_guard lock(st.mutex);
+        st.running.clear();
+    }
+
+    // On the reactor: notifications/cancelled for the request `id` of `st`.
+    void cancel(ConvState& st, const std::string& id) {
+        stats.cancels++;
+        std::lock_guard lock(st.mutex);
+        if (st.running == id) {
+            st.interrupt->request();
+        }
+        else if (st.pending.contains(id)) {
+            st.cancelled.insert(id);
+        }
+    }
+    // stop(): what runs is cancelled.
+    void cancel_running(ConvState& st) {
+        std::lock_guard lock(st.mutex);
+        if (!st.running.empty() && st.interrupt) st.interrupt->request();
     }
 
     McpReply run_batch(const std::shared_ptr<ConvState>& st, const McpBody& body) {
@@ -310,9 +372,14 @@ struct McpHttpServer::Impl {
         st->last_used = Clock::now();
         auto r = on_worker([&, st] {
             try {
-                return McpServer::dispatch_batch(body, *st->session, st->peer, options.mcp);
+                // A batch's requests are not cancelled one by one; stop() cancels it.
+                if (auto stopped = begin(*st, "<batch>")) return std::move(*stopped);
+                auto r = McpServer::dispatch_batch(body, *st->session, st->peer, options.mcp);
+                end(*st);
+                return r;
             }
             catch (const std::exception& e) {
+                end(*st);
                 McpReply r;
                 r.http_status = 500;
                 r.body = McpServer::error_response("null", mcp_error::internal_error, std::string("Internal error: ") + e.what());
@@ -492,10 +559,10 @@ struct McpHttpServer::Impl {
                 if (auto bad = check_modern_headers(req, m)) return std::move(*bad);
                 return answer(run(modern, m, era));
             }
-            // A notification (the core protocol defines none over HTTP) or a
-            // response, which a modern client does not send.
+            // A notification or a response, which a modern client does not send.
             if (m.kind == McpMessage::Kind::response)
                 return json_response(400, transport_error(mcp_error::invalid_request, "Invalid Request: a modern client sends no responses"));
+            if (m.method == "notifications/cancelled" && m.cancel_id_json) cancel(*modern, *m.cancel_id_json);
             return empty_response(202);
         }
 
@@ -507,7 +574,13 @@ struct McpHttpServer::Impl {
 
         auto found = find_session(req);
         if (auto* r = std::get_if<Response>(&found)) return std::move(*r);
-        return answer(run(std::get<std::shared_ptr<ConvState>>(found), m, McpEra::legacy));
+        auto& st = std::get<std::shared_ptr<ConvState>>(found);
+        // Taken here, not on the worker, which may be running the request.
+        if (m.kind == McpMessage::Kind::notification && m.method == "notifications/cancelled") {
+            if (m.cancel_id_json) cancel(*st, *m.cancel_id_json);
+            return empty_response(202);
+        }
+        return answer(run(st, m, McpEra::legacy));
     }
 
     Response del(Request& req) {
@@ -650,6 +723,10 @@ Expected<void> McpHttpServer::stop(std::chrono::milliseconds drain) {
     auto& i = *impl_;
     if (!i.server) return {};
     i.stopping = true;
+    // What runs and what is queued ends now (docs/sql-interrupt.md).
+    i.halted.store(true, std::memory_order_relaxed);
+    for (auto& [id, st]: i.sessions) i.cancel_running(*st);
+    i.cancel_running(*i.modern);
     auto r = i.server->stop(drain);
     i.server.reset();
     if (i.sweeper.joinable()) (void)i.sweeper.join();

@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <functional>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace memoria;
@@ -380,6 +381,45 @@ TEST_CASE("ring driver: discards on a partition by the ring's command", "[ioqueu
     REQUIRE(ring->in_flight() == 0);
 }
 
+// M-R20 (M-R5's open item): EINVAL from the ring's discard command is the
+// range's (past the partition's end; an unaligned range is a programming
+// error the device stops at), not a kernel without the command: that one
+// range fails, by the helper's BLKDISCARD; ring discards stay on.
+TEST_CASE("M-R20: a discard the kernel refuses for its range keeps ring discards on", "[ioqueue][ring][discard][partition][memoria-review]")
+{
+    MEMORIA_REQUIRE_TEST_PARTITION(part);
+    auto dev = store::FileDevice::open(part, {.create = true, .overwrite = true});
+    REQUIRE(dev);
+    auto ring = make_ring();
+    io::IoRing::Binding binding(*ring);
+    RingDriver driver(**dev);
+    IoQueue queue(driver);
+    REQUIRE(driver.command_discards());
+
+    auto discard = [&](uint64_t pos, uint64_t length) {
+        int outcome = 0;
+        IoRequest r{.op = IoOp::DISCARD, .cls = IoClass::WRITEBACK, .pos = pos, .length = length,
+                    .done = [](IoRequest& r, Expected<void>&& status) noexcept {
+                        *static_cast<int*>(r.context) = status ? 1 : 2;
+                    },
+                    .context = &outcome};
+        {
+            IoQueue::Plug plug(queue);
+            plug.add(r);
+        }
+        queue.wait(r);
+        return outcome;
+    };
+    const uint64_t end = (*dev)->max_size() / B * B;
+    CHECK(discard(end, B) == 2);
+    CHECK(driver.command_discards());
+    CHECK(discard(4 * B, B) == 1);
+    CHECK(driver.command_discards());
+    REQUIRE(queue.in_flight() == 0);
+    REQUIRE(driver.in_flight() == 0);
+    REQUIRE(ring->in_flight() == 0);
+}
+
 // O5 B1 (docs/oltp-store-design.md): FUA is the device's own only when asked
 // for; otherwise the ring links the write to an fdatasync. Either way a FUA
 // write, with a PREFLUSH or without, completes once and reads back.
@@ -576,4 +616,54 @@ TEST_CASE("ring driver: the main context gets a block a fiber is loading", "[cac
         REQUIRE(f.join());
         CHECK(loaded);
     }
+}
+
+// M-R4 (docs/memoria-review.md): every context blocked on fiber primitives
+// while an operation is on the ring (a pipe read that a thread satisfies
+// later) and a fiber sleeps. The idle hook did not wait in the ring while a
+// timer was pending; the scheduler slept until the timer, and the
+// completion, and the fiber waiting for it, waited for the timer.
+TEST_CASE("M-R4: a completion on the ring does not wait for a pending timer", "[ioqueue][ring][memoria-review]")
+{
+    auto ring = make_ring();
+    io::IoRing::Binding binding(*ring);
+    TempDir dir;
+    auto dev = make_file(dir, 4);
+    RingDriver driver(*dev);    // installs the idle hook
+
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+
+    struct PromiseOp final: io::RingOp {
+        fibers::promise<int32_t> done;
+        void complete(int32_t r) noexcept override { done.set_value(r); }
+    } op;
+    auto result = op.done.get_future();
+
+    char byte{};
+    iovec iov{&byte, 1};
+    ring->readv(fds[0], &iov, 1, 0, &op, false);
+    ring->submit();
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    Clock::duration took{};
+
+    std::thread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        REQUIRE(::write(fds[1], "x", 1) == 1);
+    });
+    fibers::fiber sleeper([] { fibers::this_fiber::sleep_for(std::chrono::milliseconds(500)); });
+    fibers::fiber reader([&] {
+        auto rr = result.get();
+        REQUIRE(rr);
+        REQUIRE(*rr == 1);
+        took = Clock::now() - t0;
+    });
+    REQUIRE(reader.join());
+    REQUIRE(sleeper.join());
+    writer.join();
+    ::close(fds[0]);
+    ::close(fds[1]);
+    CHECK(took < std::chrono::milliseconds(300));
 }

@@ -21,8 +21,10 @@ PostgreSQL), so a program moves between the two by its connection string.
 Placeholders are psycopg's (``%s``, ``%(name)s``), values psycopg's types.
 """
 
+import codecs
 import collections
 import collections.abc
+import io
 import datetime as _dt
 import decimal
 import json
@@ -308,16 +310,19 @@ _native.set_hooks(_error, _convert, _adapt, decimal.Decimal)
 _PLACEHOLDER = re.compile(r"%(?:\(([^)]*)\))?(.)", re.S)
 
 
-def _placeholders(query, params):
+def _placeholders(query, params, literals=False):
     """The query with $n for its placeholders, and the parameters in order.
     As psycopg's: every '%' is a placeholder or '%%', in literals and comments
-    too; a query without parameters is left as it is."""
+    too; a query without parameters is left as it is. With `literals` the
+    values themselves, as SQL literals (psycopg's client-side binding: COPY
+    takes no parameters)."""
     if params is None:
         return query, ()
     named = isinstance(params, collections.abc.Mapping)
     out = []
     order = []
     names = {}
+    spots = []
     last = 0
     for m in _PLACEHOLDER.finditer(query):
         out.append(query[last:m.start()])
@@ -336,11 +341,13 @@ def _placeholders(query, params):
                     raise ProgrammingError("query parameter missing: %s" % name)
                 order.append(params[name])
                 names[name] = len(order)
+            spots.append((len(out), names[name]))
             out.append("$%d" % names[name])
         else:
             if named:
                 raise ProgrammingError("positional placeholder %s with named parameters" % m.group(0))
             order.append(None)
+            spots.append((len(out), len(order)))
             out.append("$%d" % len(order))
     out.append(query[last:])
     if not named:
@@ -348,7 +355,28 @@ def _placeholders(query, params):
         if len(params) != len(order):
             raise ProgrammingError("the query has %d placeholders but %d parameters were passed" % (len(order), len(params)))
         order = params
+    if literals:
+        for at, n in spots:
+            out[at] = _sql_literal(order[n - 1])
+        return "".join(out), ()
     return "".join(out), order
+
+
+def _sql_literal(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v) if v == v and v not in (float("inf"), float("-inf")) else "'%r'::float8" % v
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "'\\x%s'::bytea" % bytes(v).hex()
+    t = v if isinstance(v, str) else _adapt(v)
+    if isinstance(t, bytes):
+        return "'\\x%s'::bytea" % t.hex()
+    return "'" + t.replace("'", "''") + "'"
 
 
 def _int_oid(v, scalar=True):
@@ -422,6 +450,175 @@ class Diagnostic:
 
     def __repr__(self):
         return "<Diagnostic %s %s: %s>" % (self.severity, self.sqlstate, self.message_primary)
+
+
+def _copy_reader(src, size):
+    """A COPY FROM STDIN's source as the native reader: a file object's
+    read(size), or an iterable of str or bytes chunks (a str or bytes itself
+    one chunk); str is sent as UTF-8."""
+    if hasattr(src, "read"):
+        def read():
+            c = src.read(size)
+            return c.encode() if isinstance(c, str) else (bytes(c) if c else None)
+        return read
+    it = iter([src] if isinstance(src, (str, bytes, bytearray, memoryview)) else src)
+
+    def chunk():
+        for c in it:
+            c = c.encode() if isinstance(c, str) else bytes(c)
+            if c:
+                return c
+        return None
+    return chunk
+
+
+def _copy_writer(dst):
+    """A COPY TO STDOUT's sink as the native writer: a file object's write()
+    (a text file gets str), or a callable taking bytes."""
+    if hasattr(dst, "write"):
+        if isinstance(dst, io.TextIOBase):
+            dec = codecs.getincrementaldecoder("utf-8")()
+            return lambda b: dst.write(dec.decode(b))
+        return dst.write
+    if callable(dst):
+        return dst
+    raise TypeError("a COPY TO STDOUT's sink is a file object or a callable, not %s" % type(dst).__name__)
+
+
+_COPY_ESCAPES = {"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r"}
+_COPY_UNESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _copy_field(v):
+    if v is None:
+        return "\\N"
+    if isinstance(v, bool):
+        t = "t" if v else "f"
+    elif isinstance(v, (int, float, str)):
+        t = str(v)
+    elif isinstance(v, (bytes, bytearray)):
+        t = "\\x" + bytes(v).hex()
+    else:
+        t = _adapt(v)
+        if isinstance(t, bytes):
+            t = "\\x" + t.hex()
+    return "".join(_COPY_ESCAPES.get(c, c) for c in t)
+
+
+def _copy_unescape(f):
+    if f == "\\N":
+        return None
+    if "\\" not in f:
+        return f
+    out, i = [], 0
+    while i < len(f):
+        c = f[i]
+        if c == "\\" and i + 1 < len(f):
+            n = f[i + 1]
+            if n in "01234567":
+                j = i + 1
+                while j < len(f) and j < i + 4 and f[j] in "01234567":
+                    j += 1
+                out.append(chr(int(f[i + 1:j], 8)))
+                i = j
+                continue
+            if n == "x" and i + 2 < len(f) and f[i + 2] in "0123456789abcdefABCDEF":
+                j = i + 2
+                while j < len(f) and j < i + 4 and f[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                out.append(chr(int(f[i + 2:j], 16)))
+                i = j
+                continue
+            out.append(_COPY_UNESCAPES.get(n, n))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+class Copy:
+    """psycopg's Copy (Cursor.copy()), text and CSV rows by write_row in the
+    text format; FORMAT binary's data by write() and read() only."""
+
+    def __init__(self, cursor, statement, params):
+        self._cursor = cursor
+        self._statement = _placeholders(statement, params, literals=True)[0] if params is not None else statement
+        self._params = None
+        self._direction = 0
+        self._written = []
+        self._read = []
+        self._lines = None
+
+    def __enter__(self):
+        conn = self._cursor.connection
+        self._direction = conn._copy_direction(self._statement, self._params)
+        if self._direction == 2:
+            self._cursor._results = conn._run(self._statement, self._params, copy=(self._read.append, 0))
+            self._cursor._at = 0
+            self._cursor._set()
+            self._read.reverse()
+        elif self._direction != 1:
+            raise ProgrammingError("the statement is not a COPY FROM STDIN or TO STDOUT")
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if self._direction != 1:
+            return False
+        conn = self._cursor.connection
+        if exc is not None:
+            # psycopg's CopyFail: the COPY fails with the exception's text,
+            # the exception goes on.
+            def fail():
+                raise exc
+            try:
+                conn._run(self._statement, self._params, copy=(fail, 0))
+            except Error:
+                pass
+            return False
+        self._cursor._results = conn._run(self._statement, self._params, copy=(iter(self._written), 0))
+        self._cursor._at = 0
+        self._cursor._set()
+        return False
+
+    # FROM STDIN
+    def write(self, buffer):
+        if self._direction != 1:
+            raise ProgrammingError("write() needs a COPY FROM STDIN")
+        b = buffer.encode() if isinstance(buffer, str) else bytes(buffer)
+        if b:
+            self._written.append(b)
+
+    def write_row(self, row):
+        self.write("\t".join(_copy_field(v) for v in row) + "\n")
+
+    # TO STDOUT
+    def read(self):
+        if self._direction != 2:
+            raise ProgrammingError("read() needs a COPY TO STDOUT")
+        return self._read.pop() if self._read else b""
+
+    def __iter__(self):
+        while True:
+            b = self.read()
+            if not b:
+                return
+            yield b
+
+    def read_row(self):
+        if self._lines is None:
+            text = b"".join(iter(self.read, b"")).decode()
+            self._lines = text.split("\n")[:-1][::-1]
+        if not self._lines:
+            return None
+        return tuple(_copy_unescape(f) for f in self._lines.pop().split("\t"))
+
+    def rows(self):
+        while True:
+            r = self.read_row()
+            if r is None:
+                return
+            yield r
 
 
 class _Result:
@@ -527,6 +724,28 @@ class Cursor:
                 return
             yield r
 
+    # psycopg2's COPY (docs/sql-copy-design.md)
+    def copy_expert(self, sql, file, size=8192):
+        """Run a COPY ... FROM STDIN with `file` as its data (a file object, or
+        an iterable of str or bytes chunks), or a COPY ... TO STDOUT into
+        `file` (a file object, or a callable taking bytes). An exception of
+        the file ends the COPY (57014, the exception its __cause__)."""
+        if self.closed:
+            raise InterfaceError("the cursor is closed")
+        self._results = self.connection._run(sql, None, copy=(file, size))
+        self._at = 0
+        self._set()
+
+    def copy(self, statement, params=None):
+        """psycopg's: `with cur.copy("COPY t FROM STDIN") as cp: cp.write(...)`
+        or `cp.write_row(row)`; `with cur.copy("COPY t TO STDOUT") as cp:` and
+        iterate it (bytes), cp.read(), cp.rows(), cp.read_row(). The data
+        written is sent when the block ends (the engine reads it then); TO
+        STDOUT's is read when it starts."""
+        if self.closed:
+            raise InterfaceError("the cursor is closed")
+        return Copy(self, statement, params)
+
     def setinputsizes(self, sizes):
         pass
 
@@ -608,7 +827,18 @@ class Connection:
         self._check()
         self._db.exec(sql)
 
-    def _run(self, query, params):
+    def _copy_direction(self, query, params):
+        self._check()
+        text, _ = _placeholders(query, params)
+        st, _ = self._db.prepare(text.encode(), 0, ())
+        if st is None:
+            return 0
+        try:
+            return st.copy_direction()
+        finally:
+            st.close()
+
+    def _run(self, query, params, copy=None):
         self._check()
         text, values = _placeholders(query, params)
         if not self.autocommit and self._db.status() == "I":
@@ -622,10 +852,25 @@ class Connection:
             if st is None:
                 break
             try:
-                if params is not None and results:
-                    raise ProgrammingError("cannot insert multiple commands into a prepared statement", "42601")
+                if params is not None and not results:
+                    # psycopg's: refused before anything runs (review Q-R10:
+                    # the first statement had run).
+                    try:
+                        more, _ = self._db.prepare(data, nxt, ())
+                    except Error:
+                        more = True
+                    if more is not None:
+                        if more is not True:
+                            more.close()
+                        raise ProgrammingError("cannot insert multiple commands into a prepared statement", "42601")
                 if values or st.param_count():
                     st.bind(values)
+                if copy is not None:
+                    direction = st.copy_direction()
+                    if direction == 1:
+                        st.copy_streams(copy[0] if callable(copy[0]) else _copy_reader(copy[0], copy[1]), None)
+                    elif direction == 2:
+                        st.copy_streams(None, copy[0] if copy[1] == 0 else _copy_writer(copy[0]))
                 rows = st.run()
                 columns = st.columns()
                 results.append(_Result(columns, rows if columns else None, st.tag(), st.changes()))

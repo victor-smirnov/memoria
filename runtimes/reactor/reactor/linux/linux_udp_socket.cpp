@@ -14,6 +14,7 @@
 
 #include <memoria/reactor/udp_socket.hpp>
 #include <memoria/reactor/reactor.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 #include <memoria/core/construct.hpp>
 
@@ -91,9 +92,18 @@ public:
 
     void process() noexcept override {}
 
+    // Events of the socket accumulate until finish(): the message may be
+    // queued twice before it is finished (an EPOLLIN, then an EPOLLOUT from
+    // the next poll), and the second event replaced the first's flags (M-R5:
+    // the readers were never woken, the socket being edge-triggered).
+    void on_receive(const epoll_event& event) override
+    {
+        flags_ |= event.events;
+    }
+
     void finish() override
     {
-        uint32_t flags = flags_;
+        uint32_t flags = std::exchange(flags_, 0);
         if (flags & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
             wake(readers_);
         }
@@ -553,7 +563,14 @@ Expected<std::size_t> UdpSocketImpl::send(std::span<const SendDatagram> datagram
         }
 
         int err = errno;
-        if (result == 0 || err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS)
+        if (err == ENOBUFS)
+        {
+            // The device's queue is full, not the socket's buffer: no
+            // writable edge comes for it (M-R5). Retried after a pause.
+            stats_.send_waits++;
+            fibers::this_fiber::sleep_for(std::chrono::microseconds(200));
+        }
+        else if (result == 0 || err == EAGAIN || err == EWOULDBLOCK)
         {
             stats_.send_waits++;
             io_message_.wait_writable();

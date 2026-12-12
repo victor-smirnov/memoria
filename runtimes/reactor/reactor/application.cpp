@@ -159,6 +159,14 @@ public:
         delete this;
     }
 
+    // The CPU stopped before it took the task (it was accepting when the
+    // sender looked): the task runs here, as CpuOwnedPtr's does when the
+    // send fails (M-R20, M-R14's open item: it was lost).
+    void undelivered() noexcept override {
+        task_(arg_);
+        delete this;
+    }
+
     std::string describe() override {
         return "CpuTaskMessage";
     }

@@ -20,6 +20,7 @@
 #include <compare>
 
 #include <memoria/core/types.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/tools/stream.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
@@ -100,7 +101,9 @@ public:
 
     static UUID make_random();
     static UUID make_time();
-    static UUID parse(const char* in);
+    // The canonical text, with or without braces and dashes; other text is
+    // INVALID_ARGUMENT (M-R15: Boost's exception escaped).
+    static Expected<UUID> parse(const char* in);
 
     static constexpr UUID make(uint64_t hi, uint64_t lo) noexcept {
         return UUID(hi, lo);
@@ -118,7 +121,7 @@ public:
     }
 
     uint64_t variant() const noexcept {
-        return (lo_ >> 4) & 0x7;
+        return (lo_ >> 5) & 0x7;   // where set_variant() writes (M-R15)
     }
 
     void set_version(uint64_t version) noexcept {

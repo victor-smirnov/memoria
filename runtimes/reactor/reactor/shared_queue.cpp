@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/reactor/shared_queue.hpp>
+#include <memoria/reactor/message/lambda_message.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -53,6 +54,11 @@ double tsc_ticks_per_ns() noexcept
 void report_shared_task_failure(const std::string& what) noexcept {
     std::fprintf(stderr, "a fire-and-forget shared-queue task failed: %s\n", what.c_str());
 }
+
+void report_one_way_failure(const std::string& what) noexcept {
+    std::fprintf(stderr, "a one-way message's function (run_at_async) failed: %s\n", what.c_str());
+}
+
 
 
 Expected<std::shared_ptr<SharedQueue>> SharedQueue::make(int cpus, const SharedQueueOptions& options)

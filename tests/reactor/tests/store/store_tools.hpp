@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/api/store/store_api_common.hpp>
@@ -264,11 +265,11 @@ public:
     }
 
     virtual void commit(WritableSnapshotPtr snp, ConsistencyPoint cp) {
-        snp->commit(cp);
+        ::memoria::store::internal::commit(snp, cp);
     }
 
     virtual WritableSnapshotPtr begin_writable(StoreT store) {
-        return store->begin();
+        return ::memoria::store::internal::begin(*(store));
     }
 
     virtual ReadOnlySnapshotPtr open_read_only(StoreT store) {
@@ -423,7 +424,7 @@ public:
 
     virtual void commit(WritableSnapshotPtr snp, ConsistencyPoint cp)
     {
-        snp->commit(cp);
+        ::memoria::store::internal::commit(snp, cp);
         snp->set_as_master();
 
         if (snp->has_parent()) {
@@ -435,7 +436,7 @@ public:
     }
 
     virtual WritableSnapshotPtr begin_writable(StoreT store) {
-        auto snp = store->master()->branch();
+        auto snp = ::memoria::store::internal::branch(*(store->master()));
         return snp;
     }
 

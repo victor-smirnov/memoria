@@ -35,7 +35,7 @@ target_link_libraries(reactor_queues_test PRIVATE ReactorLib)
 # "wake" drives the wake word by hand and counts its wake-ups: the event
 # loop's own idle sleep is off there (--idle-spin -1). "idle" is the event
 # loop's sleep and everything that ends it.
-foreach(scenario pair fanin ring4 ring8 requests requests8 pool wake mixed idle)
+foreach(scenario pair fanin ring4 ring8 requests requests8 pool wake mixed idle undelivered)
   set(idle_args)
   if (scenario STREQUAL "wake")
     set(idle_args --idle-spin -1)

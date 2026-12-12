@@ -68,6 +68,9 @@ Expected<Response> HRPCCallImpl::wait()
 
 void HRPCCallImpl::on_complete(CallCompletionFn fn) {
     completion_fn_ = fn;
+    if (completed_ && completion_fn_) {
+        run_completion();    // M-R6: set after the completion, it never ran
+    }
 }
 
 Expected<void> HRPCCallImpl::cancel()
@@ -134,10 +137,19 @@ void HRPCCallImpl::complete()
     notify_response_ready();
 
     if (completion_fn_) {
-        run_async([this]{
-            completion_fn_(response());
-        });
+        run_completion();
     }
+}
+
+void HRPCCallImpl::run_completion()
+{
+    // The function and the response go with the fiber, not `this`: the call
+    // may be released, and its slot in the pool reused, before the fiber
+    // runs (M-R6: it read a freed call).
+    auto rs = std::make_shared<Expected<Response>>(response());
+    run_async([fn = completion_fn_, rs]{
+        fn(std::move(*rs));
+    });
 }
 
 InputChannelImplPtr HRPCCallImpl::input_channel_impl(ChannelCode code)

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 
+#include <limits>
 #include <memoria/ee/values.hpp>
 
 #include <charconv>
@@ -113,6 +114,17 @@ std::optional<T> parse_int(std::string_view t)
     uint64_t v = 0;
     auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), v, base);
     if (ec != std::errc{} || p != t.data() + t.size() || t.empty()) {
+        return std::nullopt;
+    }
+    // Out of T's range is no value; a hexadecimal or binary literal is a bit
+    // pattern (M-R13, as sql/lib/dl_eval.cpp).
+    if constexpr (std::is_signed_v<T>) {
+        const uint64_t limit = uint64_t(std::numeric_limits<T>::max()) + (neg ? 1 : 0);
+        if (v > limit && !(base != 10 && !neg)) {
+            return std::nullopt;
+        }
+    }
+    else if (neg && v != 0) {
         return std::nullopt;
     }
     return neg ? T(0 - v) : T(v);

@@ -37,6 +37,12 @@ if (TARGET MemoriaPgWire)
 endif()
 
 # A child process for the death tests of assertion_scope_test.cpp.
+# M-R20: Memoria's Writ datatypes are registered with no initialisation call.
+add_executable(memoria_writ_datatypes_static_init writ_datatypes_static_init.cpp)
+target_link_libraries(memoria_writ_datatypes_static_init PRIVATE Core)
+add_test(NAME unit.writ_datatypes_static_init COMMAND memoria_writ_datatypes_static_init)
+set_tests_properties(unit.writ_datatypes_static_init PROPERTIES LABELS "unit;memoria-review")
+
 add_executable(memoria_assert_helper assert_helper.cpp)
 target_link_libraries(memoria_assert_helper PRIVATE Core)
 add_dependencies(memoria_unit_tests memoria_assert_helper)

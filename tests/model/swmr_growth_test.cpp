@@ -72,7 +72,12 @@ struct GrowthStore {
         return st;
     }
 
-    WSnapshotPtr begin() { return swmr ? swmr->begin() : oltp->begin(); }
+    // fn in a write transaction committed with `cp` (docs/write-transactions.md).
+    template <typename Fn>
+    Expected<void> write(ConsistencyPoint cp, Fn&& fn) {
+        auto body = [&](auto& ctx) { ctx.set_consistency_point(cp); fn(ctx); };
+        return swmr ? swmr->write(body) : oltp->write(body);
+    }
     ROSnapshotPtr head() { return swmr ? swmr->open() : oltp->open(); }
 
     std::string check() {
@@ -104,10 +109,10 @@ void remove_file(const std::string& path) {
     std::filesystem::remove(path, ec);
 }
 
-void upsert_keys(Rng& rng, const WSnapshotPtr& snp, Entries& entries, size_t keys)
+template <typename TxnCtxT>
+void upsert_keys(Rng& rng, TxnCtxT& snp, Entries& entries, size_t keys)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-    auto map = memoria::find<MapT>(ro, ctr_id(1));
+    auto map = memoria::find<MapT>(snp, ctr_id(1));
     for (size_t c = 0; c < keys; c++) {
         int64_t k = static_cast<int64_t>(rng(4'000'000));
         int64_t v = k * 7 + static_cast<int64_t>(c);
@@ -127,22 +132,20 @@ void growth_test(GrowthKind kind, uint64_t seed0)
 
         GrowthStore st = GrowthStore::create(kind, path, SWMRParams(2));
         Content head;
-        {
-            auto snp = st.begin();
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
+        value_or_throw(st.write(ConsistencyPoint::YES, [&](auto& snp) {
+            memoria::create(snp, MapT(), ctr_id(1));
             head[1] = {};
-            snp->commit(ConsistencyPoint::YES);
-        }
+        }));
         Content durable = head;
 
         const size_t commits = scaled(240);
         for (size_t c = 0; c < commits; c++)
         {
             {
-                auto snp = st.begin();
-                upsert_keys(rng, snp, head[1], 1500);
                 const bool cp = rng.coin(0.3);
-                snp->commit(cp ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(st.write(cp ? ConsistencyPoint::YES : ConsistencyPoint::NO, [&](auto& snp) {
+                    upsert_keys(rng, snp, head[1], 1500);
+                }));
                 if (cp) {
                     durable = head;
                 }
@@ -214,9 +217,8 @@ TEST_CASE("model.store.growth.bulk") {
 
         const int64_t entries = static_cast<int64_t>(scaled(8'000'000));
         GrowthStore st = GrowthStore::create(kind, path, SWMRParams(2));
-        {
-            auto snp = st.begin();
-            auto map = memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
+        value_or_throw(st.write(ConsistencyPoint::YES, [&](auto& snp) {
+            auto map = memoria::create(snp, MapT(), ctr_id(1));
             int64_t next = 0;
             map->append([&](auto& buf) {
                 int64_t end = std::min(entries, next + 10000);
@@ -227,8 +229,7 @@ TEST_CASE("model.store.growth.bulk") {
                 next = end;
                 return next == entries;
             });
-            snp->commit(ConsistencyPoint::YES);
-        }
+        }));
         Content head;
         for (int64_t k = 0; k < entries; k++) {
             head[1][k * 2] = k * 3;
@@ -237,9 +238,9 @@ TEST_CASE("model.store.growth.bulk") {
 
         Rng rng(5);
         for (int c = 0; c < 6; c++) {
-            auto snp = st.begin();
-            upsert_keys(rng, snp, head[1], 1000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st.write(ConsistencyPoint::YES, [&](auto& snp) {
+                upsert_keys(rng, snp, head[1], 1000);
+            }));
         }
         CHECK(st.check().empty());
         CHECK(snapshot_differences(st.head(), head, "the head").empty());
@@ -275,28 +276,33 @@ TEST_CASE("model.store.growth.bound") {
 
         GrowthStore st = GrowthStore::create(kind, path, SWMRParams(2).max_file_size(bound_mb));
         Content head;
-        {
-            auto snp = st.begin();
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(1));
+        value_or_throw(st.write(ConsistencyPoint::YES, [&](auto& snp) {
+            memoria::create(snp, MapT(), ctr_id(1));
             head[1] = {};
-            snp->commit(ConsistencyPoint::YES);
-        }
+        }));
 
         Rng rng(77);
         bool out_of_space = false;
         for (int c = 0; c < 2000 && !out_of_space; c++)
         {
-            auto snp = st.begin();
             Entries next = head[1];
+            // A failed mutation throws out of write(), a failed commit is its
+            // error; either way the transaction is rolled back.
             try {
-                upsert_keys(rng, snp, next, 2000);
-                snp->commit(ConsistencyPoint::YES);
-                head[1] = std::move(next);
+                auto r = st.write(ConsistencyPoint::YES, [&](auto& snp) {
+                    upsert_keys(rng, snp, next, 2000);
+                });
+                if (r) {
+                    head[1] = std::move(next);
+                }
+                else {
+                    CHECK(error_code(r.error()) == ErrorCode::OUT_OF_SPACE);
+                    out_of_space = true;
+                }
             }
             catch (const ErrorException& ex) {
                 CHECK(error_code(ex.error()) == ErrorCode::OUT_OF_SPACE);
                 out_of_space = true;
-                snp->rollback();
             }
         }
         CHECK(out_of_space);

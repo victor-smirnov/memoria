@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <memoria/sql/dense_key.hpp>
+#include <memoria/sql/array.hpp>
 #include <memoria/sql/datetime.hpp>
+#include <memoria/sql/json.hpp>
 
 #include <bit>
 #include <cmath>
@@ -28,13 +30,16 @@ constexpr uint8_t IntZero = 0x80;
 constexpr uint8_t FloatCode = 0x30;
 constexpr uint8_t NumericCode = 0x40;
 constexpr uint8_t StringCode = 0x20;
+constexpr uint8_t ArrayCode = 0x50;   // docs/sql-gin-design.md, G1
+constexpr uint8_t JsonbCode = 0x60;
 
-constexpr u128 pow10(int n) noexcept
-{
-    u128 r = 1;
-    for (int i = 0; i < n; i++) r *= 10;
-    return r;
-}
+// A numeric's classes, in order.
+constexpr uint8_t NumNInf = 0x10;
+constexpr uint8_t NumNeg = 0x20;
+constexpr uint8_t NumZero = 0x30;
+constexpr uint8_t NumPos = 0x40;
+constexpr uint8_t NumPInf = 0x50;
+constexpr uint8_t NumNaN = 0x60;
 
 void put_be(u128 x, size_t n, std::string& out)
 {
@@ -67,6 +72,47 @@ void key_append_int(__int128 x, std::string& out)
         out.push_back(char(IntZero - n));
         put_be(~mag, n, out);
     }
+}
+
+// A numeric's key (docs/sql-numeric-design.md, N4): a class byte (-Infinity,
+// negative, zero, positive, Infinity, NaN), then for a non-zero value its
+// decimal exponent E (the value is 0.d1d2… × 10^E, d1 > 0) as a key integer and
+// its significant digits in pairs, each pair + 1, ended by 0; a negative
+// value's exponent negated and its bytes complemented (its end 0xFF). Equal
+// values have equal keys whatever their scales.
+void key_append_numeric(const Numeric& n, std::string& out)
+{
+    switch (n.kind) {
+        case Numeric::Kind::ninf: out.push_back(char(NumNInf)); return;
+        case Numeric::Kind::pinf: out.push_back(char(NumPInf)); return;
+        case Numeric::Kind::nan: out.push_back(char(NumNaN)); return;
+        case Numeric::Kind::finite: break;
+    }
+    const int sign = n.sign();
+    if (sign == 0) {
+        out.push_back(char(NumZero));
+        return;
+    }
+    // The digits and the point's place, from the value's text.
+    std::string t = n.text();
+    if (t[0] == '-') t.erase(0, 1);
+    const size_t point = t.find('.');
+    std::string digits = point == std::string::npos ? t : t.substr(0, point) + t.substr(point + 1);
+    long exp10 = long(point == std::string::npos ? t.size() : point);
+    size_t lead = 0;
+    while (lead < digits.size() && digits[lead] == '0') lead++;
+    exp10 -= long(lead);
+    digits.erase(0, lead);
+    while (!digits.empty() && digits.back() == '0') digits.pop_back();
+    if (digits.size() % 2) digits.push_back('0');
+    const bool neg = sign < 0;
+    out.push_back(char(neg ? NumNeg : NumPos));
+    key_append_int(neg ? -exp10 : exp10, out);
+    for (size_t i = 0; i < digits.size(); i += 2) {
+        const auto b = uint8_t((digits[i] - '0') * 10 + (digits[i + 1] - '0') + 1);
+        out.push_back(char(neg ? 0xFF - b : b));
+    }
+    out.push_back(char(neg ? 0xFF : 0x00));
 }
 
 void key_append(const Value& v, std::string& out)
@@ -105,21 +151,21 @@ void key_append(const Value& v, std::string& out)
     }
     if (v.type == TypeId::numeric) {
         out.push_back(char(NumericCode));
-        const __int128 p = __int128(pow10(v.n.scale));
-        __int128 q = v.n.coef / p;
-        __int128 r = v.n.coef % p;
-        if (r < 0) {
-            q -= 1;
-            r += p;
+        key_append_numeric(v.n, out);
+        return;
+    }
+    if (v.type == TypeId::jsonb) {
+        out.push_back(char(JsonbCode));
+        jsonb_key_append(v.s, out);
+        return;
+    }
+    if (v.type == TypeId::array) {
+        // The elements' keys (NULL after every value), then 0x00: a prefix first.
+        out.push_back(char(ArrayCode));
+        if (auto a = ArrayView::of(v.s)) {
+            for (const Value& e: *a) key_append(e, out);
         }
-        key_append_int(q, out);
-        if (r == 0) {
-            out.push_back(0);
-        }
-        else {
-            out.push_back(1);
-            put_be(u128(r) * pow10(38 - v.n.scale), 16, out);
-        }
+        out.push_back(0);
         return;
     }
     // Strings and bytes.
@@ -148,18 +194,79 @@ size_t int_size(std::string_view key, size_t at) noexcept
 
 }
 
+namespace {
+
+// A jsonb key's value at `at` (G1's tokens): its size, 0 when it is not one.
+size_t jsonb_value_size(std::string_view key, size_t at, int depth) noexcept
+{
+    if (at >= key.size() || depth > 10000) return 0;
+    const auto c = uint8_t(key[at]);
+    auto sub = [&](size_t n) { return n ? 1 + n : 0; };
+    switch (c) {
+        case 0x80: return 1;
+        case 0x82: case 0x83: return sub(key_column_size(key, at + 1));
+        case 0x84: return at + 2 <= key.size() ? 2 : 0;
+        case 0x90: case 0x91: {
+            const size_t n = int_size(key, at + 1);
+            const auto count = key_int(key, at + 1);
+            if (!n || !count || *count < 0) return 0;
+            size_t p = at + 1 + n;
+            if (c == 0x90) {
+                if (p >= key.size()) return 0;
+                p++;
+            }
+            for (int64_t i = 0; i < *count; i++) {
+                if (c == 0x91) {
+                    if (p >= key.size() || uint8_t(key[p]) != 0x82) return 0;
+                    const size_t k = sub(key_column_size(key, p + 1));
+                    if (!k) return 0;
+                    p += k;
+                }
+                const size_t v = jsonb_value_size(key, p, depth + 1);
+                if (!v) return 0;
+                p += v;
+            }
+            return p - at;
+        }
+        default: return 0;
+    }
+}
+
+}
+
 size_t key_column_size(std::string_view key, size_t at) noexcept
 {
     if (at >= key.size()) return 0;
     const auto c = uint8_t(key[at]);
+    if (c == JsonbCode) {
+        const size_t n = jsonb_value_size(key, at + 1, 0);
+        return n ? 1 + n : 0;
+    }
+    if (c == ArrayCode) {
+        size_t p = at + 1;
+        while (p < key.size() && key[p] != 0) {
+            const size_t n = key_column_size(key, p);
+            if (!n) return 0;
+            p += n;
+        }
+        return p < key.size() ? p + 1 - at : 0;
+    }
     if (c >= IntZero - 16 && c <= IntZero + 16) return int_size(key, at);
     if (c == NullCode) return 1;
     if (c == FloatCode) return at + 9 <= key.size() ? 9 : 0;
     if (c == NumericCode) {
-        const size_t n = int_size(key, at + 1);
-        if (!n || at + 1 + n >= key.size()) return 0;
-        const size_t f = key[at + 1 + n] ? 17 : 1;
-        return at + 1 + n + f <= key.size() ? 1 + n + f : 0;
+        if (at + 1 >= key.size()) return 0;
+        const auto cls = uint8_t(key[at + 1]);
+        if (cls != NumPos && cls != NumNeg) {
+            return cls == NumNInf || cls == NumZero || cls == NumPInf || cls == NumNaN ? 2 : 0;
+        }
+        const size_t n = int_size(key, at + 2);
+        if (!n) return 0;
+        const char end = cls == NumPos ? char(0x00) : char(0xFF);
+        for (size_t i = at + 2 + n; i < key.size(); i++) {
+            if (key[i] == end) return i + 1 - at;
+        }
+        return 0;
     }
     if (c == StringCode) {
         for (size_t i = at + 1; i + 1 < key.size(); i++) {

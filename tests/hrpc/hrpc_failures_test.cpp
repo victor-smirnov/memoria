@@ -26,6 +26,7 @@
 #include <memoria/reactor/hrpc/hrpc.hpp>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/socket.hpp>
+#include <memoria/hrpc/hrpc_impl_session_base.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -482,6 +483,32 @@ Expected<Response> tcp_sleep_handler(ContextPtr ctx)
     return Response::ok(ms);
 }
 
+// Counts its cancel listener's runs; waits until cancelled, at most 2 s, and
+// then 200 ms more: the session ends while it runs.
+constexpr UID256 TCP_CANCEL = UID256{23ull, 24ull, 25ull, 26ull};
+int cancel_listener_runs = 0;
+
+Expected<Response> tcp_cancel_handler(ContextPtr ctx)
+{
+    ctx->set_cancel_listener([] { cancel_listener_runs++; });
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ctx->is_cancelled() && std::chrono::steady_clock::now() < until) {
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(5));
+    }
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(200));
+    return Response::ok(ctx->is_cancelled());
+}
+
+// A response of a string of ARG1 bytes.
+constexpr UID256 TCP_BIG = UID256{27ull, 28ull, 29ull, 30ull};
+
+Expected<Response> tcp_big_handler(ContextPtr ctx)
+{
+    LOGOS_TRY(auto params, ctx->request().parameters());
+    LOGOS_TRY(int64_t n, params.expect_i64(ARG1));
+    return Response::ok(U8String(std::string(static_cast<size_t>(n), 'x')));
+}
+
 // The length of its string parameter ARG1.
 Expected<Response> tcp_size_handler(ContextPtr ctx)
 {
@@ -547,6 +574,7 @@ Response response_of(const Bytes& frame)
 // A TCP server of this process with its session's loop.
 struct TcpServerSide {
     PoolSharedPtr<reactor::hrpc::TCPServer> server;
+    PoolSharedPtr<st::Session> session;
     fibers::basic_fiber<void> loop;
     std::string result;
 
@@ -555,6 +583,8 @@ struct TcpServerSide {
         auto endpoints = st::EndpointRepository::make();
         endpoints->add_handler(TCP_SLEEP, tcp_sleep_handler);
         endpoints->add_handler(TCP_SIZE, tcp_size_handler);
+        endpoints->add_handler(TCP_CANCEL, tcp_cancel_handler);
+        endpoints->add_handler(TCP_BIG, tcp_big_handler);
         server = require_value(reactor::hrpc::make_tcp_server(cfg, endpoints));
         require_value(server->listen());
         loop = fibers::fiber([this] {
@@ -563,6 +593,7 @@ struct TcpServerSide {
                 result = "no session";
                 return;
             }
+            this->session = *session;
             auto r = (*session)->handle_messages();
             result = r ? std::string("ok") : std::string(to_string(error_code(r.error())));
         });
@@ -760,4 +791,193 @@ TEST_CASE( "TCP: a peer from before SESSION_DRAIN gets none, and its late call i
     CHECK(!drained);
     CHECK(refused);
     CHECK(finished);
+}
+
+
+// ---------------------------------------------------------------- M-R6 (docs/memoria-review.md)
+
+TEST_CASE( "M-R6: a second RETURN leaves the call's open input channel to the session's end", "[memoria-review][mr6-ret]" ) {
+    // The peer answers twice, then closes the connection: the client's
+    // reader of the call's input channel ends with the session. The second
+    // RETURN unregistered the call, and the reader hung for ever.
+    auto server = RawServer::make();
+    auto peer = run_peer(server, [](BinaryOutputStream& out, const Bytes& call) -> Expected<void> {
+        Bytes rs = doc_frame(MessageType::RETURN, call_id_of(call), 0, Response::ok(int64_t{1}).doc());
+        LOGOS_TRY_VOID(out.write_fully(rs.data(), rs.size()));
+        LOGOS_TRY_VOID(out.write_fully(rs.data(), rs.size()));
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(50));
+        return {};
+    });
+
+    ClientSide client(server.port());
+    auto rq = some_request();
+    rq.set_input_channels(1);
+    auto call = require_value(client.session->call(SOME_ENDPOINT, rq));
+    require_value(call->wait());
+
+    bool ended = false;
+    fibers::fiber reader([&, channel = call->input_channel(0)] {
+        Message msg;
+        while (true) {
+            auto popped = channel->pop(msg);
+            if (!popped || !*popped) {
+                break;
+            }
+        }
+        ended = true;
+    });
+    for (int c = 0; c < 200 && !ended; c++) {
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(ended);
+    if (ended) {
+        reader.join();
+    }
+    else {
+        reader.detach();    // lost: nothing will wake it
+    }
+    (void)client.join();
+    (void)peer.join();
+}
+
+
+TEST_CASE( "M-R6: a CALL with the ID of a running call ends the session with PARSE_ERROR", "[memoria-review][mr6-call]" ) {
+    // It was dropped without an answer.
+    TcpServerSide server;
+    RawTcpClient client(server.server->port(), true);
+    client.send(tcp_call_frame(2, TCP_SLEEP, sleep_rq(300)));
+    client.send(tcp_call_frame(2, TCP_SLEEP, sleep_rq(300)));
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
+    require_value(client.socket.close());
+    (void)server.loop.join();
+    CHECK(server.result == "PARSE_ERROR");
+}
+
+
+TEST_CASE( "M-R6: a stop with a drain of milliseconds::max() lets a running call finish", "[memoria-review][mr6-drain]" ) {
+    // now + drain overflowed: every session was closed at once.
+    TcpServerSide server;
+    auto ccfg = TCPClientSocketConfig::of_host("127.0.0.1", server.server->port());
+    auto session = require_value(reactor::hrpc::open_tcp_session(ccfg, st::EndpointRepository::make()));
+    fibers::fiber loop([&] { (void)session->handle_messages(); });
+
+    auto call = require_value(session->call(TCP_SLEEP, sleep_rq(200)));
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(50));
+    (void)server.server->stop(std::chrono::milliseconds::max());
+    auto rs = call->wait();
+    REQUIRE(rs);
+    CHECK(rs->status_code() == StatusCode::OK);
+    (void)session->close();
+    (void)loop.join();
+}
+
+
+TEST_CASE( "M-R6: a handler's cancel listener runs once", "[memoria-review][mr6-cancel]" ) {
+    // A CANCEL_CALL, the session's end and the read loop's end each ran it.
+    cancel_listener_runs = 0;
+    {
+        TcpServerSide server;
+        auto ccfg = TCPClientSocketConfig::of_host("127.0.0.1", server.server->port());
+        auto session = require_value(reactor::hrpc::open_tcp_session(ccfg, st::EndpointRepository::make()));
+        fibers::fiber loop([&] { (void)session->handle_messages(); });
+
+        auto call = require_value(session->call(TCP_CANCEL, Request::make()));
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(50));
+        require_value(call->cancel());
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(50));
+        (void)session->close();
+        (void)loop.join();
+        (void)server.loop.join();
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(300));
+    }
+    CHECK(cancel_listener_runs == 1);
+}
+
+
+TEST_CASE( "M-R6: a completion function set after the call completed runs", "[memoria-review][mr6-completion]" ) {
+    TcpServerSide server;
+    auto ccfg = TCPClientSocketConfig::of_host("127.0.0.1", server.server->port());
+    auto session = require_value(reactor::hrpc::open_tcp_session(ccfg, st::EndpointRepository::make()));
+    fibers::fiber loop([&] { (void)session->handle_messages(); });
+
+    auto call = require_value(session->call(TCP_SLEEP, sleep_rq(1)));
+    require_value(call->wait());
+    int runs = 0;
+    int64_t value = -1;
+    call->on_complete([&](Expected<Response> rs) {
+        runs++;
+        if (rs) {
+            value = rs->result().value().as_i64().value();
+        }
+    });
+    call = decltype(call){};    // the function holds no call
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(20));
+    CHECK(runs == 1);
+    CHECK(value == 1);
+    (void)session->close();
+    (void)loop.join();
+}
+
+
+// M-R20 (M-R6's open item): a peer that stopped reading held the stop: the
+// SESSION_DRAIN and the SESSION_CLOSE waited in the write path, up to the
+// write timeout each (for ever with none), past the drain deadline.
+TEST_CASE( "M-R20: the server's stop keeps its deadline against a peer that stopped reading", "[memoria-review]" ) {
+    TcpServerSide server;
+    RawTcpClient client(server.server->port(), true);
+
+    // Responses the client never reads fill the socket's buffers; the
+    // server's writer then waits in the write path.
+    for (CallID id = 2; id < 2 + 2 * 48; id += 2) {
+        client.send(tcp_call_frame(id, TCP_BIG, sleep_rq(512 * 1024)));
+    }
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(300));
+
+    auto t0 = std::chrono::steady_clock::now();
+    (void)server.server->stop(std::chrono::milliseconds(300));
+    auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(took < std::chrono::seconds(3));
+    (void)server.loop.join();
+}
+
+
+// M-R20 (M-R6's open item): the windows bound each channel, nothing bounded
+// the session. Past its input budget the session reads no more until its
+// handlers read; one message may pass it.
+TEST_CASE( "M-R20: a session holds at most its input budget of unread channel data", "[memoria-review]" ) {
+    constexpr uint64_t BUDGET = 128 * 1024;
+    auto cfg = TCPServerSocketConfig::of_host("127.0.0.1", 0);
+    cfg.set_max_session_input_bytes(BUDGET);
+    TcpServerSide server(cfg);
+    RawTcpClient client(server.server->port(), true);
+
+    // Eight calls whose handlers sleep without reading their input, each
+    // sent 50 KiB, within its 64 KiB window: 400 KiB in all.
+    Message msg = Message::empty();
+    msg.set_data(format_u8("{}", std::string(10'000, 'x')));
+    for (CallID id = 2; id < 2 + 2 * 8; id += 2) {
+        auto rq = sleep_rq(1'000);
+        rq.set_output_channels(1);
+        client.send(tcp_call_frame(id, TCP_SLEEP, rq));
+        for (int c = 0; c < 5; c++) {
+            client.send(channel_message(MessageType::CALL_CHANNEL_MESSAGE, id, 0, msg));
+        }
+    }
+    fibers::this_fiber::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(!server.session.is_null());
+    auto& impl = dynamic_cast<st::HRPCSessionBase&>(*server.session);
+    CHECK(impl.input_buffered() > BUDGET);
+    CHECK(impl.input_buffered() <= BUDGET + 11'000);
+
+    // The handlers end without reading: their inputs are released, and the
+    // session reads the rest.
+    auto frames = std::vector<Bytes>{};
+    while (frames.size() < 8) {
+        auto f = read_frame(client.in);
+        REQUIRE(f);
+        if (message_type_of(*f) == MessageType::RETURN) {
+            frames.push_back(std::move(*f));
+        }
+    }
+    CHECK(impl.input_buffered() == 0);
 }

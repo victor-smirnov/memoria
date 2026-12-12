@@ -346,6 +346,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         constexpr psize_t tuple_size = std::tuple_size<Tuple>::value;
         return ForEach<0, tuple_size>::process(DeserializeFn(), buf, *this);

@@ -128,6 +128,7 @@ protected:
     virtual OutputChannelImplPtr make_output_channel(ChannelCode code) = 0;
 
     void complete();
+    void run_completion();
 };
 
 

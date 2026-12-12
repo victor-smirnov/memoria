@@ -75,12 +75,11 @@ void TimerMessage::finish()
 
 void TimerMessage::on_receive(const epoll_event& event)
 {
-    uint64_t counts;
+    // A spurious readiness reads nothing (EAGAIN): no firings (M-R4: the
+    // count was read uninitialised).
+    uint64_t counts = 0;
     ssize_t rr = ::read(fd_, &counts, sizeof (counts));
-    (void)rr;
-
-
-    fired_times_ = counts;
+    fired_times_ = rr == static_cast<ssize_t>(sizeof(counts)) ? counts : 0;
 }
     
 }}

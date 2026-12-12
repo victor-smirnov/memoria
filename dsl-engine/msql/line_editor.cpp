@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <fstream>
 
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -112,8 +113,23 @@ void LineEditor::add_history(std::string_view entry)
     history_.emplace_back(entry);
     if (history_.size() > MaxHistory) history_.erase(history_.begin());
     if (!history_file_.empty()) {
-        std::ofstream f(history_file_, std::ios::trunc);
-        for (const auto& h: history_) f << escape(h) << "\n";
+        // Readable by its owner only (it can hold passwords, as psql's), and
+        // replaced whole: a second msql never sees half a file (M-R10).
+        std::string text;
+        for (const auto& h: history_) text += escape(h) + "\n";
+        const std::string tmp = history_file_ + ".tmp." + std::to_string(::getpid());
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            bool ok = true;
+            for (std::size_t at = 0; ok && at < text.size();) {
+                const ssize_t n = ::write(fd, text.data() + at, text.size() - at);
+                if (n > 0) at += std::size_t(n);
+                else if (n < 0 && errno == EINTR) continue;
+                else ok = false;
+            }
+            ok = ::close(fd) == 0 && ok;
+            if (!ok || ::rename(tmp.c_str(), history_file_.c_str()) != 0) ::unlink(tmp.c_str());
+        }
     }
 }
 

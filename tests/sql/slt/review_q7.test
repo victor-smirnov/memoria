@@ -1,0 +1,145 @@
+# Review Q-R7 (docs/sql-ctr-review.md): the catalog and DDL. A view cycle,
+# a column's readers found by binding the views, names of keys and
+# constraints taken, a CHECK after a rename, a subquery in a DEFAULT.
+hash-threshold 1000
+
+statement ok
+CREATE VIEW v1 AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW v2 AS SELECT a FROM v1
+
+statement ok
+CREATE OR REPLACE VIEW v1 AS SELECT a FROM v2
+
+statement error
+SELECT * FROM v1
+
+statement error
+CREATE OR REPLACE VIEW v3 AS SELECT a FROM v3
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name IN ('v1', 'v2')
+----
+2
+
+statement ok
+DROP VIEW v1, v2
+
+statement ok
+CREATE TABLE t("x(" int, b int, "a*" int)
+
+statement ok
+ALTER TABLE t RENAME COLUMN "a*" TO c
+
+statement ok
+ALTER TABLE t DROP COLUMN "x("
+
+query T rowsort
+SELECT column_name FROM information_schema.columns WHERE table_name = 't'
+----
+b
+c
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t(a int, c int)
+
+statement ok
+CREATE TABLE u(id int, c int)
+
+statement ok
+CREATE VIEW v AS SELECT t.a, u.c AS uc, 'c' AS lit FROM t JOIN u ON u.id = t.a
+
+statement ok
+ALTER TABLE t RENAME COLUMN c TO cc
+
+statement ok
+ALTER TABLE t DROP COLUMN cc
+
+query ITT
+SELECT * FROM v
+----
+
+statement ok
+CREATE TABLE t2(a int, b int, c int)
+
+statement ok
+CREATE VIEW sv AS SELECT * FROM t2
+
+statement ok
+CREATE VIEW sw AS SELECT sv.c FROM sv
+
+statement error
+ALTER TABLE t2 DROP COLUMN c
+
+statement error
+ALTER TABLE t2 RENAME COLUMN b TO z
+
+statement ok
+ALTER TABLE t2 DROP COLUMN c CASCADE
+
+statement error
+SELECT * FROM sv
+
+statement ok
+CREATE TABLE x(a int)
+
+statement ok
+CREATE INDEX t3_a_key ON x(a)
+
+statement error
+CREATE TABLE t3(a int UNIQUE)
+
+statement ok
+CREATE TABLE t4(a int PRIMARY KEY)
+
+statement error
+CREATE TABLE t4_pkey(z int)
+
+statement error
+CREATE INDEX t4_pkey ON x(a)
+
+statement error
+CREATE TABLE t5(a int, b int, CONSTRAINT k UNIQUE(a), CONSTRAINT k UNIQUE(b))
+
+statement error
+CREATE TABLE t6(a int, CONSTRAINT k2 UNIQUE(a), CONSTRAINT k2 CHECK (a > 0))
+
+statement ok
+CREATE TABLE t7(a int UNIQUE, b int, UNIQUE(a))
+
+query T rowsort
+SELECT conname FROM pg_constraint WHERE conrelid = 't7'::regclass
+----
+t7_a_key
+t7_a_key1
+
+statement ok
+CREATE TABLE ck(a int, c int CHECK (ck.c > 0))
+
+statement ok
+INSERT INTO ck VALUES (1, 2)
+
+statement ok
+ALTER TABLE ck RENAME TO ck2
+
+statement ok
+INSERT INTO ck2 VALUES (1, 3)
+
+statement error
+INSERT INTO ck2 VALUES (1, -3)
+
+statement ok
+CREATE TABLE dsrc(n int)
+
+statement error
+CREATE TABLE dd(a int, b int DEFAULT (SELECT max(n) FROM dsrc))
+
+statement ok
+CREATE TABLE dd(a int)
+
+statement error
+ALTER TABLE dd ADD COLUMN b int DEFAULT (SELECT max(n) FROM dsrc)

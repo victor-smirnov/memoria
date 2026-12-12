@@ -156,10 +156,10 @@ expected: `\d` and its kinds, `\c` to a file and back, `\checkpoint`, `\o`, `\g`
 `\ir`); `msql.terminal` (`pty_session.py`: prompts, a statement of two lines, history,
 editing keys, Ctrl-C, Ctrl-R, the prompt in a failed transaction, Ctrl-D, the history file).
 
-Differences from psql that remain: an error has no `LINE n:` and caret (the engine's errors
-carry no position yet); `\d NAME` shows columns, nullability, indexes (no defaults,
+Differences from psql that remain: an error's `LINE n:` and caret (S-a gave errors their
+positions) show the failing statement alone where psql shows the whole `-c` text; `\d NAME` shows columns, nullability, indexes (no defaults,
 collations, `numeric(p,s)`: `information_schema`'s `data_type`); no `:var` interpolation,
-`\copy`, `\watch`, tab completion. A DML statement's `RETURNING` columns are known after it
+`\watch`, tab completion (`\copy` since F58 C2, docs/sql-copy-design.md). A DML statement's `RETURNING` columns are known after it
 runs (its binding is at execution): M-c binds them at `Parse`, for `Describe`.
 
 **M-b as built (2026-12-05).** `dsl-engine/pgwire/`: `Writer`/`Reader` (a message built and
@@ -224,9 +224,9 @@ and Close, the lock's timeout, `CancelRequest`, a dropped connection's rollback,
 NegotiateProtocolVersion, the file read back after a restart, SCRAM (right, wrong, unknown
 user), TLS.
 
-Not made: concurrent transactions (open question 1), `COPY`, the catalog's `pg_type` and
-the OIDs drivers read for metadata (M-e), a Parse's declared parameter types steering
-inference (they are reported and used for binary parameters), statement timeouts.
+Not made: concurrent transactions (open question 1), `COPY`. (Made since: the catalog's
+`pg_type` and the OIDs drivers read, P-d and P-e; a Parse's declared parameter types
+steering inference, M-f; `statement_timeout`, docs/sql-interrupt.md.)
 
 **M-d as built (2026-12-05).** `dsl-engine/msql/remote.cpp` (built with `MSQL_REMOTE` when
 pgwire is): a blocking connection as libpq's — TCP or a Unix socket (`DIR/.s.PGSQL.PORT`),
@@ -235,7 +235,8 @@ pgwire is): a blocking connection as libpq's — TCP or a Unix socket (`DIR/.s.P
 checked), the password from the target, `PGPASSWORD`, `~/.pgpass` (`PGPASSFILE`) or asked on
 the terminal; `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE`, `PGAPPNAME`,
 `PGOPTIONS`; Ctrl-C while a query runs sends a `CancelRequest` (from the signal handler,
-async-signal-safe); `COPY` refused with `CopyFail`. `conninfo.cpp`: URIs
+async-signal-safe); `COPY` in both directions (since F58 C2: COPY FROM STDIN's data from the script, the
+terminal or stdin; `\copy` with the client's files). `conninfo.cpp`: URIs
 (`postgres://user:pw@host:port/db?k=v`, percent-decoded, `[v6]` hosts) and `key=value`
 strings (quoted values, a connection string in `dbname`), and libpq's `LINE n:` with the
 caret under an error's position (its cuts of lines wider than 60 columns). msql's options

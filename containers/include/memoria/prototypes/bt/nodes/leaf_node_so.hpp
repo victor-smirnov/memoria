@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/prototypes/bt/nodes/node_common_so.hpp>
 
 
@@ -240,13 +241,13 @@ public:
         {
         }
 
-        template <typename ExtData, bool Indexed, typename ValueHolder, typename WCtrT>
+        template <typename ExtData, bool Indexed, CowBlockRefValue BlockRefT, typename WCtrT>
         void stream(
                 PackedDataTypeBufferSO<
                     ExtData,
                     PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<ValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -261,7 +262,7 @@ public:
 
             for (; ii != end && *result; ii++)
             {
-                *result = ctr.store().ref_block(*ii);
+                *result = ctr.store().ref_block(block_id_of(*ii));
             }
         }
     };
@@ -289,13 +290,13 @@ public:
         //
         // As the result, underling blocks will not be unref()-ed.
 
-        template <typename ExtData, bool Indexed, typename Store, typename ValueHolder>
+        template <typename ExtData, bool Indexed, typename Store, CowBlockRefValue BlockRefT>
         void stream(
                 const PackedDataTypeBufferSO<
                     ExtData,
                     PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<ValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -309,7 +310,7 @@ public:
             auto end = buffer.end(0);
 
             for (; ii != end; ii++) {
-                store.unref_block(*ii);
+                store.unref_block(block_id_of(*ii));
             }
         }
     };
@@ -330,7 +331,7 @@ public:
         template <
                 typename ExtData,
                 bool Indexed,
-                typename ValueHolder,
+                CowBlockRefValue BlockRefT,
                 typename BlockProcessorFn
         >
         void stream(
@@ -338,7 +339,7 @@ public:
                     ExtData,
                     PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<ValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -353,7 +354,7 @@ public:
 
             for (; ii != end; ii++)
             {
-                fn(*ii);
+                fn(block_id_of(*ii));
             }
         }
     };
@@ -430,11 +431,11 @@ public:
     Expected<void> validate() const
     {
         LOGOS_TRY_VOID(node_->validate_allocator());
-        LOGOS_TRY_VOID(node_->template validate_metadata_slots<RootMetadataList>());
         LOGOS_TRY_VOID(node_->validate_header(true));
+        LOGOS_TRY_VOID(node_->template validate_metadata_slots<RootMetadataList>());
 
         Expected<void> result;
-        Dispatcher(state()).dispatchNotEmpty(allocator(), bt::ValidatePackedStreamsFn(), allocator(), &result);
+        Dispatcher(state()).dispatchAll(allocator(), bt::ValidatePackedStreamsFn(), allocator(), &result);
         LOGOS_TRY_VOID(std::move(result));
 
         Position sizes = this->sizes();

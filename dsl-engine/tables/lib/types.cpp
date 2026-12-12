@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/tables/types.hpp>
+#include <memoria/core/tools/writ_keys.hpp>
 #include <memoria/tables/row.hpp>
 
 #include <logos/writ/object_array.hpp>
@@ -131,6 +132,13 @@ bool value_equal(lw::AnyVal a, lw::AnyVal b) noexcept
     if (a.is_null() || b.is_null()) {
         return a.is_null() && b.is_null();
     }
+    // Equal as ordered: Writ's equality takes an Interval by its bytes (1 mon
+    // != 30 days, which the order makes equal) and a NaN as unequal to
+    // itself (M-R8: an equality binding and a range over the same value
+    // disagreed).
+    if (auto order = writ_value_order(a, b)) {
+        return *order == 0;
+    }
     return lw::writ_equal(a, b);
 }
 
@@ -149,7 +157,7 @@ std::optional<int> value_order(const ColType& type, lw::AnyVal a, lw::AnyVal b) 
 
 uint64_t value_hash(lw::AnyVal v) noexcept
 {
-    return v.is_null() ? 0 : lw::writ_hash(v);
+    return v.is_null() ? 0 : writ_value_hash(v);    // agrees with value_equal (M-R8)
 }
 
 std::string value_text(lw::AnyVal v)

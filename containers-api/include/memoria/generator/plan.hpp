@@ -452,9 +452,12 @@ constexpr std::string disabled_profile_error(std::string_view file, std::string_
 }
 
 // The row whose file name is `name` ("MapBigIntVarchar_CowProfile_.cpp",
-// the ".cpp" may be left out), among the rows of every profile; -1 if none.
+// the ".cpp" may be left out, and so may a directory: the path of the
+// generated file names it too, M-R10), among the rows of every profile; -1 if
+// none.
 constexpr int find_file(const Plain& reg, std::span<const Row> rows, std::string_view name)
 {
+    if (const auto slash = name.rfind('/'); slash != std::string_view::npos) name.remove_prefix(slash + 1);
     for (std::size_t r = 0; r < rows.size(); r++) {
         auto f = file_name(reg, rows[r]);
         if (f == name || (f.size() == name.size() + 4 && std::string_view(f).substr(0, name.size()) == name)) {

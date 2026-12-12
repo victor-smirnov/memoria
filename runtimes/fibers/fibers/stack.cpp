@@ -32,8 +32,8 @@ std::size_t Stack::page_size() noexcept
 
 Stack Stack::allocate(std::size_t usable_size)
 {
-    const std::size_t page = page_size();
-    const std::size_t size = round_to_pages(usable_size) + page;
+    const std::size_t guard = guard_size();
+    const std::size_t size = round_to_pages(usable_size) + guard;
 
     void* addr = ::mmap(
         nullptr, size,
@@ -48,7 +48,7 @@ Stack Stack::allocate(std::size_t usable_size)
         panic("memoria::fibers: can't map a fiber stack of {} bytes: {}", size, std::strerror(errno));
     }
 
-    if (::mprotect(addr, page, PROT_NONE) != 0) {
+    if (::mprotect(addr, guard, PROT_NONE) != 0) {
         panic("memoria::fibers: can't protect a fiber stack guard page: {}", std::strerror(errno));
     }
 

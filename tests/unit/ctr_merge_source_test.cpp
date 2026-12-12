@@ -138,44 +138,46 @@ TEST_CASE("merge sources of maps: built, read as ranges, the model", "[ctr-merge
     using Name = Map<Varchar, Varchar>;
     using M = std::map<std::string, std::string>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    std::mt19937_64 rng(11);
+    (void)(store->write([&](auto& snp) {
+        std::mt19937_64 rng(11);
 
-    for (int block: {1, 30, 3000}) {
-        const auto [ka, kb] = key_sets(rng, 30000, block);
-        M ma, mb;
-        for (int k: ka) ma[skey(k)] = fmt::format("a{}", k);
-        for (int k: kb) mb[skey(k)] = fmt::format("b{}", k);
-        auto a = ctr::build(snp, Name(), fresh_id(), ma);
-        auto b = ctr::build(snp, Name(), fresh_id(), mb);
-        auto empty = ctr::build(snp, Name(), fresh_id(), M{});
-        const auto join = [](const std::string& l, const std::string& r) { return l + "+" + r; };
-        const auto combine = ctr::combine([](const auto& l, const auto& r) {
-            return std::string(l) + "+" + std::string(r);
-        });
+        for (int block: {1, 30, 3000}) {
+            const auto [ka, kb] = key_sets(rng, 30000, block);
+            M ma, mb;
+            for (int k: ka) ma[skey(k)] = fmt::format("a{}", k);
+            for (int k: kb) mb[skey(k)] = fmt::format("b{}", k);
+            auto a = ctr::build(snp, Name(), fresh_id(), ma);
+            auto b = ctr::build(snp, Name(), fresh_id(), mb);
+            auto empty = ctr::build(snp, Name(), fresh_id(), M{});
+            const auto join = [](const std::string& l, const std::string& r) { return l + "+" + r; };
+            const auto combine = ctr::combine([](const auto& l, const auto& r) {
+                return std::string(l) + "+" + std::string(r);
+            });
 
-        for (Mode mode: {Mode::union_, Mode::intersection, Mode::difference}) {
-            INFO("block " << block << ", " << name(mode));
-            const M expected = model_merge(ma, mb, mode, 0, join);
-            auto built = ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_left));
-            CHECK((entries_of(built) | rng::to<M>()) == expected);
-            CHECK((merged(mode, a, b, ctr::keep_left) | rng::to<M>()) == expected);
+            for (Mode mode: {Mode::union_, Mode::intersection, Mode::difference}) {
+                INFO("block " << block << ", " << name(mode));
+                const M expected = model_merge(ma, mb, mode, 0, join);
+                auto built = ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_left));
+                CHECK((entries_of(built) | rng::to<M>()) == expected);
+                CHECK((merged(mode, a, b, ctr::keep_left) | rng::to<M>()) == expected);
 
-            CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, empty, ctr::keep_left))) | rng::to<M>()) ==
-                  model_merge(ma, M{}, mode, 0, join));
-            CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, empty, b, ctr::keep_left))) | rng::to<M>()) ==
-                  model_merge(M{}, mb, mode, 0, join));
+                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, empty, ctr::keep_left))) | rng::to<M>()) ==
+                      model_merge(ma, M{}, mode, 0, join));
+                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, empty, b, ctr::keep_left))) | rng::to<M>()) ==
+                      model_merge(M{}, mb, mode, 0, join));
 
-            if (mode != Mode::difference) {
-                const M right = model_merge(ma, mb, mode, 1, join);
-                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_right))) | rng::to<M>()) == right);
-                CHECK((merged(mode, a, b, ctr::keep_right) | rng::to<M>()) == right);
+                if (mode != Mode::difference) {
+                    const M right = model_merge(ma, mb, mode, 1, join);
+                    CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_right))) | rng::to<M>()) == right);
+                    CHECK((merged(mode, a, b, ctr::keep_right) | rng::to<M>()) == right);
 
-                const M both = model_merge(ma, mb, mode, 2, join);
-                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, combine))) | rng::to<M>()) == both);
+                    const M both = model_merge(ma, mb, mode, 2, join);
+                    CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, combine))) | rng::to<M>()) == both);
+                }
             }
         }
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("merge sources of multimaps: runs across leaves on either side", "[ctr-merge-source]")
@@ -183,96 +185,102 @@ TEST_CASE("merge sources of multimaps: runs across leaves on either side", "[ctr
     using Name = Multimap<Varchar, Varchar>;
     using M = std::map<std::string, std::vector<std::string>>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    std::mt19937_64 rng(12);
-    std::geometric_distribution<int> geo(0.3);
+    (void)(store->write([&](auto& snp) {
+        std::mt19937_64 rng(12);
+        std::geometric_distribution<int> geo(0.3);
 
-    for (int block: {1, 40, 2000}) {
-        const auto [ka, kb] = key_sets(rng, 12000, block);
-        M ma, mb;
-        auto run = [&](int k, char tag) {
-            // Mostly short runs, none too; some of thousands, across leaves.
-            const int n = k % 997 == 0 ? 3000 : geo(rng);
-            std::vector<std::string> r;
-            for (int v = 0; v < n; v++) {
-                r.push_back(fmt::format("{}{}-{}", tag, k, v));
-            }
-            return r;
-        };
-        for (int k: ka) ma[skey(k)] = run(k, 'a');
-        for (int k: kb) mb[skey(k)] = run(k, 'b');
-        auto a = ctr::build(snp, Name(), fresh_id(), ma);
-        auto b = ctr::build(snp, Name(), fresh_id(), mb);
-        auto empty = ctr::build(snp, Name(), fresh_id(), M{});
-        const auto join = [](const std::vector<std::string>& l, const std::vector<std::string>& r) {
-            auto out = l;
-            out.insert(out.end(), r.begin(), r.end());
-            return out;
-        };
-        const auto combine = ctr::combine([](const auto& l, const auto& r) { return vw::concat(l, r); });
+        for (int block: {1, 40, 2000}) {
+            const auto [ka, kb] = key_sets(rng, 12000, block);
+            M ma, mb;
+            auto run = [&](int k, char tag) {
+                // Mostly short runs, none too; some of thousands, across leaves.
+                const int n = k % 997 == 0 ? 3000 : geo(rng);
+                std::vector<std::string> r;
+                for (int v = 0; v < n; v++) {
+                    r.push_back(fmt::format("{}{}-{}", tag, k, v));
+                }
+                return r;
+            };
+            for (int k: ka) ma[skey(k)] = run(k, 'a');
+            for (int k: kb) mb[skey(k)] = run(k, 'b');
+            auto a = ctr::build(snp, Name(), fresh_id(), ma);
+            auto b = ctr::build(snp, Name(), fresh_id(), mb);
+            auto empty = ctr::build(snp, Name(), fresh_id(), M{});
+            const auto join = [](const std::vector<std::string>& l, const std::vector<std::string>& r) {
+                auto out = l;
+                out.insert(out.end(), r.begin(), r.end());
+                return out;
+            };
+            const auto combine = ctr::combine([](const auto& l, const auto& r) { return vw::concat(l, r); });
 
-        for (Mode mode: {Mode::union_, Mode::intersection, Mode::difference}) {
-            INFO("block " << block << ", " << name(mode));
-            const M expected = model_merge(ma, mb, mode, 0, join);
-            auto built = ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_left));
-            CHECK((entries_of(built) | rng::to<M>()) == expected);
-            CHECK((merged(mode, a, b, ctr::keep_left) | rng::to<M>()) == expected);
+            for (Mode mode: {Mode::union_, Mode::intersection, Mode::difference}) {
+                INFO("block " << block << ", " << name(mode));
+                const M expected = model_merge(ma, mb, mode, 0, join);
+                auto built = ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_left));
+                CHECK((entries_of(built) | rng::to<M>()) == expected);
+                CHECK((merged(mode, a, b, ctr::keep_left) | rng::to<M>()) == expected);
 
-            CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, empty, ctr::keep_left))) | rng::to<M>()) ==
-                  model_merge(ma, M{}, mode, 0, join));
-            CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, empty, b, ctr::keep_left))) | rng::to<M>()) ==
-                  model_merge(M{}, mb, mode, 0, join));
+                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, empty, ctr::keep_left))) | rng::to<M>()) ==
+                      model_merge(ma, M{}, mode, 0, join));
+                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, empty, b, ctr::keep_left))) | rng::to<M>()) ==
+                      model_merge(M{}, mb, mode, 0, join));
 
-            if (mode != Mode::difference) {
-                const M right = model_merge(ma, mb, mode, 1, join);
-                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_right))) | rng::to<M>()) == right);
+                if (mode != Mode::difference) {
+                    const M right = model_merge(ma, mb, mode, 1, join);
+                    CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, ctr::keep_right))) | rng::to<M>()) == right);
 
-                const M both = model_merge(ma, mb, mode, 2, join);
-                CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, combine))) | rng::to<M>()) == both);
+                    const M both = model_merge(ma, mb, mode, 2, join);
+                    CHECK((entries_of(ctr::build(snp, Name(), fresh_id(), merged(mode, a, b, combine))) | rng::to<M>()) == both);
+                }
             }
         }
-    }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("merge sources of sets", "[ctr-merge-source]")
 {
     using Name = Set<Varchar>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    std::mt19937_64 rng(13);
+    (void)(store->write([&](auto& snp) {
+        std::mt19937_64 rng(13);
 
-    const auto [ka, kb] = key_sets(rng, 20000, 50);
-    std::vector<std::string> sa, sb;
-    for (int k: ka) sa.push_back(skey(k));
-    for (int k: kb) sb.push_back(skey(k));
-    auto a = ctr::build(snp, Name(), fresh_id(), sa);
-    auto b = ctr::build(snp, Name(), fresh_id(), sb);
+        const auto [ka, kb] = key_sets(rng, 20000, 50);
+        std::vector<std::string> sa, sb;
+        for (int k: ka) sa.push_back(skey(k));
+        for (int k: kb) sb.push_back(skey(k));
+        auto a = ctr::build(snp, Name(), fresh_id(), sa);
+        auto b = ctr::build(snp, Name(), fresh_id(), sb);
 
-    std::vector<std::string> u, i, d;
-    rng::set_union(sa, sb, std::back_inserter(u));
-    rng::set_intersection(sa, sb, std::back_inserter(i));
-    rng::set_difference(sa, sb, std::back_inserter(d));
-    auto strings = [](const auto& c) {
-        return entries_of(c) | vw::transform([](const auto& k) { return std::string(k); }) | rng::to<std::vector>();
-    };
-    CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_union(a, b))) == u);
-    CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_intersection(a, b))) == i);
-    CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_difference(a, b))) == d);
+        std::vector<std::string> u, i, d;
+        rng::set_union(sa, sb, std::back_inserter(u));
+        rng::set_intersection(sa, sb, std::back_inserter(i));
+        rng::set_difference(sa, sb, std::back_inserter(d));
+        auto strings = [](const auto& c) {
+            return entries_of(c) | vw::transform([](const auto& k) { return std::string(k); }) | rng::to<std::vector>();
+        };
+        CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_union(a, b))) == u);
+        CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_intersection(a, b))) == i);
+        CHECK(strings(ctr::build(snp, Name(), fresh_id(), ctr::set_difference(a, b))) == d);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 TEST_CASE("merge sources into one of their containers are refused", "[ctr-merge-source]")
 {
     using Name = Map<Varchar, Varchar>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    std::map<std::string, std::string> ma{{"a", "1"}, {"c", "3"}};
-    std::map<std::string, std::string> mb{{"b", "2"}};
-    auto a = ctr::build(snp, Name(), fresh_id(), ma);
-    auto b = ctr::build(snp, Name(), fresh_id(), mb);
+    (void)(store->write([&](auto& snp) {
+        std::map<std::string, std::string> ma{{"a", "1"}, {"c", "3"}};
+        std::map<std::string, std::string> mb{{"b", "2"}};
+        auto a = ctr::build(snp, Name(), fresh_id(), ma);
+        auto b = ctr::build(snp, Name(), fresh_id(), mb);
 
-    // Its entries borrow a's leaves, which the batch would change.
-    CHECK_THROWS(ctr::append(a, ctr::set_union(a, b)));
-    CHECK_THROWS(ctr::append(b, ctr::set_union(a, b)));
-    CHECK((entries_of(a) | rng::to<std::map<std::string, std::string>>()) == ma);
-    CHECK((entries_of(b) | rng::to<std::map<std::string, std::string>>()) == mb);
+        // Its entries borrow a's leaves, which the batch would change.
+        CHECK_THROWS(ctr::append(a, ctr::set_union(a, b)));
+        CHECK_THROWS(ctr::append(b, ctr::set_union(a, b)));
+        CHECK((entries_of(a) | rng::to<std::map<std::string, std::string>>()) == ma);
+        CHECK((entries_of(b) | rng::to<std::map<std::string, std::string>>()) == mb);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

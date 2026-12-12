@@ -398,6 +398,14 @@ public:
     // fiber). Tasks must not block.
     void assert_may_block() const noexcept
     {
+        // The event loop's own context (one-way messages with a result, CPU
+        // tasks, event-loop tasks) cannot wait: suspending it stops the
+        // loop, and what it waits for never arrives (M-R14: the CPU hung,
+        // silently). One comparison, on the paths that wait.
+        if (MMA_UNLIKELY(scheduler_ && scheduler_->in_main_context())) {
+            panic("a function that waits was called outside a fiber, in the reactor's event loop "
+                  "(a one-way message's or a CPU task's function); run it in a fiber");
+        }
 #ifndef NDEBUG
         if (MMA_UNLIKELY(in_shared_task_)) {
             panic("a shared queue's task called a function that waits; tasks must not block");

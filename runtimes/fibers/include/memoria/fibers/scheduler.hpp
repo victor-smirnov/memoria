@@ -30,6 +30,31 @@
 
 namespace memoria::fibers {
 
+namespace detail {
+
+// now + `duration` on the steady clock, saturated at time_point::max(): a
+// "forever" timeout (nanoseconds::max(), hours::max()) overflowed the sum
+// and timed out at once (M-R4). A negative or zero duration is now.
+template <typename Rep, typename Period>
+std::chrono::steady_clock::time_point deadline_after(const std::chrono::duration<Rep, Period>& duration) noexcept
+{
+    using Clock = std::chrono::steady_clock;
+    using Wide = std::chrono::duration<long double, Clock::period>;
+
+    const Clock::time_point now = Clock::now();
+    if (duration <= std::chrono::duration<Rep, Period>::zero()) {
+        return now;
+    }
+    const Clock::duration left = Clock::time_point::max() - now;
+    if (Wide(duration) >= Wide(left)) {
+        return Clock::time_point::max();
+    }
+    return now + std::chrono::ceil<Clock::duration>(duration);
+}
+
+}
+
+
 struct SchedulerOptions {
     // Usable stack size of fibers that do not ask for a size.
     std::size_t default_stack_size{1024 * 1024};
@@ -149,9 +174,13 @@ public:
     // context is ready, before its idle wait: the io ring the thread's main
     // context reaps (a main context blocked on a fiber primitive is the
     // ring's only reaper: a fiber's I/O under it was never reaped). Returns
-    // true if it delivered something (contexts may be ready); `block`: it
-    // may wait for an event (no timer is due). Owner thread.
-    using IdleHook = bool (*)(bool block) noexcept;
+    // true if it delivered something or waited (contexts may be ready, timers
+    // due). `timeout_ns`: how long it may wait for an event: 0 not at all, -1
+    // without a limit (no timer is pending), else until the earliest timer.
+    // A wakeup from another thread must end the wait: the hook parks the
+    // scheduler (park()) while it waits (M-R4: it waited for the ring alone,
+    // or for the timers alone, and held the other's events). Owner thread.
+    using IdleHook = bool (*)(int64_t timeout_ns) noexcept;
     void set_idle_hook(IdleHook hook) noexcept { idle_hook_ = hook; }
     IdleHook idle_hook() const noexcept { return idle_hook_; }
 
@@ -186,8 +215,10 @@ public:
 private:
     friend struct FiberEntry;
     friend class fiber_base;
+    friend class FiberContext;
 
     std::thread::id owner_;
+    detail::Lifeline* lifeline_;
     SchedulerOptions options_;
     StackPool stack_pool_;
 
@@ -222,6 +253,7 @@ private:
     void switch_to(FiberContext* next) noexcept;
     void after_switch() noexcept;
     [[noreturn]] void finish_running() noexcept;
+    [[noreturn, gnu::cold]] static void function_does_not_fit(std::size_t size, std::size_t stack_size) noexcept;
     void destroy(FiberContext* ctx) noexcept;
     [[noreturn]] void report_unhandled_failure(FiberContext* ctx) noexcept;
 
@@ -254,6 +286,13 @@ FiberContext* Scheduler::create(std::size_t stack_size, std::size_t size, std::s
     // below it, 16-byte aligned as both supported ABIs require.
     if (align < 16) {
         align = 16;
+    }
+
+    // The block, the fiber's function with its captures, leaves the fiber
+    // half of its stack at least (M-R4: a capture larger than the stack was
+    // copied below the mapping).
+    if (size + align > stack.usable_size() / 2) {
+        function_does_not_fit(size, stack.usable_size());
     }
 
     auto top_addr = reinterpret_cast<std::uintptr_t>(stack.top());

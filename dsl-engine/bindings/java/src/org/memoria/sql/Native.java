@@ -26,7 +26,12 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -108,6 +113,75 @@ final class Native {
     private static final MethodHandle TAG = fn("msql_tag", ADDRESS, ADDRESS);
     private static final MethodHandle NOTICE_COUNT = fn("msql_notice_count", JAVA_INT, ADDRESS);
     private static final MethodHandle NOTICE = fn("msql_notice", ADDRESS, ADDRESS, JAVA_INT, JAVA_BYTE);
+    private static final MethodHandle COPY_DIRECTION = fn("msql_copy_direction", JAVA_INT, ADDRESS);
+    private static final MethodHandle COPY_STREAMS = fn("msql_copy_streams", JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS);
+
+    // ---- COPY's streams (msql_copy_streams): upcalls into the thread's Copy;
+    // the run is on that thread, so the context pointer is not used.
+
+    private static final ThreadLocal<Copy> COPY = new ThreadLocal<>();
+    private static final MemorySegment COPY_IN = upcall("copyIn", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS),
+            MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class, MemorySegment.class, MemorySegment.class));
+    private static final MemorySegment COPY_OUT = upcall("copyOut", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS),
+            MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class, long.class, MemorySegment.class));
+
+    private static MemorySegment upcall(String name, FunctionDescriptor d, MethodType t) {
+        try {
+            return LINKER.upcallStub(MethodHandles.lookup().findStatic(Native.class, name, t), d, Arena.global());
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** A COPY's source or sink while it runs; what it threw, the cause. */
+    static final class Copy {
+        final InputStream in;
+        final OutputStream out;
+        final Arena arena = Arena.ofConfined();
+        final byte[] chunk = new byte[65536];
+        MemorySegment buf;
+        Throwable raised;
+
+        Copy(InputStream in, OutputStream out) {
+            this.in = in;
+            this.out = out;
+        }
+
+        int fail(Throwable t, MemorySegment error) {
+            raised = t;
+            String m = t.getMessage() != null ? t.getMessage() : t.toString();
+            error.reinterpret(ADDRESS.byteSize()).set(ADDRESS, 0, arena.allocateFrom(m));
+            return 1;   // MSQL_ERROR
+        }
+    }
+
+    private static int copyIn(MemorySegment ctx, MemorySegment data, MemorySegment len, MemorySegment error) {
+        Copy c = COPY.get();
+        try {
+            int n;
+            do {
+                n = c.in.read(c.chunk);
+            } while (n == 0);
+            if (n < 0) return DONE;
+            if (c.buf == null) c.buf = c.arena.allocate(c.chunk.length);
+            MemorySegment.copy(c.chunk, 0, c.buf, JAVA_BYTE, 0, n);
+            data.reinterpret(ADDRESS.byteSize()).set(ADDRESS, 0, c.buf);
+            len.reinterpret(JAVA_LONG.byteSize()).set(JAVA_LONG, 0, (long) n);
+            return ROW;
+        } catch (Throwable t) {
+            return c.fail(t, error);
+        }
+    }
+
+    private static int copyOut(MemorySegment ctx, MemorySegment data, long len, MemorySegment error) {
+        Copy c = COPY.get();
+        try {
+            c.out.write(data.reinterpret(len).toArray(JAVA_BYTE));
+            return OK;
+        } catch (Throwable t) {
+            return c.fail(t, error);
+        }
+    }
 
     private static RuntimeException rethrow(Throwable t) {
         if (t instanceof RuntimeException r) return r;
@@ -447,6 +521,47 @@ final class Native {
                 throw rethrow(t);
             }
             return r;
+        }
+
+        /** 0 another statement, 1 COPY ... FROM STDIN, 2 COPY ... TO STDOUT. */
+        int copyDirection() {
+            try {
+                return (int) COPY_DIRECTION.invokeExact(h);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+        }
+
+        /** Runs a COPY with its source (FROM STDIN) or sink (TO STDOUT). An
+         *  IOException of the stream is thrown as it is (pgjdbc's), another
+         *  is the cause of the statement's error (57014). */
+        Result copy(InputStream in, OutputStream out) throws SQLException, IOException {
+            Copy c = new Copy(in, out);
+            COPY.set(c);
+            try {
+                MemorySegment reader = in != null ? COPY_IN : MemorySegment.NULL;
+                MemorySegment writer = out != null ? COPY_OUT : MemorySegment.NULL;
+                int ignored = (int) COPY_STREAMS.invokeExact(h, reader, writer, MemorySegment.NULL);
+                try {
+                    return run();
+                } catch (SQLException e) {
+                    if (c.raised instanceof IOException io) throw io;
+                    if (c.raised != null && e.getCause() == null) e.initCause(c.raised);
+                    throw e;
+                }
+            } catch (SQLException | IOException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw rethrow(t);
+            } finally {
+                COPY.remove();
+                try {
+                    int ignored = (int) COPY_STREAMS.invokeExact(h, MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+                c.arena.close();
+            }
         }
 
         void close() {

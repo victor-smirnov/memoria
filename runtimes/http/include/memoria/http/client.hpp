@@ -46,6 +46,15 @@ struct ClientRequest {
     Headers trailers;       // with a chunked body
 };
 
+// A request's method, target and fields as a client sends them: the method a
+// token, the target without spaces and controls, the fields valid and none of
+// those the client writes itself or HTTP/2 and 3 forbid: pseudo-fields and
+// the connection's (Connection, Keep-Alive, Upgrade, Proxy-Connection,
+// Transfer-Encoding), and over HTTP/1.1 (`h1`) Host and Content-Length.
+// INVALID_ARGUMENT otherwise (M-R7: CR LF in a value or the target wrote
+// fields, or a second request, of the caller's).
+[[nodiscard]] Expected<void> check_client_request(const ClientRequest& request, bool h1);
+
 struct ClientResponse {
     int status{};
     int version_minor{1};
@@ -66,6 +75,12 @@ struct ClientConfig {
     // The Host header; default: server_name, or address:port.
     std::string host;
     uint64_t max_body_bytes{64 * 1024 * 1024};
+    // The bytes of a response's head (its fields, and again its trailers:
+    // name and value plus 32 each, as HPACK counts them) this client keeps;
+    // a larger one fails the response with OUT_OF_SPACE (M-R7: a server's
+    // fields were kept without a limit, and HPACK and QPACK references made
+    // a few bytes on the wire into megabytes).
+    std::size_t max_head_bytes{64 * 1024};
     // Yield after this many bytes read without waiting (0: never).
     std::size_t yield_after_bytes{64 * 1024};
 };
@@ -86,6 +101,17 @@ class Client {
     bool in_value_{false};
     bool headers_done_{false};
     bool too_large_{false};
+    bool head_too_large_{false};
+    std::size_t head_bytes_{0};
+
+    bool count_head(std::size_t bytes) noexcept {
+        head_bytes_ += bytes;
+        if (head_bytes_ > config_.max_head_bytes) {
+            head_too_large_ = true;
+            return false;
+        }
+        return true;
+    }
     bool closed_{false};
     std::size_t budget_bytes_{0};
     uint64_t budget_switches_{0};

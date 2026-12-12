@@ -19,12 +19,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace memoria::sql::ast {
 
 struct Expr;
+struct JsonClause;
 struct Query;
 struct TableRef;
 using ExprP = std::shared_ptr<Expr>;
@@ -34,9 +36,13 @@ using TableRefP = std::shared_ptr<TableRef>;
 // A position in the statement's text: a byte offset.
 using Pos = uint32_t;
 
+// A type modifier not given (a scale may be negative: numeric(5, -2)).
+inline constexpr int32_t NoMod = INT32_MIN;
+
 struct TypeName {
     std::string name;   // lower case, words joined by one space ("double precision")
-    int32_t m1{-1}, m2{-1};
+    int32_t m1{-1};       // -1: none
+    int32_t m2{NoMod};
 };
 
 enum class EK: uint8_t {
@@ -63,6 +69,15 @@ enum class EK: uint8_t {
     field,        // args[0]'s field text: (expr).name (P2)
     collate,      // args[0] COLLATE text (a collation's name; its schema's dropped)
     default_,     // DEFAULT: an INSERT's VALUES item or an UPDATE's SET value, the column's default
+    // SQL/JSON (J4.1): a constructor, json: its clauses, json->form (json, json_scalar,
+    // json_serialize, json_object, json_array, json_objectagg, json_arrayagg; J4.2's
+    // json_exists, json_value, json_query; format_json
+    // the binder's own: args[0] as FORMAT JSON makes it); args its values (json_object's,
+    // json_objectagg's keys and values alternating), query JSON_ARRAY(query)'s;
+    // agg_order, filter, over the aggregates'
+    json_ctor,
+    // args[0] IS [NOT] JSON [json->form: value | scalar | array | object] [WITH UNIQUE KEYS]; negated
+    is_json,
 };
 
 enum class Lit: uint8_t { null, integer, decimal, string, boolean };
@@ -111,7 +126,48 @@ struct Expr {
     bool symmetric{};
     std::shared_ptr<WindowDef> over;   // a window function's
     std::shared_ptr<Expr> filter;      // an aggregate's FILTER (WHERE ...)
+    std::shared_ptr<JsonClause> json;  // EK::json_ctor's, EK::is_json's
     std::vector<OrderItem> agg_order;  // an aggregate's ORDER BY
+    // A call's arguments' names (name => x), "" a positional one; empty when none
+    // is named. `variadic`: the index of the VARIADIC argument, -1 none.
+    std::vector<std::string> arg_names;
+    std::vector<Pos> arg_name_pos;   // where each named argument's name is
+    int variadic = -1;
+};
+
+// SQL/JSON's FORMAT JSON [ENCODING e] (J4.1); `json` false: none given.
+struct JsonFormat {
+    bool json{};
+    std::string encoding;   // lower case; empty: none
+    Pos pos{};
+    Pos enc_pos{};          // the encoding's name's
+};
+
+// A SQL/JSON constructor's or IS JSON's clauses (EK::json_ctor, EK::is_json).
+struct JsonClause {
+    std::string form;
+    std::vector<JsonFormat> formats;    // a format per argument (Expr::args; a key's none)
+    JsonFormat format;                  // JSON()'s, JSON_SERIALIZE's, JSON_ARRAY(query)'s
+    int8_t absent{-1};                  // -1 not given, 0 NULL ON NULL, 1 ABSENT ON NULL
+    int8_t unique{-1};                  // -1 not given, 0 WITHOUT, 1 WITH UNIQUE [KEYS]
+    bool returning{};
+    TypeName ret;
+    Pos ret_pos{};
+    JsonFormat ret_format;
+    // J4.2, json_exists, json_value, json_query: args[0] the context item, args[1] the
+    // path, then PASSING's values (`names` theirs), then the behaviors' DEFAULTs.
+    std::vector<std::string> names;
+    int8_t wrapper{-1};   // -1 not given, 0 WITHOUT, 1 WITH [UNCONDITIONAL], 2 WITH CONDITIONAL
+    int8_t quotes{-1};    // -1 not given, 0 KEEP, 1 OMIT
+    struct Behavior {
+        std::string kind;   // empty: not given; error, null, true, false, unknown, empty_array, empty_object, default
+        int def = -1;       // DEFAULT's expression: its index in Expr::args
+        Pos pos{};
+    };
+    Behavior on_empty, on_error;
+    // JSON_TABLE's column (J4.3): its name, for the messages; args[0] and PASSING's
+    // values none (the row's item, the table's).
+    std::string column;
 };
 
 struct SelectItem {
@@ -122,6 +178,32 @@ struct SelectItem {
 };
 
 enum class JoinKind: uint8_t { inner, cross, left, right, full };
+
+// JSON_TABLE (J4.3): its columns, a tree by NESTED PATH.
+struct JsonTableCol {
+    enum class K: uint8_t { ordinality, value, exists, nested } kind{};
+    std::string name;    // the column's; NESTED's: its path's name (empty: none)
+    Pos pos{};           // the name's
+    // value, exists: JSON_VALUE (FORMAT JSON's, a wrapper's or quotes' JSON_QUERY),
+    // JSON_EXISTS of the row's item (args[0] none) by the column's path.
+    ExprP fn;
+    std::string path;    // NESTED's
+    Pos path_pos{};
+    std::vector<JsonTableCol> cols;   // NESTED's
+};
+
+struct JsonTable {
+    ExprP context;
+    JsonFormat format;
+    ExprP path;                 // a string literal (gram.y checks it)
+    std::string path_name;
+    Pos name_pos{};
+    std::vector<std::string> names;    // PASSING's
+    std::vector<ExprP> passing;
+    std::vector<JsonFormat> formats;   // PASSING's
+    JsonClause::Behavior on_error;
+    std::vector<JsonTableCol> cols;
+};
 
 struct TableRef {
     enum class K: uint8_t { table, subquery, join, function } kind{};
@@ -139,6 +221,11 @@ struct TableRef {
     bool natural{};
     bool lateral{};   // a LATERAL subquery: it sees the FROM's items before it
     std::vector<ExprP> args;   // a function's (name): LATERAL as PostgreSQL's
+    std::vector<std::string> arg_names;   // as Expr's
+    std::vector<Pos> arg_name_pos;
+    int variadic = -1;
+    bool ordinality{};   // a function's WITH ORDINALITY: a bigint column "ordinality" after its own
+    std::shared_ptr<JsonTable> jtable;   // JSON_TABLE's (kind function, name json_table)
 };
 
 
@@ -165,6 +252,9 @@ struct Query {
     std::vector<TableRefP> from;
     ExprP where;
     std::vector<ExprP> group;
+    // ROLLUP, CUBE, GROUPING SETS (V6): the sets of `group`'s indexes, their
+    // concatenations already crossed; empty: a plain GROUP BY.
+    std::vector<std::vector<int>> grouping_sets;
     ExprP having;
 
     std::vector<OrderItem> order;
@@ -207,6 +297,33 @@ enum class SK: uint8_t {
     maintenance,     // ANALYZE | VACUUM | REINDEX: object_kind ("analyze", ...), names and schemas
                      // (the relations checked; none: all)
     set_transaction, // SET TRANSACTION modes: values ("setting=value"); or_replace: SET SESSION CHARACTERISTICS
+    discard,         // DISCARD ALL | TEMP | PLANS | SEQUENCES: object_kind ("all", "temp", ...)
+    listen,          // LISTEN name
+    unlisten,        // UNLISTEN name | *: name (empty: *)
+    notify,          // NOTIFY name [, 'payload']: name, values (the payload, or none)
+    copy,            // COPY (docs/sql-copy-design.md): copy; a table's schema, name, cols, where;
+                     // or inner, the statement whose rows COPY TO writes
+};
+
+// A COPY option, PostgreSQL's DefElem: its name lower-cased (the old syntax's as
+// gram.y names it: format, delimiter, force_quote, ...), its argument.
+struct CopyOpt {
+    enum class Arg: uint8_t { none, word, string, number, star, list };
+    std::string name;
+    Arg arg{};
+    std::string value;               // a word (lower-cased), a string, a number's text
+    std::vector<std::string> list;   // a column list, or a parenthesized list's words
+    Pos pos{};
+};
+
+struct CopyDef {
+    bool from{};
+    bool program{};
+    bool stdio{};                    // STDIN | STDOUT, else `file` (or the program)
+    std::string file;
+    std::optional<Pos> program_stdio_pos;   // gram.y's "STDIN/STDOUT not allowed with PROGRAM" (@5, @8)
+    Pos where_pos{};
+    std::vector<CopyOpt> opts;
 };
 
 // DECLARE's options (docs/sql-session-messages-design.md, S3).
@@ -227,6 +344,16 @@ struct FetchDef {
 };
 
 // A CHECK constraint: its name (empty: chosen by the table, PostgreSQL's).
+// CREATE TABLE's LIKE source (F79): its columns go before columns[at].
+struct TableLike {
+    std::string schema, name;
+    size_t at{};
+    Pos pos{};                 // the source's name
+    uint32_t including{};      // LikeDefaults | LikeConstraints | LikeIndexes
+    std::string bad_option;    // a word not of PostgreSQL's options
+};
+inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4;
+
 struct CheckDef {
     std::string name;
     ExprP expr;
@@ -246,6 +373,9 @@ struct Stmt {
     SK kind{};
     Pos pos{};
     std::string text;              // the statement's own text
+    // Its names longer than 63 bytes, truncated (PostgreSQL's NAMEDATALEN):
+    // their notices' messages, given at each run.
+    std::vector<std::string> truncated;
     QueryP query;                  // select, create view, insert's source, create table ... as
     std::string schema;            // name's schema (empty: by the search path)
     std::string name;              // table, index or view
@@ -259,6 +389,10 @@ struct Stmt {
     bool if_not_exists{};
     bool cascade{};                // DROP ... CASCADE
     bool or_replace{};             // CREATE OR REPLACE VIEW
+    bool temp{};                   // CREATE TEMP TABLE | VIEW
+    Pos name_pos{};                // CREATE TABLE | VIEW's name
+    char on_commit{};              // CREATE TEMP TABLE ... ON COMMIT: 'p' PRESERVE ROWS, 'd' DELETE ROWS, 'x' DROP
+    bool local{};                  // SET LOCAL
     bool references{};             // CREATE TABLE's foreign key (refused)
     std::string object_kind;       // rename's: "table", "view", "index"
     std::string target;            // rename's new name
@@ -270,9 +404,11 @@ struct Stmt {
     std::vector<std::vector<std::string>> unique_keys;   // primary key first when `has_pk`
     std::vector<std::string> key_names;                  // of unique_keys (empty: the default)
     std::vector<CheckDef> checks;
+    std::vector<TableLike> likes;        // CREATE TABLE's LIKE sources
     bool has_pk{};
     bool multiple_pk{};
     std::vector<std::string> cols;       // insert's columns, index's columns, view's columns
+    std::vector<std::string> opclasses;  // index's columns' operator classes (empty: the default)
     std::vector<std::pair<std::string, ExprP>> sets;
     std::string alias;
     ExprP where;
@@ -283,6 +419,7 @@ struct Stmt {
     std::shared_ptr<Stmt> inner;         // PREPARE's statement
     std::vector<TypeName> types;         // PREPARE's parameters' types
     std::vector<ExprP> args;             // EXECUTE's parameters
+    std::shared_ptr<CopyDef> copy;       // COPY's
 };
 
 using StmtP = std::shared_ptr<Stmt>;

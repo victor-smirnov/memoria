@@ -20,11 +20,14 @@
 #include "dl_state.hpp"
 #include "engine.hpp"
 
+#include <bit>
 #include <charconv>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace memoria::sql {
 
@@ -48,7 +51,24 @@ bool arith(DlFn op, T a, T b, T& out)
             }
             out = op == DlFn::div ? a / b : a % b;
             return true;
-        case DlFn::pow: out = T(std::pow(double(a), double(b))); return true;
+        case DlFn::pow: {
+            // In integers, wrapping as the other operators (M-R13: through a
+            // double, 10 ^ 100 was the UB of an out-of-range conversion, and
+            // above 2^53 digits were lost).
+            if constexpr (std::is_signed_v<T>) {
+                if (b < 0) {
+                    out = a == 1 ? T(1) : a == -1 ? T((b % 2 == 0) ? 1 : -1) : T(0);
+                    return true;
+                }
+            }
+            U base = U(a), r = 1;
+            for (U e = U(b); e != 0; e >>= 1) {
+                if (e & 1) r = U(r * base);
+                base = U(base * base);
+            }
+            out = T(r);
+            return true;
+        }
         case DlFn::band: out = a & b; return true;
         case DlFn::bor: out = a | b; return true;
         case DlFn::bxor: out = a ^ b; return true;
@@ -127,6 +147,20 @@ std::optional<T> parse_int(std::string_view t)
     if (ec != std::errc{} || p != t.data() + t.size() || t.empty()) {
         return std::nullopt;
     }
+    // Out of T's range is no value (M-R13: 9223372036854775808 was read as
+    // INT64_MIN, 18446744073709551615 as -1).
+    // (A hexadecimal or binary literal is a bit pattern: all 64 bits.)
+    if constexpr (std::is_signed_v<T>) {
+        const uint64_t limit = uint64_t(std::numeric_limits<T>::max()) + (neg ? 1 : 0);
+        if (v > limit && !(base != 10 && !neg)) {
+            return std::nullopt;
+        }
+    }
+    else {
+        if (neg && v != 0) {
+            return std::nullopt;
+        }
+    }
     return neg ? T(0 - v) : T(v);
 }
 
@@ -150,6 +184,77 @@ std::optional<Value> dl_parse(TypeId t, std::string_view text)
         case TypeId::text: return Value::of_text(t, text);
         default: return std::nullopt;
     }
+}
+
+// ---- the records (V7.2)
+
+int64_t DlState::pack(const Value* fields, size_t n)
+{
+    std::string key;
+    for (size_t i = 0; i < n; i++) {
+        const Value& v = fields[i];
+        if (v.type == TypeId::text) {
+            key += 's';
+            const uint32_t len = uint32_t(v.s.size());
+            key.append(reinterpret_cast<const char*>(&len), 4);
+            key += v.s;
+        }
+        else {
+            key += v.type == TypeId::float8 ? 'f' : v.type == TypeId::ubigint ? 'u' : 'i';
+            // -0.0 and 0.0 are one value.
+            const int64_t bits = v.type == TypeId::float8 ? std::bit_cast<int64_t>(v.f == 0 ? 0.0 : v.f) : v.i;
+            key.append(reinterpret_cast<const char*>(&bits), 8);
+        }
+    }
+    auto it = record_ids.find(key);
+    if (it != record_ids.end()) return it->second;
+    const int64_t ref = int64_t(records.size());
+    it = record_ids.emplace(std::move(key), ref).first;
+    records.push_back(&it->first);
+    return ref;
+}
+
+namespace {
+
+// The field i of an encoded record: its value and the next field's offset.
+std::optional<Value> decode_field(std::string_view k, size_t i)
+{
+    size_t at = 0;
+    for (size_t f = 0; at < k.size(); f++) {
+        const char tag = k[at++];
+        if (tag == 's') {
+            uint32_t len;
+            std::memcpy(&len, k.data() + at, 4);
+            at += 4;
+            if (f == i) return Value::of_text(TypeId::text, k.substr(at, len));
+            at += len;
+        }
+        else {
+            int64_t bits;
+            std::memcpy(&bits, k.data() + at, 8);
+            at += 8;
+            if (f == i) {
+                if (tag == 'f') return Value::of_float(TypeId::float8, std::bit_cast<double>(bits));
+                return Value::of_int(tag == 'u' ? TypeId::ubigint : TypeId::int8, bits);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+}
+
+std::optional<Value> DlState::field(int64_t ref, size_t i) const
+{
+    if (ref <= 0 || size_t(ref) >= records.size()) return std::nullopt;
+    return decode_field(*records[size_t(ref)], i);
+}
+
+size_t DlState::arity(int64_t ref) const
+{
+    size_t n = 0;
+    while (field(ref, n)) n++;
+    return n;
 }
 
 // ---- the functors
@@ -199,6 +304,19 @@ Expected<Value> eval_dl(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case DlFn::not_: return Value::of_bool(!a[0].b);
 
+        case DlFn::pack: {
+            if (n <= 3) return Value::of_int(TypeId::int8, ctx.dl->pack(a, n));
+            std::vector<Value> all(a, a + 3);
+            all.insert(all.end(), more.begin(), more.end());
+            return Value::of_int(TypeId::int8, ctx.dl->pack(all.data(), n));
+        }
+        case DlFn::rec_field: {
+            // A field of nil, or of a record of another arity, fails the tuple.
+            auto v = ctx.dl->field(a[0].i, size_t(a[1].i));
+            if (!v || v->type != e.type.id) return fail();
+            return *v;
+        }
+
         case DlFn::cat: {
             std::string r;
             for (size_t i = 0; i < n; i++) r += arg(i).s;
@@ -236,8 +354,17 @@ Expected<Value> eval_dl(const BExpr& e, RowRef row, Ctx& ctx)
             }
             const double d = k == TypeId::float8 ? a[0].f : is_unsigned(k) ? double(uint64_t(a[0].i)) : double(a[0].i);
             if (to == TypeId::float8) return Value::of_float(to, d);
-            if (to == TypeId::int8) return Value::of_int(to, k == TypeId::float8 ? int64_t(d) : a[0].i);
-            return Value::of_int(to, k == TypeId::float8 ? int64_t(uint64_t(d)) : a[0].i);
+            // A double out of the integer's range (NaN, infinities) fails the
+            // tuple (M-R13: the conversion's UB gave INT64_MIN).
+            if (k == TypeId::float8) {
+                if (to == TypeId::int8) {
+                    if (!(d >= -0x1p63 && d < 0x1p63)) return fail();
+                    return Value::of_int(to, int64_t(d));
+                }
+                if (!(d > -1.0 && d < 0x1p64)) return fail();
+                return Value::of_int(to, int64_t(uint64_t(d)));
+            }
+            return Value::of_int(to, a[0].i);
         }
 
         case DlFn::neg:

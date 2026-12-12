@@ -7,6 +7,8 @@ set (SRCS ${SRCS} reactor/socket_waiters_test.cpp)
 set (SRCS ${SRCS} reactor/socket_fd_test.cpp)
 set (SRCS ${SRCS} reactor/socket_close_test.cpp)
 set (SRCS ${SRCS} reactor/udp_socket_test.cpp)
+set (SRCS ${SRCS} reactor/timer_test.cpp)
+set (SRCS ${SRCS} reactor/io_review_test.cpp)
 
 if(BUILD_TESTS_REACTOR)
     set (SRCS ${SRCS} reactor/file_stream_test.cpp)

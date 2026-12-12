@@ -23,9 +23,11 @@
 // (WritCtr::over_bytes(), the document holds the leaf); one over more leaves
 // is copied out first. In place needs the image 8-aligned in the leaf: words
 // always are, bytes when the values before them in the leaf are whole words.
-// A document read in place is valid while the leaf is: in a writable
-// snapshot, an update of the key changes it (as for any chunk of the
-// container).
+// A document read in place borrows its leaf and
+// must not live through a change of that leaf in a writable snapshot: an update of its key, an
+// insert or removal of another key in the leaf. MEMORIA_PKD_CHECKS panics at the change ("zones
+// shift while ... view(s) of the block are borrowed"), without the checks the document reads
+// shifted bytes (Q-R18). Copy it out (writ_load_image() of its bytes) to keep it across writes.
 
 #include <memoria/api/multimap/multimap_api.hpp>
 #include <memoria/core/error_adapters.hpp>
@@ -34,6 +36,7 @@
 #include <logos/writ/document.hpp>
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,15 +69,16 @@ std::span<const uint8_t> writ_value_bytes(const ValuesSpan& span)
 }
 
 // Puts `doc` under `key`, replacing a document there: true when there was
-// one. The image goes in batches, a large one over many leaves.
+// one. The image goes in batches, a large one over many leaves. `mode`:
+// whether the arena's dead content goes too (WritImageMode).
 // kb-anchor: ctr.multimap_writ.upsert
 template <typename Key, WritValueType Value, typename Profile>
 Expected<bool> writ_upsert(ICtrApi<Multimap<Key, Value>, Profile>& ctr, const DTTViewType<Key>& key,
-                           const logos::writ::WritCtr& doc)
+                           const logos::writ::WritCtr& doc, WritImageMode mode = WritImageMode::AS_IS)
 {
     using Elem = typename WritValueElement<Value>::Type;
 
-    LOGOS_TRY(auto image, writ_image(doc));
+    LOGOS_TRY(auto image, writ_image(doc, mode));
     std::span<const uint8_t> bytes = writ_image_bytes(image);
 
     // The image as elements (whole words: writ_image()), aligned.
@@ -127,7 +131,16 @@ Expected<std::optional<logos::writ::WritCtr>> writ_find(const ICtrApi<Multimap<K
     }
 
     LOGOS_TRY(ValuesChunkPtr vv, catch_as_error([&]{ return kk->values_chunk(); }));
-    const size_t size = static_cast<size_t>(vv->size()) * sizeof(Elem);
+    // The count is from disk (M-R16: a negative one wrapped, and the buffer
+    // below was allocated outside the error capture).
+    const auto count = vv->size();
+    if (count < 0 || static_cast<uint64_t>(count) > std::numeric_limits<size_t>::max() / sizeof(Elem) / 2) {
+        return make_error(ErrorCode::CORRUPT_DATA, "A Writ document of {} elements", count);
+    }
+    const size_t size = static_cast<size_t>(count) * sizeof(Elem);
+    if (size % sizeof(uint64_t) != 0) {
+        return make_error(ErrorCode::CORRUPT_DATA, "A Writ document of {} bytes, not whole words", size);
+    }
 
     if (size > 0)
     {
@@ -136,8 +149,11 @@ Expected<std::optional<logos::writ::WritCtr>> writ_find(const ICtrApi<Multimap<K
         if (first.size() == size && reinterpret_cast<uintptr_t>(first.data()) % alignof(uint64_t) == 0)
         {
             LOGOS_TRY_VOID(writ_check_image(first));
-            // The document keeps the chunk, and the chunk its leaf.
-            std::shared_ptr<const void> keep(nullptr, [vv](const void*) {});
+            // The document keeps the chunk, and the chunk its leaf; the
+            // column borrows the leaf (Q-R18: a shift of the leaf under the
+            // document went unseen, a crash). The pointer is the bytes, not
+            // null: Logos sees such a chunk as borrowed, read-only (M-R16).
+            std::shared_ptr<const void> keep(first.data(), [vv, span](const void*) {});
             LOGOS_TRY(auto doc, logos::writ::WritCtr::over_bytes(
                 first.data(), first.size(), std::move(keep), logos::writ::ArenaMode::MultiChunk));
             if (how) {
@@ -147,7 +163,8 @@ Expected<std::optional<logos::writ::WritCtr>> writ_find(const ICtrApi<Multimap<K
         }
     }
 
-    std::vector<uint64_t> buffer((size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+    std::vector<uint64_t> buffer;
+    LOGOS_TRY_VOID(catch_as_error([&]{ buffer.resize(size / sizeof(uint64_t)); }));
     uint8_t* out = reinterpret_cast<uint8_t*>(buffer.data());
     size_t done = 0;
     LOGOS_TRY_VOID(catch_as_error([&]{

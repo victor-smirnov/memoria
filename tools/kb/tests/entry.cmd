@@ -6,6 +6,8 @@ check
 show versioned-kv
 who demo.map.find
 who src/map.hpp:9
+# A path from the current directory form (M-R10: matched nothing).
+who ./src/map.hpp:9
 who src/map.hpp:15
 who src/map.hpp:17
 anchors demo.map

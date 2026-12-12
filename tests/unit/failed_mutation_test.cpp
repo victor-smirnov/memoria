@@ -92,13 +92,14 @@ constexpr int64_t ENTRIES = 20000;
 void build_store(const fs::path& path) {
     store::init_memoria();
     auto st = create_swmr_store(path.string(), SWMRParams(32));
-    auto snp = st->begin();
-    auto map = create(snp, MapT(), map_id());
-    for (int64_t k = 0; k < ENTRIES; k++) {
-        map->upsert_key(k, k);
-    }
-    snp->set_transient(false);
-    snp->commit(ConsistencyPoint::YES);
+    value_or_throw(st->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto map = create(snp, MapT(), map_id());
+        for (int64_t k = 0; k < ENTRIES; k++) {
+            map->upsert_key(k, k);
+        }
+        snp.set_transient(false);
+    }));
     st->close();
 }
 
@@ -138,6 +139,10 @@ void corrupt(const fs::path& path, const Leaf& leaf) {
     }
     auto* header = reinterpret_cast<ProfileBlockType<CowProfile>*>(block.data());
     header->set_memory_block_size(header->memory_block_size() / 2);
+    // Sealed over the damage (a writer's bug, past S3 of docs/merkle-design.md):
+    // the parent's reference holds the old seal, so E1 finds it first (the
+    // checks behind E1 are reached only by a parent sealed over it too).
+    header->seal_block(block.size());
     std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
     out.seekp(leaf.file_pos);
     out.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
@@ -212,13 +217,13 @@ TEST_CASE("a block that fails load-time validation is CORRUPT_DATA when it is re
     INFO(msg);
     REQUIRE(ec.has_value());
     CHECK((ec.value() == ErrorCode::CORRUPT_DATA));
-    CHECK(contains(msg, "the header says"));
+    CHECK(contains(msg, "is not the block its parent sealed"));
 
     // The container check reports the leaf as a finding.
     auto findings = ctr_findings(map);
     REQUIRE(findings.size() == 1);
     CHECK(contains(findings[0], "is corrupt"));
-    CHECK(contains(findings[0], "the header says"));
+    CHECK(contains(findings[0], "is not the block its parent sealed"));
 
     snp.reset();
     map.reset();
@@ -241,26 +246,29 @@ TEST_CASE("a read that fails halfway through a mutation fails the snapshot, and 
     }
 
     {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
-        REQUIRE(map);
+        // The lambda returns: the commit of a failed snapshot is refused,
+        // and write() rolls it back.
+        auto r = st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
+            REQUIRE(map);
 
-        // The last key of leaf 2: removing it reads the next leaf, the
-        // corrupt one, to merge with it, after the entry is removed.
-        auto ii = map->seek_entry(0);
-        for (int c = 0; c < 2; c++) {
-            ii = ii->next_chunk();
-        }
-        int64_t key = ii->keys()[ii->chunk_size() - 1];
+            // The last key of leaf 2: removing it reads the next leaf, the
+            // corrupt one, to merge with it, after the entry is removed.
+            auto ii = map->seek_entry(0);
+            for (int c = 0; c < 2; c++) {
+                ii = ii->next_chunk();
+            }
+            int64_t key = ii->keys()[ii->chunk_size() - 1];
 
-        CHECK(!snp->is_failed());
-        CHECK(has_code([&] { map->remove_key(key); }, ErrorCode::CORRUPT_DATA));
-        CHECK(snp->is_failed());
+            CHECK(!snp.is_failed());
+            CHECK(has_code([&] { map->remove_key(key); }, ErrorCode::CORRUPT_DATA));
+            CHECK(snp.is_failed());
 
-        // Only a rollback is left.
-        CHECK(error_of([&] { map->upsert_key(ENTRIES + 1, 1); }).has_value());
-        CHECK(error_of([&] { snp->commit(ConsistencyPoint::YES); }).has_value());
-        snp->rollback();
+            // Only a rollback is left.
+            CHECK(error_of([&] { map->upsert_key(ENTRIES + 1, 1); }).has_value());
+        });
+        CHECK(!r.has_value());
     }
 
     // The store is as before: the same finding (the leaf corrupted on
@@ -281,39 +289,43 @@ TEST_CASE("running out of space halfway through a batch fails the snapshot, and 
 
     {
         auto st = create_swmr_store(path.string(), SWMRParams(2).max_file_size(2));
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        for (int64_t k = 0; k < 1000; k++) {
-            map->upsert_key(k, k);
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            for (int64_t k = 0; k < 1000; k++) {
+                map->upsert_key(k, k);
+            }
+        }));
         st->close();
     }
 
     auto st = open_swmr_store(path.string(), SWMRParams().max_file_size(2));
     {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
+        // The lambda returns: the commit of a failed snapshot is refused,
+        // and write() rolls it back.
+        auto r = st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
 
-        // A batch larger than the store: the reservation covers a path of the
-        // tree, the batch creates leaves until the space runs out.
-        int64_t next = 1000;
-        std::string msg;
-        auto ec = error_of([&] {
-            map->append([&](auto& buf) {
-                for (int c = 0; c < 10000; c++, next++) {
-                    buf.keys().append(next);
-                    buf.values().append(next);
-                }
-                return next >= 100'000'000;
-            });
-        }, &msg);
-        INFO(msg);
-        REQUIRE(ec.has_value());
-        CHECK((ec.value() == ErrorCode::OUT_OF_SPACE));
-        CHECK(snp->is_failed());
-        CHECK(error_of([&] { snp->commit(ConsistencyPoint::YES); }).has_value());
-        snp->rollback();
+            // A batch larger than the store: the reservation covers a path of the
+            // tree, the batch creates leaves until the space runs out.
+            int64_t next = 1000;
+            std::string msg;
+            auto ec = error_of([&] {
+                map->append([&](auto& buf) {
+                    for (int c = 0; c < 10000; c++, next++) {
+                        buf.keys().append(next);
+                        buf.values().append(next);
+                    }
+                    return next >= 100'000'000;
+                });
+            }, &msg);
+            INFO(msg);
+            REQUIRE(ec.has_value());
+            CHECK((ec.value() == ErrorCode::OUT_OF_SPACE));
+            CHECK(snp.is_failed());
+        });
+        CHECK(!r.has_value());
     }
     st->close();
 
@@ -336,28 +348,29 @@ TEST_CASE("out of space is found before the mutation changes anything", "[failed
     int64_t committed = 0;
     {
         auto st = create_swmr_store(path.string(), SWMRParams(2).max_file_size(2));
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
 
-        // Fill the store; the first failure is out of space.
-        std::string msg;
-        Optional<ErrorCode> ec;
-        int64_t k = 0;
-        for (; k < 10'000'000; k++) {
-            ec = error_of([&] { map->upsert_key(k, k); }, &msg);
-            if (ec) {
-                break;
+            // Fill the store; the first failure is out of space.
+            std::string msg;
+            Optional<ErrorCode> ec;
+            int64_t k = 0;
+            for (; k < 10'000'000; k++) {
+                ec = error_of([&] { map->upsert_key(k, k); }, &msg);
+                if (ec) {
+                    break;
+                }
             }
-        }
-        INFO(msg);
-        REQUIRE(ec.has_value());
-        CHECK((ec.value() == ErrorCode::OUT_OF_SPACE));
+            INFO(msg);
+            REQUIRE(ec.has_value());
+            CHECK((ec.value() == ErrorCode::OUT_OF_SPACE));
 
-        // The reservation failed before the upsert changed anything: the
-        // snapshot is usable and commits what it has.
-        CHECK(!snp->is_failed());
-        committed = k;
-        snp->commit(ConsistencyPoint::YES);
+            // The reservation failed before the upsert changed anything: the
+            // snapshot is usable and commits what it has.
+            CHECK(!snp.is_failed());
+            committed = k;
+        }));
         st->close();
     }
 
@@ -374,27 +387,29 @@ TEST_CASE("a failed mutation fails a memory store snapshot", "[failed_mutation]"
     using ALCMeta = AllocationMetadata<CoreApiProfile>;
 
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    auto map = create(snp, AlcMapT());
-    map->expand(1024);
+    // The commit of a failed snapshot is refused; write() rolls it back
+    // (drops it).
+    ApiProfileCtrID<CoreApiProfile> name;
+    auto r = store->write([&](auto& snp) {
+        auto map = create(snp, AlcMapT());
+        name = map->name();
+        map->expand(1024);
 
-    // The second allocation is outside of the map: the first leaf is
-    // updated before the error.
-    std::vector<ALCMeta> allocations{ALCMeta::from_ln(0, 1, 0), ALCMeta::from_ln(1'000'000, 1, 0)};
+        // The second allocation is outside of the map: the first leaf is
+        // updated before the error.
+        std::vector<ALCMeta> allocations{ALCMeta::from_ln(0, 1, 0), ALCMeta::from_ln(1'000'000, 1, 0)};
 
-    CHECK(!snp->is_failed());
-    CHECK(has_code([&] {
-        map->setup_bits(Span<ALCMeta>(allocations.data(), allocations.size()), true, []{});
-    }, ErrorCode::INVALID_ARGUMENT));
-    CHECK(snp->is_failed());
+        CHECK(!snp.is_failed());
+        CHECK(has_code([&] {
+            map->setup_bits(Span<ALCMeta>(allocations.data(), allocations.size()), true, []{});
+        }, ErrorCode::INVALID_ARGUMENT));
+        CHECK(snp.is_failed());
 
-    std::vector<ALCMeta> more{ALCMeta::from_ln(2, 1, 0)};
-    CHECK(has_code([&] {
-        map->setup_bits(Span<ALCMeta>(more.data(), more.size()), true, []{});
-    }, ErrorCode::CONFLICT));
-    CHECK(error_of([&] { snp->commit(); }).has_value());
-
-    // A rollback of a memory store snapshot is its drop.
-    snp->drop();
-    CHECK(!store->master()->find(map->name()));
+        std::vector<ALCMeta> more{ALCMeta::from_ln(2, 1, 0)};
+        CHECK(has_code([&] {
+            map->setup_bits(Span<ALCMeta>(more.data(), more.size()), true, []{});
+        }, ErrorCode::CONFLICT));
+    });
+    CHECK(!r.has_value());
+    CHECK(!store->master()->find(name));
 }

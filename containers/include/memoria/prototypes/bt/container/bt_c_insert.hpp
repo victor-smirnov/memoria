@@ -296,7 +296,12 @@ struct MEMORIA_PART(bt::Access::write) InsertPart {
         };
 
         bt::CtrBatchInputProvider<MyType> streaming(self, producer, input_buffer, false);
-        return self.ctr_insert_streaming(std::move(iter), streaming);
+        LOGOS_TRY(auto end, self.ctr_insert_streaming(std::move(iter), streaming));
+        // A buffer whose structure is refused inserts nothing.
+        if (MMA_UNLIKELY(static_cast<bool>(streaming.producer_error()))) {
+            std::rethrow_exception(streaming.producer_error());
+        }
+        return std::move(end);
     }
 
     Expected<BlockIteratorStatePtr> ctr_insert_streaming(this MyType& self, BlockIteratorStatePtr&& iter,

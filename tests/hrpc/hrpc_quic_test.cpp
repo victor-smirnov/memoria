@@ -188,8 +188,12 @@ Expected<Response> wait_handler(ContextPtr ctx)
     seen.listener = false;
     ctx->set_cancel_listener([] { seen.listener = true; });
     if (mode == 0) {
-        LOGOS_TRY(int64_t n, drain(ctx->input_channel(0)));
-        (void)n;
+        // A cancelled call's input ends in an error (M-R20), not clean.
+        auto n = drain(ctx->input_channel(0));
+        if (n || !ctx->is_cancelled()) {
+            return make_error(ErrorCode::INTERNAL, "the input of a call not cancelled ended: {}",
+                              n ? std::string("clean") : describe(n.error()));
+        }
     }
     else {
         auto until = std::chrono::steady_clock::now() + 5s;
@@ -1535,8 +1539,9 @@ TEST_CASE( "QUIC: a server on a port of its own stops with its sessions open" ) 
     b.close();
     CHECK(a.result == "ok");
     CHECK(b.result == "ok");
+    // The server drained the sessions first: a call is REFUSED (retry elsewhere).
     auto late = a.session->call(ADD, add_request(1, 1));
-    CHECK((!late && has_error_code(late.error(), ErrorCode::CLOSED)));
+    CHECK((!late && has_error_code(late.error(), ErrorCode::REFUSED)));
     CHECK(server->server->stats().live_connections == 0);
 }
 

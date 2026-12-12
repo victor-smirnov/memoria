@@ -192,8 +192,12 @@ TEST_CASE("sql arrays: columns of tables", "[sql][array]")
     CHECK(one(db, "SELECT id, ns[2], pg_typeof(tags) FROM a WHERE 'w' = ANY(tags)") == "1|2|text[]");
     CHECK(db.exec("CREATE TABLE c AS SELECT * FROM a"));
     CHECK(one(db, "SELECT count(*), max(tags) FROM c") == "4|{z}");
-    CHECK(state_of(db, "CREATE INDEX ON a(tags)") == "0A000");
-    CHECK(state_of(db, "CREATE TABLE k(t text[] PRIMARY KEY)") == "0A000");
+    // Arrays key indexes and keys (docs/sql-gin-design.md, G1): array_cmp's order.
+    CHECK(db.exec("CREATE INDEX ON a(tags)"));
+    CHECK(one(db, "SELECT id FROM a WHERE tags = '{x}'") == "4");
+    CHECK(db.exec("CREATE TABLE k(t text[] PRIMARY KEY)"));
+    CHECK(db.exec("INSERT INTO k VALUES ('{a,b}'), ('{a}'), ('{a,NULL}')"));
+    CHECK(state_of(db, "INSERT INTO k VALUES ('{a}')") == "23505");
 }
 
 TEST_CASE("sql arrays: subscripts and slices", "[sql][array]")
@@ -286,4 +290,28 @@ TEST_CASE("sql arrays: parameters", "[sql][array]")
     REQUIRE(*st->step());
     CHECK(format(st->column(0)) == "t");
     CHECK(format(st->column(1)) == "3");
+}
+
+// M-R18 (docs/memoria-review.md): an array cell read from a store was used
+// as it was: its element count and lengths were trusted, and ArrayView read
+// past the cell.
+TEST_CASE("M-R18: array bytes from a store are checked", "[sql-array][memoria-review]")
+{
+    ArrayBuilder b(TypeId::text);
+    b.push(Value::of_text(TypeId::text, "ab"));
+    b.push(Value::null_of(TypeId::text));
+    b.push(Value::of_text(TypeId::text, ""));
+    const std::string good = std::move(b).finish();
+    CHECK(valid_array(good));
+
+    CHECK_FALSE(valid_array(std::string_view("\x17\xff\xff\xff\xff", 5)));   // 2^32-1 elements, none there
+    CHECK_FALSE(valid_array(std::string_view()));
+    CHECK_FALSE(valid_array(good.substr(0, good.size() - 1)));               // the last element cut
+    CHECK_FALSE(valid_array(good + "x"));                                    // bytes after the last
+    std::string long_len = good;
+    long_len[6] = '\xff';                                                    // the first length past the end
+    CHECK_FALSE(valid_array(long_len));
+    std::string bad_elem = good;
+    bad_elem[0] = char(uint8_t(TypeId::array));
+    CHECK_FALSE(valid_array(bad_elem));
 }

@@ -230,6 +230,28 @@ struct Rpc {
 
 }
 
+TEST_CASE("datascope.is_complete_lexes_postgresql_quotes", "[datascope]") {
+    // M-R20 (M-R10's open item): a ';' inside $$..$$, after \' in E'..', or
+    // in a nested comment does not end the statement.
+    using memoria::datascope::is_complete;
+    CHECK(is_complete("SELECT 1;"));
+    CHECK_FALSE(is_complete("SELECT 1"));
+    CHECK_FALSE(is_complete("SELECT $$a;"));
+    CHECK(is_complete("SELECT $$a;b$$;"));
+    CHECK_FALSE(is_complete("SELECT $f$ $$; $f$"));
+    CHECK(is_complete("SELECT $f$ $$; $f$;"));
+    CHECK(is_complete("SELECT $1;"));
+    CHECK(is_complete("SELECT a$b, 1;"));
+    CHECK_FALSE(is_complete("SELECT E'it\\';"));
+    CHECK(is_complete("SELECT E'it\\'s';"));
+    CHECK(is_complete("SELECT e'a\\\\';"));
+    CHECK(is_complete("SELECT 'it''s';"));
+    CHECK(is_complete("SELECT 'a\\';"));       // a plain string: no escapes
+    CHECK_FALSE(is_complete("SELECT 1; /* a /* b */ ;"));
+    CHECK(is_complete("SELECT 1 /* a /* b */ c */;"));
+    CHECK(is_complete("SELECT 1; -- c;\n"));
+}
+
 TEST_CASE("datascope.mcp_protocol", "[datascope]") {
     Rpc rpc;
 

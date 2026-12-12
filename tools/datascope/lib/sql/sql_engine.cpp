@@ -21,6 +21,7 @@
 #include <memoria/sql/value.hpp>
 #include <memoria/tables/introspect_relation.hpp>
 
+#include <atomic>
 #include <unordered_set>
 
 namespace memoria::datascope {
@@ -64,10 +65,33 @@ introspect::Value value_of(const sql::Value& v)
     throw SqlError(state == "XX000" ? to_string(e) : sql::sql_message(e) + " (SQLSTATE " + state + ")");
 }
 
+// The engine's interrupt plus a sticky flag: the engine's fails one
+// statement, this one each later statement of the run (docs/sql-interrupt.md).
+struct EngineInterrupt final: SqlDatabase::Interrupt {
+    std::shared_ptr<sql::Interrupt> engine;
+    std::atomic<bool> requested{false};
+
+    explicit EngineInterrupt(std::shared_ptr<sql::Interrupt> e): engine(std::move(e)) {}
+    void request() noexcept override {
+        requested.store(true, std::memory_order_relaxed);
+        engine->request();
+    }
+    void reset() noexcept override {
+        requested.store(false, std::memory_order_relaxed);
+        engine->clear();
+    }
+};
+
+[[noreturn]] void canceled()
+{
+    throw SqlError("canceling statement due to user request (SQLSTATE 57014)");
+}
+
 }
 
 struct SqlDatabase::Impl {
     sql::Database db;
+    std::shared_ptr<EngineInterrupt> interrupt = std::make_shared<EngineInterrupt>(db.interrupt());
 };
 
 std::string_view sql_engine_name() noexcept { return "memoria"; }
@@ -76,10 +100,20 @@ SqlDatabase::SqlDatabase()
 {
     auto db = sql::Database::open();
     if (!db) fail(db.error());
-    impl_ = std::make_unique<Impl>(Impl{std::move(*db)});
+    impl_ = std::make_unique<Impl>(std::move(*db));
 }
 
 SqlDatabase::~SqlDatabase() = default;
+
+std::shared_ptr<SqlDatabase::Interrupt> SqlDatabase::interrupt() const
+{
+    return impl_->interrupt;
+}
+
+void SqlDatabase::set_budget(std::chrono::milliseconds budget)
+{
+    impl_->interrupt->engine->set_budget(budget);
+}
 
 void SqlDatabase::add(const introspect::Catalog& catalog)
 {
@@ -101,6 +135,7 @@ void SqlDatabase::stream_impl(std::string_view text, StatementSink& sink)
     auto stmts = sql::parse_sql(text);
     if (!stmts) fail(stmts.error());
     for (const auto& s: *stmts) {
+        if (impl_->interrupt->requested.load(std::memory_order_relaxed)) canceled();
         auto st = impl_->db.prepare(s->text);
         if (!st) fail(st.error());
         const std::size_t n = st->column_count();

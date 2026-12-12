@@ -44,7 +44,8 @@ public:
     using MyType = BranchNodeSO;
 
     using BranchNodeEntry = typename NodeType_::TypesT::BranchNodeEntry;
-    using Value = typename NodeType_::TypesT::ID;
+    using ChildID = typename NodeType_::TypesT::ID;
+    using Value = ChildRef<ChildID>;
 
     using BranchSubstreamsStructList    = typename NodeType_::TypesT::BranchStreamsStructList;
     using LeafSubstreamsStructList      = typename NodeType_::TypesT::LeafStreamsStructList;
@@ -303,11 +304,11 @@ public:
     Expected<void> validate() const
     {
         LOGOS_TRY_VOID(node_->validate_allocator());
-        LOGOS_TRY_VOID(node_->template validate_metadata_slots<RootMetadataList>());
         LOGOS_TRY_VOID(node_->validate_header(false));
+        LOGOS_TRY_VOID(node_->template validate_metadata_slots<RootMetadataList>());
 
         Expected<void> result;
-        Dispatcher(state()).dispatchNotEmpty(allocator(), bt::ValidatePackedStreamsFn(), allocator(), &result);
+        Dispatcher(state()).dispatchAll(allocator(), bt::ValidatePackedStreamsFn(), allocator(), &result);
         LOGOS_TRY_VOID(std::move(result));
 
         size_t children = size();
@@ -329,7 +330,7 @@ public:
         // The tree reads children by these IDs; a null one is not a block.
         const Value* ids = node_->values();
         for (size_t c = 0; c < children; c++) {
-            if (!ids[c].is_set()) {
+            if (!ids[c].id().is_set()) {
                 return make_error(ErrorCode::CORRUPT_DATA, "branch node: child {} of {} has a null ID", c, children);
             }
         }
@@ -341,11 +342,11 @@ public:
     {
         Dispatcher(state()).dispatchNotEmpty(allocator(), CheckFn(), consumer);
 
-        std::unordered_map<Value, size_t> map;
+        std::unordered_map<ChildID, size_t> map;
 
         auto node_size = size();
         for (size_t c = 0; c < node_size; c++) {
-            Value vv = value(c);
+            ChildID vv = value(c);
             auto ii = map.find(vv);
             if (ii == map.end()) {
                 map[vv] = c;
@@ -920,7 +921,9 @@ public:
         handler->startGroup("TREE_VALUES", size);
 
         for (size_t idx = 0; idx < size; idx++) {
-            ValueHelper<Value>::setup(handler, "CHILD_ID", value(idx));
+            ValueHelper<ChildID>::setup(handler, "CHILD_ID", value(idx).id());
+            ValueHelper<uint64_t>::setup(handler, "CHILD_HASH_LO", value(idx).hash().lo);
+            ValueHelper<uint64_t>::setup(handler, "CHILD_HASH_HI", value(idx).hash().hi);
         }
 
         handler->endGroup();
@@ -931,7 +934,7 @@ public:
     }
 
     // The child at `hint`, if it is the one; else the search.
-    size_t find_child_idx(const Value& child_id, size_t hint) const
+    size_t find_child_idx(const ChildID& child_id, size_t hint) const
     {
         if (hint < node_->size() && node_->values()[hint] == child_id) {
             return hint;
@@ -939,7 +942,7 @@ public:
         return find_child_idx(child_id);
     }
 
-    size_t find_child_idx(const Value& child_id) const
+    size_t find_child_idx(const ChildID& child_id) const
     {
         size_t idx = std::numeric_limits<size_t>::max();
 

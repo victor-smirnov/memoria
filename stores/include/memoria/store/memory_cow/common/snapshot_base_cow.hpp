@@ -22,6 +22,8 @@
 #include <memoria/api/store/memory_store_api.hpp>
 
 #include <memoria/store/memory_cow/common/store_stat_cow.hpp>
+#include <memoria/store/memory_cow/common/image_seal.hpp>
+#include <memoria/profiles/common/child_ref.hpp>
 
 #include <memoria/core/container/store.hpp>
 #include <memoria/core/error_adapters.hpp>
@@ -128,7 +130,7 @@ SnpSharedPtr<T> make_snapshot(Args&&... args)
 template <typename Profile, typename PersistentAllocator, typename SnapshotType>
 class SnapshotBase:
         public ProfileStoreType<Profile>,
-        public IMemorySnapshot<ApiProfile<Profile>>,
+        public IMemoryWritableSnapshot<ApiProfile<Profile>>,
         public SnpSharedFromThis<SnapshotType>
 {    
 protected:
@@ -159,7 +161,8 @@ protected:
 
     using Status = typename HistoryNode::Status;
 
-    using typename IMemorySnapshot<ApiProfile<Profile>>::ROStoreSnapshotPtr;
+    using typename IMemoryWritableSnapshot<ApiProfile<Profile>>::ROStoreSnapshotPtr;
+    using WritableSnapshotApiPtr = SnpSharedPtr<IMemoryWritableSnapshot<ApiProfileT>>;
 
 public:
 
@@ -177,7 +180,8 @@ public:
     using typename Base::SharedBlockPtr;
     using typename Base::SharedBlockConstPtr;
 
-    using RootMapType = Map<CtrID, BlockID>;
+    // The directory: a container's root and its hash (docs/merkle-design.md 2.6).
+    using RootMapType = Map<CtrID, ChildRef<BlockID>>;
 
 protected:
 
@@ -213,7 +217,90 @@ protected:
     bool failed_{false};
     std::string failure_;
 
+    // M1 (docs/merkle-design.md 2.6): the image form's buffer, the blocks
+    // sealed at the commit.
+    std::vector<uint8_t> image_scratch_;
+    uint64_t m1_sealed_{};
+
+    // A reference's image ID: the block's uid (as store() writes it).
+    struct ImageIDResolver: IBlockOperations<Profile>::IDValueResolver {
+        BlockID resolve_id(const BlockID& mem_block_id) const override {
+            const BlockType* block = detail::IDValueHolderH<BlockID>::template get_block_ptr<BlockType>(mem_block_id);
+            return BlockID{block->uid()};
+        }
+    };
+
+    static BlockType* block_of(const BlockID& id) noexcept {
+        return detail::IDValueHolderH<BlockID>::template get_block_ptr<BlockType>(id);
+    }
+
+    // A reference with the hash zero names a block this snapshot set there
+    // (R1): its own block, sealed after its children in its image form, or
+    // an older one, whose seal is taken. A reference with a hash names a
+    // child that did not change. The directory's values are references too.
+    Hash128 seal_tree(const BlockID& block_id)
+    {
+        BlockType* node = block_of(block_id);
+        if (node->snapshot_id() != uuid()) {
+            return node->seal();
+        }
+
+        auto ops = ProfileMetadata<Profile>::local()
+                ->get_block_operations(node->ctr_type_hash(), node->block_type_hash());
+        ops->for_each_child_ref(node, [this](ChildRef<BlockID>& ref) {
+            if (ref.hash().is_zero()) {
+                ref.set_hash(seal_tree(ref.id()));
+            }
+        });
+
+        node->set_seal(MemoryImageSeal<Profile>::of(node, *ops, ImageIDResolver{}, image_scratch_));
+        m1_sealed_++;
+        return node->seal();
+    }
+
+    // The debug re-walk: every own block's seal is its image's hash, every
+    // reference in it its child's seal (R2, R3).
+    void check_sealed(const BlockID& block_id, const Hash128& expected)
+    {
+        BlockType* node = block_of(block_id);
+        if (MMA_UNLIKELY(node->seal() != expected)) {
+            panic("M1: block {} has the seal {}, its reference the hash {}",
+                  block_id, node->seal().to_string(), expected.to_string());
+        }
+        if (node->snapshot_id() != uuid()) {
+            return;
+        }
+        auto ops = ProfileMetadata<Profile>::local()
+                ->get_block_operations(node->ctr_type_hash(), node->block_type_hash());
+        if (MMA_UNLIKELY(MemoryImageSeal<Profile>::of(node, *ops, ImageIDResolver{}, image_scratch_) != node->seal())) {
+            panic("M1: block {} changed after it was sealed", block_id);
+        }
+        ops->for_each_child_ref(node, [&](ChildRef<BlockID>& ref) {
+            if (MMA_UNLIKELY(ref.hash().is_zero())) {
+                panic("M1: block {} refers to {} with the hash zero", block_id, ref.id());
+            }
+            check_sealed(ref.id(), ref.hash());
+        });
+    }
+
+    // M1 at the commit, after the open containers are flushed: the root's
+    // seal goes into the history node.
+    [[gnu::noinline]] void seal_snapshot()
+    {
+        const BlockID root = history_node_->root_id();
+        if (root.isSet() && history_node_->root_hash().is_zero()) {
+            history_node_->set_root_hash(seal_tree(root));
+        }
+#ifndef NDEBUG
+        if (root.isSet()) {
+            check_sealed(root, history_node_->root_hash());
+        }
+#endif
+    }
+
 public:
+    // The blocks M1 sealed at this snapshot's commit.
+    uint64_t m1_sealed() const noexcept { return m1_sealed_; }
 
     SnapshotBase(
             HistoryNode* history_node,
@@ -489,129 +576,53 @@ public:
 
 
 
-    void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
+    // Imports and copies of a container from another snapshot of this store
+    // share its blocks: the directory names the source's root, with a
+    // reference (M-R12: the root was put in without one, and dropping the
+    // source freed what the copy named; a replaced root was not released).
+    // A snapshot of another store is refused: its blocks are that store's
+    // memory (copies of foreign blocks were never made).
+    PersistentAllocator* owning_store_raw() const noexcept { return history_tree_raw_; }
+
+    void adopt_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name, bool must_be_new, bool must_exist)
     {
         check_updates_allowed_legacy();
 
         SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
-
-        txn->checkIfExportAllowed();
-        auto root_id = this->get_root_id_legacy(name);
-
-    	auto txn_id = snaphsot_Id();
-
-        if (root_id.is_null())
-    	{
-            auto root_id = txn->get_root_id_legacy(name);
-
-            if (root_id.is_set())
-            {
-                root_map_->upsert_key(name, root_id);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snaphsot_Id()).do_throw();
-            }
-    	}
-    	else {
-            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} already exists in snapshot {}", name, txn_id).do_throw();
-    	}
-    }
-
-    void import_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
-    {
-        check_updates_allowed_legacy();
-
-        SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
-
-        txn->checkIfExportAllowed();
-
-        auto root_id = this->get_root_id_legacy(name);
-
-        if (!root_id.is_null())
-        {
-            auto root_id = txn->get_root_id_legacy(name);
-            if (root_id.is_set())
-            {
-                root_map_->upsert_key(name, root_id);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snaphsot_Id()).do_throw();
-            }
+        if (!txn || txn->owning_store_raw() != history_tree_raw_) {
+            MEMORIA_MAKE_GENERIC_ERROR("Container {} is in a snapshot of another store; only a snapshot of this store can give it", name).do_throw();
         }
-        else {
-            return import_new_ctr_from(txn, name);
+        txn->checkIfExportAllowed();
+
+        auto own_root = this->get_root_id_legacy(name);
+        if (must_be_new && own_root.is_set()) {
+            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} already exists in snapshot {}", name, snaphsot_Id()).do_throw();
+        }
+        (void)must_exist;
+
+        auto root_id = txn->get_root_id_legacy(name);
+        if (root_id.is_null()) {
+            MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snaphsot_Id()).do_throw();
+        }
+        if (root_id != own_root) {
+            set_root_legacy(name, root_id);
         }
     }
 
-
-    void copy_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
-    {
-        SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
-
-        check_updates_allowed_legacy();
-
-        auto root_id = this->get_root_id_legacy(name);
-
-    	auto txn_id = snaphsot_Id();
-
-    	if (root_id.is_null())
-    	{
-            txn->for_each_ctr_node(name, [&](const BlockID&, const BlockID&, const void* block_data){
-                return clone_foreign_block(ptr_cast<const BlockType>(block_data));
-            });
-
-            auto root_id1 = txn->get_root_id_legacy(name);
-
-            if (root_id1.is_set()) {
-                root_map_->upsert_key(name, root_id1);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn->snaphsot_Id()).do_throw();
-            }
-    	}
-    	else {
-            MEMORIA_MAKE_GENERIC_ERROR("Container with name {} already exists in snapshot {}", name, txn_id).do_throw();
-    	}
+    void import_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name) {
+        adopt_ctr_from(ptr, name, true, false);
     }
 
+    void import_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name) {
+        adopt_ctr_from(ptr, name, false, false);
+    }
 
+    void copy_new_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name) {
+        adopt_ctr_from(ptr, name, true, false);
+    }
 
-
-
-    void copy_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name)
-    {
-        SnapshotPtr txn = memoria_dynamic_pointer_cast<MyType>(ptr);
-
-        check_updates_allowed_legacy();
-
-        auto root_id = this->get_root_id_legacy(name);
-
-    	auto txn_id = snaphsot_Id();
-
-        if (!root_id.is_null())
-    	{
-            txn->for_each_ctr_node(name, [&, this](const BlockID& uid, const BlockID& id, const void* block_data) {
-                auto block = this->get_block_legacy(id);
-                if (block && block->uid() == uid)
-                {
-                    return;
-                }
-
-                return clone_foreign_block(ptr_cast<const BlockType>(block_data));
-            });
-
-            auto root_id1 = txn->get_root_id_legacy(name);
-            if (root_id1.is_set())
-            {
-                root_map_->upsert_key(name, root_id1);
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Unexpected empty root ID for container {} in snapshot {}", name, txn_id).do_throw();
-            }
-    	}
-    	else {
-            return copy_new_ctr_from(txn, name);
-    	}
+    void copy_ctr_from(ROStoreSnapshotPtr ptr, const CtrID& name) {
+        adopt_ctr_from(ptr, name, false, false);
     }
 
 
@@ -753,7 +764,33 @@ public:
             std::erase_if(roots, [&](const auto& r) { return r.ctr_id.is_empty() || r.ctr_id != text; });
         }
 
-        return std::make_unique<InspectBlocksCursor>(this->shared_from_this(), std::move(roots), std::move(all_roots));
+        auto cursor = std::make_unique<InspectBlocksCursor>(this->shared_from_this(), std::move(roots), std::move(all_roots));
+        if (!is_active()) {
+            return cursor;
+        }
+
+        // An active snapshot's blocks are freed by its changes, and the
+        // cursor reads them through their IDs, their addresses (M-R17: a
+        // change between two next() read freed memory): read now.
+        class Collected final: public IInspectCursor<InspectBlockInfo<ApiProfileT>> {
+            std::vector<InspectBlockInfo<ApiProfileT>> items_;
+            size_t pos_{};
+        public:
+            explicit Collected(std::vector<InspectBlockInfo<ApiProfileT>> items): items_(std::move(items)) {}
+            bool next(InspectBlockInfo<ApiProfileT>& out) override {
+                if (pos_ == items_.size()) {
+                    return false;
+                }
+                out = std::move(items_[pos_++]);
+                return true;
+            }
+        };
+        std::vector<InspectBlockInfo<ApiProfileT>> items;
+        InspectBlockInfo<ApiProfileT> item;
+        while (cursor->next(item)) {
+            items.push_back(std::move(item));
+        }
+        return std::make_unique<Collected>(std::move(items));
     }
 
     SharedBlockConstPtr findBlock(const BlockID& id)
@@ -824,7 +861,7 @@ public:
     // can be updated, without the adapter on the path that passes.
     Expected<void> reserve_blocks(const CtrID&, uint64_t, int32_t) override
     {
-        bool allowed = (history_node_->is_active() && !failed_) || snapshot_removal_;
+        bool allowed = (history_node_->is_active() && !failed_ && history_node_->owner() == store::ExecutionId::current()) || snapshot_removal_;
         if (MMA_UNLIKELY(!allowed)) {
             return catch_as_error([&]{ return this->check_updates_allowed_legacy(); });
         }
@@ -1032,8 +1069,9 @@ public:
         else {
             if (!name.is_null())
             {
-                auto root_block = findBlock(root);
-                root_block.as_mutable()->ref_block();
+                // A count, not a change of the block: the root may be another
+                // snapshot's (an import, M-R12), which is immutable.
+                ref_block_legacy(root);
 
                 auto prev_id = root_map_->replace_and_return(name, root);
 
@@ -1136,6 +1174,26 @@ public:
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id)
     {
         checkIfConainersOpeneingAllowed();
+        // The null ID is the root map's. Its pooled handle is the snapshot's
+        // own, detached from it, and writable on an active snapshot (M-R17:
+        // handed to the user, it outlived the snapshot): the user gets a
+        // read-only instance of its own that keeps the snapshot.
+        if (MMA_UNLIKELY(ctr_id.is_null())) {
+            // An active snapshot changes its root map: a second instance
+            // would read blocks its changes free.
+            if (is_active()) {
+                throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                    "find: the null container ID (the root map) in the active snapshot {}", uuid()));
+            }
+            auto root_id = get_root_id_legacy(ctr_id);
+            if (!root_id.is_set()) {
+                return CtrSharedPtr<CtrReferenceable<ApiProfileT>>{};
+            }
+            auto block = this->get_block_legacy(root_id);
+            auto ctr_intf = ProfileMetadata<Profile>::local()->get_container_operations(block->ctr_type_hash());
+            auto pool = std::make_shared<CtrInstancePool<ProfileT>>();
+            return pool->put_new_instance(ctr_id, ctr_intf->create_ctr_instance(this->self_ptr(), block, false));
+        }
 
         auto root_id = get_root_id_legacy(ctr_id);
         if (root_id.is_set())
@@ -1292,7 +1350,15 @@ protected:
     {
         if (!(history_node_->is_active() || snapshot_removal_))
         {
-            MEMORIA_MAKE_GENERIC_ERROR("Snapshot {} has been already committed. No updates permitted.", uuid()).do_throw();
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} is not active (the transaction has ended, or it is committed): no updates permitted", uuid()));
+        }
+
+        // W3 (docs/write-transactions.md): an active snapshot's mutations are
+        // its owner's.
+        if (MMA_UNLIKELY(!snapshot_removal_ && !(history_node_->owner() == store::ExecutionId::current()))) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be updated from this thread or fiber: its writer runs on another one", uuid()));
         }
 
         if (MMA_UNLIKELY(failed_ && !snapshot_removal_)) {

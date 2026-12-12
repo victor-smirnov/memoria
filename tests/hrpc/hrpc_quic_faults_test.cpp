@@ -639,8 +639,11 @@ TEST_CASE( "QUIC faults: the server drains under 5% loss", "[.][faults]" ) {
     }
     auto faults = injector("drain under loss");
     FaultServer server(server_config());
-    // PINGs every 200 ms: if the server's CONNECTION_CLOSE is lost, the
-    // answer to the next one brings it again (RFC 9000, 10.2.1).
+    // The server's CONNECTION_CLOSE may be lost, and its closing period
+    // (three PTOs, ~3 ms here) is shorter than the PINGs' 200 ms: the client
+    // ends because the server drained and its calls ended (it closes itself),
+    // not by the server's close (review M-R7: it failed 1 run in 100 when it
+    // waited for that close).
     FaultClient client(server.port(), faults, 30'000ms, 200ms);
     REQUIRE(require_value(require_value(client.session->call(F_ADD, add_request(1, 2)))->wait()).status_code() == StatusCode::OK);
     faults->add(FaultRule::loss(0.05, FaultDirection::BOTH));

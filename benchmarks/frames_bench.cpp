@@ -166,328 +166,330 @@ void bench(const char* kname, Runs runs, size_t values, int rounds, size_t looku
     }
 
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    UID256 id(1, 1, 1, 1);
-    id.set_type(UID256::Type::TYPE1);
-    auto mm = ctr::build(snp, Name(), id, model);
+    (void)(store->write([&](auto& snp) {
+        UID256 id(1, 1, 1, 1);
+        id.set_type(UID256::Type::TYPE1);
+        auto mm = ctr::build(snp, Name(), id, model);
 
-    std::vector<typename Gen<KDT>::T> keys;
-    for (const auto& [k, run]: model) {
-        keys.push_back(k);
-    }
-    std::vector<typename Gen<KDT>::T> probes;
-    for (size_t c = 0; c < lookups; c++) {
-        probes.push_back(keys[rng() % keys.size()]);
-    }
-
-    uint64_t sink = 0;
-    const double per_value = static_cast<double>(std::max<size_t>(total + model.size(), 1));
-    const double per_key = static_cast<double>(model.size());
-    const double per_lookup = static_cast<double>(lookups);
-
-    auto line = [&](const char* op, const char* variant, auto&& measure) {
-        const auto head = fmt::format("{} {} {} {}", kname, runs.name, op, variant);
-        if (head.find(filter) == std::string::npos) {
-            return;
+        std::vector<typename Gen<KDT>::T> keys;
+        for (const auto& [k, run]: model) {
+            keys.push_back(k);
         }
-        const double ns = measure();
-        fmt::println("{:8} {:6} {:10} {:22} {:9.2f}", kname, runs.name, op, variant, ns);
-    };
+        std::vector<typename Gen<KDT>::T> probes;
+        for (size_t c = 0; c < lookups; c++) {
+            probes.push_back(keys[rng() % keys.size()]);
+        }
 
-    // A run read by values_chunk(): its spans, chunk by chunk.
-    auto read_run_chunks = [](auto vc) {
-        uint64_t s = 0;
-        if (!vc || vc->is_after_end()) {
+        uint64_t sink = 0;
+        const double per_value = static_cast<double>(std::max<size_t>(total + model.size(), 1));
+        const double per_key = static_cast<double>(model.size());
+        const double per_lookup = static_cast<double>(lookups);
+
+        auto line = [&](const char* op, const char* variant, auto&& measure) {
+            const auto head = fmt::format("{} {} {} {}", kname, runs.name, op, variant);
+            if (head.find(filter) == std::string::npos) {
+                return;
+            }
+            const double ns = measure();
+            fmt::println("{:8} {:6} {:10} {:22} {:9.2f}", kname, runs.name, op, variant, ns);
+        };
+
+        // A run read by values_chunk(): its spans, chunk by chunk.
+        auto read_run_chunks = [](auto vc) {
+            uint64_t s = 0;
+            if (!vc || vc->is_after_end()) {
+                return s;
+            }
+            size_t rest = static_cast<size_t>(vc->size());
+            while (rest > 0 && vc) {
+                auto span = vc->values().subspan(vc->entry_offset_in_chunk());
+                const size_t n = std::min(rest, span.size());
+                for (size_t c = 0; c < n; c++) {
+                    s += touch(span[c]);
+                }
+                rest -= n;
+                if (rest > 0) {
+                    vc = vc->next_chunk();
+                }
+            }
             return s;
-        }
-        size_t rest = static_cast<size_t>(vc->size());
-        while (rest > 0 && vc) {
-            auto span = vc->values().subspan(vc->entry_offset_in_chunk());
-            const size_t n = std::min(rest, span.size());
-            for (size_t c = 0; c < n; c++) {
-                s += touch(span[c]);
-            }
-            rest -= n;
-            if (rest > 0) {
-                vc = vc->next_chunk();
-            }
-        }
-        return s;
-    };
+        };
 
-    // --- A full scan: every key and every value.
+        // --- A full scan: every key and every value.
 
-    line("scan", "chunks", [&] { return best_of(rounds, per_value, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            const auto ks = chunk->keys();
-            for (size_t i = 0; i < ks.size(); i++) {
-                s += touch(ks[i]);
-                s += read_run_chunks(chunk->values_chunk(i));
+        line("scan", "chunks", [&] { return best_of(rounds, per_value, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                const auto ks = chunk->keys();
+                for (size_t i = 0; i < ks.size(); i++) {
+                    s += touch(ks[i]);
+                    s += read_run_chunks(chunk->values_chunk(i));
+                }
             }
-        }
-        return s;
-    }, sink); });
+            return s;
+        }, sink); });
 
-    line("scan", "entries", [&] { return best_of(rounds, per_value, [&] {
-        uint64_t s = 0;
-        for (auto [k, run]: ctr::entries(mm)) {
-            s += touch(k);
-            for (auto v: run) {
-                s += touch(v);
-            }
-        }
-        return s;
-    }, sink); });
-
-    line("scan", "entries/spans", [&] { return best_of(rounds, per_value, [&] {
-        uint64_t s = 0;
-        for (auto [k, run]: ctr::entries(mm)) {
-            s += touch(k);
-            for (auto col: run.spans()) {
-                for (auto v: col) {
+        line("scan", "entries", [&] { return best_of(rounds, per_value, [&] {
+            uint64_t s = 0;
+            for (auto [k, run]: ctr::entries(mm)) {
+                s += touch(k);
+                for (auto v: run) {
                     s += touch(v);
                 }
             }
-        }
-        return s;
-    }, sink); });
+            return s;
+        }, sink); });
 
-    line("scan", "frames", [&] { return best_of(rounds, per_value, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            const auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            auto touch_col = [&](auto col) {
-                col.visit([&](const auto& c) {
-                    for (auto v: c) {
+        line("scan", "entries/spans", [&] { return best_of(rounds, per_value, [&] {
+            uint64_t s = 0;
+            for (auto [k, run]: ctr::entries(mm)) {
+                s += touch(k);
+                for (auto col: run.spans()) {
+                    for (auto v: col) {
                         s += touch(v);
                     }
+                }
+            }
+            return s;
+        }, sink); });
+
+        line("scan", "frames", [&] { return best_of(rounds, per_value, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                const auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
                 });
-            };
-            if constexpr (requires { f.template column<"key">().visit([](const auto&) {}); }) {
-                touch_col(f.template column<"key">());
-                touch_col(f.template column<"value">());
+                auto touch_col = [&](auto col) {
+                    col.visit([&](const auto& c) {
+                        for (auto v: c) {
+                            s += touch(v);
+                        }
+                    });
+                };
+                if constexpr (requires { f.template column<"key">().visit([](const auto&) {}); }) {
+                    touch_col(f.template column<"key">());
+                    touch_col(f.template column<"value">());
+                }
+                else {
+                    for (auto v: f.template column<"key">()) {
+                        s += touch(v);
+                    }
+                    for (auto v: f.template column<"value">()) {
+                        s += touch(v);
+                    }
+                }
+                s += f.template runs<"values">().back();
             }
-            else {
-                for (auto v: f.template column<"key">()) {
+            return s;
+        }, sink); });
+
+        // --- Keys alone.
+
+        line("keys", "chunks keys()", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                for (auto k: chunk->keys()) {
+                    s += touch(k);
+                }
+            }
+            return s;
+        }, sink); });
+
+        line("keys", "ctr::chunks", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto col: ctr::chunks(mm)) {
+                for (auto k: col) {
+                    s += touch(k);
+                }
+            }
+            return s;
+        }, sink); });
+
+        // What a leaf costs, by parts: the walk alone; the export into an ABI;
+        // a typed frame of it.
+        line("keys", "walk", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                s += chunk->chunk_size();
+            }
+            return s;
+        }, sink); });
+
+        line("keys", "walk+export", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                std::array<StreamABI, F::Streams> streams{};
+                std::array<ColumnABI, F::Columns> columns{};
+                FrameABI abi{streams, columns, ColumnABI{}, nullptr};
+                chunk->export_frame(F::template request<"key">(), abi);
+                s += streams[0].size;
+            }
+            return s;
+        }, sink); });
+
+        line("keys", "walk+frame", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
+                });
+                s += f.stream(0).size;
+            }
+            return s;
+        }, sink); });
+
+        line("keys", "frames<key>", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
+                const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
+                });
+                for (auto k: f.template column<"key">()) {
+                    s += touch(k);
+                }
+            }
+            return s;
+        }, sink); });
+
+        // Leaf by leaf with keys: from a leaf's last key, the next key, by a
+        // ride over the keys' sizes, past the leaves of no keys.
+        line("keys", "frames<key>/skip", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk && !chunk->is_after_end();) {
+                const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
+                });
+                const auto keys = f.template column<"key">();
+                for (auto k: keys) {
+                    s += touch(k);
+                }
+                chunk = chunk->next(keys.size() - chunk->entry_offset_in_chunk());
+            }
+            return s;
+        }, sink); });
+
+        // Leaf by leaf with keys: the next leaf with keys by the tree's sizes,
+        // the leaves of none passed in their parents (next_chunk_with_entries).
+        line("keys", "frames<key>/in", [&] { return best_of(rounds, per_key, [&] {
+            uint64_t s = 0;
+            for (auto chunk = mm->seek_key(0); chunk && !chunk->is_after_end(); chunk = chunk->next_chunk_with_entries()) {
+                const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
+                });
+                for (auto k: f.template column<"key">()) {
+                    s += touch(k);
+                }
+            }
+            return s;
+        }, sink); });
+
+        // --- A point read: a key's values.
+
+        line("get", "chunks", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                auto chunk = mm->find(k);
+                s += read_run_chunks(chunk->values_chunk());
+            }
+            return s;
+        }, sink); });
+
+        line("get", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                for (auto v: *ctr::get(mm, k)) {
                     s += touch(v);
                 }
-                for (auto v: f.template column<"value">()) {
-                    s += touch(v);
-                }
             }
-            s += f.template runs<"values">().back();
-        }
-        return s;
-    }, sink); });
+            return s;
+        }, sink); });
 
-    // --- Keys alone.
-
-    line("keys", "chunks keys()", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            for (auto k: chunk->keys()) {
-                s += touch(k);
-            }
-        }
-        return s;
-    }, sink); });
-
-    line("keys", "ctr::chunks", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto col: ctr::chunks(mm)) {
-            for (auto k: col) {
-                s += touch(k);
-            }
-        }
-        return s;
-    }, sink); });
-
-    // What a leaf costs, by parts: the walk alone; the export into an ABI;
-    // a typed frame of it.
-    line("keys", "walk", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            s += chunk->chunk_size();
-        }
-        return s;
-    }, sink); });
-
-    line("keys", "walk+export", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            std::array<StreamABI, F::Streams> streams{};
-            std::array<ColumnABI, F::Columns> columns{};
-            FrameABI abi{streams, columns, ColumnABI{}, nullptr};
-            chunk->export_frame(F::template request<"key">(), abi);
-            s += streams[0].size;
-        }
-        return s;
-    }, sink); });
-
-    line("keys", "walk+frame", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            s += f.stream(0).size;
-        }
-        return s;
-    }, sink); });
-
-    line("keys", "frames<key>", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk; chunk = chunk->next_chunk()) {
-            const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            for (auto k: f.template column<"key">()) {
-                s += touch(k);
-            }
-        }
-        return s;
-    }, sink); });
-
-    // Leaf by leaf with keys: from a leaf's last key, the next key, by a
-    // ride over the keys' sizes, past the leaves of no keys.
-    line("keys", "frames<key>/skip", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk && !chunk->is_after_end();) {
-            const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            const auto keys = f.template column<"key">();
-            for (auto k: keys) {
-                s += touch(k);
-            }
-            chunk = chunk->next(keys.size() - chunk->entry_offset_in_chunk());
-        }
-        return s;
-    }, sink); });
-
-    // Leaf by leaf with keys: the next leaf with keys by the tree's sizes,
-    // the leaves of none passed in their parents (next_chunk_with_entries).
-    line("keys", "frames<key>/in", [&] { return best_of(rounds, per_key, [&] {
-        uint64_t s = 0;
-        for (auto chunk = mm->seek_key(0); chunk && !chunk->is_after_end(); chunk = chunk->next_chunk_with_entries()) {
-            const auto f = F::make(F::template request<"key">(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            for (auto k: f.template column<"key">()) {
-                s += touch(k);
-            }
-        }
-        return s;
-    }, sink); });
-
-    // --- A point read: a key's values.
-
-    line("get", "chunks", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            auto chunk = mm->find(k);
-            s += read_run_chunks(chunk->values_chunk());
-        }
-        return s;
-    }, sink); });
-
-    line("get", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            for (auto v: *ctr::get(mm, k)) {
-                s += touch(v);
-            }
-        }
-        return s;
-    }, sink); });
-
-    // The key's run found by select over the structure column; the heads
-    // of the leaves after, by select of the first key.
-    auto select_run = [&](const auto& chunk) {
-        uint64_t s = 0;
-        const size_t idx = chunk->entry_offset_in_chunk();
-        auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) { chunk->export_frame(r, abi); });
-        const auto st = f.structure();
-        const uint64_t pos = st.select(idx, 0).value();
-        const auto next = st.select(idx + 1, 0);
-        const uint64_t from = st.rank(pos, 1);
-        const uint64_t to = next ? st.rank(*next, 1) : f.stream(1).size;
-        auto values_of = [&](const F& fr, uint64_t a, uint64_t b) {
-            const auto col = fr.template column<"value">();
-            for (uint64_t c = a; c < b; c++) {
-                s += touch(col[c]);
-            }
-        };
-        values_of(f, from, to);
-        if (!next) {
-            for (auto ch = chunk->next_chunk(); ch; ch = ch->next_chunk()) {
-                auto g = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) { ch->export_frame(r, abi); });
-                const auto gst = g.structure();
-                const auto first = gst.select(0, 0);
-                values_of(g, 0, first ? gst.rank(*first, 1) : g.stream(1).size);
-                if (first) {
-                    break;
-                }
-            }
-        }
-        return s;
-    };
-
-    line("get", "frames/select", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            s += select_run(mm->find(k));
-        }
-        return s;
-    }, sink); });
-
-    // --- The size of a key's run.
-
-    line("run size", "chunks", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            s += mm->find(k)->values_chunk()->size();
-        }
-        return s;
-    }, sink); });
-
-    line("run size", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            s += ctr::get(mm, k)->size();
-        }
-        return s;
-    }, sink); });
-
-    line("run size", "frames/select", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            auto chunk = mm->find(k);
+        // The key's run found by select over the structure column; the heads
+        // of the leaves after, by select of the first key.
+        auto select_run = [&](const auto& chunk) {
+            uint64_t s = 0;
             const size_t idx = chunk->entry_offset_in_chunk();
             auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) { chunk->export_frame(r, abi); });
             const auto st = f.structure();
             const uint64_t pos = st.select(idx, 0).value();
             const auto next = st.select(idx + 1, 0);
             const uint64_t from = st.rank(pos, 1);
-            if (next) {
-                s += st.rank(*next, 1) - from;
+            const uint64_t to = next ? st.rank(*next, 1) : f.stream(1).size;
+            auto values_of = [&](const F& fr, uint64_t a, uint64_t b) {
+                const auto col = fr.template column<"value">();
+                for (uint64_t c = a; c < b; c++) {
+                    s += touch(col[c]);
+                }
+            };
+            values_of(f, from, to);
+            if (!next) {
+                for (auto ch = chunk->next_chunk(); ch; ch = ch->next_chunk()) {
+                    auto g = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) { ch->export_frame(r, abi); });
+                    const auto gst = g.structure();
+                    const auto first = gst.select(0, 0);
+                    values_of(g, 0, first ? gst.rank(*first, 1) : g.stream(1).size);
+                    if (first) {
+                        break;
+                    }
+                }
             }
-            else {
-                // The leaf's last key: its tail, one ride.
-                auto t = F::make(F::template request_tails<"values">(),
-                                 [&](FrameRequest r, FrameABI& abi) { chunk->export_frame(r, abi); });
-                s += f.stream(1).size - from + t.template tail<"values">();
-            }
-        }
-        return s;
-    }, sink); });
+            return s;
+        };
 
-    if (sink == 42) {
-        fmt::println("");
-    }
+        line("get", "frames/select", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                s += select_run(mm->find(k));
+            }
+            return s;
+        }, sink); });
+
+        // --- The size of a key's run.
+
+        line("run size", "chunks", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                s += mm->find(k)->values_chunk()->size();
+            }
+            return s;
+        }, sink); });
+
+        line("run size", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                s += ctr::get(mm, k)->size();
+            }
+            return s;
+        }, sink); });
+
+        line("run size", "frames/select", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                auto chunk = mm->find(k);
+                const size_t idx = chunk->entry_offset_in_chunk();
+                auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) { chunk->export_frame(r, abi); });
+                const auto st = f.structure();
+                const uint64_t pos = st.select(idx, 0).value();
+                const auto next = st.select(idx + 1, 0);
+                const uint64_t from = st.rank(pos, 1);
+                if (next) {
+                    s += st.rank(*next, 1) - from;
+                }
+                else {
+                    // The leaf's last key: its tail, one ride.
+                    auto t = F::make(F::template request_tails<"values">(),
+                                     [&](FrameRequest r, FrameABI& abi) { chunk->export_frame(r, abi); });
+                    s += f.stream(1).size - from + t.template tail<"values">();
+                }
+            }
+            return s;
+        }, sink); });
+
+        if (sink == 42) {
+            fmt::println("");
+        }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 // A map's reads: a scan of its entries (as a range of entries, and by
@@ -508,88 +510,90 @@ void map_bench(const char* kname, size_t values, int rounds, size_t lookups)
     }
 
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    UID256 id(2, 2, 2, 2);
-    id.set_type(UID256::Type::TYPE1);
-    auto map = ctr::build(snp, Name(), id, model);
+    (void)(store->write([&](auto& snp) {
+        UID256 id(2, 2, 2, 2);
+        id.set_type(UID256::Type::TYPE1);
+        auto map = ctr::build(snp, Name(), id, model);
 
-    std::vector<T> keys;
-    for (const auto& [k, v]: model) {
-        keys.push_back(k);
-    }
-    // Present keys, and as many absent ones for contains.
-    std::vector<T> probes, mixed;
-    for (size_t c = 0; c < lookups; c++) {
-        probes.push_back(keys[rng() % keys.size()]);
-        mixed.push_back(c % 2 ? probes.back() : gen(rng));
-    }
-
-    uint64_t sink = 0;
-    const double per_entry = static_cast<double>(model.size());
-    const double per_lookup = static_cast<double>(lookups);
-
-    auto line = [&](const char* op, const char* variant, auto&& measure) {
-        const auto head = fmt::format("{} map {} {}", kname, op, variant);
-        if (head.find(filter) == std::string::npos) {
-            return;
+        std::vector<T> keys;
+        for (const auto& [k, v]: model) {
+            keys.push_back(k);
         }
-        const double ns = measure();
-        fmt::println("{:8} {:6} {:10} {:22} {:9.2f}", kname, "map", op, variant, ns);
-    };
-
-    line("scan", "entries", [&] { return best_of(rounds, per_entry, [&] {
-        uint64_t s = 0;
-        for (auto [k, v]: ctr::entries(map)) {
-            s += touch(k) + touch(v);
+        // Present keys, and as many absent ones for contains.
+        std::vector<T> probes, mixed;
+        for (size_t c = 0; c < lookups; c++) {
+            probes.push_back(keys[rng() % keys.size()]);
+            mixed.push_back(c % 2 ? probes.back() : gen(rng));
         }
-        return s;
-    }, sink); });
 
-    line("scan", "frames", [&] { return best_of(rounds, per_entry, [&] {
-        uint64_t s = 0;
-        for (auto chunk = map->seek_entry(0); chunk; chunk = chunk->next_chunk()) {
-            const auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) {
-                chunk->export_frame(r, abi);
-            });
-            auto touch_col = [&](auto col) {
-                if constexpr (requires { col.visit([](const auto&) {}); }) {
-                    col.visit([&](const auto& c) {
-                        for (auto v: c) {
+        uint64_t sink = 0;
+        const double per_entry = static_cast<double>(model.size());
+        const double per_lookup = static_cast<double>(lookups);
+
+        auto line = [&](const char* op, const char* variant, auto&& measure) {
+            const auto head = fmt::format("{} map {} {}", kname, op, variant);
+            if (head.find(filter) == std::string::npos) {
+                return;
+            }
+            const double ns = measure();
+            fmt::println("{:8} {:6} {:10} {:22} {:9.2f}", kname, "map", op, variant, ns);
+        };
+
+        line("scan", "entries", [&] { return best_of(rounds, per_entry, [&] {
+            uint64_t s = 0;
+            for (auto [k, v]: ctr::entries(map)) {
+                s += touch(k) + touch(v);
+            }
+            return s;
+        }, sink); });
+
+        line("scan", "frames", [&] { return best_of(rounds, per_entry, [&] {
+            uint64_t s = 0;
+            for (auto chunk = map->seek_entry(0); chunk; chunk = chunk->next_chunk()) {
+                const auto f = F::make(F::request_all(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk->export_frame(r, abi);
+                });
+                auto touch_col = [&](auto col) {
+                    if constexpr (requires { col.visit([](const auto&) {}); }) {
+                        col.visit([&](const auto& c) {
+                            for (auto v: c) {
+                                s += touch(v);
+                            }
+                        });
+                    }
+                    else {
+                        for (auto v: col) {
                             s += touch(v);
                         }
-                    });
-                }
-                else {
-                    for (auto v: col) {
-                        s += touch(v);
                     }
-                }
-            };
-            touch_col(f.template column<"key">());
-            touch_col(f.template column<"value">());
-        }
-        return s;
-    }, sink); });
+                };
+                touch_col(f.template column<"key">());
+                touch_col(f.template column<"value">());
+            }
+            return s;
+        }, sink); });
 
-    line("get", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: probes) {
-            s += touch(*ctr::get(map, k));
-        }
-        return s;
-    }, sink); });
+        line("get", "ctr::get", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: probes) {
+                s += touch(*ctr::get(map, k));
+            }
+            return s;
+        }, sink); });
 
-    line("contains", "ctr::contains", [&] { return best_of(rounds, per_lookup, [&] {
-        uint64_t s = 0;
-        for (const auto& k: mixed) {
-            s += ctr::contains(map, k);
-        }
-        return s;
-    }, sink); });
+        line("contains", "ctr::contains", [&] { return best_of(rounds, per_lookup, [&] {
+            uint64_t s = 0;
+            for (const auto& k: mixed) {
+                s += ctr::contains(map, k);
+            }
+            return s;
+        }, sink); });
 
-    if (sink == 42) {
-        fmt::println("");
-    }
+        if (sink == 42) {
+            fmt::println("");
+        }
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }
 
 }

@@ -388,3 +388,145 @@ TEST_CASE("packed validation: PackedMap", "[packed][validation]") {
         CHECK_CORRUPT(validate_slot0<Map>(copy.alloc()), "values");
     }
 }
+
+
+// ------------------------------------------- M-R3 (docs/memoria-review.md)
+
+TEST_CASE("M-R3: a raw slot marked allocatable is refused", "[packed][validation][memoria-review]") {
+    std::vector<std::string> keys;
+    for (size_t c = 0; c < 50; c++) {
+        keys.push_back("key " + std::to_string(1000 + c));
+    }
+    auto vc = make_buffer<VarcharMax>(keys.size(), [&](size_t c){ return U8StringView(keys[c]); });
+    REQUIRE_OK(validate_slot0<VarcharMax>(top(vc)));
+
+    // A move of the slots writes a back-offset into every slot marked
+    // allocatable: into a raw one's data (an offset of a Varchar buffer).
+    Copy copy(top(vc));
+    auto* buf = copy.get<VarcharMax>();
+    // Slot 3: the offsets of column 0 (slot 2 its data, 0 and 1 the
+    // metadata and the index).
+    REQUIRE(buf->element_size(3) > 0);
+    REQUIRE(!buf->is_allocatable(3));
+    buf->set_block_type(3, PackedBlockType::ALLOCATABLE);
+    CHECK_CORRUPT(validate_slot0<VarcharMax>(copy.alloc()), "marked allocatable");
+}
+
+namespace {
+
+template <size_t AlphabetSize>
+std::unique_ptr<PkdStructHolder<Seq<AlphabetSize>>> make_sequence_of(std::vector<typename Seq<AlphabetSize>::SymbolsRunT> rr)
+{
+    using S = Seq<AlphabetSize>;
+    using RunT = typename S::SymbolsRunT;
+    auto holder = PkdStructHolder<S>::make_empty_unique(S::compute_block_size(64));
+    auto so = holder->get_so();
+    auto state = so.make_update_state();
+    REQUIRE(is_success(so.prepare_insert(0, state.first, Span<const RunT>(rr.data(), rr.size()))));
+    so.commit_insert(0, state.first, Span<const RunT>(rr.data(), rr.size()));
+    return holder;
+}
+
+}
+
+TEST_CASE("M-R3: an SSRLE sequence's index rows are validated", "[packed][validation][memoria-review]") {
+    auto large = make_sequence<4>(3000);
+    REQUIRE(large->get_ptr()->has_index());
+
+    SECTION("a sum index row moved to another, the total kept") {
+        Copy copy(top(large));
+        auto* seq = copy.get<Seq<4>>();
+        auto* sums = seq->sum_index();
+        auto col = sums->template dimension<0>(1).data().raw();
+        size_t n = sums->size();
+        REQUIRE(n > 1);
+        auto k = col[n - 1];
+        REQUIRE(k > 0);
+        col[0] += k;
+        col[n - 1] -= k;
+        CHECK_CORRUPT(validate_slot0<Seq<4>>(copy.alloc()), "index");
+    }
+    SECTION("a padding that ends inside a segment (M-R20)") {
+        // Runs of 1-4 units leave paddings at segment ends; one made a unit
+        // longer ends inside the next segment.
+        using S = Seq<4>;
+        using RunT = typename S::SymbolsRunT;
+        std::vector<RunT> rr;
+        for (size_t c = 0; c < 600; c++) {
+            rr.push_back(RunT{c % 7 + 1, (c * 2654435761u) & 0x3FFF, (c * 7919) % 100000 + 1});
+        }
+        auto holder = PkdStructHolder<S>::make_empty_unique(S::compute_block_size(600 * 8 * 2));
+        auto so = holder->get_so();
+        auto state = so.make_update_state();
+        REQUIRE(is_success(so.prepare_insert(0, state.first, Span<const RunT>(rr.data(), rr.size()))));
+        so.commit_insert(0, state.first, Span<const RunT>(rr.data(), rr.size()));
+        REQUIRE_OK(validate_slot0<S>(top(holder)));
+
+        Copy copy(top(holder));
+        auto* seq = copy.get<S>();
+        auto units = seq->symbols_block();
+        size_t idx = 0, padding = ~size_t{0};
+        while (idx < seq->code_units()) {
+            RunT run;
+            S::RunTraits::decode_unit_to(units.data() + idx, run);
+            if (run.is_padding()) {
+                padding = idx;
+                break;
+            }
+            idx += (units[idx] & 0x3) + 1;
+        }
+        REQUIRE(padding != ~size_t{0});
+        RunT run;
+        S::RunTraits::decode_unit_to(units.data() + padding, run);
+        S::RunTraits::encode_run(RunT::make_padding(run.run_length() + 1), units.data() + padding, 1);
+        CHECK_CORRUPT(validate_slot0<S>(copy.alloc()), "ends inside a segment");
+    }
+    SECTION("a run whose pattern does not fit its code word") {
+        auto small = make_sequence<4>(20);
+        Copy copy(top(small));
+        auto* seq = copy.get<Seq<4>>();
+        auto units = seq->symbols_block();
+        units[0] = static_cast<uint16_t>(31u << 2);   // one unit, a pattern of 31 symbols
+        CHECK_CORRUPT(validate_slot0<Seq<4>>(copy.alloc()), "pattern");
+    }
+}
+
+TEST_CASE("M-R3: an allocation map's levels are validated", "[packed][validation][memoria-review]") {
+    using AMap = PkdAllocationMap<PkdAllocationMapTypes>;
+    size_t alloc_size = PackedAllocator::block_size(8192, 1);
+    std::vector<uint64_t> memory(alloc_size / sizeof(uint64_t) + 1);
+    auto* alloc = ptr_cast<PackedAllocator>(memory.data());
+    alloc->allocatable().setTopLevelAllocator();
+    alloc->init(alloc_size, 1);
+    auto* map = alloc->template allocate_default<AMap>(0);
+    map->enlarge(map->capacity() / AMap::ValuesPerBranch * AMap::ValuesPerBranch);
+    REQUIRE_OK(validate_slot0<AMap>(alloc));
+
+    map->set_bits(0, 0, 2);
+    map->reindex();
+    REQUIRE_OK(validate_slot0<AMap>(alloc));
+    // The upper level says the pair of blocks 0, 1 is free: select_fw() at
+    // level 1 hands them out again.
+    SetBit(map->symbols(1), 0, 0);
+    map->reindex_level(1);
+    CHECK_CORRUPT(validate_slot0<AMap>(alloc), "level");
+}
+
+TEST_CASE("M-R3: SSRLE select backward of greater symbols and count backward", "[packed][memoria-review]") {
+    using RunT = Seq<4>::SymbolsRunT;
+    using SeqSizeT = Seq<4>::SeqSizeT;
+
+    auto s1 = make_sequence_of<4>({RunT{1, 0, 1}, RunT{1, 2, 1}});   // 0 2
+    auto so1 = s1->get_so();
+    CHECK(so1.select_bw_gt(SeqSizeT{0}, 1).idx == SeqSizeT{1});
+    CHECK(so1.select_bw_ge(SeqSizeT{0}, 2).idx == SeqSizeT{1});
+    CHECK(so1.select_bw_ge(SeqSizeT{1}, 0).idx == SeqSizeT{0});
+    CHECK(so1.select_bw_gt(SeqSizeT{1}, 1).idx == so1.size());
+
+    auto s2 = make_sequence_of<4>({RunT{1, 1, 1}, RunT{1, 0, 2}});   // 1 0 0
+    auto so2 = s2->get_so();
+    CHECK(so2.count_bw(SeqSizeT{2}, 0) == SeqSizeT{2});
+    CHECK(so2.count_bw(SeqSizeT{1}, 0) == SeqSizeT{1});
+    CHECK(so2.count_bw(SeqSizeT{0}, 1) == SeqSizeT{1});
+    CHECK(so2.count_fw(SeqSizeT{1}, 0) == SeqSizeT{2});
+}

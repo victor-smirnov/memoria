@@ -32,6 +32,10 @@ Expected<bool> ReactorHRPCInputChannel::pop(Message& msg)
 {
     uint64_t size{};
     bool success = channel_.pop(msg, size);
+    if (!success && channel_.cancelled()) [[unlikely]] {
+        return make_error(ErrorCode::CLOSED,
+            "HRPC: input channel {} of call {} ended with the call's cancellation", channel_code_, call_id_);
+    }
     if (!success && channel_.failed()) [[unlikely]] {
         return make_error(ErrorCode::CLOSED,
             "HRPC: input channel {} of call {} ended with its session", channel_code_, call_id_);
@@ -48,7 +52,7 @@ ReactorHRPCInputChannel::~ReactorHRPCInputChannel() noexcept
 {
     // Messages never read: the transport gets their bytes back as credit.
     if (uint64_t unread = channel_.drop(); unread > 0) {
-        session_->channel_consumed(call_id_, channel_code_, side(), unread);
+        session_->input_released(call_id_, channel_code_, side(), unread);
     }
     if (channel_.ended() || session_->is_closed()) {
         return;
@@ -69,7 +73,7 @@ ReactorHRPCInputChannel::~ReactorHRPCInputChannel() noexcept
 Expected<void> ReactorHRPCInputChannel::close()
 {
     if (uint64_t unread = channel_.clean_and_close(); unread > 0) {
-        session_->channel_consumed(call_id_, channel_code_, side(), unread);
+        session_->input_released(call_id_, channel_code_, side(), unread);
     }
     if (call_side_) {
         // A completed call waits for no more data on this channel.
@@ -102,7 +106,7 @@ void ReactorHRPCInputChannel::new_message(Message&& msg, uint64_t size)
     }
     else {
         // Closed here: dropped, and its bytes are the transport's credit.
-        session_->channel_consumed(call_id_, channel_code_, side(), size);
+        session_->input_released(call_id_, channel_code_, side(), size);
     }
 }
 
@@ -112,6 +116,10 @@ void ReactorHRPCInputChannel::do_close_channel() {
 
 void ReactorHRPCInputChannel::do_fail_channel() {
     channel_.fail();
+}
+
+void ReactorHRPCInputChannel::do_cancel_channel() {
+    channel_.fail(true);
 }
 
 }

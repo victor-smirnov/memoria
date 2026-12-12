@@ -285,42 +285,44 @@ TEST_CASE("profile bindings: conversions keep the value; checked ones refuse to 
 TEST_CASE("profile bindings: the containers' API takes what the profile binds", "[profiles][bindings][ctr-api]")
 {
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
+    (void)(store->write([&](auto& snp) {
 
-    auto strings = create(snp, Map<Varchar, Varchar>(), ctr_id(1));
-    std::pmr::string pk = "pmr-key";
-    strings->upsert_key(pk, "a literal");
-    strings->upsert_key(std::string("std-key"), std::string_view("a view"));
-    strings->upsert_key("literal-key", pk);
+        auto strings = create(snp, Map<Varchar, Varchar>(), ctr_id(1));
+        std::pmr::string pk = "pmr-key";
+        strings->upsert_key(pk, "a literal");
+        strings->upsert_key(std::string("std-key"), std::string_view("a view"));
+        strings->upsert_key("literal-key", pk);
 
-    CHECK(strings->size() == 3);
-    CHECK(strings->find(std::string_view("pmr-key"))->current_value() == "a literal");
-    CHECK(strings->find(pk)->is_found(U8StringView("pmr-key")));
+        CHECK(strings->size() == 3);
+        CHECK(strings->find(std::string_view("pmr-key"))->current_value() == "a literal");
+        CHECK(strings->find(pk)->is_found(U8StringView("pmr-key")));
 
-    Optional<std::string> prev = strings->replace_and_return("std-key", std::string("replaced"));
-    REQUIRE(prev.has_value());
-    CHECK(prev.value() == "a view");
-    CHECK(strings->remove_and_return(std::string("literal-key")).value() == "pmr-key");
-    CHECK(strings->remove_key(pk));
-    CHECK(strings->size() == 1);
+        Optional<std::string> prev = strings->replace_and_return("std-key", std::string("replaced"));
+        REQUIRE(prev.has_value());
+        CHECK(prev.value() == "a view");
+        CHECK(strings->remove_and_return(std::string("literal-key")).value() == "pmr-key");
+        CHECK(strings->remove_key(pk));
+        CHECK(strings->size() == 1);
 
-    auto numbers = create(snp, Map<BigInt, BigInt>(), ctr_id(2));
-    short sk = 3;
-    unsigned uv = 4000000000u;
-    numbers->upsert_key(sk, uv);
-    numbers->upsert_key(int8_t{-1}, 1);
-    CHECK(numbers->find(3)->current_value() == 4000000000ll);
-    CHECK(numbers->remove_and_return(int8_t{-1}).value() == 1);
+        auto numbers = create(snp, Map<BigInt, BigInt>(), ctr_id(2));
+        short sk = 3;
+        unsigned uv = 4000000000u;
+        numbers->upsert_key(sk, uv);
+        numbers->upsert_key(int8_t{-1}, 1);
+        CHECK(numbers->find(3)->current_value() == 4000000000ll);
+        CHECK(numbers->remove_and_return(int8_t{-1}).value() == 1);
 
-    // What may lose goes through dt_cast, explicitly.
-    uint64_t wide = 77;
-    numbers->upsert_key(*dt_cast<BigInt>(wide), 0);
-    CHECK(numbers->find(77)->is_found(77));
+        // What may lose goes through dt_cast, explicitly.
+        uint64_t wide = 77;
+        numbers->upsert_key(*dt_cast<BigInt>(wide), 0);
+        CHECK(numbers->find(77)->is_found(77));
 
-    auto set = create(snp, Set<Varchar>(), ctr_id(3));
-    set->upsert("x");
-    set->upsert(std::pmr::string("y"));
-    CHECK(set->contains(std::string("x")));
-    CHECK(set->remove(std::string_view("y")));
-    CHECK(set->size() == 1);
+        auto set = create(snp, Set<Varchar>(), ctr_id(3));
+        set->upsert("x");
+        set->upsert(std::pmr::string("y"));
+        CHECK(set->contains(std::string("x")));
+        CHECK(set->remove(std::string_view("y")));
+        CHECK(set->size() == 1);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

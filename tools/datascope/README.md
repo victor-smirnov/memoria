@@ -240,11 +240,11 @@ JOIN nodes y ON y.store_id = 's' AND y.snapshot_id = '{1|parent...}' AND y.block
 WHERE x.store_id = 's' AND x.snapshot_id = '{1|child...}' GROUP BY x.ctr_id;
 
 -- How much of each snapshot is new
-SELECT snapshot_id, sum(shared = 0) AS new_nodes, sum(shared) AS shared_nodes FROM nodes
+SELECT snapshot_id, count(*) FILTER (WHERE shared = 0) AS new_nodes, sum(shared) AS shared_nodes FROM nodes
 WHERE store_id = 's' GROUP BY snapshot_id;
 
 -- The fields of one packed struct (slot 5 of a node), as a tree
-SELECT seq, parent_seq, depth, path, type, idx, coalesce(value, text) FROM block_fields
+SELECT seq, parent_seq, depth, path, type, idx, coalesce(value::text, text) FROM block_fields
 WHERE store_id = 's' AND snapshot_id = '{1|...}' AND block_id = 'COW<{1|...}>' AND slot = 5 ORDER BY seq;
 
 -- One subtree of a node's fields, from a group row down
@@ -318,17 +318,17 @@ ORDER BY size DESC;
 SELECT coalesce(b.system_kind, c.datatype) AS what, b.ctr_id, count(*) AS blocks, sum(b.size) AS bytes
 FROM branches h JOIN blocks b ON b.store_id = h.store_id AND b.snapshot_id = h.head_snapshot_id
 LEFT JOIN containers c ON c.store_id = b.store_id AND c.snapshot_id = b.snapshot_id AND c.ctr_id = b.ctr_id
-WHERE h.store_id = 's' AND h.name = 'main' GROUP BY b.ctr_id ORDER BY blocks DESC;
+WHERE h.store_id = 's' AND h.name = 'main' GROUP BY b.ctr_id, b.system_kind, c.datatype ORDER BY blocks DESC;
 
 -- Blocks of each snapshot not shared with its parent
 SELECT s.sequence_id, s.branch, count(*) AS new_blocks
 FROM snapshots s JOIN blocks b ON b.store_id = s.store_id AND b.snapshot_id = s.snapshot_id
 WHERE s.store_id = 's' AND s.parent_id IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM blocks p WHERE p.store_id = 's' AND p.snapshot_id = s.parent_id AND p.block_id = b.block_id)
-GROUP BY s.snapshot_id ORDER BY s.sequence_id;
+GROUP BY s.snapshot_id, s.sequence_id, s.branch ORDER BY s.sequence_id;
 
 -- Hex of the first header superblock
-SELECT offset, hex, ascii FROM raw_bytes WHERE store_id = 's' AND file_pos = 0 AND length = 256;
+SELECT "offset", hex, ascii FROM raw_bytes WHERE store_id = 's' AND file_pos = 0 AND length = 256;
 
 -- The first 16 bytes of every directory block at the head of main (a join binds file_pos)
 SELECT b.block_id, r.hex FROM blocks b

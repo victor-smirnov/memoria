@@ -163,7 +163,7 @@ public:
                 throw_error(make_error(ErrorCode::CORRUPT_DATA,
                     "The BlockMap root {} is not a BlockMap node's ID", blockmap_root_id));
             }
-            auto ctr_ref = this->template internal_find_by_root_typed<BlockMapCtrType>(blockmap_root_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<BlockMapCtrType>(blockmap_root_id, sb->blockmap_root_hash());
 
             blockmap_ctr_ = ctr_ref;
             blockmap_ctr_->internal_detouch_from_store();
@@ -172,7 +172,7 @@ public:
         auto directory_root_id = sb->directory_root_id();
         if (directory_root_id.is_set())
         {
-            auto ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(directory_root_id);
+            auto ctr_ref = this->template internal_find_by_root_typed<DirectoryCtrType>(directory_root_id, sb->directory_root_hash());
 
             directory_ctr_ = ctr_ref;
             directory_ctr_->internal_detouch_from_store();
@@ -199,6 +199,8 @@ public:
     // The store's placements of committed blocks first (docs/cow-block-ids.md,
     // B7): a reader's blocks are committed, so what its BlockMap says goes
     // there too.
+    bool in_blockmap_find_{};
+
     Placement placement_of(const BlockID& block_id)
     {
         Placement p;
@@ -220,6 +222,18 @@ public:
             throw_error(make_error(ErrorCode::CORRUPT_DATA,
                 "Block ID {} needs the BlockMap, and the snapshot has none open (a damaged BlockMap root?)", block_id));
         }
+        // The BlockMap's own blocks are TYPE3: a lookup in the BlockMap while
+        // one runs is a BlockMap node naming another block, damage (Q-R20:
+        // an endless recursion, a stack overflow).
+        if (MMA_UNLIKELY(in_blockmap_find_)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Block ID {} is named by a BlockMap node, and is not the BlockMap's (a damaged BlockMap)", block_id));
+        }
+        struct InFind {
+            bool& f;
+            explicit InFind(bool& x): f(x) { f = true; }
+            ~InFind() { f = false; }
+        } in_find{in_blockmap_find_};
         auto jj = blockmap_ctr_->find(block_id.value());
         if (jj->is_found(block_id.value())) {
             p.at = jj->current_value().value();
@@ -296,16 +310,22 @@ public:
         }
     }
 
-    virtual ResolvedBlock resolve_block(const BlockID& block_id)
+    virtual ResolvedBlock resolve_block(const BlockID& block_id, const Hash128& expected_seal = {})
     {
         Placement p = placement_of(block_id);
         this->check_block_placement(p.at, p.level, block_id);
 
         // Validated when the cache loads it.
+        // Two words: the validator stays in std::function's own buffer (no
+        // allocation per call).
+        const typename Base::LoadAsk ask{block_id, expected_seal};
         auto pin = block_store_->load_block_pin(p.at * BASIC_BLOCK_SIZE, BASIC_BLOCK_SIZE << p.level,
-            [&](uint64_t, std::span<const uint8_t> bytes) -> Expected<void> {
-                return this->validate_block_image(bytes, block_id);
-            });
+            [this, &ask](uint64_t pos, std::span<const uint8_t> bytes) -> Expected<void> {
+                return this->validate_block_image(pos, bytes, ask.id, ask.seal);
+            }, SEAL_NODE);
+        this->attest_cached(pin, p.at * BASIC_BLOCK_SIZE, block_id, expected_seal);
+
+        this->check_inspected_block(p.at * BASIC_BLOCK_SIZE, block_id);
 
         BlockType* block = ptr_cast<BlockType>(pin.data());
         Shared* shared = new (shared_pool_.malloc()) PinnedSharedT(std::move(pin), block_id, block);

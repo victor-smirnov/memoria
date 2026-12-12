@@ -95,8 +95,9 @@ public:
     // The output channel of that code, or null.
     OutputChannelImplPtr output_channel_impl(ChannelCode code);
 
-    // The caller cancelled the call: the channels close. The output channels
-    // still tell the peer when the handler finishes.
+    // The caller cancelled the call: the input channels fail as cancelled,
+    // the output channels stop. The output channels still tell the peer
+    // when the handler finishes.
     void cancel_call();
 
     // The session ended: the input channels fail (ErrorCode::CLOSED), the

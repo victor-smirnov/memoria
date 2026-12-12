@@ -256,50 +256,81 @@ private:
 
     static CtrID id_of(uint64_t n) { return ctr_id(n); }
 
-    void operation(const WSnapshotPtr& snp, Content& cur)
+    template <typename Snp>
+    void operation(Snp& snp, Content& cur)
     {
         map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
     }
 
-    // Commits `snp` with `cur`, or rolls it back. Returns the snapshot's id
-    // when it is committed.
-    Optional<SnapshotID> finish(const WSnapshotPtr& snp, const std::string& branch, Content& cur, bool may_roll_back)
+    // How a transaction ends, decided in it.
+    struct Finish {
+        bool commit{false};
+        SnapshotID id{};
+        bool keep{false};
+        ConsistencyPoint cp{ConsistencyPoint::AUTO};
+        bool new_branch{false};
+    };
+
+    // In the transaction: a rollback (an abort), or the commit's
+    // consistency point and persistence.
+    template <typename Snp>
+    Finish decide(Snp& snp, const std::string& branch, Content& cur, bool may_roll_back)
     {
         uint64_t r = rng(100);
         if (may_roll_back && r < 15) {
             begin("roll back");
-            snp->rollback();
+            snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
             return {};
         }
 
-        ConsistencyPoint cp = r < 55 ? ConsistencyPoint::NO : r < 85 ? ConsistencyPoint::YES : ConsistencyPoint::FULL;
-        bool keep = rng.coin(0.3);
-        SnapshotID id = snp->snapshot_id();
-        begin(std::string("commit ") + text(id) + " on " + branch + ", cp " +
-              (cp == ConsistencyPoint::NO ? "NO" : cp == ConsistencyPoint::YES ? "YES" : "FULL") +
-              (keep ? ", persistent" : ""));
-        if (keep) {
-            snp->set_transient(false);
+        Finish f;
+        f.commit = true;
+        f.cp = r < 55 ? ConsistencyPoint::NO : r < 85 ? ConsistencyPoint::YES : ConsistencyPoint::FULL;
+        f.keep = rng.coin(0.3);
+        f.id = snp.snapshot_id();
+        begin(std::string("commit ") + text(f.id) + " on " + branch + ", cp " +
+              (f.cp == ConsistencyPoint::NO ? "NO" : f.cp == ConsistencyPoint::YES ? "YES" : "FULL") +
+              (f.keep ? ", persistent" : ""));
+        if (f.keep) {
+            snp.set_transient(false);
         }
         if (readers_shared) {
             // Before the commit: a reader may open it as the head as soon as
             // it is one.
-            readers_shared->add(id, cur, false);
+            readers_shared->add(f.id, cur, false);
         }
-        bool new_branch = !heads.count(branch);
-        snp->commit(cp);
+        f.new_branch = !heads.count(branch);
+        snp.set_consistency_point(f.cp);
+        return f;
+    }
+
+    // body(snp) in the write transaction `call` runs, then the commit or the
+    // rollback decide() chooses. Returns the snapshot's id when it is
+    // committed.
+    template <typename Call, typename Body>
+    Optional<SnapshotID> transact(Call&& call, const std::string& branch, Content& cur, bool may_roll_back, Body&& body)
+    {
+        Finish f;
+        auto r = call([&](auto& snp) {
+            body(snp);
+            f = decide(snp, branch, cur, may_roll_back);
+        });
+        if (!f.commit) {
+            return {};
+        }
+        value_or_throw(std::move(r));
         if (readers_shared) {
             // After it: before, they are not in the store yet.
             std::lock_guard<std::mutex> lock(readers_shared->mutex);
-            if (keep) readers_shared->ids.push_back(id);
-            if (new_branch) readers_shared->branches.push_back(branch);
+            if (f.keep) readers_shared->ids.push_back(f.id);
+            if (f.new_branch) readers_shared->branches.push_back(branch);
         }
-        made_cp = made_cp || cp != ConsistencyPoint::NO;
+        made_cp = made_cp || f.cp != ConsistencyPoint::NO;
         heads[branch] = cur;
-        if (keep) {
-            persistent.push_back(Kept{id, branch, cur});
+        if (f.keep) {
+            persistent.push_back(Kept{f.id, branch, cur});
         }
-        return id;
+        return f.id;
     }
 
     std::string some_branch()
@@ -314,13 +345,13 @@ private:
     {
         std::string branch = some_branch();
         begin("begin on " + branch);
-        auto snp = store->begin(branch);
         Content cur = heads[branch];
-        size_t ops = rng.in(1, 8);
-        for (size_t c = 0; c < ops; c++) {
-            operation(snp, cur);
-        }
-        finish(snp, branch, cur, true);
+        transact([&](auto&& fn) { return store->write(branch, fn); }, branch, cur, true, [&](auto& snp) {
+            size_t ops = rng.in(1, 8);
+            for (size_t c = 0; c < ops; c++) {
+                operation(snp, cur);
+            }
+        });
     }
 
     // ------------------------------------------------------------ history
@@ -372,14 +403,15 @@ private:
             std::lock_guard<std::mutex> lock(readers_shared->mutex);
             readers_shared->removing.insert(k.id);
         }
-        auto snp = store->begin();
         Content cur = heads["main"];
-        bool removed = snp->remove_snapshot(k.id);
-        trace.expect(removed, "remove_snapshot(" + text(k.id) + ") returns false");
-        if (rng.coin(0.5)) {
-            operation(snp, cur);
-        }
-        if (finish(snp, "main", cur, false)) {
+        auto id = transact([&](auto&& fn) { return store->write(fn); }, "main", cur, false, [&](auto& snp) {
+            bool removed = snp.remove_snapshot(k.id);
+            trace.expect(removed, "remove_snapshot(" + text(k.id) + ") returns false");
+            if (rng.coin(0.5)) {
+                operation(snp, cur);
+            }
+        });
+        if (id) {
             persistent.erase(persistent.begin() + static_cast<ptrdiff_t>(i));
         }
     }
@@ -388,25 +420,25 @@ private:
     {
         if (heads.size() >= 4) return;
         std::string name = "b" + std::to_string(next_branch++);
-        WSnapshotPtr snp;
         Content cur;
+        auto body = [&](auto& snp) {
+            size_t ops = rng.in(0, 4);
+            for (size_t c = 0; c < ops; c++) {
+                operation(snp, cur);
+            }
+        };
         if (!persistent.empty() && rng.coin(0.5)) {
-            const Kept& k = persistent[rng(persistent.size())];
+            const Kept k = persistent[rng(persistent.size())];
             begin("branch " + name + " from " + text(k.id));
-            snp = store->branch_from(k.id, name);
             cur = k.content;
+            transact([&](auto&& fn) { return store->write_branch_from(k.id, name, fn); }, name, cur, false, body);
         }
         else {
             std::string from = some_branch();
             begin("branch " + name + " from the head of " + from);
-            snp = store->branch_from(from, name);
             cur = heads[from];
+            transact([&](auto&& fn) { return store->write_branch_from(from, name, fn); }, name, cur, false, body);
         }
-        size_t ops = rng.in(0, 4);
-        for (size_t c = 0; c < ops; c++) {
-            operation(snp, cur);
-        }
-        finish(snp, name, cur, false);
     }
 
     void remove_branch()
@@ -425,10 +457,11 @@ private:
                 if (k.branch == name) readers_shared->removing.insert(k.id);
             }
         }
-        auto snp = store->begin();
         Content cur = heads["main"];
-        trace.expect(snp->remove_branch(name), "remove_branch(" + name + ") returns false");
-        if (finish(snp, "main", cur, false)) {
+        auto id = transact([&](auto&& fn) { return store->write(fn); }, "main", cur, false, [&](auto& snp) {
+            trace.expect(snp.remove_branch(name), "remove_branch(" + name + ") returns false");
+        });
+        if (id) {
             heads.erase(name);
             std::erase_if(persistent, [&](const Kept& k) { return k.branch == name; });
         }
@@ -739,26 +772,22 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
             if (error.empty()) error = err;
         };
 
-        trace.begin(1, "a second begin() in the writer's thread");
+        trace.begin(1, "a nested write() in the writer's fiber");
         {
-            auto snp = store->begin();
-            bool threw = false;
-            try {
-                auto snp2 = store->begin();
-            }
-            catch (const std::exception&) {
-                threw = true;
-            }
-            trace.expect(threw, "a second begin() in the writer's thread does not throw");
-            snp->rollback();
+            (void)(store->write([&](auto& snp) {
+                auto nested = store->write([](auto&) {});
+                trace.expect(!nested.has_value(), "a nested write() in the writer's fiber is not refused");
+                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+            }));
         }
 
         trace.begin(2, "branches");
         for (size_t t = 0; t < Writers; t++) {
             std::string b = "w" + std::to_string(t);
-            auto snp = store->branch_from("main", b);
-            contents[snp->snapshot_id()] = {};
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(store->write_branch_from("main", b, [&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                contents[snp.snapshot_id()] = {};
+            }));
             branches.push_back(b);
         }
 
@@ -776,48 +805,53 @@ void writers_test(Kind kind, const std::string& test, uint64_t seed0)
                 Content cur;
                 try {
                     for (size_t c = 0; c < txns && error.empty(); c++) {
-                        auto snp = store->begin(branch);
                         Content next = cur;
-                        auto w = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp);
-                        auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-                        uint64_t n = t * 4 + r(4);
-                        if (!next.count(n)) {
-                            memoria::create(w, MapT(), ctr_id(n));
-                            next[n] = {};
-                        }
-                        else if (r.coin(0.05)) {
-                            snp->drop_ctr(ctr_id(n));
-                            next.erase(n);
-                        }
-                        else {
-                            auto ctr = memoria::find<MapT>(ro, ctr_id(n));
-                            Entries& m = next[n];
-                            size_t len = r.in(1, 200);
-                            for (size_t k = 0; k < len; k++) {
-                                int64_t key = static_cast<int64_t>(r(5000));
-                                if (r.coin(0.7)) {
-                                    int64_t v = static_cast<int64_t>(r(1000000));
-                                    ctr->upsert_key(key, v);
-                                    m[key] = v;
-                                }
-                                else {
-                                    ctr->remove_key(key);
-                                    m.erase(key);
+                        bool rolled_back = false;
+                        auto res = store->write(branch, [&](auto& snp) {
+                            uint64_t n = t * 4 + r(4);
+                            if (!next.count(n)) {
+                                memoria::create(snp, MapT(), ctr_id(n));
+                                next[n] = {};
+                            }
+                            else if (r.coin(0.05)) {
+                                snp.drop_ctr(ctr_id(n));
+                                next.erase(n);
+                            }
+                            else {
+                                auto ctr = memoria::find<MapT>(snp, ctr_id(n));
+                                Entries& m = next[n];
+                                size_t len = r.in(1, 200);
+                                for (size_t k = 0; k < len; k++) {
+                                    int64_t key = static_cast<int64_t>(r(5000));
+                                    if (r.coin(0.7)) {
+                                        int64_t v = static_cast<int64_t>(r(1000000));
+                                        ctr->upsert_key(key, v);
+                                        m[key] = v;
+                                    }
+                                    else {
+                                        ctr->remove_key(key);
+                                        m.erase(key);
+                                    }
                                 }
                             }
-                        }
 
-                        if (r.coin(0.15)) {
-                            snp->rollback();
+                            if (r.coin(0.15)) {
+                                rolled_back = true;
+                                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                                return;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                contents[snp.snapshot_id()] = next;
+                            }
+                            uint64_t cp = r(3);
+                            snp.set_consistency_point(cp == 0 ? ConsistencyPoint::NO : cp == 1 ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
+                        });
+                        if (rolled_back) {
                             fibers::this_fiber::yield();
                             continue;
                         }
-                        {
-                            std::lock_guard<std::mutex> lock(mutex);
-                            contents[snp->snapshot_id()] = next;
-                        }
-                        uint64_t cp = r(3);
-                        snp->commit(cp == 0 ? ConsistencyPoint::NO : cp == 1 ? ConsistencyPoint::YES : ConsistencyPoint::FULL);
+                        value_or_throw(std::move(res));
                         cur = std::move(next);
                         fibers::this_fiber::yield();
                     }
@@ -938,14 +972,15 @@ void store_scenario(Kind kind, const std::string& name, const std::function<void
 
 void commit_map(StorePtr& store, uint64_t n, int64_t k, ConsistencyPoint cp)
 {
-    auto snp = store->begin();
-    auto w = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp);
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-    auto names = snp->container_names();
-    bool exists = std::find(names.begin(), names.end(), ctr_id(n)) != names.end();
-    auto ctr = exists ? memoria::find<MapT>(ro, ctr_id(n)) : memoria::create(w, MapT(), ctr_id(n));
-    ctr->upsert_key(k, k);
-    snp->commit(cp);
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(cp);
+        auto& w = snp;
+        auto& ro = snp;
+        auto names = snp.container_names();
+        bool exists = std::find(names.begin(), names.end(), ctr_id(n)) != names.end();
+        auto ctr = exists ? memoria::find<MapT>(ro, ctr_id(n)) : memoria::create(w, MapT(), ctr_id(n));
+        ctr->upsert_key(k, k);
+    }));
 }
 
 }
@@ -959,7 +994,7 @@ TEST_CASE("model.regress.swmr_history_view_without_cp") {
         store_scenario(kind, "model.regress.swmr_history_view_without_cp", [&](StorePtr& store, const std::string&) {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
             commit_map(store, 1, 2, ConsistencyPoint::NO);
-            store->branch_from("main", "b1")->commit(ConsistencyPoint::NO);
+            value_or_throw(store->write_branch_from("main", "b1", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::NO); }));
 
             auto view = store->history_view();
             REQUIRE(view->branch_names().size() == 2);
@@ -977,12 +1012,13 @@ TEST_CASE("model.regress.ctr_drop_then_create") {
     for (Kind kind: {Kind::cow, Kind::cowlite, Kind::raw}) {
         store_scenario(kind, "model.regress.ctr_drop_then_create", [&](StorePtr& store, const std::string&) {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
-            auto snp = store->begin();
-            auto w = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp);
-            auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-            REQUIRE(snp->drop_ctr(ctr_id(1)));
-            memoria::create(w, MapT(), ctr_id(1))->upsert_key(7, 7);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto& w = snp;
+                auto& ro = snp;
+                REQUIRE(snp.drop_ctr(ctr_id(1)));
+                memoria::create(w, MapT(), ctr_id(1))->upsert_key(7, 7);
+            }));
 
             auto ctr = memoria::find<MapT>(memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(store->open()), ctr_id(1));
             REQUIRE(ctr->size() == 1);
@@ -1001,16 +1037,18 @@ TEST_CASE("model.regress.swmr_remove_branch_stops_at_fork") {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
             SnapshotID p;
             {
-                auto snp = store->begin();
-                p = snp->snapshot_id();
-                snp->set_transient(false);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    p = snp.snapshot_id();
+                    snp.set_transient(false);
+                }));
             }
-            store->branch_from("main", "b1")->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write_branch_from("main", "b1", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             {
-                auto snp = store->begin();
-                REQUIRE(snp->remove_branch("b1"));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    REQUIRE(snp.remove_branch("b1"));
+                }));
             }
             REQUIRE(!store->is_transient(p).value());
             store->open(p);
@@ -1026,12 +1064,13 @@ TEST_CASE("model.regress.swmr_removed_branch_after_crash") {
     for (Kind kind: {Kind::cow, Kind::cowlite, Kind::raw}) {
         store_scenario(kind, "model.regress.swmr_removed_branch_after_crash", [&](StorePtr& store, const std::string& path) {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
-            store->branch_from("main", "b1")->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write_branch_from("main", "b1", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             commit_map(store, 1, 2, ConsistencyPoint::YES);
             {
-                auto snp = store->begin();
-                REQUIRE(snp->remove_branch("b1"));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    REQUIRE(snp.remove_branch("b1"));
+                }));
             }
             REQUIRE(store->branches().size() == 1);
 
@@ -1058,16 +1097,18 @@ TEST_CASE("model.regress.swmr_removed_branch_with_a_fork") {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
             {
                 // Persistent: the eviction keeps it, for b2.
-                auto snp = store->branch_from("main", "b1");
-                snp->set_transient(false);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write_branch_from("main", "b1", [&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    snp.set_transient(false);
+                }));
             }
-            store->branch_from("b1", "b2")->commit(ConsistencyPoint::YES);
-            store->begin("b1")->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write_branch_from("b1", "b2", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
+            value_or_throw(store->write("b1", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             {
-                auto snp = store->begin();
-                REQUIRE(snp->remove_branch("b1"));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    REQUIRE(snp.remove_branch("b1"));
+                }));
             }
             commit_map(store, 1, 2, ConsistencyPoint::YES);
             commit_map(store, 1, 3, ConsistencyPoint::YES);
@@ -1097,10 +1138,11 @@ TEST_CASE("model.regress.swmr_reader_descriptor_refs") {
         store_scenario(kind, "model.regress.swmr_reader_descriptor_refs", [&](StorePtr& store, const std::string&) {
             std::vector<SnapshotID> ids;
             for (int64_t c = 0; c < 8; c++) {
-                auto snp = store->begin();
-                snp->set_transient(false);
-                ids.push_back(snp->snapshot_id());
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    snp.set_transient(false);
+                    ids.push_back(snp.snapshot_id());
+                }));
             }
 
             std::atomic<bool> stop{false};
@@ -1137,9 +1179,10 @@ TEST_CASE("model.regress.swmr_reader_descriptor_refs") {
             // A miscounted descriptor is evicted while still referenced, or
             // never: the persistent ones become transient and go now.
             {
-                auto snp = store->begin();
-                for (auto& id: ids) REQUIRE(snp->remove_snapshot(id));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    for (auto& id: ids) REQUIRE(snp.remove_snapshot(id));
+                }));
             }
             for (int64_t c = 0; c < 4; c++) {
                 commit_map(store, 1, c, ConsistencyPoint::YES);
@@ -1176,7 +1219,7 @@ TEST_CASE("model.regress.swmr_reopen_forked_head") {
         store_scenario(kind, "model.regress.swmr_reopen_forked_head", [&](StorePtr& store, const std::string& path) {
             commit_map(store, 1, 1, ConsistencyPoint::YES);
             commit_map(store, 1, 2, ConsistencyPoint::FULL);
-            store->branch_from("main", "b1")->commit(ConsistencyPoint::FULL);
+            value_or_throw(store->write_branch_from("main", "b1", [](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::FULL); }));
             store->close();
             store = open_store(kind, path);
 

@@ -24,6 +24,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <lmdb.h>
+
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <atomic>
+#include <thread>
+
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -202,14 +210,20 @@ struct StoreContent {
     std::map<SnapshotID, std::map<CtrID, uint64_t>> snapshots;
 };
 
-template <typename StorePtr, typename SnpPtr>
-void commit(StorePtr& store, SnpPtr& snp, ConsistencyPoint cp, StoreContent& content)
+// In a write transaction: committed with `cp`, persistent (SWMR snapshots
+// are transient, evictable, unless made persistent). Returns its ID.
+template <typename TxnCtxT>
+SnapshotID commit_with(TxnCtxT& snp, ConsistencyPoint cp)
 {
-    // SWMR snapshots are transient (evictable) unless made persistent.
-    snp->set_transient(false);
-    snp->commit(cp);
+    snp.set_transient(false);
+    snp.set_consistency_point(cp);
+    return snp.snapshot_id();
+}
 
-    auto id = snp->snapshot_id();
+// A committed snapshot's content, recorded.
+template <typename StorePtr>
+void record(StorePtr& store, const SnapshotID& id, StoreContent& content)
+{
     auto ro = store->open(id);
     content.snapshots[id] = read_snapshot(ro);
 }
@@ -221,31 +235,36 @@ template <typename StorePtr>
 void fill_store(StorePtr& store, StoreContent& content)
 {
     {
-        auto snp = store->begin();
-        fill(snp, content.a, "a", 0, 3000, true);
-        fill(snp, content.b, "b", 0, 10, true);
-        commit(store, snp, ConsistencyPoint::YES, content);
+        record(store, value_or_throw(store->write([&](auto& snp) {
+            fill(snp, content.a, "a", 0, 3000, true);
+            fill(snp, content.b, "b", 0, 10, true);
+            return commit_with(snp, ConsistencyPoint::YES);
+        })), content);
     }
     {
-        auto snp = store->begin();
-        fill(snp, content.a, "a", 3000, 3500, false);
-        commit(store, snp, ConsistencyPoint::YES, content);
+        record(store, value_or_throw(store->write([&](auto& snp) {
+            fill(snp, content.a, "a", 3000, 3500, false);
+            return commit_with(snp, ConsistencyPoint::YES);
+        })), content);
     }
     {
-        auto snp = store->branch_from("main", "feature");
-        fill(snp, content.c, "c", 0, 200, true);
-        commit(store, snp, ConsistencyPoint::YES, content);
+        record(store, value_or_throw(store->write_branch_from("main", "feature", [&](auto& snp) {
+            fill(snp, content.c, "c", 0, 200, true);
+            return commit_with(snp, ConsistencyPoint::YES);
+        })), content);
     }
     {
-        auto snp = store->branch_from("feature", "feature");
-        fill(snp, content.c, "c", 200, 300, false);
-        fill(snp, content.a, "a-feature", 0, 100, false);
-        commit(store, snp, ConsistencyPoint::YES, content);
+        record(store, value_or_throw(store->write_branch_from("feature", "feature", [&](auto& snp) {
+            fill(snp, content.c, "c", 200, 300, false);
+            fill(snp, content.a, "a-feature", 0, 100, false);
+            return commit_with(snp, ConsistencyPoint::YES);
+        })), content);
     }
     {
-        auto snp = store->begin();
-        fill(snp, content.b, "b", 10, 50, false);
-        commit(store, snp, ConsistencyPoint::NO, content);
+        record(store, value_or_throw(store->write([&](auto& snp) {
+            fill(snp, content.b, "b", 10, 50, false);
+            return commit_with(snp, ConsistencyPoint::NO);
+        })), content);
     }
 }
 
@@ -355,7 +374,7 @@ void inspect_swmr_store(const SWMRKind& kind, const fs::path& file, const StoreC
 
     read_swmr_store(store, content);
 
-    CHECK_THROWS(store->begin());
+    CHECK_FALSE(store->write([](auto&) {}).has_value());
     CHECK_THROWS(store->flush());
 
     store->close();
@@ -484,9 +503,10 @@ TEST_CASE("SWMR inspection open works beside a live writer", "[store][inspect]")
 
             CtrID d = CtrID::make_random();
             {
-                auto snp = writer->begin();
-                fill(snp, d, "d", 0, 100, true);
-                commit(writer, snp, ConsistencyPoint::YES, content);
+                record(writer, value_or_throw(writer->write([&](auto& snp) {
+                    fill(snp, d, "d", 0, 100, true);
+                    return commit_with(snp, ConsistencyPoint::YES);
+                })), content);
             }
             auto head1 = writer->snapshots("main")->front();
             REQUIRE(head1 != head0);
@@ -543,14 +563,16 @@ TEST_CASE("SWMR inspection open of an unclean store reports it and changes nothi
                 // A FULL consistency point stores the counters and marks its
                 // snapshot clean; the next one must not inherit that mark.
                 {
-                    auto snp = store->begin();
-                    fill(snp, content.b, "b", 50, 60, false);
-                    commit(store, snp, ConsistencyPoint::FULL, content);
+                    record(store, value_or_throw(store->write([&](auto& snp) {
+                        fill(snp, content.b, "b", 50, 60, false);
+                        return commit_with(snp, ConsistencyPoint::FULL);
+                    })), content);
                 }
                 {
-                    auto snp = store->begin();
-                    fill(snp, content.b, "b", 60, 70, false);
-                    commit(store, snp, ConsistencyPoint::YES, content);
+                    record(store, value_or_throw(store->write([&](auto& snp) {
+                        fill(snp, content.b, "b", 60, 70, false);
+                        return commit_with(snp, ConsistencyPoint::YES);
+                    })), content);
                 }
                 return store;
             });
@@ -607,7 +629,7 @@ TEST_CASE("CowLite raw SWMR inspection leaves the buffer unchanged", "[store][in
         CHECK_FALSE(store->needs_recovery());
         CHECK(store->has_block_counters());
         read_swmr_store(store, &content);
-        CHECK_THROWS(store->begin());
+        CHECK_FALSE(store->write([](auto&) {}).has_value());
         store->close();
     }
     CHECK(Sha256::hash(std::span<const uint8_t>(buffer.data(), buffer.size())) == before);
@@ -629,15 +651,17 @@ TEST_CASE("LMDB inspection open reads the store and touches no file", "[store][i
     {
         auto store = create_lmdb_store(file.string(), LMDB_STORE_MB);
         {
-            auto snp = store->begin();
-            fill(snp, a, "a", 0, 3000, true);
-            fill(snp, b, "b", 0, 10, true);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                fill(snp, a, "a", 0, 3000, true);
+                fill(snp, b, "b", 0, 10, true);
+            }));
         }
         {
-            auto snp = store->begin();
-            fill(snp, a, "a", 3000, 3500, false);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                fill(snp, a, "a", 3000, 3500, false);
+            }));
         }
     }
 
@@ -655,7 +679,7 @@ TEST_CASE("LMDB inspection open reads the store and touches no file", "[store][i
         auto store = inspect_lmdb_store(file.string());
         auto snp = store->open();
         CHECK(read_snapshot(snp) == expected);
-        CHECK_THROWS(store->begin());
+        CHECK_FALSE(store->write([](auto&) {}).has_value());
     }
     CHECK(hash_dir(dir.path()) == before);
     CHECK_FALSE(fs::exists(lock_file));
@@ -666,9 +690,10 @@ TEST_CASE("LMDB inspection open reads the store and touches no file", "[store][i
 
     auto writer = open_lmdb_store(file.string());
     {
-        auto snp = writer->begin();
-        fill(snp, b, "b", 10, 50, false);
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(writer->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            fill(snp, b, "b", 10, 50, false);
+        }));
     }
     {
         auto store = inspect_lmdb_store(file.string());
@@ -692,21 +717,23 @@ TEST_CASE("Memory store load reads every snapshot and leaves the file unchanged"
     {
         auto store = create_memory_store();
 
-        auto s1 = store->master()->branch();
-        fill(s1, a, "a", 0, 3000, true);
-        fill(s1, b, "b", 0, 10, true);
-        s1->commit();
-        s1->set_as_master();
+        auto s1_id = value_or_throw(store->write([&](auto& s1) {
+            fill(s1, a, "a", 0, 3000, true);
+            fill(s1, b, "b", 0, 10, true);
+            s1.set_as_master();
+            return s1.snapshot_id();
+        }));
+        auto s1 = store->find(s1_id);
 
-        auto s2 = store->master()->branch();
-        fill(s2, a, "a", 3000, 3500, false);
-        s2->commit();
-        s2->set_as_master();
+        value_or_throw(store->write([&](auto& s2) {
+            fill(s2, a, "a", 3000, 3500, false);
+            s2.set_as_master();
+        }));
 
-        auto f1 = s1->branch();
-        fill(f1, b, "b-feature", 0, 100, false);
-        f1->commit();
-        f1->set_as_branch("feature");
+        value_or_throw(s1->write([&](auto& f1) {
+            fill(f1, b, "b-feature", 0, 100, false);
+            f1.set_as_branch("feature");
+        }));
 
         store->store(file.string());
     }
@@ -753,4 +780,392 @@ TEST_CASE("Memory store load reads every snapshot and leaves the file unchanged"
     }
 
     CHECK(hash_file(file) == before);
+}
+
+
+// ---------------------------------------------------------------- M-R9 (docs/memoria-review.md)
+
+namespace {
+
+// Every value of one of an LMDB store's databases, through LMDB's API: fn
+// gets the value's bytes and may change them in place (written back).
+void patch_lmdb(const fs::path& file, const char* db_name, const std::function<bool (std::vector<uint8_t>&)>& fn)
+{
+    MDB_env* env{};
+    REQUIRE(mdb_env_create(&env) == 0);
+    REQUIRE(mdb_env_set_maxdbs(env, 4) == 0);
+    REQUIRE(mdb_env_set_mapsize(env, LMDB_STORE_MB * 1024 * 1024) == 0);
+    REQUIRE(mdb_env_open(env, file.c_str(), MDB_NOSUBDIR, 0664) == 0);
+    MDB_txn* txn{};
+    REQUIRE(mdb_txn_begin(env, nullptr, 0, &txn) == 0);
+    MDB_dbi dbi{};
+    REQUIRE(mdb_dbi_open(txn, db_name, 0, &dbi) == 0);
+    MDB_cursor* cursor{};
+    REQUIRE(mdb_cursor_open(txn, dbi, &cursor) == 0);
+    MDB_val key, val;
+    for (int rc = mdb_cursor_get(cursor, &key, &val, MDB_FIRST); rc == 0; rc = mdb_cursor_get(cursor, &key, &val, MDB_NEXT)) {
+        std::vector<uint8_t> bytes(static_cast<uint8_t*>(val.mv_data), static_cast<uint8_t*>(val.mv_data) + val.mv_size);
+        if (fn(bytes)) {
+            MDB_val nv{bytes.size(), bytes.data()};
+            REQUIRE(mdb_cursor_put(cursor, &key, &nv, MDB_CURRENT) == 0);
+        }
+    }
+    mdb_cursor_close(cursor);
+    REQUIRE(mdb_txn_commit(txn) == 0);
+    mdb_env_close(env);
+}
+
+}
+
+TEST_CASE("M-R9: an LMDB store whose directory fails to load is destroyed once", "[store][memoria-review]")
+{
+    // begin()'s post_init() aborted the write transaction and the
+    // snapshot's destructor aborted it again: LMDB freed the environment's
+    // transaction, and mdb_env_close() used and freed it again.
+    init_memoria();
+    TempDir dir;
+    auto file = dir / "store.lmdb";
+    CtrID a = CtrID::make_random();
+    {
+        auto store = create_lmdb_store(file.string(), LMDB_STORE_MB);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            fill(snp, a, "a", 0, 100, true);
+        }));
+    }
+    fs::remove(fs::path(file.string() + "-lock"));
+    patch_lmdb(file, "memoria_data", [](std::vector<uint8_t>& bytes) {
+        std::fill(bytes.begin(), bytes.end(), uint8_t(0x5a));
+        return true;
+    });
+    {
+        auto store = open_lmdb_store(file.string());
+        CHECK_FALSE(store->write([](auto&) {}).has_value());
+        CHECK_THROWS(store->open());
+    }
+}
+
+TEST_CASE("M-R9: an LMDB superblock of a damaged size is refused at open", "[store][memoria-review]")
+{
+    // Its size field was trusted: the first commit copied that many bytes
+    // into the record's buffer of 4032.
+    init_memoria();
+    TempDir dir;
+    auto file = dir / "store.lmdb";
+    {
+        auto store = create_lmdb_store(file.string(), LMDB_STORE_MB);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            fill(snp, CtrID::make_random(), "a", 0, 10, true);
+        }));
+    }
+    fs::remove(fs::path(file.string() + "-lock"));
+    bool patched = false;
+    patch_lmdb(file, "memoria_system", [&](std::vector<uint8_t>& bytes) {
+        for (size_t at = 0; at + 8 <= std::min<size_t>(bytes.size(), 128); at += 8) {
+            uint64_t v;
+            std::memcpy(&v, bytes.data() + at, 8);
+            if (v == bytes.size()) {
+                v = 1 << 20;
+                std::memcpy(bytes.data() + at, &v, 8);
+                patched = true;
+                return true;
+            }
+        }
+        return false;
+    });
+    REQUIRE(patched);
+    CHECK_THROWS(open_lmdb_store(file.string()));
+}
+
+TEST_CASE("M-R9: a memory store's snapshot removed by pack() is unknown, not freed", "[store][memoria-review]")
+{
+    // pack() deleted the history node and kept it in the snapshot map:
+    // find() of its ID locked the freed node's mutex.
+    init_memoria();
+    auto store = create_memory_store();
+    SnapshotID id;
+    {
+        id = value_or_throw(store->write([&](auto& s1) {
+            fill(s1, CtrID::make_random(), "a", 0, 10, true);
+            return s1.snapshot_id();
+        }));
+        store->find(id)->drop();
+    }
+    store->pack();
+    std::string message;
+    try {
+        (void)store->find(id);
+    }
+    catch (const std::exception& ex) {
+        message = ex.what();
+    }
+    catch (...) {
+        message = "?";
+    }
+    INFO(message);
+    CHECK(message.find("unknown") != std::string::npos);
+}
+
+TEST_CASE("M-R9: a snapshot's memory_stat() leaves the store's mutexes free", "[store][memoria-review]")
+{
+    // std::lock() without guards left both mutexes locked for good: another
+    // thread's call to the store hung.
+    init_memoria();
+    auto store = create_memory_store();
+    auto snp = store->master();
+    (void)snp->memory_stat();
+    bool done = false;
+    std::thread other([&] {
+        (void)store->branch_names();
+        (void)store->master();
+        done = true;
+    });
+    for (int c = 0; c < 200 && !done; c++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(done);
+    if (done) {
+        other.join();
+    }
+    else {
+        other.detach();     // stuck for good
+    }
+
+}
+
+TEST_CASE("M-R9: a sealed memory image whose format byte says unsealed is refused", "[store][memoria-review]")
+{
+    // verify_image_file() skipped the checksum for a format byte other than
+    // the sealed one, and the stream loader ignores the trailer.
+    init_memoria();
+    TempDir dir;
+    auto file = dir / "store.mms";
+    {
+        auto store = create_memory_store();
+        value_or_throw(store->write([&](auto& s1) {
+            fill(s1, CtrID::make_random(), "a", 0, 100, true);
+            s1.set_as_master();
+        }));
+        store->store(file.string());
+    }
+    {
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        char b;
+        f.seekg(7);
+        f.read(&b, 1);
+        REQUIRE(b == 4);
+        b = 3;
+        f.seekp(7);
+        f.write(&b, 1);
+    }
+    CHECK_THROWS(load_memory_store(file.string()));
+}
+
+
+TEST_CASE("M-R20: a memory image of a deep history loads without recursion", "[store][memoria-review]")
+{
+    // build_history_tree() recursed once per generation (M-R18's open item).
+    init_memoria();
+    TempDir dir;
+    auto file = dir / "deep.mms";
+    constexpr int DEPTH = 100'000;
+    {
+        auto store = create_memory_store();
+        CtrID id = CtrID::make_random();
+        value_or_throw(store->write([&](auto& s1) {
+            fill(s1, id, "a", 0, 10, true);
+            s1.set_as_master();
+        }));
+        for (int c = 0; c < DEPTH; c++) {
+            value_or_throw(store->write([&](auto& snp) { snp.set_as_master(); }));
+        }
+        store->store(file.string());
+    }
+    auto loaded = load_memory_store(file.string());
+    CHECK(loaded->master());
+    // The history is as deep as written.
+    size_t depth = 0;
+    for (auto id = loaded->root_shaphot_id();;) {
+        auto children = loaded->children_of(id);
+        if (children.empty()) break;
+        id = children.front();
+        depth++;
+    }
+    CHECK(depth >= DEPTH);
+}
+
+// ---------------------------------------------------------------- M-R12 (docs/memoria-review.md)
+
+TEST_CASE("M-R12: a container copied between a memory store's snapshots outlives its source", "[store][memoria-review]")
+{
+    // copy_new_ctr_from() put the source's root into the directory without a
+    // reference: dropping the source freed the root the copy still named.
+    init_memoria();
+    auto store = create_memory_store();
+    CtrID c = CtrID::make_random();
+    SnapshotID base_id = store->master()->uuid();
+
+    auto a_id = value_or_throw(store->write([&](auto& a) {
+        fill(a, c, "a", 0, 3000, true);
+        return a.snapshot_id();
+    }));
+    auto a = store->find(a_id);
+
+    const auto b_id = value_or_throw(store->find(base_id)->write([&](auto& b) {
+        b.copy_new_ctr_from(a, c);
+        b.set_as_master();
+        return b.snapshot_id();
+    }));
+
+    a->drop();
+    a.reset();
+    store->pack();
+
+    std::vector<std::string> problems;
+    store->check([&](CheckSeverity, const U8String& msg) { problems.push_back(msg.to_std_string()); });
+    auto snp = store->find(b_id);
+    CHECK(read_snapshot(snp) == std::map<CtrID, uint64_t>{{c, 3000}});
+    CHECK(problems.empty());
+}
+
+// ------------------------------------------------ M-R17 (docs/memoria-review.md)
+
+TEST_CASE("M-R17: the memory store's root map found by the null ID", "[store][memoria-review]")
+{
+    // The null ID is the root map's: find() handed the user the snapshot's
+    // own handle, detached from it (it outlived the snapshot), writable on
+    // an active one. Refused on an active snapshot; on a committed one an
+    // instance of its own that keeps the snapshot.
+    init_memoria();
+    auto store = create_memory_store();
+    std::string outcome = "accepted";
+    auto id = value_or_throw(store->write([&](auto& snp) {
+        fill(snp, CtrID::make_random(), "a", 0, 10, true);
+        try { (void)snp.find(CtrID{}); }
+        catch (const ErrorException& ex) {
+            outcome = error_code(ex.error()) == ErrorCode::INVALID_ARGUMENT ? "refused" : ex.what();
+        }
+        return snp.snapshot_id();
+    }));
+    CHECK(outcome == "refused");
+
+    CtrSharedPtr<CtrReferenceable<CoreApiProfile>> h;
+    {
+        auto r = store->find(id);
+        h = r->find(CtrID{});
+    }
+    REQUIRE(h);
+    CHECK(h->root_block());
+    CHECK(!h->describe_datatype().to_std_string().empty());
+}
+
+TEST_CASE("M-R17: an active memory snapshot's block cursor outlives its changes", "[store][memoria-review]")
+{
+    // The cursor read blocks through their IDs, their addresses; the
+    // snapshot's changes between two next() freed them.
+    init_memoria();
+    auto store = create_memory_store();
+    (void)(store->write([&](auto& snp) {
+        CtrID a = CtrID::make_random();
+        fill(snp, a, "a", 0, 5000, true);
+
+        size_t expected = 0;
+        {
+            auto c = snp.inspect_blocks(Optional<CtrID>{});
+            InspectBlockInfo<CoreApiProfile> blk;
+            while (c->next(blk)) {
+                expected++;
+            }
+        }
+        auto c = snp.inspect_blocks(Optional<CtrID>{});
+        InspectBlockInfo<CoreApiProfile> blk;
+        REQUIRE(c->next(blk));
+        size_t seen = 1;
+        {
+            auto ctr = find<SetT>(snp, a);
+            for (int i = 0; i < 5000; i++) {
+                ctr->remove("a :: entry " + std::to_string(i));
+            }
+        }
+        while (c->next(blk)) {
+            CHECK(blk.error.is_empty());
+            seen++;
+        }
+        CHECK(seen == expected);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
+}
+
+// ------------------------------------------------ M-R19 (docs/memoria-review.md)
+
+namespace {
+
+// Runs `fn` on a thread; false when it did not end within `ms` (the thread
+// is left stuck).
+template <typename Fn>
+bool ends_within(int ms, Fn&& fn)
+{
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread t([done, fn = std::forward<Fn>(fn)]() mutable { fn(); done->store(true); });
+    for (int c = 0; c < ms / 10 && !done->load(); c++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (done->load()) {
+        t.join();
+        return true;
+    }
+    t.detach();
+    return false;
+}
+
+}
+
+TEST_CASE("M-R19: linear_history() leaves the store's mutexes free", "[store][memoria-review]")
+{
+    // std::lock() without guards left both mutexes locked for good.
+    init_memoria();
+    auto store = create_memory_store();
+    auto s1 = value_or_throw(store->write([&](auto& snp) {
+        fill(snp, CtrID::make_random(), "a", 0, 10, true);
+        return snp.snapshot_id();
+    }));
+    auto s2 = value_or_throw(store->find(s1)->write([&](auto& snp) { return snp.snapshot_id(); }));
+    (void)store->linear_history(s2, s1);
+    CHECK(ends_within(2000, [store] { (void)store->master(); (void)store->branch_names(); }));
+}
+
+TEST_CASE("M-R19: store() waits for another thread's active snapshot to end", "[store][memoria-review]")
+{
+    // store() waited for no active snapshot holding mutex_, which the
+    // snapshot's drop() takes to end: both threads hung for good.
+    init_memoria();
+    auto dir = std::filesystem::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / ("mr19-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto file = (dir / "store.mms").string();
+
+    auto store = create_memory_store();
+    auto stored = std::make_shared<std::atomic<bool>>(false);
+    std::thread storer;
+    // The transaction ends with its commit; store() waits for it.
+    CHECK(ends_within(5000, [&] {
+        value_or_throw(store->write([&](auto& active) {
+            fill(active, CtrID::make_random(), "a", 0, 10, true);
+            storer = std::thread([store, file, stored] { store->store(file); stored->store(true); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(!stored->load());
+        }));
+    }));
+    for (int c = 0; c < 200 && !stored->load(); c++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(stored->load());
+    if (stored->load()) {
+        storer.join();
+        std::filesystem::remove(file);
+        std::filesystem::remove(dir);
+    }
+    else if (storer.joinable()) {
+        storer.detach();
+    }
 }

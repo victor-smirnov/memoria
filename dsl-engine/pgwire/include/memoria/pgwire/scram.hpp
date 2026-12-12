@@ -63,6 +63,12 @@ private:
 
 class ScramClient {
 public:
+    // The most PBKDF2 iterations the client runs for a server: a server
+    // that asks for more is refused (M-R20, M-R18's open item: any count up
+    // to 2^31 was run, minutes of CPU on a server's word). PostgreSQL's
+    // default is 4096; a million is a hardened setting.
+    static constexpr int MAX_ITERATIONS = 10'000'000;
+
     // `nonce`: the client's nonce; empty: random.
     explicit ScramClient(std::string password, std::string nonce = {});
 

@@ -132,6 +132,7 @@ void BlockCache::unlist_dirty(CacheEntry* e) noexcept
 
 void BlockCache::set_dirty(CacheEntry* e) noexcept
 {
+    e->sealed = false;
     if (e->state == CacheEntry::WRITING) {
         e->redirtied = true;
         e->discarded = false;
@@ -518,6 +519,7 @@ Expected<void> BlockCache::flush()
             e->state = CacheEntry::WRITING;
             writing_++;
             e->pins++;
+            seal_for_write(e);
             items.push_back(Item{
                 .request = IoRequest{.op = IoOp::WRITE, .cls = IoClass::CHECKPOINT, .pos = e->pos, .buffer = e->bytes.span()},
                 .entry = e,
@@ -609,6 +611,7 @@ Expected<void> BlockCache::write_back(std::vector<CacheEntry*>& writes)
         IoQueue::Plug plug(queue_);
         for (size_t c = 0; c < writes.size(); c++) {
             CacheEntry* e = writes[c];
+            seal_for_write(e);
             items[c].request = IoRequest{
                 .op = IoOp::WRITE, .cls = IoClass::WRITEBACK, .pos = e->pos, .buffer = e->bytes.span(),
                 .done = [](IoRequest& r, Expected<void>&& status) noexcept {
@@ -666,6 +669,7 @@ void BlockCache::start_background() noexcept
                                       looked < 4 * WRITE_BACK_BATCH; looked++) {
         CacheEntry* next = e->dirty_next;
         if (e->state == CacheEntry::DIRTY && e->pins == 0 && !e->held) {   // BC14
+            seal_for_write(e);
             auto* w = new BackgroundWrite{
                 .request = IoRequest{.op = IoOp::WRITE, .cls = IoClass::WRITEBACK, .pos = e->pos, .buffer = e->bytes.span()},
                 .entry = e,
@@ -941,7 +945,16 @@ BlockCacheStats BlockCache::stats() const noexcept
         .throttled = throttled_,
         .prefetches = prefetches_,
         .prefetch_hits = prefetch_hits_,
+        .sealed = sealed_,
     };
+}
+
+void BlockCache::seal_for_write(CacheEntry* e) noexcept
+{
+    if (e->seal_kind && sealer_ && !e->sealed) {
+        sealer_(e->seal_kind, e->bytes.span());
+        sealed_++;
+    }
 }
 
 }

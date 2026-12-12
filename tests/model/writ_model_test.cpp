@@ -649,7 +649,8 @@ TEST_CASE("model.writ.images") {
             uid.set_atom(0, 1);
             uid.set_type(static_cast<UID256::Type>(36));
             bad.set_root(ok(writ_uid256(bad.arena(), uid), "writ_uid256"));
-            trace.expect(!writ_check_image(image_of(bad)), "a UID256 of an unknown type is taken");
+            // Refused when its image is made (Q-R18: writ_image() checks it).
+            trace.expect(!writ_image(bad), "a UID256 of an unknown type is taken");
         }
     });
 }

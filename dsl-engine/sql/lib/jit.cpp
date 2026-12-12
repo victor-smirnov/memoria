@@ -20,6 +20,7 @@
 #include "engine.hpp"
 #include "relation.hpp"
 
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -196,6 +197,10 @@ int32_t rt_sink(Env* env, const Value* row, uint64_t n)
 // ---- the process's JIT
 
 struct Jit {
+    // One JIT for the process: a compile (its context, its counter) and a
+    // code's removal hold this (Q-R10: databases on two threads compiling at
+    // once crashed in LLVM). Recursive: a compile that fails drops its code.
+    std::recursive_mutex mutex;
     LLVMOrcLLJITRef jit{};
     LLVMOrcThreadSafeContextRef tsc{};
     LLVMTargetMachineRef tm{};
@@ -255,6 +260,7 @@ struct JitCode {
     ~JitCode()
     {
         if (rt) {
+            std::lock_guard lock(the_jit().mutex);
             if (LLVMErrorRef e = LLVMOrcResourceTrackerRemove(rt)) LLVMConsumeError(e);
             LLVMOrcReleaseResourceTracker(rt);
         }
@@ -593,7 +599,8 @@ private:
         return {LLVMConstInt(i1, 1, 0), zero(c)};
     }
 
-    // Strict: the arguments left to right, the first NULL the result's.
+    // Strict: every argument, left to right, then NULL if any is (the
+    // interpreter's: an argument's error is raised past another's NULL).
     template <typename Op>
     CV strict(const BExpr& e, const RowV& row, Op&& op)
     {
@@ -601,12 +608,16 @@ private:
         LLVMBasicBlockRef null_bb = block("null");
         LLVMBasicBlockRef join = block("join");
         std::vector<LLVMValueRef> vals;
+        LLVMValueRef any_null = LLVMConstInt(i1, 0, 0);
         for (const auto& a: e.args) {
             CV x = expr(*a, row);
-            LLVMBasicBlockRef next = block("arg");
-            LLVMBuildCondBr(B, x.null, null_bb, next);
-            LLVMPositionBuilderAtEnd(B, next);
+            any_null = LLVMBuildOr(B, any_null, x.null, "");
             vals.push_back(x.v);
+        }
+        {
+            LLVMBasicBlockRef next = block("args");
+            LLVMBuildCondBr(B, any_null, null_bb, next);
+            LLVMPositionBuilderAtEnd(B, next);
         }
         CV r = op(vals);
         LLVMBasicBlockRef from = LLVMGetInsertBlock(B);
@@ -924,6 +935,39 @@ private:
     }
 };
 
+// A fragment's size: its expressions' nodes. LLVM's passes over a function
+// grow faster than its size (Q-R12: 20000 expressions took 245 s and 1 GB,
+// the JIT's lock held), so a fragment past MaxJitNodes runs interpreted.
+constexpr size_t MaxJitNodes = 1000;
+
+size_t expr_nodes(const BExpr& e, size_t limit)
+{
+    size_t n = 1;
+    for (const auto& a: e.args) {
+        if (a) n += expr_nodes(*a, limit);
+        if (n > limit) return n;
+    }
+    for (const auto& a: e.items) {
+        if (a) n += expr_nodes(*a, limit);
+        if (n > limit) return n;
+    }
+    return n;
+}
+
+size_t chain_nodes(const std::vector<const Plan*>& chain)
+{
+    size_t n = 0;
+    for (const Plan* p: chain) {
+        if (p->pred) n += expr_nodes(*p->pred, MaxJitNodes);
+        for (const auto& e: p->exprs) {
+            if (e) n += expr_nodes(*e, MaxJitNodes);
+            if (n > MaxJitNodes) return n;
+        }
+        if (n > MaxJitNodes) return n;
+    }
+    return n;
+}
+
 // The fragments of a tree: their chains, top down.
 void find_fragments(Plan& p, std::vector<std::pair<Plan*, std::vector<const Plan*>>>& out)
 {
@@ -959,11 +1003,13 @@ bool jit_compile(std::span<Plan* const> roots)
 {
     Jit& J = the_jit();
     if (!J.ok) return false;
+    std::lock_guard lock(J.mutex);
     static const bool offsets = (init_offsets(), true);
     (void)offsets;
 
     std::vector<std::pair<Plan*, std::vector<const Plan*>>> frags;
     for (Plan* r: roots) find_fragments(*r, frags);
+    std::erase_if(frags, [](const auto& f) { return chain_nodes(f.second) > MaxJitNodes; });
     if (frags.empty()) return false;
 
     LLVMContextRef C = LLVMOrcThreadSafeContextGetContext(J.tsc);

@@ -1,0 +1,47 @@
+// PostgreSQL's regular expression engine, ported (docs/sql-regex-design.md):
+// its interface without its headers' macros. pg_regex_c.cpp holds the
+// port's side (PostgreSQL's names and macros), pg_regex.cpp the engine's.
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace memoria::sql::pgre_raw {
+
+// regex.h's flags and codes, checked against it in pg_regex_c.cpp.
+inline constexpr int ADVANCED = 0003, QUOTE = 0004, ICASE = 0010, NOSUB = 0020, EXPANDED = 0040,
+                     NLSTOP = 0100, NLANCH = 0200, NEWLINE = 0300, EXTENDED = 0001, BASIC = 0;
+inline constexpr int ADVF = 0002, EXPECT = 01000, BOSONLY = 02000, DUMP = 04000, FAKE = 010000, PROGRESS = 020000;
+// pg_regexec's eflags.
+inline constexpr int NOTBOL = 0001, NOTEOL = 0002, FTRACE = 0010, MTRACE = 0020, SMALL = 0040;
+inline constexpr int OKAY = 0, NOMATCH = 1, ETOOBIG = 19;
+// re_info's bits.
+inline constexpr long UBACKREF = 01, ULOOKAROUND = 02, UBOUNDS = 04, UBRACES = 010, UBSALNUM = 020, UPBOTCH = 040,
+                      UBBS = 0100, UNONPOSIX = 0200, UUNSPEC = 0400, UUNPORT = 01000, ULOCALE = 02000,
+                      UEMPTYMATCH = 04000, UIMPOSSIBLE = 010000, USHORTEST = 020000;
+
+struct Regex;   // pg_regex_t
+
+struct Span {
+    long so, eo;   // in characters; -1: the group took no part
+};
+
+// pg_regcomp: OKAY and the regex (freed by release), or the error's code.
+int compile(const char32_t* pattern, size_t len, int cflags, Regex*& out) noexcept;
+// pg_regexec from `start`; `nmatch` spans (the whole match first).
+int exec(Regex& re, const char32_t* text, size_t len, size_t start, size_t nmatch, Span* spans) noexcept;
+// With pg_regexec's eflags and its details (REG_EXPECT's rm_extend).
+int exec(Regex& re, const char32_t* text, size_t len, size_t start, size_t nmatch, Span* spans, int eflags,
+         Span* extend) noexcept;
+size_t groups(const Regex& re) noexcept;   // re_nsub
+long info(const Regex& re) noexcept;       // re_info
+void release(Regex* re) noexcept;
+// pg_regerror's text of a code.
+std::string error_text(int code, const Regex* re);
+
+// The engine's side: the running statement's interrupt (pg_regex.cpp).
+void check_interrupts() noexcept;
+bool interrupted() noexcept;
+bool stack_too_deep() noexcept;
+
+}

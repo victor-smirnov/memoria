@@ -61,8 +61,10 @@ public:
 
     // A table's rows in its order (RID, or key when clustered): the RID and
     // the row as a JSON object of its columns (numbers and booleans as JSON's,
-    // the rest as strings, NULL as null); false from fn stops.
-    Expected<void> rows(uint64_t oid, const std::function<bool (int64_t rid, std::string_view json)>& fn) const;
+    // the rest as strings, NULL as null); false from fn stops. `from`: the
+    // rows from this row number (0: the first) on.
+    Expected<void> rows(uint64_t oid, const std::function<bool (int64_t rid, std::string_view json)>& fn,
+                        uint64_t from = 0) const;
 
     // The text of a container number as the store's CtrID (datascope's ctr_id).
     static std::string ctr_text(uint64_t n);

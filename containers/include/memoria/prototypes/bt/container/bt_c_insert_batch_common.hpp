@@ -482,6 +482,10 @@ Expected<size_t> bt::InsertBatchCommonPart<Ctx>::ctr_insert_subtree_one_pass(thi
 
                 if (state.has_more())
                 {
+                    // Without a split at this level the child is the old next
+                    // sibling, which may be a committed snapshot's (M-R11: the
+                    // insert into it hit "trying to update immutable node").
+                    LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, level));
                     LOGOS_TRY(auto insertion_result4, self.ctr_insert_batch_to_node(path, level, 0, leaf_provider));
                     state.inserted() += insertion_result4.subtree_size();
 

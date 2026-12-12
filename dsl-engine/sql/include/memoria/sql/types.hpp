@@ -56,6 +56,10 @@ enum class TypeId: uint8_t {
     regproc,
     regtype,
     regnamespace,
+    // docs/sql-json-design.md
+    json,          // s: the text as given (R1)
+    jsonb,         // s: a Writ document's image (R2)
+    jsonpath,      // s: a Writ document's image (J3.1, lib/jsonpath.hpp)
 };
 
 // The four in a row: one range check (compare's and hash's default branch).
@@ -94,7 +98,8 @@ constexpr bool is_string(TypeId t) noexcept
 // A value whose bytes are in Value::s (copied when a value is kept).
 constexpr bool has_bytes(TypeId t) noexcept
 {
-    return is_string(t) || t == TypeId::bytea || t == TypeId::array || t == TypeId::record || t == TypeId::unknown
+    return is_string(t) || t == TypeId::bytea || t == TypeId::array || t == TypeId::record || t == TypeId::unknown || t == TypeId::json || t == TypeId::jsonb
+        || t == TypeId::jsonpath
         || is_reg(t);
 }
 // Dates, times and timestamps: an int64 in Value::i.
@@ -112,12 +117,33 @@ uint32_t pg_type_oid(TypeId t) noexcept;
 uint32_t pg_type_oid(SqlType t) noexcept;
 // The type's typlen: its size in bytes, -1 variable.
 int16_t pg_type_len(TypeId t) noexcept;
+// PostgreSQL's typmod (atttypmod, RowDescription's, format_type's second
+// argument): a length counts its 4-byte header, a time its precision, an
+// array its element's; -1 none.
+constexpr int32_t pg_typmod(SqlType t) noexcept
+{
+    const TypeId b = t.id == TypeId::array ? t.elem : t.id;
+    if (t.mod < 0) return -1;
+    if (b == TypeId::varchar || b == TypeId::bpchar || b == TypeId::numeric) return t.mod + 4;
+    if (is_datetime(b) || b == TypeId::interval) return t.mod;
+    return -1;
+}
 // A name as SQL text: quoted unless a plain lower-case identifier.
 std::string sql_ident(std::string_view name);
 
 // A type named in SQL ("int", "INTEGER", "varchar", "double precision", ...),
-// its modifiers given apart; nullopt when unknown.
-std::optional<SqlType> type_of_name(std::string_view name, int32_t m1 = -1, int32_t m2 = -1);
+// its modifiers given apart (m1 -1, m2 INT32_MIN: none); nullopt when unknown.
+// The modifiers' ranges are the binder's (type_named).
+std::optional<SqlType> type_of_name(std::string_view name, int32_t m1 = -1, int32_t m2 = INT32_MIN);
+
+// numeric(p, s)'s modifier, as PostgreSQL's typmod without its header: the
+// precision above 16 bits, the scale (-1000..1000) in the low 11, signed.
+constexpr int32_t numeric_mod(int32_t precision, int32_t scale) noexcept
+{
+    return (precision << 16) | (scale & 0x7ff);
+}
+constexpr int32_t numeric_mod_precision(int32_t mod) noexcept { return mod >> 16; }
+constexpr int32_t numeric_mod_scale(int32_t mod) noexcept { return ((mod & 0x7ff) ^ 1024) - 1024; }
 
 // A reg type's value: the OID and the name.
 uint32_t reg_oid(std::string_view bytes) noexcept;
@@ -141,6 +167,11 @@ std::optional<SqlType> type_of_oid(uint32_t oid) noexcept;
 // unknown literal takes the other side's type; strings to text); nullopt when
 // the two do not meet.
 std::optional<SqlType> common_type(SqlType a, SqlType b);
+// The type of a list's values (UNION, VALUES, CASE, COALESCE, IN, ARRAY), `a`
+// the earlier: PostgreSQL's select_common_type, the first type kept unless it
+// casts implicitly to the next and not back. Differs from common_type (the
+// operators') for oid and the reg types: oid with int4 is oid, not int8.
+std::optional<SqlType> result_common_type(SqlType a, SqlType b);
 
 // Dates and timestamps meet in the wider: date < timestamp < timestamptz.
 std::optional<TypeId> datetime_common(TypeId a, TypeId b);

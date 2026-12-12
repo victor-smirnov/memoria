@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/sql/dense_row.hpp>
+#include <memoria/sql/array.hpp>
 
 #include <logos/writ/varint.hpp>
 
@@ -76,6 +77,20 @@ namespace {
 
 constexpr uint64_t External = uint64_t{1} << 32;
 
+// A numeric's extension (docs/sql-numeric-design.md, N4): the coefficient's two
+// words, then the scale with the kind, the long form and its sign above it; a
+// long value's first word is its digits' size, its digits follow, padded to a
+// word.
+size_t numeric_size(const Numeric& n) noexcept
+{
+    return 24 + (n.is_long && n.kind == Numeric::Kind::finite ? (size_t(n.lng.size) + 7) / 8 * 8 : 0);
+}
+
+uint64_t numeric_flags(const Numeric& n) noexcept
+{
+    return uint64_t(uint32_t(n.scale)) | uint64_t(n.kind) << 32 | uint64_t(n.is_long) << 40 | uint64_t(n.negative) << 41;
+}
+
 // The row's slots and extension bytes, nothing moved out.
 std::pair<size_t, size_t> sizes(std::span<const SqlType> types, std::span<const Value> row)
 {
@@ -85,7 +100,7 @@ std::pair<size_t, size_t> sizes(std::span<const SqlType> types, std::span<const 
         if (v.null) continue;
         slots++;
         switch (types[c].id) {
-            case TypeId::numeric: ext += 24; break;
+            case TypeId::numeric: ext += numeric_size(v.n); break;
             case TypeId::interval: ext += 16; break;
             default:
                 if (!in_slot(types[c].id)) ext += body_size(v.s);
@@ -154,12 +169,19 @@ void encode(std::span<const SqlType> types, std::span<const Value> row, std::vec
             }
             case TypeId::float8: slot = std::bit_cast<uint64_t>(v.f); break;
             case TypeId::numeric: {
-                const auto coef = static_cast<unsigned __int128>(v.n.coef);
-                put_word(out, ext_at + ext_off, uint64_t(coef));
-                put_word(out, ext_at + ext_off + 8, uint64_t(coef >> 64));
-                put_word(out, ext_at + ext_off + 16, uint64_t(int64_t(v.n.scale)));
+                if (v.n.is_long && v.n.kind == Numeric::Kind::finite) {
+                    put_word(out, ext_at + ext_off, v.n.lng.size);
+                    put_word(out, ext_at + ext_off + 8, 0);
+                    std::memcpy(out.data() + ext_at + ext_off + 24, v.n.lng.bytes, v.n.lng.size);
+                }
+                else {
+                    const auto coef = static_cast<unsigned __int128>(v.n.coef);
+                    put_word(out, ext_at + ext_off, uint64_t(coef));
+                    put_word(out, ext_at + ext_off + 8, uint64_t(coef >> 64));
+                }
+                put_word(out, ext_at + ext_off + 16, numeric_flags(v.n));
                 slot = ext_off / 8;
-                ext_off += 24;
+                ext_off += numeric_size(v.n);
                 break;
             }
             case TypeId::interval: {
@@ -206,6 +228,11 @@ Expected<void> decode(std::span<const SqlType> types, std::span<const uint8_t> b
     const uint64_t w0 = word_at(p);
     const size_t n = size_t(w0 >> MapBits0);
     const size_t mw = map_words(n);
+    // The map's words are in the row (M-R18: read before the size check,
+    // 1023 words past an 8-byte row).
+    if (8 * (1 + mw) > bytes.size()) {
+        return make_error(ErrorCode::CORRUPT_DATA, "a dense row of {} bytes declares {} columns", bytes.size(), w0 >> MapBits0);
+    }
     size_t slots = std::popcount(w0 & Low48);
     for (size_t i = 0; i < mw; i++) slots += size_t(std::popcount(word_at(p + 8 * (1 + i))));
     const size_t slots_at = 8 * (1 + mw);
@@ -260,8 +287,27 @@ Expected<void> decode(std::span<const SqlType> types, std::span<const uint8_t> b
                     row[c] = Value::of_text(t, value);
                 }
                 else if (t == TypeId::numeric) {
-                    const auto coef = (static_cast<unsigned __int128>(word_at(q + 8)) << 64) | word_at(q);
-                    row[c] = Value::of_numeric(Numeric{static_cast<i128>(coef), int32_t(int64_t(word_at(q + 16)))});
+                    const uint64_t f = word_at(q + 16);
+                    Numeric n;
+                    n.scale = int32_t(uint32_t(f));
+                    n.kind = Numeric::Kind(uint8_t(f >> 32));
+                    n.is_long = (f >> 40) & 1;
+                    n.negative = (f >> 41) & 1;
+                    if (uint8_t(f >> 32) > uint8_t(Numeric::Kind::ninf)) {
+                        return make_error(ErrorCode::CORRUPT_DATA, "a dense row's column {} is not a numeric", c);
+                    }
+                    if (n.is_long && n.kind == Numeric::Kind::finite) {
+                        const uint64_t len = word_at(q);
+                        if (len < 4 || (len - 4) % 2 != 0 || off + 24 + len > ext_size) {
+                            return make_error(ErrorCode::CORRUPT_DATA, "a dense row's column {} is longer than its row", c);
+                        }
+                        n.lng = Numeric::Long{reinterpret_cast<const char*>(q + 24), uint32_t(len)};
+                    }
+                    else {
+                        const auto coef = (static_cast<unsigned __int128>(word_at(q + 8)) << 64) | word_at(q);
+                        n.coef = static_cast<i128>(coef);
+                    }
+                    row[c] = Value::of_numeric(n);
                 }
                 else if (t == TypeId::interval) {
                     const uint64_t md = word_at(q);
@@ -278,6 +324,9 @@ Expected<void> decode(std::span<const SqlType> types, std::span<const uint8_t> b
                     }
                     row[c] = Value::of_text(t, std::string_view(reinterpret_cast<const char*>(q + len.bytes_read), len.value));
                 }
+                if (t == TypeId::array && !valid_array(row[c].s)) {
+                    return make_error(ErrorCode::CORRUPT_DATA, "a dense row's column {} is not an array's bytes", c);
+                }
             }
         }
     }
@@ -293,6 +342,11 @@ Expected<void> moved_values(std::span<const SqlType> types, std::span<const uint
     const uint64_t w0 = word_at(p);
     const size_t n = std::min(size_t(w0 >> MapBits0), types.size());
     const size_t mw = map_words(size_t(w0 >> MapBits0));
+    // The map's words are in the row (M-R18: read before the size check,
+    // 1023 words past an 8-byte row).
+    if (8 * (1 + mw) > bytes.size()) {
+        return make_error(ErrorCode::CORRUPT_DATA, "a dense row of {} bytes declares {} columns", bytes.size(), w0 >> MapBits0);
+    }
     size_t slots = std::popcount(w0 & Low48);
     for (size_t i = 0; i < mw; i++) slots += size_t(std::popcount(word_at(p + 8 * (1 + i))));
     const size_t slots_at = 8 * (1 + mw);

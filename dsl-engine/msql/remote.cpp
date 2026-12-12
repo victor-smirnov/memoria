@@ -184,8 +184,19 @@ public:
         return run("CHECKPOINT", [](ResultSet&&) {});
     }
     std::vector<Notice> notices() override { return std::exchange(notices_, {}); }
+    std::vector<Notification> notifications() override { return std::exchange(notifications_, {}); }
 
 private:
+    // A NotificationResponse kept for notifications().
+    void keep_notification(std::string_view body)
+    {
+        pgwire::Reader r(body);
+        Notification n;
+        n.pid = r.i32();
+        n.channel = std::string(r.str());
+        n.payload = std::string(r.str());
+        notifications_.push_back(std::move(n));
+    }
     bool send_all(std::string_view bytes);
     // Bytes in; false at the end of the connection.
     bool fill();
@@ -205,6 +216,7 @@ private:
     bool unix_{};
     std::map<std::string, std::string> params_;   // ParameterStatus
     std::vector<Notice> notices_;
+    std::vector<Notification> notifications_;
     CancelTarget cancel_{};
     std::string io_error_;
 };
@@ -216,6 +228,7 @@ RunError Remote::error_of(const pgwire::Notice& n)
     e.sqlstate = n.get('C');
     e.message = n.get('M');
     e.detail = n.get('D');
+    e.context = n.get('W');
     e.hint = n.get('H');
     if (auto p = n.get('P'); !p.empty()) e.position = std::atoi(p.c_str());
     return e;
@@ -500,6 +513,9 @@ std::optional<RunError> Remote::open(const std::map<std::string, std::string>& k
             auto n = pgwire::decode_notice(f->body);
             if (n) notices_.push_back(Notice{n->get('S'), n->get('M'), n->get('D')});
         }
+        else if (f->type == 'A') {
+            keep_notification(f->body);
+        }
         else if (f->type == 'E') {
             return failed(error_of(*pgwire::decode_notice(f->body)));
         }
@@ -595,18 +611,41 @@ std::optional<RunError> Remote::run(std::string_view sql, const std::function<vo
                 if (n) notices_.push_back(Notice{n->get('S'), n->get('M'), n->get('D')});
                 break;
             }
+            case 'A': keep_notification(f->body); break;
             case 'S': {
                 if (auto p = pgwire::decode_parameter_status(f->body)) params_[p->first] = p->second;
                 break;
             }
-            case 'G': case 'H': case 'W': {
-                // COPY: not made (docs/msql-design.md, open question 2).
+            case 'H': cur.copy_out = true; break;   // COPY TO STDOUT: its data in CopyData
+            case 'G': {
+                // COPY FROM STDIN: the shell's chunks as CopyData, then CopyDone.
+                std::string msg;
+                if (!copy_io.in) {
+                    pgwire::Writer(msg).begin('f').str("no data source for COPY FROM STDIN").end();
+                    if (!send_all(msg)) return lost();
+                    break;
+                }
+                while (auto c = copy_io.in()) {
+                    pgwire::Writer(msg).begin('d').bytes(*c).end();
+                    if (msg.size() >= 65536) {
+                        if (!send_all(msg)) return lost();
+                        msg.clear();
+                    }
+                }
+                pgwire::Writer(msg).begin('c').end();
+                if (!send_all(msg)) return lost();
+                break;
+            }
+            case 'W': {
                 std::string fail;
-                pgwire::Writer(fail).begin('f').str("COPY is not supported by msql").end();
+                pgwire::Writer(fail).begin('f').str("COPY BOTH is not supported by msql").end();
                 if (!send_all(fail)) return lost();
                 break;
             }
-            case 'd': case 'c': break;
+            case 'd':
+                if (copy_io.out) copy_io.out(f->body);
+                break;
+            case 'c': break;
             case 'Z':
                 status_ = f->body.empty() ? 'I' : f->body[0];
                 return err;

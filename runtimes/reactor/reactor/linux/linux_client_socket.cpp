@@ -54,7 +54,7 @@ Expected<void> ClientSocketImpl::open()
         return make_error(ErrorCode::UNSUPPORTED, "client socket {}: only IPv4 sockets are supported", ip_address_);
     }
 
-    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd_ < 0) {
         int err = errno;
         return make_io_error(err, "can't create a socket for {}:{}", ip_address_, ip_port_);

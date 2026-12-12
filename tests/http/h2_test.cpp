@@ -241,6 +241,26 @@ Routes test_routes()
             }
         }
     }, RouteOptions{.max_body_bytes = 64 * 1024 * 1024});
+    // Answers at once, then reads its body to the end and records how it
+    // ended (M-R7's open item).
+    routes.add_streaming(Method::POST, "/answer-then-read", [](Request&, BodyReader& body, ResponseWriter& w) -> Expected<void> {
+        LOGOS_TRY_VOID(w.start(200, {}, 2));
+        LOGOS_TRY_VOID(w.write("ok"));
+        LOGOS_TRY_VOID(w.finish());
+        while (true)
+        {
+            auto piece = body.read();
+            if (!piece) {
+                seen.read_error = error_code(piece.error());
+                seen.read_done = true;
+                return {};
+            }
+            if (piece->empty()) {
+                seen.read_done = true;
+                return {};
+            }
+        }
+    }, RouteOptions{.max_body_bytes = 64 * 1024 * 1024});
     // Holds its body unread for a while, then answers.
     routes.add_streaming(Method::POST, "/hold", [](Request&, BodyReader&, ResponseWriter& w) -> Expected<void> {
         fibers::this_fiber::sleep_for(200ms);
@@ -248,6 +268,9 @@ Routes test_routes()
         LOGOS_TRY_VOID(w.write("ok"));
         return w.finish();
     }, RouteOptions{.max_body_bytes = 64 * 1024 * 1024});
+    routes.add(Method::GET, "/kib", [](Request&) -> Expected<Response> {
+        return Response::text(200, std::string(1024, 'k'));
+    });
     routes.add(Method::GET, "/big", [](Request&) -> Expected<Response> {
         return Response::text(200, std::string(8 * 1024 * 1024, 'b'));
     });
@@ -1539,4 +1562,103 @@ HTTP_TEST(h2_curl_interop)
 
     REQUIRE_OK(tls_server->stop());
     REQUIRE_OK(plain->stop());
+}
+
+
+// M-R7 (docs/memoria-review.md): a response that ended (END_STREAM) before
+// the client read its body closed the stream, and neither the close nor the
+// read gave the body's bytes back to the connection window: with a window of
+// 64 KiB, the 64th request of 1 KiB stalled.
+HTTP_TEST(h2_mr7_connection_window_returned)
+{
+    auto server = REQUIRE_OK(Server::start(test_config(), test_routes()));
+    auto c = h2c(server->port(), Http2ClientConfig{.connection_window_bytes = 65535});
+    int ok = 0;
+    bool done = false;
+    fibers::fiber client([&] {
+        for (int i = 0; i < 200; i++) {
+            auto r = c->request({.method = "GET", .target = "/kib"});
+            if (!r || r->body.size() != 1024) {
+                break;
+            }
+            ok++;
+        }
+        done = true;
+    });
+    bool in_time = wait_until([&] { return done; }, 20s);
+    if (!in_time) {
+        c.reset();      // aborts the connection, which ends the requests
+    }
+    (void)client.join();
+    CHECK(in_time && ok == 200, fmt::format("200 responses of 1 KiB through a window of 64 KiB: {}", ok));
+    if (c) {
+        REQUIRE_OK(c->close());
+    }
+    REQUIRE_OK(server->stop());
+}
+
+// M-R7: timeouts of milliseconds::max() ("none") overflowed now + timeout
+// into the past: every connection timed out at once.
+HTTP_TEST(h2_mr7_infinite_timeouts)
+{
+    ServerConfig config = test_config();
+    config.timeouts.header = std::chrono::milliseconds::max();
+    config.timeouts.body = std::chrono::milliseconds::max();
+    config.timeouts.idle = std::chrono::milliseconds::max();
+    config.timeouts.write = std::chrono::milliseconds::max();
+    auto server = REQUIRE_OK(Server::start(config, test_routes()));
+    auto c = h2c(server->port());
+    reactor::engine().sleep_for(300ms);     // a few rounds of the deadline checks
+    auto r = c->request({.method = "GET", .target = "/hello"});
+    CHECK(r && r->status == 200, "a request after the deadline checks ran");
+    (void)c->close();
+    REQUIRE_OK(server->stop());
+}
+
+// M-R20 (M-R7's open item): a request body cut short by the client after an
+// early response must not read as a clean end in the handler.
+HTTP_TEST(h2_mr20_body_cut_after_early_response)
+{
+    auto server = REQUIRE_OK(Server::start(test_config(), test_routes()));
+    auto c = h2c(server->port());
+    seen = {};
+    auto s = REQUIRE_OK(c->open({.method = "POST", .target = "/answer-then-read"}));
+    REQUIRE_OK(s->write(std::string(1000, 'x')));
+    auto head = s->response();
+    CHECK(head && head->status == 200, "the early response arrives");
+    // The client drops the rest of its body: the stream ends without the
+    // body's end.
+    s.reset();
+    CHECK(wait_until([] { return seen.read_done; }, 2s), "the handler's read ends");
+    CHECK(seen.read_error == ErrorCode::CLOSED,
+          fmt::format("the cut body is an error, not a clean end: {}", seen.read_error ? int(*seen.read_error) : -1));
+    REQUIRE_OK(c->close());
+    REQUIRE_OK(server->stop());
+}
+
+// M-R20 (M-R7's open item): a stream held its client by a raw pointer; one
+// used after the client was destroyed read freed memory. Each operation
+// fails with ErrorCode::CLOSED.
+HTTP_TEST(h2_mr20_stream_outlives_client)
+{
+    auto server = REQUIRE_OK(Server::start(test_config(), test_routes()));
+    auto c = h2c(server->port());
+    seen = {};
+    auto s = REQUIRE_OK(c->open({.method = "POST", .target = "/wait-body"}));
+    REQUIRE_OK(s->write("some"));
+    fibers::this_fiber::sleep_for(50ms);
+    CHECK(!seen.read_done, "the handler waits for more body");
+    c.reset();
+    auto w = s->write("more");
+    auto f = s->finish();
+    auto h = s->response();
+    auto r = s->read();
+    CHECK(!w && error_code(w.error()) == ErrorCode::CLOSED, "write() after the client: CLOSED");
+    CHECK(!f && error_code(f.error()) == ErrorCode::CLOSED, "finish() after the client: CLOSED");
+    CHECK(!h && error_code(h.error()) == ErrorCode::CLOSED, "response() after the client: CLOSED");
+    CHECK(!r && error_code(r.error()) == ErrorCode::CLOSED, "read() after the client: CLOSED");
+    s->reset();
+    s.reset();
+    CHECK(wait_until([] { return seen.read_done; }, 3s), "the handler's read ends");
+    REQUIRE_OK(server->stop());
 }

@@ -13,7 +13,14 @@
 # limitations under the License.
 
 # Writ/C++ from Logos (ADR 0063 C2), included by the top level and by mbt.
-# Memoria needs Logos 0.172.1 or newer (TypedArray's bulk fill, W1/W2: dsl-engine/ee batches). The package's version file accepts
+# Memoria builds with every Logos from MEMORIA_LOGOS_WRIT_VERSION on, not with
+# one version only: 0.177.0 is the first with peg_gen_cpp's `lexer` meta key
+# (dsl-engine/sql/grammars; 0.172.1, the minimum before, failed there: checked
+# 2026-12-10, the full suite passes with 0.177.0). A newer Logos feature is
+# used behind a probe (a feature macro, e.g. LOGOS_WRIT_BORROWED_READ_ONLY in
+# writ_documents.hpp, or a requires-expression); the minimum is raised only
+# when Memoria cannot do without one. scripts/check-logos-minimum.sh builds
+# and tests Memoria against the minimum. The package's version file accepts
 # only its own minor (also for a version range), so the package is found
 # without a version and its version is checked here.
 #
@@ -22,7 +29,7 @@
 # build directory (LogosWritConfig.cmake at its root) or an installed version
 # tree (lib/cmake/LogosWrit).
 
-set(MEMORIA_LOGOS_WRIT_VERSION 0.172.1)
+set(MEMORIA_LOGOS_WRIT_VERSION 0.177.0)
 
 find_package(LogosWrit CONFIG QUIET)
 if(NOT LogosWrit_FOUND)

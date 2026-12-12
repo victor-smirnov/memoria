@@ -11,21 +11,21 @@ snapshots  heads  system  roots
 ---------  -----  ------  -----
         7      2       1      1
 (1 row)
-system_kind  ctr_id                                                              datatype                                                                               size  multilevel
------------  ------------------------------------------------------------------  -------------------------------------------------------------------------------------  ----  ----------
-NULL         {1|1000000000ec11a0100000000000b0b0100000000000c0c0100000000000d0}  memoria::Set<memoria::Varchar>                                                         3000           1
-NULL         {1|2000000000ec11a0200000000000b0b0200000000000c0c0200000000000d0}  memoria::Set<memoria::Varchar>                                                           10           0
-allocator    {1|4b9352517f5be15025dcd68b7d490ed14a55d1675218d872b489a6c5a4c82f}  memoria::AllocationMap                                                                 8192           0
-blockmap     {1|30e0ee4a7012fde4fc983c6d4d8aeb95bf63183fa51816298b582da10c0803}  memoria::Map<memoria::UID256, memoria::UID64>                                            35           0
-directory    {1|942dcb76868c1d3cada1947784ca9146995aa486d7965fddc153a57846a6cf}  memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256>>                       2           0
-history      {1|cd18ea71da4c4ff035824a9fabcf3cd9f028eeacb6226b765411158ad17f55}  memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>     2           0
+system_kind  ctr_id                                                              datatype                                                                                size  multilevel
+-----------  ------------------------------------------------------------------  --------------------------------------------------------------------------------------  ----  ----------
+NULL         {1|1000000000ec11a0100000000000b0b0100000000000c0c0100000000000d0}  memoria::Set<memoria::Varchar>                                                          3000           1
+NULL         {1|2000000000ec11a0200000000000b0b0200000000000c0c0200000000000d0}  memoria::Set<memoria::Varchar>                                                            10           0
+allocator    {1|4b9352517f5be15025dcd68b7d490ed14a55d1675218d872b489a6c5a4c82f}  memoria::AllocationMap                                                                  8192           0
+blockmap     {1|30e0ee4a7012fde4fc983c6d4d8aeb95bf63183fa51816298b582da10c0803}  memoria::Map<memoria::UID256, memoria::UID64>                                             34           0
+directory    {1|942dcb76868c1d3cada1947784ca9146995aa486d7965fddc153a57846a6cf}  memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256>>>     2           0
+history      {1|cd18ea71da4c4ff035824a9fabcf3cd9f028eeacb6226b765411158ad17f55}  memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>      2           0
 (6 rows)
 kind           objects  deepest
 -------------  -------  -------
 container           42        6
-field            31427       15
-node               240        8
-packed_struct      711        9
+field            32089       15
+node               235        8
+packed_struct      701        9
 snapshot             7        5
 store                1        0
 (6 rows)

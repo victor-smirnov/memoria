@@ -62,6 +62,12 @@ int compare_slot(Phys p, uint64_t a, uint64_t b, std::string_view ta, std::strin
             double x, y;
             std::memcpy(&x, &a, 8);
             std::memcpy(&y, &b, 8);
+            // A total order for sorting: NaN after every number, equal to
+            // NaN (M-R13: NaN broke std::sort's strict weak ordering).
+            const bool nx = x != x, ny = y != y;
+            if (nx || ny) {
+                return nx == ny ? 0 : nx ? 1 : -1;
+            }
             return x < y ? -1 : x > y;
         }
         case Phys::var: {
@@ -166,9 +172,14 @@ Expected<Batch> BatchBuilder::seal()
                 continue;
             }
             const Phys p = layout_->cols[c];
-            return compare_slot(p, a[c], b[c],
+            // Bits that differ may still compare equal (-0.0 and 0.0): the
+            // next columns decide then (M-R13: the first such column did).
+            const int r = compare_slot(p, a[c], b[c],
                                 p == Phys::var ? values_[var_of(a[c]).index] : std::string_view{},
-                                p == Phys::var ? values_[var_of(b[c]).index] : std::string_view{}) < 0;
+                                p == Phys::var ? values_[var_of(b[c]).index] : std::string_view{});
+            if (r != 0) {
+                return r < 0;
+            }
         }
         return false;
     };
@@ -282,7 +293,7 @@ Expected<Batch> merge(const Batch& a, const Batch& b)
     std::vector<int64_t> w;
     out.reserve((a.size() + b.size()) * k);
     w.reserve(a.size() + b.size());
-    uint64_t t[64];
+    std::vector<uint64_t> t(k);   // any number of columns (M-R13: 64 on the stack)
     auto emit = [&](const Batch& from, std::vector<uint32_t>& map, size_t r, int64_t weight) {
         if (weight == 0) {
             return;
@@ -291,7 +302,7 @@ Expected<Batch> merge(const Batch& a, const Batch& b)
             const uint64_t s = from.slot(r, c);
             t[c] = layout.cols[c] == Phys::var ? remap(from, map, s) : s;
         }
-        out.insert(out.end(), t, t + k);
+        out.insert(out.end(), t.begin(), t.end());
         w.push_back(weight);
     };
     auto cmp = [&](size_t i, size_t j) {

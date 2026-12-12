@@ -19,6 +19,7 @@
 
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/optional.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 
@@ -462,6 +463,16 @@ public:
             const SnapshotID& snapshot_id   = std::get<0>(pair);
 
             auto superblock = superblock_fn_(meta.superblock_file_pos());
+
+            // The superblock at the position is the snapshot's: the history
+            // names it by position only, and a lost write there leaves
+            // another snapshot's superblock, whose tree passes every check
+            // (M-R12: the snapshot opened as the other one).
+            if (MMA_UNLIKELY(superblock->snapshot_id() != snapshot_id)) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "the history's snapshot {} has the superblock of snapshot {} at block {}",
+                    snapshot_id, superblock->snapshot_id(), meta.superblock_file_pos()));
+            }
 
             // A metadata document without the branch-name entry names no branch.
             auto doc = superblock->metadata_doc();

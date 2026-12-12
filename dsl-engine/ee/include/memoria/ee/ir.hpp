@@ -37,6 +37,7 @@ struct Attr {
     std::string name;
     Kind kind{Kind::number};
     std::string type_name;   // as declared ("number", a .type's name)
+    std::string record;      // the record type it is (its name), or empty (V7.2)
 };
 
 struct RelDecl {
@@ -48,6 +49,9 @@ struct RelDecl {
     std::map<std::string, std::string> input_params;
     std::map<std::string, std::string> output_params;
     Loc loc;
+    // choice-domain's keys (V7.5): a tuple whose values of a key's attributes
+    // another tuple has already is not added (the first one stays).
+    std::vector<std::vector<int>> choice;
 };
 
 struct Literal;
@@ -60,6 +64,8 @@ enum class ExprOp: uint8_t {
     constant,   // text: its literal text; kind: number, unsigned, float or symbol
     functor,    // name ("+", "cat", "<", "match", ...); args
     aggregate,  // name ("count", "sum", "min", "max", "mean"); args: [target]; body
+    record,     // [args...], or nil (name "nil"): the reader's; lowered to pack/unpack
+                // functors before analysis (docs/sql-engine-design.md, 5.2.1, V7.2)
 };
 
 struct Expr {
@@ -113,6 +119,23 @@ struct Program {
     std::string file;
     std::vector<RelDecl> rels;
     std::vector<Rule> rules;   // a fact is a rule without a body
+    // The record types (V7.2): their fields, each a number (a record's reference,
+    // 0 nil) when it is a record itself.
+    std::map<std::string, std::vector<Attr>, std::less<>> records;
+    // The ADTs (V7.3): their branches' names, a branch's tag its index (in the
+    // names' order, as Soufflé's). A branch `B` is the record type `$B`: its tag,
+    // then its fields; an ADT of branches without fields (an enumeration) is its
+    // tag itself.
+    std::map<std::string, std::vector<std::string>, std::less<>> adts;
+    bool is_enum(std::string_view adt) const noexcept {
+        auto it = adts.find(adt);
+        if (it == adts.end()) return false;
+        for (const auto& b: it->second) {
+            auto r = records.find("$" + b);
+            if (r != records.end() && r->second.size() > 1) return false;
+        }
+        return true;
+    }
 
     int find_rel(std::string_view name) const noexcept {
         for (size_t i = 0; i < rels.size(); i++) {

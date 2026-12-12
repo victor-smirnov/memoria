@@ -51,7 +51,10 @@ std::string lower(std::string_view name)
 }
 
 struct Http3Stream::State {
-    Http3Client::Impl* c{};
+    // The client: a stream may outlive it (M-R20, M-R7's open item: a raw
+    // pointer, a use-after-free after the client was destroyed). Each
+    // operation holds it while it runs.
+    std::weak_ptr<Http3Client::Impl> c;
     int64_t id{-1};
     bool open{true};
 
@@ -67,6 +70,8 @@ struct Http3Stream::State {
     // The response.
     bool head_done{false};
     bool in_trailers{false};
+    std::size_t head_bytes{0};      // of the head, then of the trailers
+    bool head_too_large{false};
     ClientResponse head;
     std::string in_pending;
     std::string in_current;
@@ -118,7 +123,8 @@ struct Http3Client::Impl final: quic::QuicApplication {
     void kick() noexcept {quic->kick();}
 
     Unexpected closed_error(const Http3Stream::State& s) const {
-        return make_error(ErrorCode::CLOSED, "HTTP/3 stream {} to {}: {}", s.id, peer_text(), s.reason);
+        return make_error(s.head_too_large ? ErrorCode::OUT_OF_SPACE : ErrorCode::CLOSED,
+                          "HTTP/3 stream {} to {}: {}", s.id, peer_text(), s.reason);
     }
 
     Unexpected connection_closed_error() const {
@@ -354,14 +360,27 @@ const nghttp3_callbacks& Http3Client::Impl::http_callbacks() noexcept
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks cb{};
         cb.rand = quic_random;
-        auto on_field = [](nghttp3_conn*, int64_t, int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, uint8_t,
-                           void*, void* sud) -> int {
+        auto on_field = [](nghttp3_conn*, int64_t stream_id, int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, uint8_t,
+                           void* ud, void* sud) -> int {
             auto* s = static_cast<Http3Stream::State*>(sud);
-            if (!s) {
+            if (!s || s->head_too_large) {
                 return 0;
             }
             std::string_view n = rcbuf_view(name);
             std::string_view v = rcbuf_view(value);
+            Impl& c = self(ud);
+            s->head_bytes += n.size() + v.size() + 32;
+            if (s->head_bytes > c.config.max_head_bytes) {
+                // The rest is not kept and the stream is cancelled (M-R7).
+                s->head_too_large = true;
+                if (!s->reset) {
+                    s->reset = true;
+                    s->reason = fmt::format("the response's head is larger than {} bytes", c.config.max_head_bytes);
+                }
+                ngtcp2_conn_shutdown_stream(c.conn(), 0, stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+                s->cv.notify_all();
+                return 0;
+            }
             if (s->in_trailers) {
                 s->head.trailers.emplace_back(n, v);
             }
@@ -399,6 +418,7 @@ const nghttp3_callbacks& Http3Client::Impl::http_callbacks() noexcept
         cb.begin_trailers = [](nghttp3_conn*, int64_t, void*, void* sud) -> int {
             if (auto* s = static_cast<Http3Stream::State*>(sud)) {
                 s->in_trailers = true;
+                s->head_bytes = 0;
             }
             return 0;
         };
@@ -473,7 +493,8 @@ const nghttp3_callbacks& Http3Client::Impl::http_callbacks() noexcept
                     s.reset_code = app_error_code;
                 }
             }
-            if (!s.in_pending.empty() && !s.remote_closed) {
+            // As the h2 client's (M-R7).
+            if (!s.in_pending.empty()) {
                 ngtcp2_conn_extend_max_offset(c.conn(), s.in_pending.size());
             }
             s.blocked = false;
@@ -555,6 +576,7 @@ Expected<std::unique_ptr<Http3Client>> Http3Client::connect(const reactor::IPAdd
 Expected<std::unique_ptr<Http3Stream>> Http3Client::open(const ClientRequest& request, bool end_stream)
 {
     Impl& c = *impl_;
+    LOGOS_TRY_VOID(check_client_request(request, false));
     if (c.ended()) {
         return c.connection_closed_error();
     }
@@ -601,7 +623,7 @@ Expected<std::unique_ptr<Http3Stream>> Http3Client::open(const ClientRequest& re
     }
 
     auto state = std::make_shared<Http3Stream::State>();
-    state->c = &c;
+    state->c = impl_;
     state->id = id;
     state->out_eof = end_stream;
     nghttp3_data_reader reader{Impl::read_body};
@@ -705,9 +727,18 @@ Http3Stream::Http3Stream(std::shared_ptr<State> state) noexcept: state_(std::mov
 Http3Stream::~Http3Stream() noexcept
 {
     State& s = *state_;
-    if (s.open && !s.c->ended() && !(s.remote_closed && (s.out_eof || s.stopped))) {
+    auto c = s.c.lock();
+    if (c && s.open && !c->ended() && !(s.remote_closed && (s.out_eof || s.stopped))) {
         reset();
     }
+}
+
+namespace {
+
+Unexpected client_gone(int64_t id) {
+    return make_error(ErrorCode::CLOSED, "HTTP/3 stream {}: its client is destroyed", id);
+}
+
 }
 
 int64_t Http3Stream::id() const noexcept {return state_->id;}
@@ -715,7 +746,11 @@ int64_t Http3Stream::id() const noexcept {return state_->id;}
 Expected<void> Http3Stream::write(std::string_view data)
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http3Client::Impl& c = *client;
     if (s.reset || !s.open) {
         return c.closed_error(s);
     }
@@ -736,7 +771,11 @@ Expected<void> Http3Stream::write(std::string_view data)
 Expected<void> Http3Stream::write_owned(OwnedBytes bytes)
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http3Client::Impl& c = *client;
     if (s.reset || !s.open) {
         return c.closed_error(s);
     }
@@ -757,7 +796,11 @@ Expected<void> Http3Stream::write_owned(OwnedBytes bytes)
 Expected<void> Http3Stream::wrote()
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http3Client::Impl& c = *client;
     c.resume(s);
     std::size_t limit = std::max<std::size_t>(c.config.stream_output_bytes, 1);
     std::unique_lock<fibers::mutex> lock(c.mutex());
@@ -773,7 +816,11 @@ Expected<void> Http3Stream::wrote()
 Expected<void> Http3Stream::finish(const Headers& trailers)
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http3Client::Impl& c = *client;
     if (s.out_eof || s.stopped) {
         return {};
     }
@@ -804,14 +851,18 @@ Expected<void> Http3Stream::finish(const Headers& trailers)
 Expected<ClientResponse> Http3Stream::response()
 {
     State& s = *state_;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
     {
-        std::unique_lock<fibers::mutex> lock(s.c->mutex());
+        std::unique_lock<fibers::mutex> lock(client->mutex());
         while (!s.head_done && !s.reset && s.open) {
             s.cv.wait(lock);
         }
     }
     if (!s.head_done) {
-        return s.c->closed_error(s);
+        return client->closed_error(s);
     }
     ClientResponse head;
     head.status = s.head.status;
@@ -823,7 +874,11 @@ Expected<ClientResponse> Http3Stream::response()
 Expected<std::span<const uint8_t>> Http3Stream::read()
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        return client_gone(s.id);
+    }
+    Http3Client::Impl& c = *client;
     s.in_current.clear();
     {
         std::unique_lock<fibers::mutex> lock(c.mutex());
@@ -851,7 +906,13 @@ const Headers& Http3Stream::trailers() const noexcept {return state_->head.trail
 void Http3Stream::reset(uint64_t code) noexcept
 {
     State& s = *state_;
-    Http3Client::Impl& c = *s.c;
+    auto client = s.c.lock();
+    if (!client) {
+        s.reset = true;
+        s.open = false;
+        return;
+    }
+    Http3Client::Impl& c = *client;
     if (!s.open || s.reset) {
         return;
     }

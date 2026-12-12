@@ -97,6 +97,11 @@ public:
 
     // The session ended: pop() returns ErrorCode::CLOSED once it is drained.
     virtual void do_fail_channel() = 0;
+
+    // The caller cancelled the call: pop() returns ErrorCode::CLOSED once it
+    // is drained, saying so (M-R20, M-R6's open item: a cancelled handler
+    // read a clean end of its inputs, as if the caller had sent them whole).
+    virtual void do_cancel_channel() = 0;
 private:
 };
 

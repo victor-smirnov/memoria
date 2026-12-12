@@ -157,6 +157,91 @@ log("returning", cur.rowcount, cur.fetchall())
 with conn.cursor() as c2:
     c2.execute("SELECT count(*) FROM t")
     log("another cursor", c2.fetchone())
+# Review Q-R10: a script with parameters is refused before it runs.
+try:
+    cur.execute("INSERT INTO t(id, name) VALUES (%s, 'm'); SELECT 1", (13,))
+except Exception as e:
+    log("a script with parameters", e.sqlstate)
+cur.execute("SELECT count(*) FROM t WHERE id = 13")
+log("nothing of it ran", cur.fetchone())
+# F58 C4: COPY by psycopg's cursor.copy().
+cur.execute("CREATE TABLE cp(a int, b text, c date)")
+with cur.copy("COPY cp FROM STDIN") as cp:
+    cp.write("1\tone\t2026-01-02\n")
+    cp.write(b"2\t\\N\t\\N\n")
+    cp.write_row((3, "tab\there\nline \\ x", dt.date(1999, 12, 31)))
+    cp.write_row((4, None, None))
+log("copy from", cur.rowcount, cur.statusmessage)
+with cur.copy("COPY cp (a, b) FROM STDIN (FORMAT csv)") as cp:
+    cp.write("5,\"quoted, \"\"x\"\"\"\n6,\n")
+log("copy from csv", cur.rowcount)
+with cur.copy("COPY (SELECT * FROM cp ORDER BY a) TO STDOUT") as cp:
+    log("copy to", b"".join(bytes(b) for b in cp))
+with cur.copy("COPY (SELECT a, b FROM cp WHERE a > %s ORDER BY a) TO STDOUT", (2,)) as cp:
+    log("copy rows", list(cp.rows()))
+log("copy to rowcount", cur.rowcount)
+with cur.copy("COPY cp TO STDOUT (FORMAT binary)") as cp:
+    data = b"".join(bytes(b) for b in cp)
+log("copy binary", data[:11], len(data))
+cur.execute("CREATE TABLE cp2 (LIKE cp)")
+with cur.copy("COPY cp2 FROM STDIN (FORMAT binary)") as cp:
+    cp.write(data)
+cur.execute("SELECT count(*) FROM (SELECT * FROM cp EXCEPT SELECT * FROM cp2) x")
+log("copy binary back", cur.rowcount, cur.fetchone())
+try:
+    with cur.copy("COPY cp FROM STDIN") as cp:
+        cp.write("7\tseven\t\\N\n")
+        raise KeyError("stop")
+except KeyError as e:
+    log("copy failed in the block", repr(e))
+cur.execute("SELECT count(*) FROM cp")
+log("nothing of it", cur.fetchone())
+try:
+    with cur.copy("COPY cp FROM STDIN") as cp:
+        cp.write("x\ty\t\\N\n")
+except Exception as e:
+    log("copy error", e.sqlstate, str(e).splitlines()[0])
+cur.execute("DROP TABLE cp, cp2")
+if mode == "memory":
+    # The package's own: copy_expert (psycopg2's) streams a file object.
+    import io
+    cur.execute("CREATE TABLE cx(a int, b text)")
+    cur.copy_expert("COPY cx FROM STDIN", io.StringIO("".join("%d\tv%d\n" % (i, i) for i in range(5000))), size=1000)
+    print("# copy_expert from", cur.rowcount)
+    out = io.StringIO()
+    cur.copy_expert("COPY (SELECT * FROM cx WHERE a < 3 ORDER BY a) TO STDOUT (FORMAT csv)", out)
+    print("# copy_expert to", repr(out.getvalue()))
+    out = io.BytesIO()
+    cur.copy_expert("COPY cx TO STDOUT", out)
+    print("# copy_expert bytes", len(out.getvalue()), cur.rowcount)
+    cur.copy_expert("COPY cx FROM STDIN", ["9", "000\tsplit\n", b"", b"9001\tb\n"])
+    print("# copy_expert chunks", cur.rowcount)
+    def bad():
+        raise ValueError("source broke")
+    try:
+        cur.copy_expert("COPY cx FROM STDIN", type("F", (), {"read": lambda self, n: bad()})())
+    except ms.Error as e:
+        print("# copy_expert source error", e.sqlstate, str(e), repr(e.__cause__))
+    # Q-R21: the connection's statements inside the source's read are refused
+    # (a DROP TABLE of the COPY's table crashed the process); after it they run.
+    cur2 = conn.cursor()
+    class Reenter:
+        n, err = 0, None
+        def read(self, size):
+            self.n += 1
+            if self.n > 1:
+                return ""
+            try:
+                cur2.execute("DROP TABLE cx")
+            except ms.Error as e:
+                self.err = (e.sqlstate, str(e).splitlines()[0])
+            return "7\tq\n"
+    r = Reenter()
+    cur.copy_expert("COPY cx FROM STDIN", r)
+    assert r.err == ("55000", "another command is already in progress"), r.err
+    assert cur.execute("SELECT count(*) FROM cx WHERE b = 'q'").fetchone() == (1,)
+    print("# copy_expert re-entered", r.err)
+    cur.execute("DROP TABLE cx")
 conn.close()
 log("closed", conn.closed)
 

@@ -199,9 +199,21 @@ Invariants (C1-C7 of block_cache.hpp, and the store's use of them):
   that is loaded again after an eviction is marked DIRTY at load: it is changed in place.
 - **BC16 load validation** A miss validates the block (store validator, then the caller's)
   before it is visible; a failed load leaves nothing resident and fails the `get()` (a
-  waiter retries the load and fails with the cause). Inspection opens load unvalidated.
+  waiter retries the load and fails with the cause). An inspection records a failure and gives the block only to raw reads (ST5).
 - **BC17 single thread** One thread uses the cache; its fibers switch only where they block;
   no locks and no atomics.
+- **BC18 seals** (docs/merkle-design.md S1-S3) A block with a seal kind is sealed by the store's
+  sealer before each of its writes (flush, eviction write-back, the controller; `copy_to`
+  seals what it writes): a node in its header (XXH3-128 of its bytes, the cache traits, the
+  reference counter and the seal hashed as zeros), a superblock copy by its check word, a
+  counters or eviction queue block in its last 16 bytes. A load verifies the seal before any
+  other check (BC16): a mismatch is CORRUPT_DATA. A writer's own block reloaded after an
+  eviction is verified by its seal (it skips the rest of the validation, BC15) and by the seal
+  its write was recorded with (W1; review MR-3: a block not the one written is CORRUPT_DATA). A
+  block loaded by its ID alone (no reference to check it against) is checked against the
+  first reference it is got through, by its seal (`CachePin::attested()`, review MR-1). A block the commit
+  sealed (M1, `CachePin::mark_sealed()`) is not sealed again by its writes until it is marked
+  dirty.
 
 ## A4. Store layout
 
@@ -609,7 +621,10 @@ Representation: `trim_` (`SWMRTrimPolicy` {mode AUTO|ON|OFF, min_run 1 MiB, afte
 - **ST4 closed** After `close()` no device remains; snapshots that outlive it fail reads with
   `CONFLICT` ("The store has been closed").
 - **ST5 inspection** An inspection open writes nothing, reads the device (not a writer's
-  cache), validates nothing at load (introspection validates what it shows), loads counters
+  cache), validates each block it loads, and a block that fails is CORRUPT_DATA to every read
+  but those in an `InspectRawReads` scope (the introspection's node relations, which show it
+  and validate what they show): the containers' code trusts what it loads (Q-R20). Placements
+  are not checked against the file's size. Loads counters
   only from a CLEAN header, finds dead IDs as a writer does.
 - **ST6 concurrency** One thread uses a store; readers and the writer are fibers of it; a
   reader never waits for the writer except on a block in I/O.
@@ -1231,6 +1246,7 @@ Cow IDs:
 | BC13 | B7, B10 (forget at commit), B11 |
 | BC15 | B4 (writer reloads), B17 |
 | BC16 | B4, B2 |
+| BC18 | B4, B2 |
 | LY1-LY4 | B6, B8, B2, B20 |
 | LY5 | B2 |
 | HS1-HS4 | B9, B1, B15, B19 |
@@ -1376,7 +1392,8 @@ Cow IDs:
   before the mutation (the root grew past the largest block: OUT_OF_SPACE, snapshot failed); a
   node is never upsized past the largest block.
 - OLTP modify(): a lambda that commits itself is done (modify() threw after the work); one that
-  throws is rolled back unless committed.
+  throws is rolled back unless committed. (modify() is gone since: write(fn),
+  docs/write-transactions.md.)
 - DI2's wording: the sweep removes at most max(512, 2 × added) a commit.
 - Not confirmed (tests kept): check() under the fiber's own writer; RS1 with a prepare evicting
   hundreds of snapshots; copy_to() racing a commit.
@@ -1751,6 +1768,7 @@ change of a law changes its row; a new test of a law adds itself here.
 | BC15 | swmr_io_error_test.cpp: "an I/O error in a read fails the snapshot; the store goes on after a rollback" | partial: DIRTY at reload not observed |
 | BC16 | block_cache_test.cpp: "block cache: a failed validation caches nothing"; block_cache_test.cpp: "block cache: a per-call validator" | partial: a waiter's retry |
 | BC17 | block_cache_test.cpp: "block cache: reader fibers while a writer fiber creates and evicts" | partial |
+| BC18 | block_seal_test.cpp: "S2: every node an SWMR store wrote is sealed"; block_seal_test.cpp: "S3: a node whose bytes do not hash to its seal is CORRUPT_DATA when read"; swmr_damaged_image_test.cpp: "damaged images: counter blocks" | partial: superblock copies, write-back before the flush |
 | LY1 | allocator_test.cpp: "AllocationPool: load() refuses a pool that breaks an invariant" | partial |
 | LY2 | block_relations_test.cpp: "block_relations.allocation_map_runs_partition_the_file" | partial |
 | LY3 | block_relations_test.cpp: "block_relations.allocation_map_runs_partition_the_file" | |

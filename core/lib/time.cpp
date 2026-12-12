@@ -40,8 +40,9 @@ int64_t getTimeInMillis()
 }
 
 
+// Three digits (M-R15: 5 ms was "05", read as 50).
 U8String getMillisPart(int64_t millis) {
-    return millis < 100 ? U8String("0") + toString(millis) : toString(millis);
+    return millis < 10 ? U8String("00") + toString(millis) : millis < 100 ? U8String("0") + toString(millis) : toString(millis);
 }
 
 U8String getTwoDigitsPart(int64_t value) {

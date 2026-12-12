@@ -33,6 +33,7 @@
 // repeats it. The container tests (model_driver.hpp) also print a reduced
 // list of operations that fails, and the line that replays it.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/api/store/memory_store_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/core/tools/checks.hpp>
@@ -218,7 +219,7 @@ class Env {
     std::string path_;
 
     IMemoryStorePtr<Profile> mem_store_;
-    SnpSharedPtr<IMemorySnapshot<Profile>> mem_snp_;
+    SnpSharedPtr<IMemoryWritableSnapshot<Profile>> mem_snp_;
 
     SharedPtr<ISWMRStore<Profile>> swmr_store_;
     SharedPtr<ILMDBStore<Profile>> lmdb_store_;
@@ -231,7 +232,7 @@ public:
     {
         if (kind == StoreKind::memory) {
             mem_store_ = create_memory_store();
-            mem_snp_ = mem_store_->master()->branch();
+            mem_snp_ = ::memoria::store::internal::branch(*(mem_store_->master()));
         }
         else {
             std::string name = test;
@@ -244,12 +245,12 @@ public:
             uint64_t mb = env_u64("MEMORIA_MODEL_SWMR_MB", 256);
             if (kind == StoreKind::lmdb) {
                 lmdb_store_ = create_lmdb_store(path_, mb);
-                swmr_snp_ = lmdb_store_->begin();
+                swmr_snp_ = ::memoria::store::internal::begin(*(lmdb_store_));
             }
             else {
                 SWMRParams params(mb);
                 swmr_store_ = kind == StoreKind::cow ? create_swmr_store(path_, params) : create_lite_swmr_store(path_, params);
-                swmr_snp_ = swmr_store_->begin();
+                swmr_snp_ = ::memoria::store::internal::begin(*(swmr_store_));
             }
         }
     }
@@ -259,7 +260,7 @@ public:
         try {
             if (swmr_store_) {
                 if (swmr_snp_) {
-                    swmr_snp_->commit(ConsistencyPoint::YES);
+                    ::memoria::store::internal::commit(swmr_snp_, ConsistencyPoint::YES);
                     swmr_snp_.reset();
                 }
                 swmr_store_->close();
@@ -267,7 +268,7 @@ public:
             }
             if (lmdb_store_) {
                 if (swmr_snp_) {
-                    swmr_snp_->commit(ConsistencyPoint::YES);
+                    ::memoria::store::internal::commit(swmr_snp_, ConsistencyPoint::YES);
                     swmr_snp_.reset();
                 }
                 lmdb_store_.reset();
@@ -315,13 +316,13 @@ public:
     void cycle()
     {
         if (kind_ == StoreKind::memory) {
-            mem_snp_->commit();
+            ::memoria::store::internal::commit(mem_snp_);
             mem_snp_->set_as_master();
-            mem_snp_ = mem_store_->master()->branch();
+            mem_snp_ = ::memoria::store::internal::branch(*(mem_store_->master()));
         }
         else {
-            swmr_snp_->commit(ConsistencyPoint::YES);
-            swmr_snp_ = lmdb_store_ ? lmdb_store_->begin() : swmr_store_->begin();
+            ::memoria::store::internal::commit(swmr_snp_, ConsistencyPoint::YES);
+            swmr_snp_ = lmdb_store_ ? ::memoria::store::internal::begin(*(lmdb_store_)) : ::memoria::store::internal::begin(*(swmr_store_));
         }
     }
 };

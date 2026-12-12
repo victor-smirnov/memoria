@@ -837,6 +837,12 @@ struct ProtocolConfigDefaults {
     // calls without a response (docs/hrpc-quic.md, "Calls in flight on
     // TCP").
     static constexpr uint64_t MAX_CONCURRENT_CALLS = 100;
+    // The bytes of the peer's channel messages a session holds that its
+    // handlers and callers have not read: past it, the session reads no
+    // more from the transport until they do (M-R20, M-R6's open item: the
+    // windows bounded each channel, nothing the session). One message may
+    // pass it, so a message up to MAX_MESSAGE_BYTES always arrives.
+    static constexpr uint64_t MAX_SESSION_INPUT_BYTES = 256 * 1024 * 1024;
 };
 
 class ConnectionMetadata: public Record {
@@ -967,12 +973,22 @@ public:
         put(MAX_CONCURRENT_CALLS, count);
     }
 
+    // ProtocolConfigDefaults::MAX_SESSION_INPUT_BYTES; 0: no limit.
+    uint64_t max_session_input_bytes() const {
+        return u64_or(MAX_SESSION_INPUT_BYTES, ProtocolConfigDefaults::MAX_SESSION_INPUT_BYTES);
+    }
+
+    void set_max_session_input_bytes(uint64_t bytes) {
+        put(MAX_SESSION_INPUT_BYTES, bytes);
+    }
+
 private:
     static constexpr NamedCode MAX_CHANNELS_PER_CALL = NamedCode(4, "max_channels_per_call");
     static constexpr NamedCode MAX_MESSAGE_BYTES     = NamedCode(5, "max_message_bytes");
     static constexpr NamedCode MESSAGE_TIMEOUT       = NamedCode(6, "message_timeout_ms");
     static constexpr NamedCode WRITE_TIMEOUT         = NamedCode(7, "write_timeout_ms");
     static constexpr NamedCode MAX_CONCURRENT_CALLS  = NamedCode(8, "max_concurrent_calls");
+    static constexpr NamedCode MAX_SESSION_INPUT_BYTES = NamedCode(9, "max_session_input_bytes");
 
     uint64_t u64_or(NamedCode code, uint64_t dflt) const
     {
@@ -991,9 +1007,9 @@ public:
 
     static constexpr NamedCode      PORT = NamedCode(3, "port");
     static constexpr uint16_t       PORT_DEFAULT = 3145;
-    // Room for every field of ProtocolConfig too (codes 1 to 8): a record's
+    // Room for every field of ProtocolConfig too (codes 1 to 9): a record's
     // capacity is fixed when it is made.
-    static constexpr uint64_t       FIELDS = 8;
+    static constexpr uint64_t       FIELDS = 9;
 
     TCPProtocolConfig() {}
 

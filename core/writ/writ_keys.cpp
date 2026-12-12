@@ -14,6 +14,8 @@
 
 #include <memoria/core/tools/writ_keys.hpp>
 #include <memoria/core/tools/writ_documents.hpp>
+#include <memoria/core/datatypes/catalog.hpp>
+#include <memoria/core/reflection/reflection.hpp>
 
 #include <logos/writ/arena_string.hpp>
 #include <logos/writ/clone.hpp>
@@ -31,6 +33,18 @@
 #include <string_view>
 
 namespace memoria {
+
+namespace {
+
+// The Writ user datatypes (UIDs, temporal types) are registered before any
+// key is ordered, at the static initialisation of this file, which orders
+// keys (M-R20, M-R8's open item: until InitTypeReflections() ran they were
+// unknown to Writ, which ordered them by their raw words, negative times
+// after positive). Writ's registry is constant-initialised, so this may run
+// before any other static initialiser.
+[[maybe_unused]] const bool writ_datatypes_registered = (register_writ_datatypes(), true);
+
+}
 
 using logos::writ::AnyVal;
 using logos::writ::DocumentHeader;
@@ -83,10 +97,100 @@ bool writ_str(logos::writ::AnyVal v, std::string_view& out) noexcept
     return false;
 }
 
+bool writ_bytes(logos::writ::AnyVal v) noexcept {
+    return logos::writ::is_ref_of(v, logos::writ::tc::ARRAY_U8);
+}
+
+// Two values of a key: Binary's bytewise then by length (Writ does not order
+// typed arrays; Q-R18: the images' words were compared, [1] < [0,1]), the
+// others Writ's order.
+std::optional<int> key_value_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept
+{
+    if (writ_bytes(a) && writ_bytes(b)) {
+        static const DatatypeDescr* binary = find_datatype(TypeHash<Binary>::Value);
+        return dt_compare(*binary, a, b);
+    }
+    return logos::writ::writ_order(a, b);
+}
+
+uint64_t hash_mix(uint64_t h) noexcept
+{
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+// A key value's hash, agreeing with key_value_order's equality: an Interval
+// by its span (1 mon == 30 days; Q-R18: by its bytes), a tuple by its
+// elements', the others Writ's.
+uint64_t key_value_hash(logos::writ::AnyVal v) noexcept
+{
+    namespace lw = logos::writ;
+    if (v.is_ref()) {
+        static const uint64_t interval_code = find_datatype(TypeHash<Interval>::Value)->writ_code;
+        const uint8_t* p = v.resolve();
+        const uint64_t code = lw::TypeTag::read_before(p).type_code();
+        if (code == interval_code) {
+            const auto span = static_cast<unsigned __int128>(detail::dt_interval_span(p));
+            return hash_mix(uint64_t(span) ^ hash_mix(uint64_t(span >> 64)));
+        }
+        if (code == lw::tc::ARRAY) {
+            const auto* x = reinterpret_cast<const lw::ObjectArray*>(p);
+            uint64_t h = hash_mix(x->size() + 0x9e3779b97f4a7c15ull);
+            for (uint64_t i = 0; i < x->size(); i++) {
+                h = hash_mix(h ^ key_value_hash(x->get(i)));
+            }
+            return h;
+        }
+    }
+    return static_cast<uint64_t>(lw::writ_hash(v));
+}
+
+}
+
+std::optional<int> writ_value_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept {
+    return key_value_order(a, b);
+}
+
+uint64_t writ_value_hash(logos::writ::AnyVal v) noexcept {
+    return key_value_hash(v);
+}
+
+namespace {
+
+// The image's objects reachable from `v`, each counted once per path: more
+// than the image's words means objects are shared (or cyclic), and walks of
+// the value (the order, the hash) take time exponential in the image's size
+// (M-R8: a 2 KB tuple of 60 arrays, each [next, next], hung the store's
+// thread in the key check). Arrays only: a key's other values have no
+// children.
+bool tree_within(logos::writ::AnyVal v, size_t& budget, size_t depth) noexcept
+{
+    namespace lw = logos::writ;
+    if (!v.is_ref()) {
+        return true;
+    }
+    if (budget == 0 || depth > 4096) {
+        return false;
+    }
+    budget--;
+    const uint8_t* p = v.resolve();
+    if (lw::TypeTag::read_before(p).type_code() == lw::tc::ARRAY) {
+        const auto* x = reinterpret_cast<const lw::ObjectArray*>(p);
+        for (uint64_t i = 0; i < x->size(); i++) {
+            if (!tree_within(x->get(i), budget, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }
 
 // Element by element: integers and strings compared here, other elements by
-// writ_order (tests/unit/writ_key_test.cpp checks the two agree).
+// key_value_order (tests/unit/writ_key_test.cpp checks the two agree).
 std::optional<int> writ_tuple_order(logos::writ::AnyVal a, logos::writ::AnyVal b) noexcept
 {
     namespace lw = logos::writ;
@@ -112,7 +216,7 @@ std::optional<int> writ_tuple_order(logos::writ::AnyVal a, logos::writ::AnyVal b
             if (r != 0) return r < 0 ? -1 : 1;
         }
         else if (!(ea.is_null() && eb.is_null())) {
-            auto r = lw::writ_order(ea, eb);
+            auto r = key_value_order(ea, eb);
             if (!r || *r != 0) return r;
         }
     }
@@ -125,7 +229,7 @@ int WritKeyView::compare(const WritKeyView& other) const noexcept
     if (auto order = writ_tuple_order(writ_key_value(*this), writ_key_value(other))) {
         return *order;
     }
-    if (auto order = logos::writ::writ_order(writ_key_value(*this), writ_key_value(other))) {
+    if (auto order = key_value_order(writ_key_value(*this), writ_key_value(other))) {
         return *order;
     }
     auto words = std::lexicographical_compare_three_way(data_, data_ + size_, other.data_, other.data_ + other.size_);
@@ -134,10 +238,9 @@ int WritKeyView::compare(const WritKeyView& other) const noexcept
 
 size_t WritKeyView::hash() const noexcept
 {
-    // Keys Writ orders as equal hash alike (writ_hash agrees with Writ's
-    // equality); keys it does not order are equal only with equal images,
-    // whose values are the same.
-    return static_cast<size_t>(logos::writ::writ_hash(writ_key_value(*this)));
+    // Keys ordered as equal hash alike (key_value_hash); keys not ordered
+    // are equal only with equal images, whose values are the same.
+    return static_cast<size_t>(key_value_hash(writ_key_value(*this)));
 }
 
 std::ostream& operator<<(std::ostream& out, const WritKeyView& view)
@@ -241,6 +344,11 @@ Expected<void> writ_key_check(const DatatypeDescr& type, WritKeyView key)
 
     LOGOS_TRY_VOID(writ_check_image(key.bytes()));
 
+    size_t budget = key.size();
+    if (!tree_within(writ_key_value(key), budget, 0)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: the key image shares objects (a key is a tree)");
+    }
+
     if (!dt_holds(type, writ_key_value(key))) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: the key {} is not a value of {}", key, type.name);
     }
@@ -259,6 +367,7 @@ Expected<logos::writ::Arena*> WritKeyBuilder::start(size_t bytes)
     doc_.set_root(AnyVal{});
     doc_.arena().rollback(empty_);
     LOGOS_TRY_VOID(doc_.arena().reserve(bytes));
+    start_base_ = doc_.blob_data();
     return &doc_.arena();
 }
 
@@ -267,14 +376,29 @@ Expected<WritKeyView> WritKeyBuilder::finish(const DatatypeDescr& type, AnyVal v
     if (!type.has(DTCap::ORDERED)) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "WritKey: {} is not an ordered datatype", type.name);
     }
+    auto& arena = doc_.arena();
+    // The value is the builder's, built since start() in a chunk that did not
+    // move (M-R8: a value larger than start()'s reserve moved the chunk, and
+    // `value` pointed to the freed one).
+    if (value.is_ref()) {
+        const uint8_t* p = value.resolve();
+        const auto* base = reinterpret_cast<const uint8_t*>(doc_.blob_data());
+        if (doc_.blob_data() != start_base_ || p < base || p >= base + doc_.blob_size()) {
+            return make_error(ErrorCode::INVALID_ARGUMENT,
+                "WritKeyBuilder: the value is not in the builder's document (it outgrew start()'s reserve, or is another's)");
+        }
+    }
+    size_t budget = doc_.blob_size() / sizeof(uint64_t) + 1;
+    if (!tree_within(value, budget, 0)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "WritKeyBuilder: the value shares objects (a key is a tree)");
+    }
     if (!dt_holds(type, value)) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "WritKeyBuilder: the value is not a value of {}", type.name);
     }
-    doc_.set_root(value);
-    auto& arena = doc_.arena();
     if (arena.chunk_count() != 1) [[unlikely]] {
         return make_error(ErrorCode::INTERNAL, "WritKeyBuilder: the document is in {} chunks", arena.chunk_count());
     }
+    doc_.set_root(value);
     LOGOS_TRY_VOID(arena.pad_to_word());
     return WritKeyView(reinterpret_cast<const uint64_t*>(doc_.blob_data()), doc_.blob_size() / sizeof(uint64_t));
 }

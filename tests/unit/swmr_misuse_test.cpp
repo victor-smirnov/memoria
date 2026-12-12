@@ -17,6 +17,7 @@
 // in the user's terms or does what it says; none crashes, and the store goes
 // on: later commits, a clean check, a reopen.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/introspect/store/registry.hpp>
@@ -120,89 +121,89 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
     using WPtr = SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>>;
     const Case cases[] = {
         {"commit twice", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin(); Entries s = m; put(snp, s, 0, 100);
-            snp->commit(); m = s;
-            snp->commit();
+            auto snp = ::memoria::store::internal::begin(*st); Entries s = m; put(snp, s, 0, 100);
+            ::memoria::store::internal::commit(snp); m = s;
+            ::memoria::store::internal::commit(snp);
         }},
         {"rollback after commit", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin(); Entries s = m; put(snp, s, 0, 100);
-            snp->commit(); m = s;
-            snp->rollback();
+            auto snp = ::memoria::store::internal::begin(*st); Entries s = m; put(snp, s, 0, 100);
+            ::memoria::store::internal::commit(snp); m = s;
+            ::memoria::store::internal::rollback(snp);
         }},
         {"a container used after its snapshot's commit", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin(); Entries s = m;
+            auto snp = ::memoria::store::internal::begin(*st); Entries s = m;
             auto map = find<MapT>(snp, map_id());
             map->upsert_key(-1, -1); s[-1] = -1;
-            snp->commit(); m = s;
+            ::memoria::store::internal::commit(snp); m = s;
             map->upsert_key(-2, -2);
         }},
         {"a container used after its snapshot's rollback", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             map->upsert_key(-1, -1);
-            snp->rollback();
+            ::memoria::store::internal::rollback(snp);
             map->upsert_key(-2, -2);
         }},
         {"a container read after its snapshot's rollback", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             map->upsert_key(-1, -1);
-            snp->rollback();
+            ::memoria::store::internal::rollback(snp);
             int64_t n = 0;
             map->for_each([&](auto, auto) { n++; });
         }},
         {"prepare twice", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin(); Entries s = m; put(snp, s, 0, 100);
-            snp->prepare(ConsistencyPoint::YES);
-            try { snp->prepare(ConsistencyPoint::YES); } catch (...) { snp->commit(); m = s; throw; }
-            snp->commit(); m = s;
+            auto snp = ::memoria::store::internal::begin(*st); Entries s = m; put(snp, s, 0, 100);
+            ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES);
+            try { ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES); } catch (...) { ::memoria::store::internal::commit(snp); m = s; throw; }
+            ::memoria::store::internal::commit(snp); m = s;
         }},
         {"a mutation after prepare", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin(); Entries s = m; put(snp, s, 0, 100);
-            snp->prepare(ConsistencyPoint::YES);
-            try { put(snp, s, 50000, 10); } catch (...) { snp->commit(); m = s; for (int64_t k = 50000; k < 50010; k++) m.erase(k); throw; }
-            snp->commit(); m = s;
+            auto snp = ::memoria::store::internal::begin(*st); Entries s = m; put(snp, s, 0, 100);
+            ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES);
+            try { put(snp, s, 50000, 10); } catch (...) { ::memoria::store::internal::commit(snp); m = s; for (int64_t k = 50000; k < 50010; k++) m.erase(k); throw; }
+            ::memoria::store::internal::commit(snp); m = s;
         }},
         {"remove the head snapshot", [](StorePtr& st, Entries& m) {
             auto head = st->open()->snapshot_id();
-            auto snp = st->begin();
-            try { snp->remove_snapshot(head); } catch (...) { snp->rollback(); throw; }
-            snp->commit();
+            auto snp = ::memoria::store::internal::begin(*st);
+            try { snp->remove_snapshot(head); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::commit(snp);
             (void)m;
         }},
         {"remove the writer's own snapshot", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
-            try { snp->remove_snapshot(snp->snapshot_id()); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            auto snp = ::memoria::store::internal::begin(*st);
+            try { snp->remove_snapshot(snp->snapshot_id()); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"remove an unknown snapshot", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             bool r = false;
-            try { r = snp->remove_snapshot(UID256::make_random()); } catch (...) { snp->rollback(); throw; }
+            try { r = snp->remove_snapshot(UID256::make_random()); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
             CHECK_FALSE(r);
-            snp->commit();
+            ::memoria::store::internal::commit(snp);
         }},
         {"remove branch main", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
-            try { snp->remove_branch("main"); } catch (...) { snp->rollback(); throw; }
-            snp->commit();
+            auto snp = ::memoria::store::internal::begin(*st);
+            try { snp->remove_branch("main"); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::commit(snp);
         }},
         {"remove the writer's own branch", [](StorePtr& st, Entries&) {
-            { auto snp = st->branch_from("main", "b1"); snp->commit(); }
-            auto snp = st->begin("b1");
-            try { snp->remove_branch("b1"); } catch (...) { snp->rollback(); throw; }
-            snp->commit();
+            { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b1"); ::memoria::store::internal::commit(snp); }
+            auto snp = ::memoria::store::internal::begin(*st, "b1");
+            try { snp->remove_branch("b1"); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::commit(snp);
         }},
         {"remove an unknown branch", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             bool r = true;
-            try { r = snp->remove_branch("no-such-branch"); } catch (...) { snp->rollback(); throw; }
+            try { r = snp->remove_branch("no-such-branch"); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
             CHECK_FALSE(r);
-            snp->commit();
+            ::memoria::store::internal::commit(snp);
         }},
         {"begin on an unknown branch", [](StorePtr& st, Entries&) {
-            auto snp = st->begin("no-such-branch");
-            snp->rollback();
+            auto snp = ::memoria::store::internal::begin(*st, "no-such-branch");
+            ::memoria::store::internal::rollback(snp);
         }},
         {"open an unknown branch", [](StorePtr& st, Entries&) {
             auto snp = st->open("no-such-branch");
@@ -213,38 +214,38 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
             if (snp) { find<MapT>(snp, map_id()); }
         }},
         {"branch from main to main", [](StorePtr& st, Entries&) {
-            auto snp = st->branch_from("main", "main");
-            snp->rollback();
+            auto snp = ::memoria::store::internal::branch_from(*st, "main", "main");
+            ::memoria::store::internal::rollback(snp);
         }},
         {"branch to an existing branch", [](StorePtr& st, Entries&) {
-            { auto snp = st->branch_from("main", "b1"); snp->commit(); }
-            auto snp = st->branch_from("main", "b1");
-            snp->rollback();
+            { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b1"); ::memoria::store::internal::commit(snp); }
+            auto snp = ::memoria::store::internal::branch_from(*st, "main", "b1");
+            ::memoria::store::internal::rollback(snp);
         }},
         {"branch from an unknown branch", [](StorePtr& st, Entries&) {
-            auto snp = st->branch_from("no-such-branch", "b2");
-            snp->rollback();
+            auto snp = ::memoria::store::internal::branch_from(*st, "no-such-branch", "b2");
+            ::memoria::store::internal::rollback(snp);
         }},
         {"create an existing container", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
-            try { create(snp, MapT(), map_id()); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            auto snp = ::memoria::store::internal::begin(*st);
+            try { create(snp, MapT(), map_id()); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"drop a container twice, then find it", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id(2));
             CHECK(snp->drop_ctr(map_id(2)));
             CHECK_FALSE(snp->drop_ctr(map_id(2)));
             CHECK_FALSE(snp->find(map_id(2)));
-            snp->commit();
+            ::memoria::store::internal::commit(snp);
         }},
         {"a dropped container's object used", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = create(snp, MapT(), map_id(2));
             map->upsert_key(1, 1);
             snp->drop_ctr(map_id(2));
-            try { map->upsert_key(2, 2); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            try { map->upsert_key(2, 2); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"a read-only snapshot dropped, then read", [](StorePtr& st, Entries&) {
             auto ro = st->open();
@@ -254,59 +255,59 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
             map->for_each([&](auto, auto) { n++; });
         }},
         {"a node size not a power of two", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
-            try { map->set_new_block_size(3000); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            try { map->set_new_block_size(3000); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"a node size of 0", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
-            try { map->set_new_block_size(0); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            try { map->set_new_block_size(0); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"a node size of 1 GiB", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
-            try { map->set_new_block_size(1 << 30); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            try { map->set_new_block_size(1 << 30); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"a node size of 1K, then updates", [](StorePtr& st, Entries& m) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             Entries s = m;
-            try { map->set_new_block_size(1024); } catch (...) { snp->rollback(); throw; }
+            try { map->set_new_block_size(1024); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
             put(snp, s, 0, 3000);
-            snp->commit(); m = s;
+            ::memoria::store::internal::commit(snp); m = s;
         }},
         {"thresholds of 0 and of the maximum", [](StorePtr& st, Entries& m) {
             st->set_cp_allocation_threshold(0);
             st->set_cp_snapshot_threshold(0);
-            for (int c = 0; c < 3; c++) { auto snp = st->begin(); put(snp, m, c * 50, 50); snp->commit(); }
+            for (int c = 0; c < 3; c++) { auto snp = ::memoria::store::internal::begin(*st); put(snp, m, c * 50, 50); ::memoria::store::internal::commit(snp); }
             st->set_cp_allocation_threshold(~uint64_t{0});
             st->set_cp_snapshot_threshold(~uint64_t{0});
-            for (int c = 0; c < 3; c++) { auto snp = st->begin(); put(snp, m, c * 50, 50); snp->commit(); }
+            for (int c = 0; c < 3; c++) { auto snp = ::memoria::store::internal::begin(*st); put(snp, m, c * 50, 50); ::memoria::store::internal::commit(snp); }
         }},
         {"refill limits of 0 and of the maximum", [](StorePtr& st, Entries& m) {
             st->set_pool_refill_limit(0);
-            { auto snp = st->begin(); put(snp, m, 0, 3000); snp->commit(); }
+            { auto snp = ::memoria::store::internal::begin(*st); put(snp, m, 0, 3000); ::memoria::store::internal::commit(snp); }
             st->set_pool_refill_limit(~uint64_t{0});
-            { auto snp = st->begin(); put(snp, m, 3000, 3000); snp->commit(); }
+            { auto snp = ::memoria::store::internal::begin(*st); put(snp, m, 3000, 3000); ::memoria::store::internal::commit(snp); }
         }},
         {"trim with min_run of 0 and of the maximum", [](StorePtr& st, Entries&) {
             st->trim(0);
             st->trim(~uint64_t{0});
         }},
         {"flush with a writer active", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
-            try { st->flush(); } catch (...) { snp->rollback(); throw; }
-            snp->rollback();
+            auto snp = ::memoria::store::internal::begin(*st);
+            try { st->flush(); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
+            ::memoria::store::internal::rollback(snp);
         }},
         {"close with a writer active", [](StorePtr& st, Entries&) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             map->upsert_key(-5, -5);
-            try { st->close(); } catch (...) { snp->rollback(); throw; }
+            try { st->close(); } catch (...) { ::memoria::store::internal::rollback(snp); throw; }
         }, true},
         {"close with a reader active, the reader used after", [](StorePtr& st, Entries&) {
             auto ro = st->open();
@@ -317,7 +318,7 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
         }, true},
         {"use after close", [](StorePtr& st, Entries&) {
             st->close();
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
         }, true},
     };
 
@@ -329,10 +330,10 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 2000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::string what = "(no error)";
         try {
@@ -348,9 +349,9 @@ TEST_CASE("misuse of stores and snapshots fails in the user's terms, the store g
         if (!cs.closes) {
             CHECK(diff(read(st), model) == "");
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 put(snp, model, 10000, 100);
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             CHECK(diff(read(st), model) == "");
             const std::string errors = check(st);
@@ -397,22 +398,22 @@ TEST_CASE("container imports between snapshots and stores", "[store][swmr]")
         StorePtr other = create_device_swmr_store(std::make_unique<RamDevice>(region2.span(), 4ull << 20), kind);
         Entries old_model, model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, old_model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = other->begin();
+            auto snp = ::memoria::store::internal::begin(*other);
             create(snp, MapT(), map_id());
             Entries m;
             put(snp, m, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto old_snp = st->open();
         model = old_model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (variant == 1 || variant == 3) {
                 snp->drop_ctr(map_id());
                 model.clear();
@@ -420,13 +421,13 @@ TEST_CASE("container imports between snapshots and stores", "[store][swmr]")
             else {
                 put(snp, model, 1000, 3000);
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
 
         std::string what = "(no error)";
         Entries expected = model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             try {
                 if (variant == 0) { snp->import_ctr_from(old_snp, map_id()); }
                 else if (variant == 3) { snp->import_new_ctr_from(other->open(), map_id()); }
@@ -441,7 +442,7 @@ TEST_CASE("container imports between snapshots and stores", "[store][swmr]")
             }
             INFO(what);
             REQUIRE_FALSE(snp->is_failed());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         INFO(what);
         // The container present, another store: refused.
@@ -452,11 +453,11 @@ TEST_CASE("container imports between snapshots and stores", "[store][swmr]")
 
         // The source snapshots evicted: more commits.
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (!model.empty() || snp->find(map_id())) {
                 put(snp, model, 20000 + c * 100, 100);
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         try {
             if (variant == 3) {
@@ -493,11 +494,11 @@ TEST_CASE("persistent snapshots removed at random", "[store][swmr]")
         std::vector<UID256> order;
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 2000);
             snp->set_transient(false);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             kept[snp->snapshot_id()] = model;
             order.push_back(snp->snapshot_id());
         }
@@ -505,7 +506,7 @@ TEST_CASE("persistent snapshots removed at random", "[store][swmr]")
         for (int c = 0; c < 60; c++)
         {
             INFO("step " << c);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (order.size() > 2 && rng() % 3 == 0) {
                 // Not the head: the last one.
                 const size_t i = rng() % (order.size() - 1);
@@ -517,7 +518,7 @@ TEST_CASE("persistent snapshots removed at random", "[store][swmr]")
             put(snp, model, static_cast<int64_t>(rng() % 5000), 300);
             const bool persistent = rng() % 2 == 0;
             snp->set_transient(!persistent);
-            snp->commit(rng() % 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, rng() % 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
             if (persistent) {
                 kept[snp->snapshot_id()] = model;
                 order.push_back(snp->snapshot_id());
@@ -537,10 +538,10 @@ TEST_CASE("persistent snapshots removed at random", "[store][swmr]")
         }
         // The head is persistent at the end.
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 0, 10);
             snp->set_transient(false);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             kept[snp->snapshot_id()] = model;
         }
         st->close();
@@ -597,10 +598,10 @@ TEST_CASE("file stores: wrong files and second opens fail with errors", "[store]
         Entries model;
         StorePtr st = create_fn(store);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
 
         fails("opened twice", [&] { return open_fn(store); });
@@ -617,9 +618,9 @@ TEST_CASE("file stores: wrong files and second opens fail with errors", "[store]
 
         // The open store goes on.
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 5000, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(diff(read(st), model) == "");
         st->close();
@@ -655,11 +656,11 @@ TEST_CASE("inspection with arguments out of range", "[store][swmr]")
         AlignedBuffer region(64ull << 20);
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             Entries m;
             put(snp, m, 0, 5000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             st->close();
         }
         StorePtr st = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind, inspect);
@@ -727,16 +728,16 @@ TEST_CASE("file stores bound by max_file_size: refused, committed, removed", "[s
                            : create_swmr_store(path.string(), SWMRParams(2).max_file_size(24));
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         int refused = 0;
         int64_t next = 0;
         for (int c = 0; c < 2000 && refused < 4; c++)
         {
             INFO("commit " << c);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             Entries s = model;
             bool was = false;
@@ -753,11 +754,11 @@ TEST_CASE("file stores bound by max_file_size: refused, committed, removed", "[s
                 s[next] = next;
                 next++;
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             model = std::move(s);
             if (was) {
                 refused++;
-                auto snp2 = st->begin();
+                auto snp2 = ::memoria::store::internal::begin(*st);
                 auto map2 = find<MapT>(snp2, map_id());
                 const auto size = map2->size();
                 try {
@@ -767,7 +768,7 @@ TEST_CASE("file stores bound by max_file_size: refused, committed, removed", "[s
                     FAIL("the removal after a refusal: " << ex.what());
                 }
                 model.erase(std::next(model.begin(), size - size / 3), model.end());
-                snp2->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp2, ConsistencyPoint::YES);
                 next = model.empty() ? 0 : model.rbegin()->first + 1;
             }
         }
@@ -799,10 +800,10 @@ TEST_CASE("two stores from copies of one image, changed apart", "[store][swmr]")
         Entries base;
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(a.span(), 4ull << 20), kind);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, base, 0, 20000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             st->close();
         }
         std::memcpy(b.span().data(), a.span().data(), a.span().size());
@@ -817,14 +818,14 @@ TEST_CASE("two stores from copies of one image, changed apart", "[store][swmr]")
             for (int which = 0; which < 2; which++) {
                 StorePtr& st = which ? sb : sa;
                 Entries& m = which ? mb : ma;
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 auto map = find<MapT>(snp, map_id());
                 for (int k = 0; k < 300; k++) {
                     const int64_t key = static_cast<int64_t>(rng() % 30000);
                     if (rng() % 3 == 0) { map->remove_key(key); m.erase(key); }
                     else { map->upsert_key(key, key * (which + 2) + c); m[key] = key * (which + 2) + c; }
                 }
-                snp->commit(c % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, c % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
             }
             REQUIRE(diff(read(sa), ma) == "");
             REQUIRE(diff(read(sb), mb) == "");
@@ -876,8 +877,8 @@ TEST_CASE("file stores: dropped and failed opens leave no file locked", "[store]
 
             try {
                 auto s = lite ? create_lite_swmr_store(p.string(), SWMRParams(16)) : create_swmr_store(p.string(), SWMRParams(16));
-                auto w = s->begin();
-                w->commit(ConsistencyPoint::YES);
+                auto w = ::memoria::store::internal::begin(*s);
+                ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
                 // Dropped open, without close().
             }
             catch (const std::exception& ex) {
@@ -889,7 +890,7 @@ TEST_CASE("file stores: dropped and failed opens leave no file locked", "[store]
         const fs::path p = dir / "shared";
         {
             auto s = lite ? create_lite_swmr_store(p.string(), SWMRParams(16)) : create_swmr_store(p.string(), SWMRParams(16));
-            s->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(s->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             s->close();
         }
         fs::remove(p);
@@ -915,11 +916,11 @@ TEST_CASE("file stores: a truncated file does not open", "[store][swmr]")
         Entries model;
         {
             auto s = lite ? create_lite_swmr_store(p.string(), SWMRParams(4)) : create_swmr_store(p.string(), SWMRParams(4));
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             create(w, MapT(), map_id());
             // Entries that grow the file past its first size.
             put(w, model, 0, 1000000);
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
             s->close();
         }
         const uint64_t size = fs::file_size(p);
@@ -964,11 +965,11 @@ TEST_CASE("file stores: a size below one allocation step is rounded up", "[store
         const fs::path p = dir / (lite ? "lite" : "cow");
         try {
             auto s = lite ? create_lite_swmr_store(p.string(), SWMRParams(1)) : create_swmr_store(p.string(), SWMRParams(1));
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             Entries model;
             create(w, MapT(), map_id());
             put(w, model, 1, 10);
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
             s->close();
             auto s2 = lite ? open_lite_swmr_store(p.string()) : open_swmr_store(p.string());
             CHECK(read(s2) == model);
@@ -1004,22 +1005,22 @@ TEST_CASE("file stores fill up to max_file_size", "[store][swmr]")
                       : create_swmr_store(p.string(), SWMRParams(init_mb).max_file_size(bound_mb));
         Entries model;
         {
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             create(w, MapT(), map_id());
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         std::string msg;
         for (int64_t from = 0;; from += 5000) {
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             Entries scratch = model;
             try {
                 put(w, scratch, from, 5000);
-                w->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
                 model = std::move(scratch);
             }
             catch (const std::exception& ex) {
                 msg = ex.what();
-                w->rollback();
+                ::memoria::store::internal::rollback(w);
                 break;
             }
         }
@@ -1053,10 +1054,10 @@ TEST_CASE("file stores: a huge max_file_size is no bound", "[store][swmr]")
                       : create_swmr_store(p.string(), SWMRParams(2).max_file_size((1ull << 44) + 1));
         Entries model;
         try {
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             create(w, MapT(), map_id());
             put(w, model, 0, 300000);
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         catch (const std::exception& ex) {
             FAIL_CHECK(ex.what());
@@ -1089,14 +1090,14 @@ TEST_CASE("history: a writer removing its own branch", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        { auto snp = st->branch_from("main", "b1"); snp->commit(); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b1"); ::memoria::store::internal::commit(snp); }
         {
-            auto snp = st->begin("b1");
+            auto snp = ::memoria::store::internal::begin(*st, "b1");
             Entries scratch = model;
             put(snp, scratch, 1000, 100);
             std::string msg = "(no error)";
@@ -1107,13 +1108,13 @@ TEST_CASE("history: a writer removing its own branch", "[store][swmr]")
                 msg = ex.what();
             }
             CHECK(msg.find("the writer's own") != std::string::npos);
-            snp->rollback();
+            ::memoria::store::internal::rollback(snp);
         }
         {
             // From another branch.
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch("b1"));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto has_b1 = [](StorePtr& s) {
             for (auto& b: s->branches()) { if (b == "b1") return true; }
@@ -1150,28 +1151,28 @@ TEST_CASE("history: a reader of a snapshot waiting for eviction", "[store][swmr]
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         UID256 victim;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 0, 3000);   // new values: k + 1 again, new blocks
             if (!oltp) {
                 snp->set_transient(!removed);
             }
             victim = snp->snapshot_id();
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
         }
         const Entries at_victim = model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (removed) {
                 REQUIRE(snp->remove_snapshot(victim));
             }
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
         }
         SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>> r;
         try {
@@ -1183,13 +1184,13 @@ TEST_CASE("history: a reader of a snapshot waiting for eviction", "[store][swmr]
         }
         // Commits that would evict the victim and reuse its blocks.
         for (int c = 0; c < 6; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             for (int64_t k = 0; k < 3000; k++) {
                 map->upsert_key(k, k * 7 + c);
                 model[k] = k * 7 + c;
             }
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         if (r) {
             Entries got;
@@ -1226,7 +1227,7 @@ TEST_CASE("history: snapshots loaded at open are reclaimed when removed", "[stor
         return n;
     };
     auto rewrite = [](StorePtr& st, Entries& model, int64_t salt, bool persistent) {
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(snp, map_id());
         for (int64_t k = 0; k < 20000; k++) {
             map->upsert_key(k, k * 3 + salt);
@@ -1234,7 +1235,7 @@ TEST_CASE("history: snapshots loaded at open are reclaimed when removed", "[stor
         }
         snp->set_transient(!persistent);
         auto id = snp->snapshot_id();
-        snp->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         return id;
     };
     for (SWMRProfileKind kind: {SWMRProfileKind::COW, SWMRProfileKind::COW_LITE})
@@ -1246,9 +1247,9 @@ TEST_CASE("history: snapshots loaded at open are reclaimed when removed", "[stor
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             old = rewrite(st, model, 1, true);
             rewrite(st, model, 2, false);
@@ -1259,13 +1260,13 @@ TEST_CASE("history: snapshots loaded at open are reclaimed when removed", "[stor
         {
             StorePtr st = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 REQUIRE(snp->remove_snapshot(old));
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             for (int c = 0; c < 3; c++) {
-                auto snp = st->begin();
-                snp->commit(ConsistencyPoint::YES);
+                auto snp = ::memoria::store::internal::begin(*st);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             in_session = allocated(st);
             st->close();
@@ -1273,8 +1274,8 @@ TEST_CASE("history: snapshots loaded at open are reclaimed when removed", "[stor
         {
             StorePtr st = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
             for (int c = 0; c < 4; c++) {
-                auto snp = st->begin();
-                snp->commit(ConsistencyPoint::YES);
+                auto snp = ::memoria::store::internal::begin(*st);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             after_reopen = allocated(st);
             CHECK(read(st) == model);
@@ -1298,12 +1299,12 @@ TEST_CASE("container imports from a rolled-back writer", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w1 = st->begin();
+        auto w1 = ::memoria::store::internal::begin(*st);
         {
             Entries m;
             if (!replace) {
@@ -1312,11 +1313,11 @@ TEST_CASE("container imports from a rolled-back writer", "[store][swmr]")
             }
             put(w1, m, 5000, 3000);
         }
-        w1->rollback();
+        ::memoria::store::internal::rollback(w1);
 
         std::string what = "(no error)";
         {
-            auto w2 = st->begin();
+            auto w2 = ::memoria::store::internal::begin(*st);
             try {
                 if (replace) {
                     w2->import_ctr_from(w1, map_id());
@@ -1330,10 +1331,10 @@ TEST_CASE("container imports from a rolled-back writer", "[store][swmr]")
                 what = ex.what();
             }
             if (what == "(no error)") {
-                w2->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(w2, ConsistencyPoint::YES);
             }
             else {
-                w2->rollback();
+                ::memoria::store::internal::rollback(w2);
             }
         }
         INFO(what);
@@ -1361,17 +1362,17 @@ TEST_CASE("history: a rolled-back prepare, then a reader of a queued snapshot", 
         Entries model;
         std::vector<UID256> ids;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>> r1;
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 1000 * (c + 1), 100);
             ids.push_back(snp->snapshot_id());
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
             if (c == 0) {
                 r1 = st->open(ids[0], true);
             }
@@ -1379,11 +1380,11 @@ TEST_CASE("history: a rolled-back prepare, then a reader of a queued snapshot", 
         // The queue: S2 (the head moved past it), then S1 (its reader gone).
         r1.reset();
         {
-            auto w4 = st->begin();
+            auto w4 = ::memoria::store::internal::begin(*st);
             Entries scratch = model;
             put(w4, scratch, 20000, 10);
-            w4->prepare(ConsistencyPoint::YES);
-            w4->rollback();
+            ::memoria::store::internal::prepare(w4, ConsistencyPoint::YES);
+            ::memoria::store::internal::rollback(w4);
         }
         SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>> r2;
         try {
@@ -1391,9 +1392,9 @@ TEST_CASE("history: a rolled-back prepare, then a reader of a queued snapshot", 
         }
         catch (const std::exception&) {}
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 30000, 10);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::vector<uint8_t> image(region.span().begin(), region.span().end());
         st->close();
@@ -1437,16 +1438,16 @@ TEST_CASE("branch_from: OLTP, and an existing branch name", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         if (kind == SWMRProfileKind::OLTP) {
             std::string what = "(no error)";
             try {
-                auto snp = st->branch_from("main", "b");
-                snp->rollback();
+                auto snp = ::memoria::store::internal::branch_from(*st, "main", "b");
+                ::memoria::store::internal::rollback(snp);
             }
             catch (const std::exception& ex) {
                 what = ex.what();
@@ -1456,14 +1457,14 @@ TEST_CASE("branch_from: OLTP, and an existing branch name", "[store][swmr]")
         else {
             Entries feature = model;
             {
-                auto snp = st->branch_from("main", "feature");
+                auto snp = ::memoria::store::internal::branch_from(*st, "main", "feature");
                 put(snp, feature, 500, 10);
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             std::string what = "(no error)";
             try {
-                auto snp = st->branch_from("main", "feature");
-                snp->rollback();
+                auto snp = ::memoria::store::internal::branch_from(*st, "main", "feature");
+                ::memoria::store::internal::rollback(snp);
             }
             catch (const std::exception& ex) {
                 what = ex.what();
@@ -1490,12 +1491,12 @@ TEST_CASE("OLTP: a committed writer kept as a reader", "[store][swmr]")
     ::unsetenv("MEMORIA_SWMR_CACHE_BOUND");
     Entries model;
     {
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         create(snp, MapT(), map_id());
         put(snp, model, 0, 3000);
-        snp->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
     }
-    auto kept = st->begin();
+    auto kept = ::memoria::store::internal::begin(*st);
     {
         auto map = find<MapT>(kept, map_id());
         for (int64_t k = 0; k < 3000; k++) {
@@ -1503,23 +1504,76 @@ TEST_CASE("OLTP: a committed writer kept as a reader", "[store][swmr]")
             model[k] = k + 5;
         }
     }
-    kept->commit(ConsistencyPoint::YES);
+    ::memoria::store::internal::commit(kept, ConsistencyPoint::YES);
     const Entries at_kept = model;
     // Enough commits that the pool refills from the released extents (6
     // did not: the kept writer's blocks were released, not yet reused).
     for (int c = 0; c < 80; c++) {
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(snp, map_id());
         for (int64_t k = 0; k < 3000; k++) {
             map->upsert_key(k, k * 11 + c);
             model[k] = k * 11 + c;
         }
-        snp->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
     }
     Entries got;
     try {
         auto map = find<MapT>(kept, map_id());
         map->for_each([&](auto k, auto v) { got[k] = v; });
+    }
+    catch (const std::exception& ex) {
+        FAIL_CHECK(ex.what());
+    }
+    CHECK(diff(got, at_kept) == "");
+    kept.reset();
+    CHECK(read(st) == model);
+    st->close();
+}
+
+// M-R20 (M-R17's open item): a container got in a write() outlives it; the
+// committed writer is a reader of its snapshot while it lives (RC1), so
+// QUEUE reclamation keeps the blocks it reaches.
+TEST_CASE("OLTP: a container that outlives its write() reads its snapshot", "[store][swmr]")
+{
+    introspect::store::init_memoria();
+    AlignedBuffer region(12ull << 20);
+    ::setenv("MEMORIA_SWMR_CACHE_BOUND", "65536", 1);
+    StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), SWMRProfileKind::OLTP);
+    ::unsetenv("MEMORIA_SWMR_CACHE_BOUND");
+    Entries model;
+    value_or_throw(st->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto map = create(snp, MapT(), map_id());
+        for (int64_t k = 0; k < 3000; k++) {
+            map->upsert_key(k, k);
+            model[k] = k;
+        }
+    }));
+    decltype(find<MapT>(std::declval<StorePtr&>()->open(), map_id())) kept;
+    value_or_throw(st->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto map = find<MapT>(snp, map_id());
+        kept = map;
+        for (int64_t k = 0; k < 3000; k++) {
+            map->upsert_key(k, k + 5);
+            model[k] = k + 5;
+        }
+    }));
+    const Entries at_kept = model;
+    for (int c = 0; c < 80; c++) {
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
+            for (int64_t k = 0; k < 3000; k++) {
+                map->upsert_key(k, k * 11 + c);
+                model[k] = k * 11 + c;
+            }
+        }));
+    }
+    Entries got;
+    try {
+        kept->for_each([&](auto k, auto v) { got[k] = v; });
     }
     catch (const std::exception& ex) {
         FAIL_CHECK(ex.what());
@@ -1552,14 +1606,14 @@ TEST_CASE("device stores of odd sizes", "[store][swmr]")
         Entries model;
         try {
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             for (int c = 0; c < 12; c++) {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 put(snp, model, c * 20000, 20000);
-                snp->commit(c % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, c % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
             }
         }
         catch (const std::exception& ex) {
@@ -1590,17 +1644,17 @@ TEST_CASE("a prepared writer rolled back after close()", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         Entries scratch = model;
         put(w, scratch, 1000, 100);
-        w->prepare(ConsistencyPoint::YES);
+        ::memoria::store::internal::prepare(w, ConsistencyPoint::YES);
         try { st->close(); } catch (const std::exception&) {}
-        try { w->rollback(); } catch (const std::exception&) {}
+        try { ::memoria::store::internal::rollback(w); } catch (const std::exception&) {}
         w.reset();
         st.reset();
         StorePtr st2 = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
@@ -1623,15 +1677,15 @@ TEST_CASE("history: a snapshot opened between prepare and commit", "[store][swmr
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         UID256 s1;
         Entries at_s1;
         for (int c = 0; c < 2; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             for (int64_t k = 0; k < 3000; k++) {
                 map->upsert_key(k, k * 3 + c);
@@ -1641,31 +1695,31 @@ TEST_CASE("history: a snapshot opened between prepare and commit", "[store][swmr
                 s1 = snp->snapshot_id();
                 at_s1 = model;
             }
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
         }
         SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>> r;
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(w, map_id());
             for (int64_t k = 0; k < 3000; k++) {
                 map->upsert_key(k, k * 5);
                 model[k] = k * 5;
             }
-            w->prepare(ConsistencyPoint::YES);
+            ::memoria::store::internal::prepare(w, ConsistencyPoint::YES);
             try {
                 r = st->open(s1, true);
             }
             catch (const std::exception&) {}
-            w->commit();
+            ::memoria::store::internal::commit(w);
         }
         for (int c = 0; c < 6; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             for (int64_t k = 0; k < 3000; k++) {
                 map->upsert_key(k, k * 7 + c);
                 model[k] = k * 7 + c;
             }
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         if (r) {
             Entries got;
@@ -1702,14 +1756,14 @@ TEST_CASE("a refused writer commits with dead-ID sweeps due", "[store][swmr]")
         auto s = create_swmr_store(p.string(), SWMRParams(init_mb).max_file_size(bound_mb));
         Entries model;
         {
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             create(w, MapT(), map_id());
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         bool refused = false;
         std::string failure;
         for (int round = 0; round < 400 && !refused && failure.empty(); round++) {
-            auto w = s->begin();
+            auto w = ::memoria::store::internal::begin(*s);
             auto map = find<MapT>(w, map_id());
             Entries scratch = model;
             try {
@@ -1725,7 +1779,7 @@ TEST_CASE("a refused writer commits with dead-ID sweeps due", "[store][swmr]")
                 INFO("refused: " << ex.what());
             }
             try {
-                w->commit(round % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                ::memoria::store::internal::commit(w, round % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
                 if (!refused) {
                     model = std::move(scratch);
                 }
@@ -1736,7 +1790,7 @@ TEST_CASE("a refused writer commits with dead-ID sweeps due", "[store][swmr]")
             }
             catch (const std::exception& ex) {
                 failure = ex.what();
-                try { w->rollback(); } catch (...) {}
+                try { ::memoria::store::internal::rollback(w); } catch (...) {}
             }
         }
         INFO("commit failed: " << failure);
@@ -1780,10 +1834,10 @@ TEST_CASE("history: removing two branches that share a fork point", "[store][swm
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::vector<UID256> removed;
         auto persistent_commit = [&](SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>>& snp, int64_t from) {
@@ -1791,31 +1845,31 @@ TEST_CASE("history: removing two branches that share a fork point", "[store][swm
             put(snp, scratch, from, 50);
             snp->set_transient(false);
             removed.push_back(snp->snapshot_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         };
-        { auto snp = st->branch_from("main", "b"); persistent_commit(snp, 1000); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b"); persistent_commit(snp, 1000); }
         UID256 b2;
-        { auto snp = st->begin("b"); persistent_commit(snp, 2000); b2 = removed.back(); }
-        { auto snp = st->begin("b"); persistent_commit(snp, 3000); }
-        { auto snp = st->branch_from(b2, "c"); persistent_commit(snp, 4000); }
+        { auto snp = ::memoria::store::internal::begin(*st, "b"); persistent_commit(snp, 2000); b2 = removed.back(); }
+        { auto snp = ::memoria::store::internal::begin(*st, "b"); persistent_commit(snp, 3000); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, b2, "c"); persistent_commit(snp, 4000); }
         const std::string first = c_first ? "c" : "b", second = c_first ? "b" : "c";
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch(first));
             if (same_writer) {
                 CHECK(snp->remove_branch(second));
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         if (!same_writer) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch(second));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (const auto& id: removed) {
             CHECK_FALSE(in_history(st, id));
@@ -1824,9 +1878,9 @@ TEST_CASE("history: removing two branches that share a fork point", "[store][swm
         st.reset();
         StorePtr st2 = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
         for (int c = 0; c < 3; c++) {
-            auto snp = st2->begin();
+            auto snp = ::memoria::store::internal::begin(*st2);
             put(snp, model, 20000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (const auto& id: removed) {
             CHECK_FALSE(in_history(st2, id));
@@ -1847,10 +1901,10 @@ TEST_CASE("history: removing the root snapshot", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (c == 0) create(snp, MapT(), map_id());
             put(snp, model, c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto snaps = st->snapshots("main");
         REQUIRE((snaps && !snaps->empty()));
@@ -1859,21 +1913,21 @@ TEST_CASE("history: removing the root snapshot", "[store][swmr]")
         bool removed = false;
         std::string refusal;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             try {
                 removed = snp->remove_snapshot(root);
             }
             catch (const std::exception& ex) {
                 refusal = ex.what();
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         INFO(refusal);
         CHECK(refusal.find("the history's root") != std::string::npos);
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 1000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         if (removed) {
             CHECK_FALSE(in_history(st, root));
@@ -1897,14 +1951,14 @@ TEST_CASE("history changes of a writer that is not active", "[store][swmr]")
         Entries model;
         UID256 older;
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             if (c == 0) create(snp, MapT(), map_id());
             put(snp, model, c * 100, 50);
             snp->set_transient(false);
             if (c == 1) older = snp->snapshot_id();
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        { auto snp = st->branch_from("main", "b"); snp->commit(); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b"); ::memoria::store::internal::commit(snp); }
         auto refused = [](auto&& fn) {
             try { fn(); }
             catch (const std::exception& ex) {
@@ -1913,19 +1967,19 @@ TEST_CASE("history changes of a writer that is not active", "[store][swmr]")
             return false;
         };
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             put(w, model, 1000, 50);
-            w->prepare(ConsistencyPoint::YES);
+            ::memoria::store::internal::prepare(w, ConsistencyPoint::YES);
             CHECK(refused([&] { w->set_transient(false); }));
             CHECK(refused([&] { w->remove_snapshot(older); }));
             CHECK(refused([&] { w->remove_branch("b"); }));
-            w->commit();
+            ::memoria::store::internal::commit(w);
             CHECK(refused([&] { w->set_transient(true); }));
             CHECK(refused([&] { w->remove_snapshot(older); }));
         }
         {
-            auto w = st->begin();
-            w->rollback();
+            auto w = ::memoria::store::internal::begin(*st);
+            ::memoria::store::internal::rollback(w);
             CHECK(refused([&] { w->remove_branch("b"); }));
         }
         CHECK(in_history(st, older));
@@ -1946,17 +2000,17 @@ TEST_CASE("branch names too long for the superblock", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         const U8String name(4000, 'x');
         uint64_t code = 0;
         std::string msg;
         try {
-            auto snp = st->branch_from("main", name);
-            snp->commit();
+            auto snp = ::memoria::store::internal::branch_from(*st, "main", name);
+            ::memoria::store::internal::commit(snp);
         }
         catch (const ErrorException& ex) {
             code = static_cast<uint64_t>(error_code(ex.error()));
@@ -1969,9 +2023,9 @@ TEST_CASE("branch names too long for the superblock", "[store][swmr]")
         CHECK(code == static_cast<uint64_t>(ErrorCode::INVALID_ARGUMENT));
         CHECK(msg.find("a branch name is") != std::string::npos);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(read(st) == model);
         st->close();
@@ -1990,10 +2044,10 @@ TEST_CASE("containers with the system containers' IDs", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto source = st->open();
         for (const auto& id: {swmr::DirectoryCtrID, swmr::AllocationMapCtrID, swmr::HistoryCtrID, swmr::BlockMapCtrID})
@@ -2009,12 +2063,12 @@ TEST_CASE("containers with the system containers' IDs", "[store][swmr]")
                 }
                 return "accepted";
             };
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             CHECK(outcome([&] { create(w, MapT(), id); }) == "refused");
             CHECK(outcome([&] { w->import_ctr_from(source, id); }) == "refused");
             CHECK(outcome([&] { w->import_new_ctr_from(source, id); }) == "refused");
             put(w, model, 1000, 10);
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
             model = read(st);
         }
         source.reset();
@@ -2043,14 +2097,14 @@ TEST_CASE("OLTP copy_to(): the copy's first consistency point keeps its header",
     {
         auto st = create_oltp_store(src.string(), SWMRParams(8));
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 6; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, (c % 3) * 1000, 800);
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         st->copy_to(U8String(copy.string()), false);
         st->close();
@@ -2078,9 +2132,9 @@ TEST_CASE("OLTP copy_to(): the copy's first consistency point keeps its header",
     {
         auto st = open_oltp_store(copy.string());
         CHECK(read_snapshot(st->open()) == model);
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         put(snp, model, 5000, 10);
-        snp->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         CHECK(slot_bytes(valid_slot) == before);
         st->close();
     }
@@ -2105,20 +2159,20 @@ TEST_CASE("check() under the fiber's own writer", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, c * 500, 2000);
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         put(w, model, 100, 2000);
         if (prepared) {
-            w->prepare(ConsistencyPoint::YES);
+            ::memoria::store::internal::prepare(w, ConsistencyPoint::YES);
         }
         std::string errors, refusal;
         try {
@@ -2130,7 +2184,7 @@ TEST_CASE("check() under the fiber's own writer", "[store][swmr]")
         INFO("refusal: " << refusal);
         INFO("findings: " << errors);
         CHECK(errors.empty());
-        w->commit();
+        ::memoria::store::internal::commit(w);
         CHECK(check(st).empty());
         CHECK(read(st) == model);
         st->close();
@@ -2150,26 +2204,26 @@ TEST_CASE("a refused writer commits while evicting many snapshots", "[store][swm
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 2ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::vector<UID256> snaps;
         for (int c = 0; c < 400; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, (c % 50) * 10, 10);
             snp->set_transient(false);
             snaps.push_back(snp->snapshot_id());
-            snp->commit(c % 50 == 49 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c % 50 == 49 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             for (size_t c = 0; c + 1 < snaps.size(); c++) {
                 snp->remove_snapshot(snaps[c]);
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(w, map_id());
         bool refused = false;
         for (int64_t k = 100000; k < 100000 + 2000000 && !refused; k++) {
@@ -2184,11 +2238,11 @@ TEST_CASE("a refused writer commits while evicting many snapshots", "[store][swm
         CHECK(refused);
         std::string failure;
         try {
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         catch (const std::exception& ex) {
             failure = ex.what();
-            try { w->rollback(); } catch (...) {}
+            try { ::memoria::store::internal::rollback(w); } catch (...) {}
         }
         INFO(failure);
         CHECK(failure.empty());
@@ -2228,10 +2282,10 @@ TEST_CASE("containers a snapshot does not have", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         const CtrID other = CtrID::make_random();
         {
@@ -2242,12 +2296,12 @@ TEST_CASE("containers a snapshot does not have", "[store][swmr]")
             CHECK(got == "none");
         }
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             std::string res = outcome_of([&] { auto n = w->ctr_type_name_for(other); CHECK_FALSE(n); });
             CHECK(res == "accepted");
             res = outcome_of([&] { find_or_create(w, MapT(), other)->upsert_key(1, 2); });
             CHECK(res == "accepted");
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         CHECK(check(st).empty());
         st->close();
@@ -2265,15 +2319,15 @@ TEST_CASE("drop and find of the system containers", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (const auto& id: {swmr::DirectoryCtrID, swmr::AllocationMapCtrID, swmr::HistoryCtrID, swmr::BlockMapCtrID})
         {
             INFO("kind " << static_cast<int>(kind) << ", id " << id.to_u8().to_std_string());
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             std::string res = outcome_of([&] { w->drop_ctr(id); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::INVALID_ARGUMENT));
@@ -2281,7 +2335,7 @@ TEST_CASE("drop and find of the system containers", "[store][swmr]")
             INFO(res);
             CHECK(is_code(res, ErrorCode::INVALID_ARGUMENT));
             put(w, model, 1000, 10);
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
         CHECK(read(st) == model);
         CHECK(check(st).empty());
@@ -2302,7 +2356,7 @@ TEST_CASE("containers referencing each other are dropped", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         const CtrID a = CtrID::make_random(), b = CtrID::make_random();
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto ca = create(snp, MapT(), a);
             ca->upsert_key(1, 1);
             if (self) {
@@ -2314,14 +2368,14 @@ TEST_CASE("containers referencing each other are dropped", "[store][swmr]")
                 ca->set_ctr_reference("b", b);
                 cb->set_ctr_reference("a", a);
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             std::string res = outcome_of([&] { snp->drop_ctr(a); });
             INFO(res);
             CHECK(res == "accepted");
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(check(st).empty());
         st->close();
@@ -2340,63 +2394,22 @@ TEST_CASE("a container property larger than the largest node", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(w, map_id());
         std::string res = outcome_of([&] { map->set_ctr_property("big", U8String(3ull << 20, 'x')); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::INVALID_ARGUMENT));
         put(w, model, 1000, 10);
-        w->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         CHECK(read(st) == model);
         CHECK(check(st).empty());
         st->close();
     }
-}
-
-// OLTP modify(): a lambda that throws after prepare() (or after committing
-// itself) leaves no writer behind; the next modify() and begin() work.
-TEST_CASE("OLTP modify() with a lambda that throws past ACTIVE", "[store][swmr]")
-{
-    introspect::store::init_memoria();
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-modify";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    auto st = create_oltp_store((dir / "store").string(), SWMRParams(8));
-    Entries model;
-    st->modify([&](auto snp) { create(snp, MapT(), map_id()); put(snp, model, 0, 10); });
-    std::string first;
-    try {
-        st->modify([&](auto snp) {
-            Entries scratch = model;
-            put(snp, scratch, 100, 10);
-            snp->prepare(ConsistencyPoint::YES);
-            throw std::runtime_error("the lambda fails");
-        });
-    }
-    catch (const std::exception& ex) { first = ex.what(); }
-    CHECK(first == "the lambda fails");
-    std::string next = "ok";
-    try {
-        st->modify([&](auto snp) { put(snp, model, 200, 10); });
-    }
-    catch (const std::exception& ex) { next = ex.what(); }
-    CHECK(next == "ok");
-    // The lambda commits itself: modify() does not fail after the work.
-    std::string self_commit = "ok";
-    try {
-        st->modify([&](auto snp) { put(snp, model, 300, 10); snp->commit(ConsistencyPoint::YES); });
-    }
-    catch (const std::exception& ex) { self_commit = ex.what(); }
-    CHECK(self_commit == "ok");
-    CHECK(read_snapshot(st->open()) == model);
-    st->close();
-    fs::remove_all(dir);
 }
 
 // BC13: a rolled-back writer's blocks are not written later: a range trim()
@@ -2413,16 +2426,16 @@ TEST_CASE("a rolled-back writer's blocks are not written later", "[store][swmr]"
         st->set_trim(SWMRTrimPolicy{.mode = SWMRTrimMode::OFF});
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             Entries scratch = model;
             put(w, scratch, 1000, 200000);
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         st->trim(0);
         auto discarded_pages = [&] {
@@ -2441,9 +2454,9 @@ TEST_CASE("a rolled-back writer's blocks are not written later", "[store][swmr]"
         INFO("discarded pages after trim: " << before);
         REQUIRE(before > 1000);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10, 5);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         const size_t after = discarded_pages();
         INFO("after the next consistency point: " << after);
@@ -2467,10 +2480,10 @@ TEST_CASE("trim() discards a range again after it was reused", "[store][swmr]")
         const CtrID big = CtrID::make_random();
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto discarded_pages = [&] {
             size_t n = 0;
@@ -2487,21 +2500,21 @@ TEST_CASE("trim() discards a range again after it was reused", "[store][swmr]")
         st->trim(0);
         const size_t first = discarded_pages();
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = create(snp, MapT(), big);
             for (int64_t k = 0; k < 300000; k++) map->upsert_key(k, k);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         const size_t filled = discarded_pages();
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             snp->drop_ctr(big);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10 + c, 1);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         st->trim(0);
         const size_t again = discarded_pages();
@@ -2524,26 +2537,26 @@ TEST_CASE("error codes of misuse and damage", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 10);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto w = st->begin();
-            std::string res = outcome_of([&] { st->begin(); });
+            auto w = ::memoria::store::internal::begin(*st);
+            std::string res = outcome_of([&] { ::memoria::store::internal::begin(*st); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         if (kind == SWMRProfileKind::OLTP) {
-            std::string res = outcome_of([&] { st->begin("x"); });
+            std::string res = outcome_of([&] { ::memoria::store::internal::begin(*st, "x"); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::UNSUPPORTED));
         }
         st->close();
         {
-            std::string res = outcome_of([&] { st->begin(); });
+            std::string res = outcome_of([&] { ::memoria::store::internal::begin(*st); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
             res = outcome_of([&] { st->open(); });
@@ -2570,14 +2583,14 @@ TEST_CASE("a store cut short at any size", "[store][swmr]")
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             for (int c = 0; c < 12; c++) {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 put(snp, model, c * 20000, 20000);
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             st->close();
         }
@@ -2612,10 +2625,10 @@ TEST_CASE("check() over damaged blocks reports findings", "[store][swmr]")
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
                 put(snp, model, 0, 30000);
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             st->close();
         }
@@ -2665,10 +2678,10 @@ TEST_CASE("a reader scanning after close()", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 8ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 200000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto ro = st->open();
         auto map = find<MapT>(ro, map_id());
@@ -2696,17 +2709,17 @@ TEST_CASE("a prepared writer committed after close()", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         Entries scratch = model;
         put(w, scratch, 1000, 100);
-        w->prepare(ConsistencyPoint::NO);
+        ::memoria::store::internal::prepare(w, ConsistencyPoint::NO);
         st->close();
-        std::string res = outcome_of([&] { w->commit(); });
+        std::string res = outcome_of([&] { ::memoria::store::internal::commit(w); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::CONFLICT));
     }
@@ -2726,10 +2739,10 @@ TEST_CASE("trim() after a rollback that wrote back", "[store][swmr]")
         st->set_trim(SWMRTrimPolicy{.mode = SWMRTrimMode::OFF});
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto discarded_pages = [&] {
             size_t n = 0;
@@ -2746,10 +2759,10 @@ TEST_CASE("trim() after a rollback that wrote back", "[store][swmr]")
         st->trim(0);
         const size_t first = discarded_pages();
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             Entries scratch = model;
             put(w, scratch, 1000, 200000);
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         const size_t written = discarded_pages();
         st->trim(0);
@@ -2783,18 +2796,18 @@ TEST_CASE("the first AUTO commit after an open", "[store][swmr]")
         };
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             st->close();
         }
         StorePtr st = open_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
         const auto before = cp_sequence(st);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 1000, 10);
-            snp->commit(ConsistencyPoint::AUTO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::AUTO);
         }
         CHECK(cp_sequence(st) == before);
         CHECK(read(st) == model);
@@ -2815,15 +2828,15 @@ TEST_CASE("check() over damaged blocks of older snapshots", "[store][swmr]")
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
                 put(snp, model, 0, 20000);
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             for (int c = 0; c < 4; c++) {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 put(snp, model, 100000 + c * 1000, 1000);
-                snp->commit(c == 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                ::memoria::store::internal::commit(snp, c == 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
             }
             st->close();
         }
@@ -2868,15 +2881,15 @@ TEST_CASE("the head reads the same after check() walked a damaged older snapshot
     {
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 20000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 100000 + c * 1000, 1000);
-            snp->commit(c == 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c == 3 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         st->close();
     }
@@ -2930,14 +2943,14 @@ TEST_CASE("growth up to a small max_file_size", "[store][swmr]")
             StorePtr st = lite ? create_lite_swmr_store(path.string(), SWMRParams(2).max_file_size(bound))
                                : create_swmr_store(path.string(), SWMRParams(2).max_file_size(bound));
             {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             int64_t next = 0;
             bool full = false;
             for (int c = 0; c < 400 && !full; c++) {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 auto map = find<MapT>(snp, map_id());
                 for (int k = 0; k < 2000; k++) {
                     try {
@@ -2949,8 +2962,8 @@ TEST_CASE("growth up to a small max_file_size", "[store][swmr]")
                         break;
                     }
                 }
-                if (snp->is_failed()) { snp->rollback(); break; }
-                snp->commit(ConsistencyPoint::YES);
+                if (snp->is_failed()) { ::memoria::store::internal::rollback(snp); break; }
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             st->close();
             const uint64_t size = fs::file_size(path);
@@ -2976,10 +2989,10 @@ TEST_CASE("OLTP copy_to() that fails leaves nothing", "[store][swmr]")
     {
         auto st = create_oltp_store(src.string(), SWMRParams(8));
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 60000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         st->close();
     }
@@ -3042,10 +3055,10 @@ TEST_CASE("OLTP copy_to(compaction) within the cache bound", "[store][swmr]")
     {
         auto st = create_oltp_store(src.string(), SWMRParams(8));
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 400000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         st->copy_to(U8String(copy.string()), true);
         st->close();
@@ -3101,17 +3114,17 @@ TEST_CASE("snapshot superblocks: IDs, positions, sequences", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 8ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::set<uint64_t> cps;   // sequences of the consistency points
         for (int c = 0; c < 24; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, c * 500, 300);
             snp->set_transient(false);
             const bool cp = c % 3 == 0;
-            snp->commit(cp ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, cp ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         const auto history = st->history_info();
         REQUIRE(history.size() >= 20);
@@ -3163,20 +3176,20 @@ TEST_CASE("an import over a container open in the snapshot", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 1000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto old_snp = st->open();
         Entries later = model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, later, 5000, 1000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             REQUIRE(map);
             std::string res = outcome_of([&] { snp->import_ctr_from(old_snp, map_id()); });
@@ -3186,7 +3199,7 @@ TEST_CASE("an import over a container open in the snapshot", "[store][swmr]")
             map->upsert_key(99999, 1);
             later[99999] = 1;
             map.reset();
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         old_snp.reset();
         CHECK(read(st) == later);
@@ -3208,10 +3221,10 @@ TEST_CASE("history: a removed branch's name used again", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::vector<UID256> removed;
         auto persistent_commit = [&](SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>>& snp, int64_t from) {
@@ -3219,35 +3232,35 @@ TEST_CASE("history: a removed branch's name used again", "[store][swmr]")
             put(snp, scratch, from, 50);
             snp->set_transient(false);
             removed.push_back(snp->snapshot_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         };
-        { auto snp = st->branch_from("main", "b"); persistent_commit(snp, 1000); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b"); persistent_commit(snp, 1000); }
         const UID256 b1 = removed.back();
-        { auto snp = st->begin("b"); persistent_commit(snp, 2000); }
-        { auto snp = st->branch_from(b1, "c"); persistent_commit(snp, 3000); }
-        { auto snp = st->branch_from(b1, "d"); persistent_commit(snp, 4000); }
+        { auto snp = ::memoria::store::internal::begin(*st, "b"); persistent_commit(snp, 2000); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, b1, "c"); persistent_commit(snp, 3000); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, b1, "d"); persistent_commit(snp, 4000); }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch("b"));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
             // "b" again, from main's head.
-            auto snp = st->begin("b");
+            auto snp = ::memoria::store::internal::begin(*st, "b");
             Entries scratch = model;
             put(snp, scratch, 5000, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch("c"));
             CHECK(snp->remove_branch("d"));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (const auto& id: removed) {
             INFO("snapshot " << id);
@@ -3270,16 +3283,16 @@ TEST_CASE("history: removing another branch's head", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         UID256 b1, b2;
-        { auto snp = st->branch_from("main", "b"); snp->set_transient(false); b1 = snp->snapshot_id(); Entries s = model; put(snp, s, 1000, 50); snp->commit(ConsistencyPoint::YES); }
-        { auto snp = st->begin("b"); snp->set_transient(false); b2 = snp->snapshot_id(); Entries s = model; put(snp, s, 2000, 50); snp->commit(ConsistencyPoint::YES); }
+        { auto snp = ::memoria::store::internal::branch_from(*st, "main", "b"); snp->set_transient(false); b1 = snp->snapshot_id(); Entries s = model; put(snp, s, 1000, 50); ::memoria::store::internal::commit(snp, ConsistencyPoint::YES); }
+        { auto snp = ::memoria::store::internal::begin(*st, "b"); snp->set_transient(false); b2 = snp->snapshot_id(); Entries s = model; put(snp, s, 2000, 50); ::memoria::store::internal::commit(snp, ConsistencyPoint::YES); }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             std::string what;
             try {
                 snp->remove_snapshot(b2);
@@ -3292,12 +3305,12 @@ TEST_CASE("history: removing another branch's head", "[store][swmr]")
             CHECK(what.find("head of branch 'b'") != std::string::npos);
             // Its parent is not a head: removed.
             CHECK(snp->remove_snapshot(b1));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK_FALSE(in_history(st, b1));
         auto head = st->open("b");
@@ -3338,10 +3351,10 @@ TEST_CASE("error codes of misuse, round 7", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         std::string res = outcome_of([&] { st->open(UID256::make_random()); });
         INFO(res);
@@ -3349,36 +3362,36 @@ TEST_CASE("error codes of misuse, round 7", "[store][swmr]")
         res = outcome_of([&] { st->open(U8String("no-such-branch")); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::NOT_FOUND));
-        res = outcome_of([&] { st->branch_from(UID256::make_random(), "x")->rollback(); });
+        res = outcome_of([&] { ::memoria::store::internal::rollback(::memoria::store::internal::branch_from(*st, UID256::make_random(), "x")); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::NOT_FOUND));
         {
-            auto w = st->begin();
-            w->commit(ConsistencyPoint::NO);
-            res = outcome_of([&] { w->commit(ConsistencyPoint::NO); });
+            auto w = ::memoria::store::internal::begin(*st);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::NO);
+            res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::NO); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
         }
         {
-            auto w = st->begin();
-            w->rollback();
-            res = outcome_of([&] { w->commit(ConsistencyPoint::NO); });
+            auto w = ::memoria::store::internal::begin(*st);
+            ::memoria::store::internal::rollback(w);
+            res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::NO); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
         }
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             res = outcome_of([&] { st->trim(); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         {
-            auto w = st->branch_from("main", "b");
+            auto w = ::memoria::store::internal::branch_from(*st, "main", "b");
             res = outcome_of([&] { w->remove_branch("main"); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         st->close();
     }
@@ -3407,13 +3420,13 @@ TEST_CASE("open_oltp_store() of a counters store changes nothing", "[store][swmr
     {
         auto s = create_lite_swmr_store(p.string(), SWMRParams(16));
         Entries model;
-        auto w = s->begin();
+        auto w = ::memoria::store::internal::begin(*s);
         create(w, MapT(), map_id());
         put(w, model, 0, 50);
-        w->commit(ConsistencyPoint::YES);
-        auto w2 = s->begin();
+        ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
+        auto w2 = ::memoria::store::internal::begin(*s);
         put(w2, model, 100, 50);
-        w2->commit(ConsistencyPoint::NO);
+        ::memoria::store::internal::commit(w2, ConsistencyPoint::NO);
         s->flush();
         // Dropped without close(): the header stays as flush() left it.
     }
@@ -3440,7 +3453,7 @@ TEST_CASE("a create refused for its size keeps the device", "[store][swmr]")
         AlignedBuffer region(8ull << 20);
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
-            st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             st->close();
         }
         std::string res = outcome_of([&] {
@@ -3467,32 +3480,32 @@ TEST_CASE("begin(branch) waiting for another fiber's writer", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         UID256 b_head;
         std::string res3, res2;
         fibers::fiber f3([&] {
             res3 = outcome_of([&] {
-                auto b = st->branch_from("main", "b");
+                auto b = ::memoria::store::internal::branch_from(*st, "main", "b");
                 b_head = b->snapshot_id();
-                b->commit(ConsistencyPoint::NO);
+                ::memoria::store::internal::commit(b, ConsistencyPoint::NO);
             });
         });
         fibers::fiber f2([&] {
             fibers::this_fiber::yield();
             res2 = outcome_of([&] {
-                auto b = st->begin("b");
-                b->commit(ConsistencyPoint::NO);
+                auto b = ::memoria::store::internal::begin(*st, "b");
+                ::memoria::store::internal::commit(b, ConsistencyPoint::NO);
             });
         });
         for (int y = 0; y < 10; y++) {
             fibers::this_fiber::yield();
         }
-        w->commit(ConsistencyPoint::NO);
+        ::memoria::store::internal::commit(w, ConsistencyPoint::NO);
         f3.join();
         f2.join();
         INFO(res3 << " / " << res2);
@@ -3509,7 +3522,7 @@ TEST_CASE("superblock_info() past the end of the address space", "[store][swmr]"
     introspect::store::init_memoria();
     AlignedBuffer region(64ull << 20);
     StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), SWMRProfileKind::COW_LITE);
-    st->begin()->commit(ConsistencyPoint::YES);
+    value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
     for (uint64_t pos: {~uint64_t{0} - 4095, ~uint64_t{0} - 8191, uint64_t{1} << 63}) {
         INFO("pos " << pos);
         std::string res = outcome_of([&] { CHECK_FALSE(st->superblock_info(pos).has_value()); });
@@ -3529,8 +3542,8 @@ TEST_CASE("a branch name of the largest size", "[store][swmr]")
         const std::string name(1024, 'n');
         {
             StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
-            st->begin()->commit(ConsistencyPoint::YES);
-            std::string res = outcome_of([&] { st->branch_from("main", U8String(name))->commit(ConsistencyPoint::YES); });
+            value_or_throw(st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
+            std::string res = outcome_of([&] { ::memoria::store::internal::commit(::memoria::store::internal::branch_from(*st, "main", U8String(name)), ConsistencyPoint::YES); });
             INFO(res);
             CHECK(res == "accepted");
             st->close();
@@ -3561,11 +3574,11 @@ TEST_CASE("a full store and a container's larger new nodes", "[store][swmr]")
         auto st = lite ? create_lite_swmr_store(p.string(), SWMRParams(2).max_file_size(4))
                        : create_swmr_store(p.string(), SWMRParams(2).max_file_size(4));
         {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             create(w, MapT(), map_id());
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(w, map_id());
         map->set_new_block_size(1 << 20);
         std::string res;
@@ -3578,7 +3591,7 @@ TEST_CASE("a full store and a container's larger new nodes", "[store][swmr]")
         }
         INFO(res << " at " << k);
         CHECK(is_code(res, ErrorCode::OUT_OF_SPACE));
-        res = outcome_of([&] { w->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         st->close();
@@ -3601,25 +3614,25 @@ TEST_CASE("a rolled-back writer's container", "[store][swmr]")
         ::unsetenv("MEMORIA_SWMR_CACHE_BOUND");
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w1 = st->begin();
+        auto w1 = ::memoria::store::internal::begin(*st);
         auto m1 = find<MapT>(w1, map_id());
         for (int64_t k = 0; k < 5000; k++) {
             m1->upsert_key(k, k + 1);
         }
-        w1->rollback();
+        ::memoria::store::internal::rollback(w1);
         {
-            auto w2 = st->begin();
+            auto w2 = ::memoria::store::internal::begin(*st);
             auto m2 = find<MapT>(w2, map_id());
             for (int64_t k = 0; k < 5000; k++) {
                 m2->upsert_key(k, k * 3);
                 model[k] = k * 3;
             }
-            w2->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(w2, ConsistencyPoint::NO);
         }
         std::string res = outcome_of([&] {
             Entries got;
@@ -3647,18 +3660,18 @@ TEST_CASE("a container used after drop_ctr()", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         auto m = find<MapT>(snp, map_id());
         snp->drop_ctr(map_id());
         std::string res = outcome_of([&] { m->upsert_key(1, 1); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::NOT_FOUND));
-        res = outcome_of([&] { snp->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(snp, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         st->close();
@@ -3673,17 +3686,17 @@ TEST_CASE("create() of a container open in the snapshot", "[store][swmr]")
     StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), SWMRProfileKind::COW_LITE);
     Entries model;
     {
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         create(snp, MapT(), map_id());
         put(snp, model, 0, 100);
-        snp->commit(ConsistencyPoint::YES);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
     }
-    auto snp = st->begin();
+    auto snp = ::memoria::store::internal::begin(*st);
     auto m = find<MapT>(snp, map_id());
     std::string res = outcome_of([&] { create(snp, MapT(), map_id()); });
     INFO(res);
     CHECK(is_code(res, ErrorCode::CONFLICT));
-    snp->rollback();
+    ::memoria::store::internal::rollback(snp);
     st->close();
 }
 
@@ -3717,24 +3730,24 @@ TEST_CASE("imports into a full store", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             create(snp, MapT(), map_id(2));
             for (uint64_t i = 10; i < 2010; i++) {
                 create(snp, MapT(), map_id(i));
             }
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto old = st->open();
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             for (uint64_t i = 10; i < 2010; i++) {
                 snp->drop_ctr(map_id(i));
             }
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         fill_until_refused(w, map_id(2));
         std::string res;
         for (uint64_t i = 10; i < 2010; i++) {
@@ -3746,7 +3759,7 @@ TEST_CASE("imports into a full store", "[store][swmr]")
         INFO(res);
         CHECK(is_code(res, ErrorCode::OUT_OF_SPACE));
         CHECK_FALSE(w->is_failed());
-        res = outcome_of([&] { w->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         res = outcome_of([&] { w.reset(); });
@@ -3771,20 +3784,20 @@ TEST_CASE("a large container property in a full store", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             create(snp, MapT(), map_id(2));
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         fill_until_refused(w, map_id(2));
         auto map = find<MapT>(w, map_id());
         std::string res = outcome_of([&] { map->set_ctr_property("k", U8String(200000, 'x')); });
         INFO(res);
         CHECK(is_code(res, ErrorCode::OUT_OF_SPACE));
         CHECK_FALSE(w->is_failed());
-        res = outcome_of([&] { w->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         w.reset();
@@ -3804,14 +3817,14 @@ TEST_CASE("drop_ctr() in a full store", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             for (uint64_t i = 1; i < 300; i++) {
                 create(snp, MapT(), map_id(i));
             }
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         std::string res;
         for (uint64_t i = 1000; i < 200000; i++) {
             res = outcome_of([&] { create(w, MapT(), map_id(i)); });
@@ -3831,7 +3844,7 @@ TEST_CASE("drop_ctr() in a full store", "[store][swmr]")
         INFO(res);
         CHECK((res == "accepted" || is_code(res, ErrorCode::OUT_OF_SPACE)));
         CHECK_FALSE(w->is_failed());
-        res = outcome_of([&] { w->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         w.reset();
@@ -3852,29 +3865,29 @@ TEST_CASE("error codes at the store/container boundary, round 9", "[store][swmr]
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto w = st->begin();
-            w->prepare(ConsistencyPoint::YES);
+            auto w = ::memoria::store::internal::begin(*st);
+            ::memoria::store::internal::prepare(w, ConsistencyPoint::YES);
             std::string res = outcome_of([&] { w->drop_ctr(map_id()); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
-            w->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(w, ConsistencyPoint::YES);
             res = outcome_of([&] { w->drop_ctr(map_id()); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::CONFLICT));
         }
         if (kind != SWMRProfileKind::OLTP) {
-            auto w = st->begin();
+            auto w = ::memoria::store::internal::begin(*st);
             std::string res = outcome_of([&] { w->clone_ctr(CtrID::make_random()); });
             INFO(res);
             CHECK(is_code(res, ErrorCode::NOT_FOUND));
             CHECK_FALSE(w->is_failed());
-            w->rollback();
+            ::memoria::store::internal::rollback(w);
         }
         CHECK(read(st) == model);
         CHECK(check(st) == "");
@@ -3895,12 +3908,12 @@ TEST_CASE("container properties that together overflow the root", "[store][swmr]
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(w, map_id());
         std::string res = "accepted";
         if (refs) {
@@ -3919,7 +3932,7 @@ TEST_CASE("container properties that together overflow the root", "[store][swmr]
         INFO(res);
         CHECK(res != "accepted");
         CHECK_FALSE(w->is_failed());
-        res = outcome_of([&] { w->commit(ConsistencyPoint::YES); });
+        res = outcome_of([&] { ::memoria::store::internal::commit(w, ConsistencyPoint::YES); });
         INFO(res);
         CHECK(res == "accepted");
         w.reset();
@@ -3942,7 +3955,7 @@ TEST_CASE("a container reference to a system container", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         const CtrID a = CtrID::make_random(), b = CtrID::make_random();
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto ca = create(snp, MapT(), a);
             auto cb = create(snp, MapT(), b);
             cb->upsert_key(2, 2);
@@ -3951,15 +3964,15 @@ TEST_CASE("a container reference to a system container", "[store][swmr]")
             INFO(res);
             CHECK(is_code(res, ErrorCode::INVALID_ARGUMENT));
             CHECK_FALSE(snp->is_failed());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             std::string res = outcome_of([&] { snp->drop_ctr(a); });
             INFO(res);
             CHECK(res == "accepted");
             CHECK_FALSE(snp->is_failed());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(check(st).empty());
         st->close();
@@ -3979,22 +3992,22 @@ TEST_CASE("cleanup() of a container with a large root", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
             auto map = find<MapT>(snp, map_id());
             map->set_ctr_property("k", U8String(6000, 'x'));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             auto map = find<MapT>(snp, map_id());
             std::string res = outcome_of([&] { map->cleanup(); });
             INFO(res);
             CHECK(res == "accepted");
             auto p = map->get_ctr_property("k");
             CHECK((p && p->size() == 6000));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(read(st).empty());
         CHECK(check(st).empty());
@@ -4034,33 +4047,33 @@ TEST_CASE("history: a removed branch's fork point of one other branch", "[store]
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 100);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto persistent_commit = [&](SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>> snp, int64_t from) {
             Entries scratch = model;
             put(snp, scratch, from, 50);
             snp->set_transient(false);
             const UID256 id = snp->snapshot_id();
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             return id;
         };
-        const UID256 b1 = persistent_commit(st->branch_from("main", "b"), 1000);
+        const UID256 b1 = persistent_commit(::memoria::store::internal::branch_from(*st, "main", "b"), 1000);
         if (!fork_at_head) {
-            persistent_commit(st->begin("b"), 2000);
+            persistent_commit(::memoria::store::internal::begin(*st, "b"), 2000);
         }
-        const UID256 c1 = persistent_commit(st->branch_from(b1, "c"), 3000);
+        const UID256 c1 = persistent_commit(::memoria::store::internal::branch_from(*st, b1, "c"), 3000);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             CHECK(snp->remove_branch("b"));
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 10000 + c * 100, 50);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         CHECK(in_history(st, b1));
         bool found = false;
@@ -4090,15 +4103,15 @@ TEST_CASE("history: a long persistent history closed on a fiber", "[store][swmr]
         AlignedBuffer region(2ull << 30);
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span()), kind);
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         for (int c = 0; c < 20000; c++) {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             find<MapT>(snp, map_id())->upsert_key(c, c);
             snp->set_transient(false);
-            snp->commit(c % 1000 == 999 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, c % 1000 == 999 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         }
         st->close();
         if (reopen) {
@@ -4125,10 +4138,10 @@ TEST_CASE("a reader of a one-node container after close()", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 8ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 20);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         auto ro = st->open();
         auto map = find<MapT>(ro, map_id());
@@ -4159,12 +4172,12 @@ TEST_CASE("a user function changing its own container", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 8ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
-        auto w = st->begin();
+        auto w = ::memoria::store::internal::begin(*st);
         auto map = find<MapT>(w, map_id());
         std::string res = outcome_of([&] {
             map->with_value(1500, [&](auto v) {
@@ -4193,7 +4206,7 @@ TEST_CASE("a user function changing its own container", "[store][swmr]")
         INFO(res);
         CHECK(is_code(res, ErrorCode::CONFLICT));
         CHECK_FALSE(w->is_failed());
-        w->rollback();
+        ::memoria::store::internal::rollback(w);
         CHECK(read(st) == model);
         CHECK(check(st).empty());
         st->close();
@@ -4213,19 +4226,19 @@ TEST_CASE("history_info() past the last consistency point", "[store][swmr]")
         StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 8ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             create(snp, MapT(), map_id());
             put(snp, model, 0, 20);
             snp->set_transient(false);
-            snp->commit(ConsistencyPoint::YES);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
         }
         UID256 late;
         {
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             put(snp, model, 100, 20);
             snp->set_transient(false);
             late = snp->snapshot_id();
-            snp->commit(ConsistencyPoint::NO);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::NO);
         }
         bool found = false;
         for (const auto& info: st->history_info()) {
@@ -4238,4 +4251,98 @@ TEST_CASE("history_info() past the last consistency point", "[store][swmr]")
         CHECK(found);
         st->close();
     }
+}
+
+// M-R17 (docs/memoria-review.md): a read-only snapshot's find() of a system
+// container returned the snapshot's own handle, detached from it (it does
+// not keep the snapshot): used after the snapshot went, a use-after-free.
+// The handle is an instance of its own now, and keeps the snapshot.
+TEST_CASE("M-R17: a reader's system container outlives the reader's handle", "[store][swmr][memoria-review]")
+{
+    introspect::store::init_memoria();
+    for (SWMRProfileKind kind: {SWMRProfileKind::COW, SWMRProfileKind::COW_LITE, SWMRProfileKind::OLTP})
+    {
+        AlignedBuffer region(64ull << 20);
+        StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
+        Entries model;
+        {
+            auto snp = ::memoria::store::internal::begin(*st);
+            create(snp, MapT(), map_id());
+            put(snp, model, 0, 50);
+            ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
+        }
+        size_t found = 0;
+        for (const auto& id: {swmr::DirectoryCtrID, swmr::AllocationMapCtrID, swmr::HistoryCtrID, swmr::BlockMapCtrID})
+        {
+            INFO("kind " << static_cast<int>(kind) << ", id " << id.to_u8().to_std_string());
+            CtrSharedPtr<CtrReferenceable<CoreApiProfile>> h;
+            {
+                auto r = st->open();
+                h = r->find(id);
+                // A check() initialises the snapshot's own allocation map:
+                // it detached a user's handle on it.
+                (void)check(st);
+            }
+            if (!h) {
+                continue;
+            }
+            found++;
+            auto block = h->root_block();
+            CHECK(block);
+            CHECK(!h->describe_datatype().to_std_string().empty());
+        }
+        CHECK(found >= 2);
+        CHECK(read(st) == model);
+        st->close();
+    }
+}
+
+// M-R17: the block counters' cursor iterated the store's live map: close()
+// cleared it, a commit rehashed it, and the cursor read freed buckets.
+TEST_CASE("M-R17: the block counters' cursor outlives commits and close()", "[store][swmr][memoria-review]")
+{
+    introspect::store::init_memoria();
+    AlignedBuffer region(64ull << 20);
+    StorePtr st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), SWMRProfileKind::COW);
+    Entries model;
+    {
+        auto snp = ::memoria::store::internal::begin(*st);
+        create(snp, MapT(), map_id());
+        put(snp, model, 0, 200);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
+    }
+    auto count = [](auto& cursor) {
+        size_t n = 0;
+        SWMRBlockCounter c;
+        while (cursor->next(c)) {
+            CHECK(c.refcount > 0);
+            n++;
+        }
+        return n;
+    };
+    size_t expected = 0;
+    {
+        auto c = st->inspect_block_counters();
+        expected = count(c);
+    }
+    REQUIRE(expected > 0);
+
+    auto during_commits = st->inspect_block_counters();
+    SWMRBlockCounter first;
+    REQUIRE(during_commits->next(first));
+    for (int i = 0; i < 20; i++) {
+        auto snp = ::memoria::store::internal::begin(*st);
+        put(snp, model, 10000 + i * 500, 500);
+        ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
+    }
+    CHECK(count(during_commits) + 1 == expected);
+
+    auto at_close = st->inspect_block_counters();
+    size_t now = 0;
+    {
+        auto c = st->inspect_block_counters();
+        now = count(c);
+    }
+    st->close();
+    CHECK(count(at_close) == now);
 }

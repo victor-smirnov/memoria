@@ -37,6 +37,7 @@ struct ResultSet {
     std::vector<std::vector<std::optional<std::string>>> rows;
     bool has_rows{};                 // a RowDescription came: printed as a table
     std::string tag;                 // "SELECT 3", "CREATE TABLE", ...
+    bool copy_out{};                 // a COPY TO STDOUT's (psql prints no tag)
 };
 
 struct RunError {
@@ -45,6 +46,7 @@ struct RunError {
     std::string message;
     std::string detail;
     std::string hint;
+    std::string context;   // ErrorResponse 'W'
     int position{};       // a remote server's: 1-based, in characters of `query`
     std::string query;
 };
@@ -56,9 +58,25 @@ struct Notice {
     std::string detail;
 };
 
+// A NOTIFY received (docs/sql-notify-design.md).
+struct Notification {
+    int32_t pid{};
+    std::string channel;
+    std::string payload;
+};
+
+// A COPY's data (docs/sql-copy-design.md), the shell's: `in` gives a COPY FROM
+// STDIN's chunks (nullopt: its end), `out` takes a COPY TO STDOUT's.
+struct CopyIO {
+    std::function<std::optional<std::string>()> in;
+    std::function<void (std::string_view)> out;
+};
+
 class Connection {
 public:
     virtual ~Connection() = default;
+    // The COPYs' data of the next run (the shell sets it before each).
+    CopyIO copy_io;
 
     // The statements of `sql`, in order, each result to `out` as it ends;
     // the first error ends the run and is returned.
@@ -75,8 +93,14 @@ public:
     // has none.
     virtual std::optional<RunError> checkpoint() = 0;
 
+    // The session's end: an embedded database's file written if it changed;
+    // its error is the exit's.
+    virtual std::optional<RunError> finish() { return std::nullopt; }
+
     // Notices since the last call, in order.
     virtual std::vector<Notice> notices() { return {}; }
+    // Notifications received since the last call, in order.
+    virtual std::vector<Notification> notifications() { return {}; }
 };
 
 // The engine in this process: in memory (path empty) or in the file.

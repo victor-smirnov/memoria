@@ -603,10 +603,11 @@ public:
         }
     }
 
+    // M-R3: these two counted the symbols other than `symbol`.
     SelectResult select_bw_gt(SeqSizeT rank, SymbolT symbol) const
     {
         SeqSizeT size = this->size();
-        SeqSizeT full_rank = rank_neq(size, symbol);
+        SeqSizeT full_rank = rank_gt(size, symbol);
         if (rank < full_rank) {
             return select_fw_gt(full_rank - rank - SeqSizeT{1}, symbol);
         }
@@ -618,7 +619,7 @@ public:
     SelectResult select_bw_ge(SeqSizeT rank, SymbolT symbol) const
     {
         SeqSizeT size = this->size();
-        SeqSizeT full_rank = rank_neq(size, symbol);
+        SeqSizeT full_rank = rank_ge(size, symbol);
         if (rank < full_rank) {
             return select_fw_ge(full_rank - rank - SeqSizeT{1}, symbol);
         }
@@ -710,8 +711,9 @@ public:
     {
         SeqSizeT rank = rank_neq(idx, symbol);
         if (rank) {
-            SeqSizeT next_idx = select_fw_neq(rank - SeqSizeT{1}, symbol).idx;
-            return idx + SeqSizeT{1} - next_idx;
+            // The last other symbol before idx is not counted (M-R3).
+            SeqSizeT prev_idx = select_fw_neq(rank - SeqSizeT{1}, symbol).idx;
+            return idx - prev_idx;
         }
         else {
             return idx + SeqSizeT{1};

@@ -30,6 +30,8 @@ RunError error_of(const Error& e, std::string_view text = {}, size_t offset = 0)
     r.sqlstate = sql::sqlstate(e);
     r.message = sql::sql_message(e);
     r.detail = sql::sql_detail(e);
+    r.hint = sql::sql_hint(e);
+    r.context = sql::sql_context(e);
     r.position = sql::pg_error_position(e, text, offset);
     if (r.position) r.query = std::string(text);
     return r;
@@ -37,7 +39,9 @@ RunError error_of(const Error& e, std::string_view text = {}, size_t offset = 0)
 
 class Embedded final: public Connection {
 public:
-    Embedded(sql::Database db, std::string path): db_(std::move(db)), path_(std::move(path)) {}
+    // COPY's server files are the process's own: the user runs it
+    // (docs/sql-copy-design.md).
+    Embedded(sql::Database db, std::string path): db_(std::move(db)), path_(std::move(path)) { db_.allow_server_files(true); }
 
     std::optional<RunError> run(std::string_view text, const std::function<void (ResultSet&&)>& out) override
     {
@@ -48,11 +52,30 @@ public:
         }
         for (const auto& s: *stmts) {
             auto st = db_.prepare(s->text);
+            if (st) {
+                if (auto r = st->require_no_params(); !r) st = std::unexpected(std::move(r.error()));
+            }
             if (!st) {
                 failed_if_in_txn();
                 return error_of(st.error(), text, s->pos);
             }
+            if (st->copy_direction() == sql::CopyDir::in && copy_io.in) {
+                auto chunk = std::make_shared<std::string>();
+                st->copy_streams({.in = [this, chunk]() -> Expected<std::optional<std::string_view>> {
+                    auto c = copy_io.in();
+                    if (!c) return std::optional<std::string_view>();
+                    *chunk = std::move(*c);
+                    return std::optional<std::string_view>(*chunk);
+                }, .out = {}});
+            }
+            if (st->copy_direction() == sql::CopyDir::out && copy_io.out) {
+                st->copy_streams({.in = {}, .out = [this](std::string_view b) -> Expected<void> {
+                    copy_io.out(b);
+                    return {};
+                }});
+            }
             ResultSet rs;
+            rs.copy_out = st->copy_direction() == sql::CopyDir::out;
             bool described = false;
             size_t n = 0;
             // The columns after the first step: a DML statement's RETURNING
@@ -91,6 +114,12 @@ public:
     }
 
     std::vector<Notice> notices() override { return std::exchange(notices_, {}); }
+    std::vector<Notification> notifications() override
+    {
+        std::vector<Notification> r;
+        for (auto& n: db_.take_notifications()) r.push_back(Notification{n.pid, std::move(n.channel), std::move(n.payload)});
+        return r;
+    }
 
     char status() const override
     {
@@ -119,8 +148,18 @@ public:
         return std::nullopt;
     }
 
+    std::optional<RunError> finish() override
+    {
+        if (auto r = db_.close(); !r) return error_of(r.error());
+        return std::nullopt;
+    }
+
 private:
-    void failed_if_in_txn() { failed_ = db_.in_transaction(); }
+    void failed_if_in_txn()
+    {
+        failed_ = db_.in_transaction();
+        db_.fail_transaction();
+    }
     // The statement's notices (docs/sql-session-messages-design.md, S2), as a
     // server's would come.
     void keep_notices(const sql::Statement& st)

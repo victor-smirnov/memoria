@@ -22,6 +22,7 @@
 #include <memoria/sql/capi.h>
 
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
@@ -52,9 +53,40 @@ struct Db {
     msql_db* db;
 };
 
+// A COPY's source and sink (msql_copy_streams): Python callables, called
+// with the GIL; the chunk read is kept until the next read; an exception they
+// raise is kept and becomes the 57014 error's __cause__.
+struct CopyState {
+    PyObject* reader{};
+    PyObject* writer{};
+    PyObject* chunk{};
+    PyObject* raised{};
+    std::string message;
+    ~CopyState()
+    {
+        Py_XDECREF(reader);
+        Py_XDECREF(writer);
+        Py_XDECREF(chunk);
+        Py_XDECREF(raised);
+    }
+    // The exception set now kept; its text for the error.
+    const char* keep_raised()
+    {
+        Py_XDECREF(raised);
+        raised = PyErr_GetRaisedException();
+        PyObject* t = raised ? PyObject_Str(raised) : nullptr;
+        const char* u = t ? PyUnicode_AsUTF8(t) : nullptr;
+        message = u ? u : "an exception";
+        Py_XDECREF(t);
+        PyErr_Clear();
+        return message.c_str();
+    }
+};
+
 struct Stmt {
     PyObject_HEAD
     msql_stmt* st;
+    CopyState* copy;
 };
 
 // Their fields are set by PyInit__native.
@@ -87,6 +119,21 @@ PyObject* db_error(msql_db* db)
 PyObject* stmt_error(msql_stmt* st)
 {
     return raise(msql_stmt_errmsg(st), msql_stmt_sqlstate(st), msql_stmt_error_position(st), msql_stmt_errdetail(st));
+}
+
+// The statement's error, caused by its COPY stream's exception (if one).
+PyObject* stmt_error_of(Stmt* self)
+{
+    stmt_error(self->st);
+    if (self->copy && self->copy->raised) {
+        PyObject* e = PyErr_GetRaisedException();
+        if (e) {
+            PyException_SetCause(e, self->copy->raised);   // steals it
+            self->copy->raised = nullptr;
+            PyErr_SetRaisedException(e);
+        }
+    }
+    return nullptr;
 }
 
 // ---- Db
@@ -143,6 +190,7 @@ PyObject* db_prepare(Db* self, PyObject* args)
         return nullptr;
     }
     s->st = st;
+    s->copy = nullptr;
     PyObject* r = Py_BuildValue("(Nn)", reinterpret_cast<PyObject*>(s), next);
     return r;
 }
@@ -200,6 +248,7 @@ PyMethodDef db_methods[] = {
 void stmt_dealloc(Stmt* self)
 {
     if (self->st) msql_finalize(self->st);
+    delete self->copy;
     Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -336,7 +385,7 @@ PyObject* stmt_run(Stmt* self, PyObject*)
         if (rc == MSQL_DONE) break;
         if (rc != MSQL_ROW) {
             Py_DECREF(rows);
-            return stmt_error(st);
+            return stmt_error_of(self);
         }
         const int n = msql_column_count(st);
         if (oids.empty()) {
@@ -426,12 +475,93 @@ PyObject* stmt_notices(Stmt* self, PyObject*)
     return r;
 }
 
+int copy_read(void* ctx, const char** data, size_t* len, const char** error)
+{
+    auto& c = *static_cast<CopyState*>(ctx);
+    PyGILState_STATE g = PyGILState_Ensure();
+    Py_CLEAR(c.chunk);
+    int rc = MSQL_DONE;
+    PyObject* r = PyObject_CallNoArgs(c.reader);
+    if (!r) {
+        *error = c.keep_raised();
+        rc = MSQL_ERROR;
+    }
+    else if (r == Py_None || (PyBytes_Check(r) && PyBytes_GET_SIZE(r) == 0)) {
+        Py_DECREF(r);
+    }
+    else if (!PyBytes_Check(r)) {
+        PyErr_Format(PyExc_TypeError, "a COPY source gives bytes, not %.200s", Py_TYPE(r)->tp_name);
+        Py_DECREF(r);
+        *error = c.keep_raised();
+        rc = MSQL_ERROR;
+    }
+    else {
+        c.chunk = r;
+        *data = PyBytes_AS_STRING(r);
+        *len = size_t(PyBytes_GET_SIZE(r));
+        rc = MSQL_ROW;
+    }
+    PyGILState_Release(g);
+    return rc;
+}
+
+int copy_write(void* ctx, const char* data, size_t len, const char** error)
+{
+    auto& c = *static_cast<CopyState*>(ctx);
+    PyGILState_STATE g = PyGILState_Ensure();
+    int rc = MSQL_OK;
+    PyObject* b = PyBytes_FromStringAndSize(data, Py_ssize_t(len));
+    PyObject* r = b ? PyObject_CallOneArg(c.writer, b) : nullptr;
+    Py_XDECREF(b);
+    if (!r) {
+        *error = c.keep_raised();
+        rc = MSQL_ERROR;
+    }
+    Py_XDECREF(r);
+    PyGILState_Release(g);
+    return rc;
+}
+
+// copy_streams(reader, writer): a COPY's source (a callable giving bytes, b''
+// or None at the end) and sink (a callable taking bytes); either may be None.
+PyObject* stmt_copy_streams(Stmt* self, PyObject* args)
+{
+    msql_stmt* st = stmt_of(self);
+    if (!st) return nullptr;
+    PyObject* reader = nullptr;
+    PyObject* writer = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &reader, &writer)) return nullptr;
+    delete self->copy;
+    self->copy = new CopyState;
+    if (reader != Py_None) self->copy->reader = Py_NewRef(reader);
+    if (writer != Py_None) self->copy->writer = Py_NewRef(writer);
+    msql_copy_streams(st, self->copy->reader ? &copy_read : nullptr, self->copy->writer ? &copy_write : nullptr, self->copy);
+    Py_RETURN_NONE;
+}
+
+// copy_direction() -> 0 none, 1 FROM STDIN, 2 TO STDOUT; copy_binary() -> bool
+PyObject* stmt_copy_direction(Stmt* self, PyObject*)
+{
+    msql_stmt* st = stmt_of(self);
+    if (!st) return nullptr;
+    return PyLong_FromLong(msql_copy_direction(st));
+}
+
+PyObject* stmt_copy_binary(Stmt* self, PyObject*)
+{
+    msql_stmt* st = stmt_of(self);
+    if (!st) return nullptr;
+    return PyBool_FromLong(msql_copy_binary(st));
+}
+
 PyObject* stmt_close(Stmt* self, PyObject*)
 {
     if (self->st) {
         msql_finalize(self->st);
         self->st = nullptr;
     }
+    delete self->copy;
+    self->copy = nullptr;
     Py_RETURN_NONE;
 }
 
@@ -443,6 +573,9 @@ PyMethodDef stmt_methods[] = {
     {"changes", reinterpret_cast<PyCFunction>(stmt_changes), METH_NOARGS, "the rows a DML statement changed"},
     {"tag", reinterpret_cast<PyCFunction>(stmt_tag), METH_NOARGS, "the command tag"},
     {"notices", reinterpret_cast<PyCFunction>(stmt_notices), METH_NOARGS, "[(severity, sqlstate, message, detail)]"},
+    {"copy_streams", reinterpret_cast<PyCFunction>(stmt_copy_streams), METH_VARARGS, "a COPY's source and sink"},
+    {"copy_direction", reinterpret_cast<PyCFunction>(stmt_copy_direction), METH_NOARGS, "0, 1 FROM STDIN, 2 TO STDOUT"},
+    {"copy_binary", reinterpret_cast<PyCFunction>(stmt_copy_binary), METH_NOARGS, "FORMAT binary"},
     {"close", reinterpret_cast<PyCFunction>(stmt_close), METH_NOARGS, "finalize"},
     {nullptr, nullptr, 0, nullptr},
 };

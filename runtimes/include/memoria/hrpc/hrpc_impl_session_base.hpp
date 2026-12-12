@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <memoria/core/tools/seeded_hash.hpp>
 #include <memoria/hrpc/hrpc_impl_common.hpp>
 
 #include <memoria/core/flat_map/flat_hash_map.hpp>
@@ -63,7 +64,9 @@ protected:
     ProtocolConfig config_;
 
     ska::flat_hash_map<CallID, CallImplWeakPtr> calls_;
-    ska::flat_hash_map<CallID, ContextImplPtr> contexts_;
+    // The peer chooses these IDs: hashed with a seed (M-R15: IDs picked to
+    // collide doubled the table on every insert until memory ran out).
+    ska::flat_hash_map<CallID, ContextImplPtr, SeededHash<CallID>> contexts_;
 
     // calls_ is swept of released calls when it reaches this size.
     size_t calls_sweep_at_{64};
@@ -117,12 +120,18 @@ protected:
     // a response. A CALL past the limit from a peer that does not wait is
     // parked, and the read loop stops until a handler finishes.
     bool call_window_;
+
     uint64_t max_calls_;
     uint64_t running_calls_{0};
     // The peer's limit (0: none) and this side's calls sent whose response
     // has not arrived.
     uint64_t peer_max_calls_{0};
     uint64_t calls_out_{0};
+
+    // The session's input budget (ProtocolConfig::max_session_input_bytes())
+    // and the delivered bytes not yet read.
+    uint64_t input_budget_;
+    uint64_t input_buffered_{};
 
     struct ParkedCall {
         RequestHandlerFn handler;
@@ -151,7 +160,8 @@ public:
         channel_windows_(channel_windows),
         max_channels_per_call_(config.max_channels_per_call()),
         call_window_(call_window),
-        max_calls_(call_window ? config.max_concurrent_calls() : 0)
+        max_calls_(call_window ? config.max_concurrent_calls() : 0),
+        input_budget_(config.max_session_input_bytes())
     {
         session_id_ = SessionID::make_random();
 
@@ -182,6 +192,22 @@ public:
     virtual U8String peer() = 0;
     // MessageProvider::consumed().
     virtual void channel_consumed(CallID call_id, ChannelCode code, ChannelSide side, uint64_t bytes) = 0;
+
+    // A delivered message's bytes, read or dropped by its channel: out of
+    // the session's input budget, and the transport's credit.
+    void input_released(CallID call_id, ChannelCode code, ChannelSide side, uint64_t bytes)
+    {
+        input_buffered_ -= std::min(bytes, input_buffered_);
+        if (input_budget_ && input_buffered_ <= input_budget_) {
+            wake_waiters();
+        }
+        channel_consumed(call_id, code, side, bytes);
+    }
+
+    // The bytes of delivered channel messages not yet read.
+    uint64_t input_buffered() const {
+        return input_buffered_;
+    }
 
     // The transport's ID for a new call; none: the session's counter.
     virtual Expected<Optional<CallID>> transport_call_id() = 0;
@@ -255,11 +281,14 @@ public:
             Optional<ShardID> shard_id,
             CallCompletionFn completion_fn
     ) override {
-        if (MMA_UNLIKELY(is_closed())) {
-            return closed_error();
-        }
+        // Before the closed check: a session whose peer drained closes itself
+        // when its calls end, and a call after it is still REFUSED (it may be
+        // retried elsewhere).
         if (draining_ || peer_draining_) [[unlikely]] {
             return drain_refusal();
+        }
+        if (MMA_UNLIKELY(is_closed())) {
+            return closed_error();
         }
 
         if (call_window_) {
@@ -272,11 +301,11 @@ public:
                     return calls_out_ < peer_max_calls_ || draining_ || peer_draining_;
                 });
             }
-            if (MMA_UNLIKELY(is_closed())) {
-                return closed_error();
-            }
             if (draining_ || peer_draining_) [[unlikely]] {
                 return drain_refusal();
+            }
+            if (MMA_UNLIKELY(is_closed())) {
+                return closed_error();
             }
             // Counted before anything can suspend this fiber.
             calls_out_++;
@@ -509,6 +538,13 @@ public:
         return result;
     }
 
+    void terminate(std::string_view why) override
+    {
+        if (!closed_) {
+            end_session(nullptr, why);
+        }
+    }
+
     Expected<void> drain() override
     {
         if (closed_ || draining_) {
@@ -671,12 +707,16 @@ public:
         }
     }
 
-    // While this side drains and nothing runs any more (no handler, no call
-    // of this side waiting or delivering), the session closes, from a fiber
-    // of its own.
+    // While this side drains, or the peer does, and nothing runs any more (no
+    // handler, no call of this side waiting or delivering), the session
+    // closes, from a fiber of its own. The peer's drain too: no call can be
+    // made on the session any more, and the peer's own close may be lost (over
+    // QUIC it is a CONNECTION_CLOSE, one datagram, answered again only within
+    // a closing period of three PTOs; review M-R7), as an HTTP/2 client
+    // closes after GOAWAY once its streams end.
     void maybe_finish_drain()
     {
-        if (!draining_ || closed_ || drain_close_scheduled_ || !contexts_.empty()) {
+        if (!(draining_ || peer_draining_) || closed_ || drain_close_scheduled_ || !contexts_.empty()) {
             return;
         }
         for (auto& [id, weak]: calls_) {
@@ -919,8 +959,15 @@ protected:
         if (channel.is_null()) {
             return no_channel_error(header);
         }
+        // Counted before: a channel that has ended releases it at once.
+        input_buffered_ += header.message_size();
         MEMORIA_TRY_VOID_CONTEXT(channel->receive(std::move(msg), header.message_size()),
             "HRPC: a message for channel {} of call {} from {}", header.channel_code(), header.call_id(), peer());
+        if (input_budget_ && input_buffered_ > input_budget_) [[unlikely]] {
+            // Past the budget: the transport is not read until the
+            // handlers and callers read (input_released()).
+            wait_until([&] { return input_buffered_ <= input_budget_ || closed_; });
+        }
         return {};
     }
 
@@ -1098,9 +1145,14 @@ protected:
         CallImplPtr ptr;
         if (ii != calls_.end()) {
             ptr = ii->second.lock();
-            if (ptr.is_null() || ptr->is_completed()) {
-                // Released, or a second response, which changes nothing.
-                calls_.erase(ii);
+            if (ptr.is_null()) {
+                calls_.erase(ii);   // released
+            }
+            else if (ptr->is_completed()) {
+                // A second response changes nothing. The call stays
+                // registered: its input channels may be open, and their
+                // messages, closes and the session's end reach them (M-R6:
+                // it was erased, and a fiber in pop() hung for ever).
                 ptr = CallImplPtr{};
             }
         }
@@ -1194,6 +1246,7 @@ protected:
             drain_listener_ = {};
             run_async(std::move(listener));
         }
+        maybe_finish_drain();
         return {};
     }
 
@@ -1249,6 +1302,12 @@ protected:
         MEMORIA_TRY_VOID_CONTEXT(rq.validate(), "HRPC: in call {} from {}", header.call_id(), peer());
 
         CallID call_id = header.call_id();
+        if (!context(call_id).is_null()) [[unlikely]] {
+            // M-R6: it was dropped without an answer, after its channels
+            // were declared again over the running call's.
+            return make_error(ErrorCode::PARSE_ERROR,
+                "HRPC: {} called with ID {}, which a running call has", peer(), call_id);
+        }
         transport_declare_channels(call_id, ChannelSide::CONTEXT, rq.output_channels());
 
         if (draining_ && call_id >= drain_limit_) {

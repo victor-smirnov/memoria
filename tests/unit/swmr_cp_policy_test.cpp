@@ -75,23 +75,25 @@ struct Run {
     explicit Run(SWMRProfileKind kind)
     {
         st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        map->upsert_key(-1, -1);
-        model[-1] = -1;
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            map->upsert_key(-1, -1);
+            model[-1] = -1;
+        }));
     }
 
     // A commit of `n` new keys with AUTO.
     void commit(int64_t n)
     {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
-        for (int64_t c = 0; c < n; c++, next++) {
-            map->upsert_key(next, next * 5);
-            model[next] = next * 5;
-        }
-        snp->commit(ConsistencyPoint::AUTO);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::AUTO);
+            auto map = find<MapT>(snp, map_id());
+            for (int64_t c = 0; c < n; c++, next++) {
+                map->upsert_key(next, next * 5);
+                model[next] = next * 5;
+            }
+        }));
     }
 };
 
@@ -110,7 +112,7 @@ TEST_CASE("cp policy: the snapshot threshold", "[store][cp]")
 
             // The threshold set after the last consistency point applies
             // from the next one: one made by hand starts the count.
-            run.st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(run.st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             Entries durable = run.model;
             for (int c = 1; c <= 23; c++)
             {
@@ -136,14 +138,14 @@ TEST_CASE("cp policy: a timeout of 0 makes every commit one; no thresholds, none
             run.st->set_cp_allocation_threshold(~uint64_t{0} >> 1);
             run.st->set_cp_snapshot_threshold(~uint64_t{0} >> 1);
             run.st->set_cp_timeout(0);
-            run.st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(run.st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             for (int c = 0; c < 4; c++) {
                 run.commit(10);
                 CHECK(crash_content(run.region, kind) == run.model);
             }
 
             run.st->set_cp_timeout(-1);
-            run.st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(run.st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
             const Entries durable = run.model;
             for (int c = 0; c < 30; c++) {
                 run.commit(50);
@@ -164,7 +166,7 @@ TEST_CASE("cp policy: the allocation threshold", "[store][cp]")
             run.st->set_cp_timeout(-1);
             run.st->set_cp_snapshot_threshold(~uint64_t{0} >> 1);
             run.st->set_cp_allocation_threshold(64);
-            run.st->begin()->commit(ConsistencyPoint::YES);
+            value_or_throw(run.st->write([](auto& ctx) { ctx.set_consistency_point(ConsistencyPoint::YES); }));
 
             // Small commits allocate few blocks: they accumulate, and one of
             // them makes the consistency point. A large commit alone does.

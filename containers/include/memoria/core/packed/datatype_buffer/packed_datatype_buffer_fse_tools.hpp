@@ -16,6 +16,7 @@
 
 
 #pragma once
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 #include <memoria/core/packed/datatype_buffer/packed_datatype_buffer_common_tools.hpp>
@@ -59,6 +60,7 @@ public:
     template <typename Metadata>
     Expected<void> validate(const Metadata& meta) const
     {
+        LOGOS_TRY_VOID(pkd_buf_->validate_raw_slot(data_block_num(), "PackedDataTypeBuffer", "a data block"));
         size_t bytes = pkd_buf_->element_size(data_block_num());
         if (bytes / sizeof(T) < meta.size()) {
             return make_error(ErrorCode::CORRUPT_DATA,
@@ -230,8 +232,9 @@ public:
         auto data = this->data();
         for (size_t c = 0; c < size; c++)
         {
-            auto new_id = id_resolver->resolve_id(data[c]);
-            FieldFactory<T>::serialize(buf, new_id);
+            // A reference keeps its hash (docs/merkle-design.md 2.3).
+            const T new_ref = with_block_id(data[c], id_resolver->resolve_id(block_id_of(data[c])));
+            FieldFactory<T>::serialize(buf, new_ref);
         }
     }
 

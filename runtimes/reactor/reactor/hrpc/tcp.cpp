@@ -337,6 +337,9 @@ Expected<RawMessagePtr> TCPMessageProviderBase::read_message()
     // allocate at most INITIAL_MESSAGE_BYTES.
     size_t capacity = std::min(message_size, TCPLimits::INITIAL_MESSAGE_BYTES);
     auto buffer = allocate_system<uint8_t>(capacity);
+    if (!buffer) {
+        panic("HRPC: out of memory for a message of {} bytes", capacity);
+    }
     std::memcpy(buffer.get(), header_buf, basic_header_size);
 
     size_t fill = basic_header_size;
@@ -344,7 +347,14 @@ Expected<RawMessagePtr> TCPMessageProviderBase::read_message()
     {
         if (fill == capacity) {
             capacity = std::min(message_size, capacity * 2);
-            buffer = reallocate_system<uint8_t>(buffer.release(), capacity);
+            // A failed realloc keeps the block (M-R6: it leaked, and the read
+            // went to null + fill).
+            auto grown = reallocate_system<uint8_t>(buffer.get(), capacity);
+            if (!grown) {
+                panic("HRPC: out of memory for a message of {} bytes", capacity);
+            }
+            (void)buffer.release();
+            buffer = std::move(grown);
         }
         auto rr = input_stream_.read(buffer.get() + fill, capacity - fill);
         if (!rr) {

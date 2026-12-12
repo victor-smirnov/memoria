@@ -89,8 +89,9 @@ public:
     void feed(std::string_view bytes) { buf_.append(bytes); }
 
     // The next message, or nothing until its bytes are all here; an error
-    // (`error()` set) for a length out of bounds.
-    std::optional<Frame> next();
+    // (`error()` set) for a length out of bounds (`max_len`: a state's own,
+    // e.g. authentication's) or a type not in `types` (none: any).
+    std::optional<Frame> next(size_t max_len = MaxMessage, std::string_view types = {});
     std::optional<Frame> next_untyped();
 
     const std::string& error() const noexcept { return error_; }
@@ -194,9 +195,19 @@ void auth_cleartext(std::string& out);
 void parameter_status(std::string& out, std::string_view name, std::string_view value);
 void backend_key_data(std::string& out, int32_t pid, int32_t key);
 void ready_for_query(std::string& out, char status);
+// NotificationResponse: a NOTIFY's sender, channel and payload.
+void notification_response(std::string& out, int32_t pid, std::string_view channel, std::string_view payload);
 void row_description(std::string& out, const std::vector<Field>& fields);
 void data_row(std::string& out, const std::vector<std::optional<std::string>>& values);
 void command_complete(std::string& out, std::string_view tag);
+// COPY (docs/sql-copy-design.md): CopyInResponse 'G', CopyOutResponse 'H' (the
+// format, the columns' count, each column's format), CopyData 'd', CopyDone
+// 'c' (both directions), CopyFail 'f' (a client's).
+void copy_in_response(std::string& out, bool binary, size_t columns);
+void copy_out_response(std::string& out, bool binary, size_t columns);
+void copy_data(std::string& out, std::string_view bytes);
+void copy_done(std::string& out);
+void copy_fail(std::string& out, std::string_view message);
 void empty_query_response(std::string& out);
 void error_response(std::string& out, const Notice& n);
 void notice_response(std::string& out, const Notice& n);

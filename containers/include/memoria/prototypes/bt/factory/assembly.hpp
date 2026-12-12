@@ -388,7 +388,9 @@ public:
     // (with_value()'s, a batch's producer) that changes the container is
     // refused (CONFLICT): its iterators and the half-built tree went stale.
     uint64_t mutations_{};
-    bool mutating_{};
+    // Set by a read that calls a user function over the container's leaves
+    // too (Multimap<RowId>::scan()): mutable.
+    mutable bool mutating_{};
 
     Expected<void> set_root(const BlockID& root)
     {

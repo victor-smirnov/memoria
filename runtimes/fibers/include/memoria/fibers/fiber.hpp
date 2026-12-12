@@ -375,17 +375,14 @@ void sleep_until(const std::chrono::time_point<Clock, Duration>& deadline)
         sleep_until(std::chrono::time_point_cast<std::chrono::steady_clock::duration>(deadline));
     }
     else {
-        sleep_until(std::chrono::steady_clock::now() + (deadline - Clock::now()));
+        sleep_until(detail::deadline_after(deadline - Clock::now()));
     }
 }
 
 template <typename Rep, typename Period>
 void sleep_for(const std::chrono::duration<Rep, Period>& duration)
 {
-    sleep_until(
-        std::chrono::steady_clock::now() +
-        std::chrono::ceil<std::chrono::steady_clock::duration>(duration)
-    );
+    sleep_until(detail::deadline_after(duration));
 }
 
 // The running context of the calling thread, creating the thread's scheduler

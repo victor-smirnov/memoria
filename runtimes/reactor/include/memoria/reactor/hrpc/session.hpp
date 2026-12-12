@@ -39,9 +39,10 @@ PoolSharedPtr<T> make_pooled(Args&&... args)
     return pool->allocate_shared(std::forward<Args>(args)...);
 }
 
-// A server's stop() (st::Server::stop()): drains each session (drain()),
-// waits until all have closed themselves or `drain` has passed, then closes
-// those still open. Runs on the sessions' thread.
+// A server's stop() (st::Server::stop()): drains each session (drain(), each
+// in a fiber of its own), waits until all have closed themselves or `drain`
+// has passed, then terminates those still open (terminate(): no message that
+// could wait for a peer that stopped reading). Runs on the sessions' thread.
 void drain_sessions(const std::vector<PoolSharedPtr<st::Session>>& sessions, std::chrono::milliseconds drain);
 
 class ReactorHRPCSession:

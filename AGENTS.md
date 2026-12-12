@@ -9,7 +9,14 @@ lives in the machine; ask a tool before reading code.
 
 **The toolchain is GCC 16.2 with `-std=c++26 -freflection`**, from `MEMORIA_GCC_ROOT`, and
 CMake 4 (the system CMake 3.28 does not know C++26). Writ comes from a Logos build
-(`-DLogosWrit_DIR=<logos-build>`). Details: [README.md](README.md), "Build and Run".
+(`-DLogosWrit_DIR=<logos-build>`), any version from the minimum in
+[cmake/LogosWrit.cmake](cmake/LogosWrit.cmake) on.
+- A newer Logos feature is used behind a probe (a Logos feature macro or a
+  requires-expression), not by raising the minimum.
+- `scripts/check-logos-minimum.sh <logos-repo> <dir>` builds and tests Memoria against the
+  minimum.
+
+Details: [README.md](README.md), "Build and Run".
 
 **In a configured build directory, run `ninja` and nothing else.** It reruns the right CMake
 itself, and the test globs pick up new files (`CONFIGURE_DEPENDS`). A `cmake .` with
@@ -107,6 +114,6 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | walks over trees | [docs/btfl-rides-design.md](docs/btfl-rides-design.md) |
 | packed structures, read path | [docs/packed-performance.md](docs/packed-performance.md), [docs/performance-round.md](docs/performance-round.md) |
 | errors | [docs/error-model.md](docs/error-model.md) |
-| stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
+| stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/memory-store-image.md](docs/memory-store-image.md) (the memory store's file, its checksum), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
 | network | [docs/hrpc-transport.md](docs/hrpc-transport.md), [docs/hrpc-quic.md](docs/hrpc-quic.md), [docs/http-design.md](docs/http-design.md) |

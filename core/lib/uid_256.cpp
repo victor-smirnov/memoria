@@ -43,7 +43,16 @@ class RNG {
     std::mt19937_64 mt64_;
     std::uniform_int_distribution<AtomT> distrib_;
 public:
-    RNG(): mt64_(rd_()){}
+    // The whole state from random_device (M-R15: one 32-bit word gave 2^32
+    // streams; threads sharing one gave equal IDs).
+    RNG() {
+        uint32_t words[16];
+        for (auto& w: words) {
+            w = rd_();
+        }
+        std::seed_seq seq(std::begin(words), std::end(words));
+        mt64_.seed(seq);
+    }
 
     AtomT gen() {
         return distrib_(mt64_);
@@ -128,6 +137,11 @@ static Expected<UID256> UID256_parse(std::string_view text)
 
     UID256 uuid;
 
+    if (content.type == 0 && (content.payload || content.metadata || content.counter)) {
+        // The null UID has no fields (M-R20: they were dropped).
+        return make_error(ErrorCode::PARSE_ERROR, "the null UID256 has no fields: {}", text);
+    }
+
     if (content.type > 0) {
 
         using Type = UID256::Type;
@@ -166,6 +180,13 @@ static Expected<UID256> UID256_parse(std::string_view text)
 
             if (metadata)
             {
+                // A metadata that does not fit its field is an error (M-R20:
+                // it was truncated to 8 or 16 bits).
+                const uint64_t meta_bits = type_val == 2 ? 8 : 16;
+                if ((type_val == 2 || type_val == 3) && metadata.value() >> meta_bits) {
+                    return make_error(ErrorCode::PARSE_ERROR, "UID256 TYPE{} metadata {} does not fit {} bits: {}",
+                                      type_val, metadata.value(), meta_bits, text);
+                }
                 if (type_val == 2)
                 {
                     uuid.set_metadata2(metadata.value());

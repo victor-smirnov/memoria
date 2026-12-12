@@ -226,6 +226,10 @@ public:
     {
         Outcome o;
         auto st = db_.prepare(text);
+        // A simple query's statement: no values come with it.
+        if (st) {
+            if (auto r = st->require_no_params(); !r) st = std::unexpected(std::move(r.error()));
+        }
         if (!st) {
             o.error = true;
             o.message = to_string(st.error());
@@ -367,6 +371,12 @@ int run_file(DB& db, const std::string& file, std::ostream* rewrite, bool verbos
         else if (o.error) {
             ok = false;
             why = "error: " + o.message;
+        }
+        else if (o.columns != r.types.size()) {
+            // The values are compared flattened: a result of another width
+            // with as many values passed (M-R13).
+            ok = false;
+            why = std::format("{} columns, the record declares {} ({})", o.columns, r.types.size(), r.types);
         }
         else {
             auto got = format_results(r, o, threshold);

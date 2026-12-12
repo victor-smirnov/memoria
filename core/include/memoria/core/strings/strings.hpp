@@ -40,7 +40,7 @@ U8String toString(const T& value, bool hex = false)
 {
     std::stringstream str;
     if (hex) {
-        str << hex;
+        str << std::hex;  // M-R15: `hex`, the bool, printed "1"
     }
 
     detail::OutputHelepr<T>::out(str, value);
@@ -53,7 +53,7 @@ static inline U8String toString(const uint8_t value, bool hex = false)
 {
     std::stringstream str;
     if (hex) {
-        str << hex;
+        str << std::hex;  // M-R15: `hex`, the bool, printed "1"
     }
     str << (int32_t)value;
     return str.str();
@@ -63,7 +63,7 @@ static inline U8String toString(const int8_t value, bool hex = false)
 {
     std::stringstream str;
     if (hex) {
-        str << hex;
+        str << std::hex;  // M-R15: `hex`, the bool, printed "1"
     }
     str << (int32_t)value;
     return str.str();
@@ -76,7 +76,7 @@ struct AsString {
     {
         std::stringstream str;
         if (hex) {
-            str << hex;
+            str << std::hex;  // M-R15: `hex`, the bool, printed "1"
         }
         str << value;
         return str.str();

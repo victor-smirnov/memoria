@@ -218,6 +218,13 @@ CowProfile Sequence<4ul>
   branch[0]       0xbbb845df9ecc4d40
   leaf  [0]       0x4b56566ac175190a
 
+CowProfile Map<UID256, ChildRef<CowBlockID<UID256> > >
+  container       0x2728a36a9b87611a
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x26a0211c7c272720
+  leaf  [0]       0xcb271aa825a62f01
+
 CowLiteProfile
   profile         0x04d704756fe17829
   api profile     0x00021d003bcbe803
@@ -392,6 +399,13 @@ CowLiteProfile Sequence<4ul>
   branch[0]       0xb850a711d9f2daa2
   leaf  [0]       0x3b79417a98881d28
 
+CowLiteProfile Map<UID256, ChildRef<CowBlockID<UID64> > >
+  container       0xc53b48c44cef9d98
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0xa0f737a14dc48f74
+  leaf  [0]       0x1662023c09877ebc
+
 NoCowProfile
   profile         0x5508da87b22c2fde
   api profile     0x00021d003bcbe803
@@ -544,6 +558,9 @@ Registry CowProfile
   0x1b15d7ee2951fb0a memoria::Multimap<memoria::RowId, memoria::UTinyInt>
     block 0x3a3993bc4465d422
     block 0x77ff2365cddb21ed
+  0x2728a36a9b87611a memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256>>>
+    block 0x26a0211c7c272720
+    block 0xcb271aa825a62f01
   0x3408f6413b8f7485 memoria::Multimap<memoria::UBigInt, memoria::UBigInt>
     block 0x3c8d7da19872ab9e
     block 0xf22ef878ecc8f9ee
@@ -669,6 +686,9 @@ Registry CowLiteProfile
   0xbc0a9b4f02a3aa19 memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64>>
     block 0x084f2b4835b88e3c
     block 0x3a6da13d09f10e09
+  0xc53b48c44cef9d98 memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64>>>
+    block 0x1662023c09877ebc
+    block 0xa0f737a14dc48f74
   0xdb8369355aa4d8e6 memoria::Vector<memoria::Varchar>
     block 0x0bd64ab2434f79a9
     block 0xd391a71438f83e6f

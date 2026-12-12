@@ -61,6 +61,50 @@ bool is_float_type(TypeId t) noexcept { return t == TypeId::float4 || t == TypeI
 
 }
 
+bool valid_array(std::string_view b) noexcept
+{
+    if (b.size() < Header) return false;
+    const auto elem = uint8_t(b[0]);
+    if (elem > uint8_t(TypeId::jsonpath) || TypeId(elem) == TypeId::array) return false;
+    const uint32_t n = load<uint32_t>(b.data() + 1);
+    size_t pos = Header;
+    for (uint32_t i = 0; i < n; i++) {
+        if (pos >= b.size()) return false;
+        if (b[pos] == 0) {
+            pos++;
+            continue;
+        }
+        size_t need = 0;
+        switch (enc_of(TypeId(elem))) {
+            case Enc::byte: need = 1; break;
+            case Enc::word: need = 8; break;
+            case Enc::numeric:
+                // 1: short, 20 bytes; 2: NaN or an infinity, its kind; 3: long,
+                // the scale, the sign, the digits' size and the digits.
+                if (b[pos] == 1) need = 20;
+                else if (b[pos] == 2) {
+                    if (b.size() - pos - 1 < 1 || uint8_t(b[pos + 1]) < 1 || uint8_t(b[pos + 1]) > 3) return false;
+                    need = 1;
+                }
+                else if (b[pos] == 3) {
+                    if (b.size() - pos - 1 < 9) return false;
+                    need = 9 + size_t(load<uint32_t>(b.data() + pos + 6));
+                }
+                else return false;
+                break;
+            case Enc::interval: need = 16; break;
+            case Enc::bytes: {
+                if (b.size() - pos - 1 < 4) return false;
+                need = 4 + size_t(load<uint32_t>(b.data() + pos + 1));
+                break;
+            }
+        }
+        if (b.size() - pos - 1 < need) return false;
+        pos += 1 + need;
+    }
+    return pos == b.size();
+}
+
 std::optional<ArrayView> ArrayView::of(std::string_view b) noexcept
 {
     if (b.size() < Header) return std::nullopt;
@@ -89,10 +133,24 @@ Value detail::get_value(std::string_view bytes, size_t pos, TypeId elem_, size_t
             if (is_float_type(elem_)) return Value::of_float(elem_, load<double>(p));
             return Value::of_int(elem_, load<int64_t>(p));
         case Enc::numeric: {
-            next = pos + 21;
             Numeric n;
-            n.coef = load<i128>(p);
-            n.scale = load<int32_t>(p + 16);
+            if (p[-1] == 2) {
+                next = pos + 2;
+                n.kind = Numeric::Kind(uint8_t(p[0]));
+            }
+            else if (p[-1] == 3) {
+                n.scale = load<int32_t>(p);
+                n.negative = p[4] != 0;
+                n.is_long = true;
+                const uint32_t size = load<uint32_t>(p + 5);
+                n.lng = Numeric::Long{p + 9, size};
+                next = pos + 10 + size;
+            }
+            else {
+                next = pos + 21;
+                n.coef = load<i128>(p);
+                n.scale = load<int32_t>(p + 16);
+            }
             return Value::of_numeric(n);
         }
         case Enc::interval: {
@@ -154,6 +212,19 @@ void detail::put_value(std::string& out_, TypeId elem_, const Value& v)
 {
     if (v.null) {
         out_.push_back(0);
+        return;
+    }
+    if (enc_of(elem_) == Enc::numeric && v.n.is_special()) {
+        out_.push_back(2);
+        out_.push_back(char(v.n.kind));
+        return;
+    }
+    if (enc_of(elem_) == Enc::numeric && v.n.is_long) {
+        out_.push_back(3);
+        store<int32_t>(out_, v.n.scale);
+        out_.push_back(v.n.negative ? 1 : 0);
+        store<uint32_t>(out_, v.n.lng.size);
+        out_.append(v.n.lng.bytes, v.n.lng.size);
         return;
     }
     out_.push_back(1);
@@ -382,6 +453,9 @@ uint32_t pg_array_oid(TypeId elem) noexcept
         case TypeId::regproc: return 1008;
         case TypeId::regtype: return 2211;
         case TypeId::regnamespace: return 4090;
+        case TypeId::json: return 199;
+        case TypeId::jsonb: return 3807;
+        case TypeId::jsonpath: return 4073;
         default: return 0;
     }
 }
@@ -391,7 +465,7 @@ std::optional<TypeId> elem_of_array_oid(uint32_t oid) noexcept
     for (TypeId t: {TypeId::boolean, TypeId::bytea, TypeId::int2, TypeId::int4, TypeId::text, TypeId::bpchar, TypeId::varchar,
                     TypeId::int8, TypeId::float4, TypeId::float8, TypeId::oid, TypeId::name, TypeId::date, TypeId::time,
                     TypeId::timestamp, TypeId::timestamptz, TypeId::interval, TypeId::numeric, TypeId::regclass,
-                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace}) {
+                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace, TypeId::json, TypeId::jsonb, TypeId::jsonpath}) {
         if (pg_array_oid(t) == oid) return t;
     }
     return std::nullopt;

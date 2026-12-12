@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <memoria/core/types.hpp>
 #include <memoria/core/memory/malloc.hpp>
 
@@ -714,6 +716,58 @@ public:
         FieldFactory<psize_t>::deserialize(buf, layout(), layout_size);
 
         FieldFactory<Bitmap>::deserialize(buf, bitmap(), bitmap_size_/sizeof(Bitmap));
+
+        // The layout the bytes gave places the segments: they lie in this
+        // allocator, and it in the block, before anything is read or written
+        // through them (M-R20, M-R18's open item).
+        if constexpr (requires { buf.overrun; buf.dst_end; }) {
+            if (!buf.overrun && buf.dst_end) {
+                if (!deserialized_layout_fits(buf.dst_end)) {
+                    buf.refuse("an allocator's layout outside its block");
+                    return;
+                }
+                // Its parent: none for the first (the node's), else one read before.
+                const size_t offset = allocatable_.allocator_offset();
+                const bool first = buf.allocators.empty();
+                if (first ? offset != 0
+                          : (offset == 0 || offset > static_cast<size_t>(reinterpret_cast<const char*>(this) - buf.dst_begin)
+                             || std::find(buf.allocators.begin(), buf.allocators.end(),
+                                          static_cast<const void*>(reinterpret_cast<const char*>(this) - offset)) == buf.allocators.end()))
+                {
+                    buf.refuse("an allocator's parent offset leads to no allocator of the block");
+                    return;
+                }
+                buf.allocators.push_back(this);
+            }
+        }
+    }
+
+    // A deserialized allocator lies in [this, dst_end): its block, the
+    // layout's offsets in order, its last offset within its block.
+    bool deserialized_layout_fits(const char* dst_end) const noexcept
+    {
+        const uintptr_t self = reinterpret_cast<uintptr_t>(this);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(dst_end);
+        if (self > end || block_size_ > end - self) {
+            return false;
+        }
+        if (layout_size_ < 4 || layout_size_ % 4 != 0) {
+            return false;
+        }
+        const size_t header = static_cast<size_t>(buffer_ - reinterpret_cast<const uint8_t*>(this));
+        if (static_cast<size_t>(layout_size_) + bitmap_size_ > block_size_ ||
+            header + layout_size_ + bitmap_size_ > block_size_) {
+            return false;
+        }
+        const size_t room = block_size_ - (header + layout_size_ + bitmap_size_);
+        const psize_t* lt = layout();
+        const size_t n = layout_size_ / 4;
+        for (size_t c = 0; c < n; c++) {
+            if (lt[c] > room || (c > 0 && lt[c] < lt[c - 1])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     template <typename T, typename SerializationData>
@@ -878,6 +932,22 @@ public:
         if (size < bytes) {
             return make_error(ErrorCode::CORRUPT_DATA,
                 "{}: {} (slot {}) has {} bytes, it needs {}", struct_name, slot_name, idx, size, bytes
+            );
+        }
+        return {};
+    }
+
+    // A slot of plain data (an array) is not marked allocatable: every move of
+    // the slots writes a back-offset into the first bytes of each allocatable
+    // one (reattach_allocatables()), here into the data (M-R3: a Varchar
+    // buffer's first offset, then a memmove of ~2^64 bytes). The allocator
+    // does not know its slots' types (a structure's header may hold 0, not its
+    // back-offset), the structure that owns the slot checks it.
+    Expected<void> validate_raw_slot(size_t idx, const char* struct_name, const char* slot_name) const
+    {
+        if (is_allocatable(idx) && element_size(idx) > 0) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: {} (slot {}) is plain data, marked allocatable", struct_name, slot_name, idx
             );
         }
         return {};
@@ -1129,6 +1199,17 @@ struct DeserializeTool<Head, Tail...> {
     template <typename DeserializationData>
     static void deserialize(PackedAllocator* allocator, DeserializationData& buf, size_t idx = 0)
     {
+        // Bounded (M-R20): nothing more after an overrun; a segment the
+        // layout does not have is one (its offsets would be read past it).
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;
+            }
+            if (idx >= allocator->elements()) {
+                buf.refuse("a segment the allocator's layout does not have");
+                return;
+            }
+        }
         if (!allocator->is_empty(idx))
         {
             Head* obj = allocator->template get<Head>(idx);
@@ -1145,6 +1226,17 @@ struct DeserializeTool<TypeList<Head, Tail...>> {
     template <typename DeserializationData>
     static void deserialize(PackedAllocator* allocator, DeserializationData& buf, size_t idx = 0)
     {
+        // Bounded (M-R20): nothing more after an overrun; a segment the
+        // layout does not have is one (its offsets would be read past it).
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;
+            }
+            if (idx >= allocator->elements()) {
+                buf.refuse("a segment the allocator's layout does not have");
+                return;
+            }
+        }
         if (!allocator->is_empty(idx))
         {
             Head* obj = allocator->template get<Head>(idx);

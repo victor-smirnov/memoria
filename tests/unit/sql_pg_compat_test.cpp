@@ -335,7 +335,7 @@ TEST_CASE("sql pg compat: the catalog's relations", "[sql][pgcompat]")
     CHECK(one(db, "SELECT setting FROM pg_settings WHERE name = 'application_name'") == "probe");
     CHECK(one(db, "SELECT rolname = current_user, rolsuper FROM pg_roles") == "t|t");
     CHECK(one(db, "SELECT datname = current_database(), datallowconn FROM pg_database") == "t|t");
-    CHECK(all_rows(db, "SELECT amname FROM pg_am ORDER BY oid") == "heap;btree;hash");
+    CHECK(all_rows(db, "SELECT amname FROM pg_am ORDER BY oid") == "heap;btree;hash;gin");
     CHECK(one(db, "SELECT proname, prorettype::regtype, pg_get_function_result(oid) FROM pg_proc WHERE oid = 'int4in'::regproc")
           == "int4in|integer|integer");
     CHECK(one(db, "SELECT (SELECT relname FROM pg_class WHERE oid = 'kt'::regclass)") == "kt");
@@ -624,7 +624,9 @@ TEST_CASE("sql pg compat: V3 transactions and maintenance", "[sql][pgcompat]")
     CHECK(db.exec("REINDEX TABLE t"));
     CHECK(error_of(db, "VACUUM FULL nosuch").first == "42P01");
     CHECK(db.exec("CREATE INDEX ON t USING btree (a)"));
-    CHECK(error_of(db, "CREATE INDEX ON t USING gin (a)").first == "0A000");
+    // GIN over an integer: no operator class (docs/sql-gin-design.md, G2); GiST none at all.
+    CHECK(error_of(db, "CREATE INDEX ON t USING gin (a)").first == "42704");
+    CHECK(error_of(db, "CREATE INDEX ON t USING gist (a)").first == "0A000");
     CHECK(error_of(db, "CREATE INDEX ON t USING nosuch (a)").first == "42704");
 }
 
@@ -636,12 +638,12 @@ TEST_CASE("sql pg compat: V4 values", "[sql][pgcompat]")
     // A bytea cast to bytea (an assignment's cast of ''::bytea): "cannot cast type bytea to bytea".
     CHECK(db.exec("INSERT INTO b VALUES (''::bytea), ('abc'::bytea)"));
     CHECK(one(db, "SELECT string_agg(x::text, ',') FROM b") == "\\x,\\x616263");
-    // A numeric literal beyond numeric's digits is a float8 (it was out of range);
-    // float8 to real as PostgreSQL's float84: rounded, then checked.
+    // A numeric literal is a numeric however many its digits (docs/sql-numeric-design.md;
+    // it was a float8 past 38 digits); to real as PostgreSQL's: rounded, then checked.
     CHECK(one(db, "SELECT 3.4028235e38::real") == "3.4028235e+38");
     CHECK(one(db, "SELECT 1.4e-45::real") == "1e-45");
     CHECK(one(db, "SELECT 5e-324::float8") == "5e-324");
-    CHECK(one(db, "SELECT pg_typeof(1e100)") == "double precision");
+    CHECK(one(db, "SELECT pg_typeof(1e100)") == "numeric");
     CHECK(one(db, "SELECT pg_typeof(1.5)") == "numeric");
     CHECK(error_of(db, "SELECT 3.5e38::float8::real").first == "22003");
     CHECK(error_of(db, "SELECT 1e-50::float8::real").first == "22003");
@@ -655,4 +657,74 @@ TEST_CASE("sql pg compat: V4 values", "[sql][pgcompat]")
     CHECK(one(db, "SELECT 'infinity'::timestamp(2) > '294276-01-01'::timestamp") == "t");
     CHECK(one(db, "SELECT ('-infinity'::date + 1)::timestamp") == "-infinity");
     CHECK(error_of(db, "SELECT 'infinity'::date - '2000-01-01'::date").first == "22008");
+}
+
+TEST_CASE("sql pg compat: SET LOCAL, SET TIME ZONE, WITH ORDINALITY", "[sql][pgcompat]")
+{
+    auto db = open_db();
+    // SET LOCAL: until the transaction's end, a COMMIT's too; outside one a warning, no effect.
+    REQUIRE(db.exec("SET extra_float_digits = 1"));
+    REQUIRE(db.exec("SET LOCAL extra_float_digits = 2"));
+    CHECK(one(db, "SHOW extra_float_digits") == "1");
+    REQUIRE(db.exec("BEGIN"));
+    REQUIRE(db.exec("SET LOCAL extra_float_digits = 3"));
+    REQUIRE(db.exec("SET LOCAL search_path = nope"));
+    CHECK(one(db, "SHOW extra_float_digits") == "3");
+    CHECK(one(db, "SHOW search_path") == "nope");
+    REQUIRE(db.exec("COMMIT"));
+    CHECK(one(db, "SHOW extra_float_digits") == "1");
+    CHECK(one(db, "SHOW search_path") == "\"$user\", public");
+    // A plain SET after SET LOCAL: the session's from then on.
+    REQUIRE(db.exec("BEGIN"));
+    REQUIRE(db.exec("SET LOCAL extra_float_digits = 2"));
+    REQUIRE(db.exec("SET extra_float_digits = 3"));
+    REQUIRE(db.exec("COMMIT"));
+    CHECK(one(db, "SHOW extra_float_digits") == "3");
+    // SET TIME ZONE: SET timezone; LOCAL and DEFAULT the default.
+    REQUIRE(db.exec("SET TIME ZONE 'Europe/Moscow'"));
+    CHECK(one(db, "SHOW timezone") == "Europe/Moscow");
+    REQUIRE(db.exec("SET TIME ZONE LOCAL"));
+    CHECK(one(db, "SHOW timezone") == "UTC");
+    // `local` and `ordinality` are still names.
+    CHECK(one(db, "SELECT local, ordinality FROM (SELECT 1 AS local, 2 AS ordinality) s") == "1|2");
+    // WITH ORDINALITY: the rows numbered from 1 (bigint) in the function's order.
+    CHECK(all_rows(db, "SELECT * FROM unnest(ARRAY['a', 'b', 'c']) WITH ORDINALITY") == "a|1;b|2;c|3");
+    CHECK(all_rows(db, "SELECT n, x FROM generate_series(5, 6) WITH ORDINALITY AS g(x, n)") == "1|5;2|6");
+    CHECK(one(db, "SELECT pg_typeof(ordinality) FROM unnest(ARRAY[1]) WITH ORDINALITY") == "bigint");
+    CHECK(all_rows(db, "SELECT k, o FROM jsonb_each('{\"a\": 1, \"b\": 2}') WITH ORDINALITY AS e(k, v, o)") == "a|1;b|2");
+}
+
+TEST_CASE("sql pg compat: to_char, to_timestamp, to_date of a template (J3.3)", "[sql][pgcompat]")
+{
+    auto db = open_db();
+    // to_char: PostgreSQL's template patterns, FM and TH, quoted text; an interval's.
+    CHECK(one(db, "SELECT to_char(timestamp '2001-02-16 20:38:40.12', 'Day, DD Month YYYY HH12:MI:SS.MS AM')") ==
+          "Friday   , 16 February  2001 08:38:40.120 PM");
+    CHECK(one(db, "SELECT to_char(timestamp '2001-02-16 20:38:40', 'FMDay FMDDth \"of\" FMMonth, Q RM J')") ==
+          "Friday 16th of February, 1 II   2451957");
+    CHECK(one(db, "SELECT to_char(date '2020-01-05', 'IYYY-IW-ID DDDth'), to_char(interval '15h 2m 12s', 'HH24:MI:SS')") ==
+          "2020-01-7 005th|15:02:12");
+    CHECK(one(db, "SELECT to_char(timestamp '2001-02-16', ''), to_char(timestamp 'infinity', 'YYYY')") == "NULL|NULL");
+    // timestamptz's in the session's zone.
+    REQUIRE(db.exec("SET TIME ZONE 'America/New_York'"));
+    CHECK(one(db, "SELECT to_char(timestamptz '2012-07-12 12:00:00+00', 'YYYY-MM-DD HH24:MI TZ OF tz')") ==
+          "2012-07-12 08:00 EDT -04 edt");
+    // to_timestamp: the text's zone, else the session's; to_date.
+    CHECK(one(db, "SELECT to_timestamp('2012-07-12 12:00', 'YYYY-MM-DD HH24:MI') = timestamptz '2012-07-12 16:00:00+00'") == "t");
+    CHECK(one(db, "SELECT to_timestamp('2012-07-12 12:00 +03', 'YYYY-MM-DD HH24:MI TZH') = timestamptz '2012-07-12 09:00:00+00'") == "t");
+    REQUIRE(db.exec("RESET TIME ZONE"));
+    CHECK(one(db, "SELECT to_timestamp('05 Dec 2000 10:30 PM', 'DD Mon YYYY HH:MI AM'), to_date('2000/JUN', 'YYYY/MON')") ==
+          "2000-12-05 22:30:00+00|2000-06-01");
+    CHECK(one(db, "SELECT to_date('2011 12  18', 'YYYY MM DD'), to_date('15 \"text between quote marks\" 98 54 45', "
+                  "E'HH24 \"\\\\\"text between quote marks\\\\\"\" YY MI SS')") == "2011-12-18|1998-01-01");
+    auto st = db.prepare("SELECT to_timestamp('2000 25', 'YYYY HH24')");
+    REQUIRE(st);
+    auto r = st->step();
+    REQUIRE_FALSE(r);
+    CHECK(sqlstate(r.error()) == "22008");
+    auto st2 = db.prepare("SELECT to_timestamp('2000 13', 'YYYY HH12')");
+    REQUIRE(st2);
+    auto r2 = st2->step();
+    REQUIRE_FALSE(r2);
+    CHECK(sql_message(r2.error()) == "hour \"13\" is invalid for the 12-hour clock");
 }

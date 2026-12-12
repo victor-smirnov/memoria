@@ -324,42 +324,44 @@ void run_ops(SWMRStorePtr& store, const std::vector<Op>& ops, size_t first_idx, 
         INFO("op " << idx << " on " << op.branch);
 
         Content expected_parent;
-        SharedPtr<ISWMRStoreWritableSnapshot<Profile>> snp;
+        Content expected;
+        auto body = [&](auto& snp) {
+            check_content(read_content(snp), expected_parent);
+
+            for (const auto& [ctr_id, entries] : op.create) {
+                fill_ctr(snp, idx, ctr_id, entries, true);
+            }
+            for (const auto& [ctr_id, entries] : op.append) {
+                fill_ctr(snp, idx, ctr_id, entries, false);
+            }
+            if (op.drop) {
+                CHECK(snp.drop_ctr(*op.drop));
+            }
+
+            expected = expected_parent;
+            apply_to_model(expected, idx, op);
+            check_content(read_content(snp), expected);
+
+            snp.set_transient(false);
+            snp.set_consistency_point(op.cp);
+            return snp.snapshot_id();
+        };
+        SnapshotID id;
         switch (op.start) {
             case Op::Start::BEGIN:
                 expected_parent = model.heads[op.branch];
-                snp = store->begin(U8String(op.branch));
+                id = value_or_throw(store->write(U8String(op.branch), body));
                 break;
             case Op::Start::CONTINUE:
                 expected_parent = model.heads[op.branch];
-                snp = store->branch_from(U8String(op.branch), U8String(op.branch));
+                id = value_or_throw(store->write_branch_from(U8String(op.branch), U8String(op.branch), body));
                 break;
             case Op::Start::FROM_SNAPSHOT:
                 expected_parent = model.snapshots.at(op_ids.at(op.from_op));
-                snp = store->branch_from(op_ids.at(op.from_op), U8String(op.branch));
+                id = value_or_throw(store->write_branch_from(op_ids.at(op.from_op), U8String(op.branch), body));
                 break;
         }
 
-        check_content(read_content(snp), expected_parent);
-
-        for (const auto& [ctr_id, entries] : op.create) {
-            fill_ctr(snp, idx, ctr_id, entries, true);
-        }
-        for (const auto& [ctr_id, entries] : op.append) {
-            fill_ctr(snp, idx, ctr_id, entries, false);
-        }
-        if (op.drop) {
-            CHECK(snp->drop_ctr(*op.drop));
-        }
-
-        Content expected = expected_parent;
-        apply_to_model(expected, idx, op);
-        check_content(read_content(snp), expected);
-
-        snp->set_transient(false);
-        snp->commit(op.cp);
-
-        auto id = snp->snapshot_id();
         op_ids.push_back(id);
         model.snapshots[id] = expected;
         model.heads[op.branch] = expected;
@@ -528,43 +530,43 @@ TEST_CASE("SWMR begin(branch) continues an existing branch and starts a new one 
 
             auto store = kind.create(file.string(), SWMRParams(STORE_MB));
             {
-                auto snp = store->begin();
-                fill_ctr(snp, 0, a, 10, true);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    fill_ctr(snp, 0, a, 10, true);
+                }));
             }
 
             SnapshotID main_head = store->snapshots("main")->front();
 
             // A new branch name starts from main's head.
             SnapshotID feature1;
-            {
-                auto snp = store->begin("feature");
+            feature1 = value_or_throw(store->write("feature", [&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
                 fill_ctr(snp, 1, f, 10, true);
-                snp->commit(ConsistencyPoint::YES);
-                feature1 = snp->snapshot_id();
-            }
+                return snp.snapshot_id();
+            }));
             CHECK(store->parent(feature1).value() == main_head);
 
             // An existing one continues from its own head.
             SnapshotID feature2;
-            {
-                auto snp = store->begin("feature");
+            feature2 = value_or_throw(store->write("feature", [&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
                 CHECK(read_content(snp).count(f) == 1);
                 fill_ctr(snp, 2, f, 10, false);
-                snp->commit(ConsistencyPoint::YES);
-                feature2 = snp->snapshot_id();
-            }
+                return snp.snapshot_id();
+            }));
             CHECK(store->parent(feature2).value() == feature1);
             CHECK(store->snapshots("feature")->front() == feature2);
             CHECK(store->snapshots("main")->front() == main_head);
 
             // branch_from() of a branch that does not exist fails and leaves
             // the store writable.
-            CHECK_THROWS(store->branch_from("nothing", "other"));
+            CHECK(!store->write_branch_from("nothing", "other", [](auto&) {}).has_value());
             {
-                auto snp = store->begin();
-                CHECK(read_content(snp).count(f) == 0);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    CHECK(read_content(snp).count(f) == 0);
+                }));
             }
 
             store->check(fail_on_error());

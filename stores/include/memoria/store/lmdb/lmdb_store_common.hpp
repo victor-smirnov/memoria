@@ -301,6 +301,15 @@ public:
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id)
     {
         auto root_id = get_root_id_legacy(ctr_id);
+        // The directory's pooled handle is the snapshot's own, detached from
+        // it (M-R17: handed to the user, it outlived the snapshot): the user
+        // gets a read-only instance of its own that keeps the snapshot.
+        if (MMA_UNLIKELY(ctr_id == DirectoryCtrID) && root_id.is_set()) {
+            auto block = get_block_legacy(root_id);
+            auto ctr_intf = ProfileMetadata<Profile>::local()->get_container_operations(block->ctr_type_hash());
+            auto pool = std::make_shared<CtrInstancePool<Profile>>();
+            return pool->put_new_instance(ctr_id, ctr_intf->create_ctr_instance(this->self_ptr(), block, false));
+        }
         if (root_id.is_set())
         {
             auto block = get_block_legacy(root_id);

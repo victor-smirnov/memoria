@@ -220,15 +220,24 @@ FileOutputStreamHandlerImpl::~FileOutputStreamHandlerImpl() noexcept
 
 
 void FileOutputStreamHandlerImpl::flush() {
-    file_.pubsync();
+    if (file_.pubsync() != 0 && !failed()) {
+        fail(make_error(ErrorCode::IO, "can't flush the file: {}", std::strerror(errno)));
+    }
 }
 
 void FileOutputStreamHandlerImpl::close()
 {
     if (!closed_)
     {
-        file_.close();
+        // The buffered tail is written here: its failure is the stream's
+        // (review Q-R15: EFBIG/ENOSPC at close was taken as success, and a
+        // truncated file renamed over the database).
+        errno = 0;
+        const bool ok = file_.close() != nullptr;
         closed_ = true;
+        if (!ok && !failed()) {
+            fail(make_error(ErrorCode::IO, "can't write the file's last bytes: {}", errno ? std::strerror(errno) : "close failed"));
+        }
     }
 }
 
@@ -302,8 +311,13 @@ size_t FileInputStreamHandlerImpl::read(void* mem, size_t offset, size_t length)
 
     char* data = static_cast<char*>(mem) + offset;
     size_t size = file_.sgetn (data, length);
-
-    return size == length ? size : std::numeric_limits<size_t>::max();
+    if (size == length) {
+        return size;
+    }
+    // A short read: the stream's failure, so its readers stop (review Q-R15:
+    // a truncated file's blocks were deserialized from unread memory).
+    fail(make_error(ErrorCode::END_OF_FILE, "can't read {} bytes: {} left in the file", length, size));
+    return std::numeric_limits<size_t>::max();
 }
 
 

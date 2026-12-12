@@ -21,7 +21,8 @@
 // .input relations are read from the facts directory, .output relations written
 // into the output directory (-D-: to stdout). --expect compares every output
 // relation with <dir>/<name>.csv as a set of lines (the Soufflé corpus' tests,
-// tests/datalog). Errors go to stderr, exit code 1.
+// tests/datalog), and .printsize relations with <dir>/<program>.out, Soufflé's standard
+// output, when it is there. Errors go to stderr, exit code 1.
 
 #include <memoria/sql/datalog_engine.hpp>
 #include <memoria/sql/datalog.hpp>
@@ -115,6 +116,11 @@ int dbsp_check(const std::string& text, const std::string& file, const std::stri
         std::cout << "dbsp-check: skipped (ord or autoinc)\n";
         return 0;
     }
+    if (text.find("choice-domain") != std::string::npos) {
+        // A choice keeps the first tuple of a key that comes: not incremental.
+        std::cout << "dbsp-check: skipped (choice-domain)\n";
+        return 0;
+    }
     auto all = make_engine(text, file);
     if (!all) { std::cerr << to_string(all.error()) << "\n"; return 1; }
     if (auto r = all->load_inputs(facts); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
@@ -131,36 +137,61 @@ int dbsp_check(const std::string& text, const std::string& file, const std::stri
         }
     }
 
+    // A tuple with records goes from engine to engine as text: a record is a
+    // reference into its engine's table (docs/sql-engine-design.md, 5.2.1, V7.2).
     struct Fact {
         std::string rel;
         std::vector<sql::Value> tuple;
         bool present{};
+        std::vector<std::string> text;   // a tuple with records: its fields
+    };
+    auto has_records = [&](const std::string& rel) {
+        const auto& p = all->program();
+        const auto& attrs = p.rels[size_t(p.find_rel(rel))].attrs;
+        return std::ranges::any_of(attrs, [](const ee::Attr& a) { return !a.record.empty(); });
+    };
+    auto fact = [&](std::string rel, std::vector<sql::Value> t, bool present) {
+        Fact f{rel, std::move(t), present, {}};
+        if (has_records(rel)) {
+            for (size_t c = 0; c < f.tuple.size(); c++) f.text.push_back(all->field_text(rel, c, f.tuple[c]));
+        }
+        return f;
+    };
+    // The fact's values in an engine (a tuple with records parsed there).
+    auto in = [&](sql::DatalogEngine& e, const Fact& f) -> Expected<std::vector<sql::Value>> {
+        if (f.text.empty()) return f.tuple;
+        std::vector<std::string_view> v(f.text.begin(), f.text.end());
+        return e.parse_tuple(f.rel, v);
     };
     std::vector<Fact> pool;
     const auto negated = negated_relations(all->program());
-    std::vector<std::pair<std::string, std::vector<sql::Value>>> fixed;
+    std::vector<Fact> fixed;
     for (const auto& rel: all->program().rels) {
         if (!rel.input && !fr.contains(rel.name)) continue;
         if (rel.input && negated.contains(rel.name)) {
             // Loaded once, not changed (as the negated facts above).
-            for (auto& t: all->tuples(rel.name)) fixed.push_back({rel.name, std::move(t)});
+            for (auto& t: all->tuples(rel.name)) fixed.push_back(fact(rel.name, std::move(t), true));
             continue;
         }
-        for (auto& t: all->tuples(rel.name)) pool.push_back({rel.name, std::move(t), false});
+        for (auto& t: all->tuples(rel.name)) pool.push_back(fact(rel.name, std::move(t), false));
     }
     uint64_t x = seed * 0x9E3779B97F4A7C15ull + 1;
     auto rnd = [&]() { x = x * 6364136223846793005ull + 1442695040888963407ull; return double(x >> 11) / double(1ull << 53); };
 
     auto inc = make_engine(text, file, true);
     if (!inc) { std::cerr << to_string(inc.error()) << "\n"; return 1; }
-    for (const auto& [rel, t]: fixed) {
-        if (auto r = inc->add_tuple(rel, t); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
+    auto add = [&](sql::DatalogEngine& e, const Fact& f) -> Expected<void> {
+        LOGOS_TRY(auto t, in(e, f));
+        return e.add_tuple(f.rel, t);
+    };
+    for (const auto& f: fixed) {
+        if (auto r = add(*inc, f); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
     }
     std::vector<size_t> pending;
     for (size_t i = 0; i < pool.size(); i++) {
         if (rnd() < 0.6) {
             pool[i].present = true;
-            if (auto r = inc->add_tuple(pool[i].rel, pool[i].tuple); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
+            if (auto r = add(*inc, pool[i]); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
         }
         else {
             pending.push_back(i);
@@ -178,7 +209,7 @@ int dbsp_check(const std::string& text, const std::string& file, const std::stri
             Fact& f = pool[pending[next]];
             f.present = true;
             touched[pending[next]] = true;
-            ch.push_back({f.rel, f.tuple, 1});
+            ch.push_back({f.rel, *in(*inc, f), 1});
         }
         for (size_t i = 0; i < pool.size(); i++) {
             if (touched[i]) continue;
@@ -186,11 +217,11 @@ int dbsp_check(const std::string& text, const std::string& file, const std::stri
             const double r = rnd();
             if (f.present && r < 0.15) {
                 f.present = false;
-                ch.push_back({f.rel, f.tuple, -1});
+                ch.push_back({f.rel, *in(*inc, f), -1});
             }
             else if (!f.present && st > 0 && r < 0.3 && std::find(pending.begin() + long(next), pending.end(), i) == pending.end()) {
                 f.present = true;   // a deleted fact again
-                ch.push_back({f.rel, f.tuple, 1});
+                ch.push_back({f.rel, *in(*inc, f), 1});
             }
         }
         auto d = inc->step(ch);
@@ -198,18 +229,21 @@ int dbsp_check(const std::string& text, const std::string& file, const std::stri
 
         auto ref = make_engine(text, file, true);
         if (!ref) { std::cerr << to_string(ref.error()) << "\n"; return 1; }
-        for (const auto& [rel, t]: fixed) {
-            if (auto r = ref->add_tuple(rel, t); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
+        for (const auto& f: fixed) {
+            if (auto r = add(*ref, f); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
         }
         for (const auto& f: pool) {
             if (f.present) {
-                if (auto r = ref->add_tuple(f.rel, f.tuple); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
+                if (auto r = add(*ref, f); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
             }
         }
         if (auto r = ref->run(); !r) { std::cerr << to_string(r.error()) << "\n"; return 1; }
         for (const auto& rel: ref->program().rels) {
+            // As text, in its order: the engines' records' references differ.
             auto want = ref->lines(rel.name);
             auto got = inc->lines(rel.name);
+            std::ranges::sort(want);
+            std::ranges::sort(got);
             if (want != got) {
                 std::cerr << "dbsp-check: step " << st << ", relation " << rel.name << ": " << got.size()
                           << " tuples incrementally, " << want.size() << " in batch\n";
@@ -287,6 +321,19 @@ int main(int argc, char** argv)
     }
     if (!expect.empty()) {
         int bad = 0;
+        // .printsize's lines against Soufflé's standard output (`<program>.out`), when it is there.
+        if (std::ifstream f(std::filesystem::path(expect) / (std::filesystem::path(file).stem().string() + ".out")); f) {
+            std::set<std::string> printed;
+            for (std::string l; std::getline(f, l);) printed.insert(l);
+            for (const auto& rel: interp.program().rels) {
+                if (!rel.printsize) continue;
+                const std::string l = rel.name + "\t" + std::to_string(interp.size(rel.name));
+                if (!printed.contains(l)) {
+                    std::cerr << "printsize: '" << l << "' is not in the expected output\n";
+                    bad++;
+                }
+            }
+        }
         for (const auto& rel: interp.program().rels) {
             if (!rel.output) {
                 continue;
@@ -299,11 +346,12 @@ int main(int argc, char** argv)
                 bad++;
                 continue;
             }
+            // Every line, an empty one too: a tuple whose text is empty
+            // (M-R20, M-R13's open item: empty lines were dropped on both
+            // sides, and such a tuple missing or extra was not seen).
             std::vector<std::string> want;
             for (std::string l; std::getline(f, l);) {
-                if (!l.empty()) {
-                    want.push_back(l);
-                }
+                want.push_back(l);
             }
             auto d = rel.output_params.find("delimiter");
             // A symbol may hold a line break: the lines are the text's, as in the file.
@@ -315,7 +363,6 @@ int main(int argc, char** argv)
                 }
                 got.push_back(t.substr(from));
             }
-            std::erase(got, std::string{});
             std::sort(want.begin(), want.end());
             std::sort(got.begin(), got.end());
             if (got != want) {

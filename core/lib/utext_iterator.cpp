@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +26,7 @@
 #include <unicode/utf16.h>
 
 #include <iostream>
+#include <algorithm>
 
 
 namespace memoria {
@@ -95,99 +97,101 @@ codeunit_iterator_text_length(UText *ut) {
 
 
 
-static int64_t codeuint_iterator_access_inbound(UText* ut, int64_t index, int64_t length, char16_t* buf)
+// ICU's chunk contract (utext.h): chunkNativeStart and chunkNativeLimit are
+// absolute native indexes, chunkOffset the place of the access in the chunk.
+// A forward access loads the chunk that starts at the index; a backward one
+// the chunk that ends at it, chunkOffset at its end (M-R2: the limit was the
+// chunk's length, so utext_next32() reloaded the second chunk forever, and a
+// backward access loaded the chunk after the index and read before it).
+
+static void load_chunk(UText* ut, int64_t start, int64_t limit, char16_t* buf)
 {
     CU16ProviderPtr& iter = *ptr_cast<CU16ProviderPtr>(ut->context);
 
-    int64_t buffer_size = ut->c - 1;
-
-    int64_t cp_index = iter->align_to_code_unit_start(index);
-
-    int64_t processed{};
-    if ((cp_index + buffer_size) <= length)
-    {
-        processed = iter->read_to(cp_index, buf, buffer_size);
-    }
-    else {
-        processed = iter->read_to(cp_index, buf, length - cp_index);
+    int64_t processed = limit > start ? iter->read_to(start, buf, limit - start) : 0;
+    if (processed < 0) {
+        processed = 0;
     }
 
-    if (processed > 0)
-    {
-        if (U_IS_SURROGATE(*(buf + processed - 1))) {
-            processed--;
-        }
-
-        if (processed > 0)
-        {
-            ut->chunkOffset = 0;
-            ut->chunkLength = processed;
-            ut->chunkNativeStart = cp_index;
-            ut->chunkNativeLimit = processed;
-            ut->nativeIndexingLimit = processed;
-
-            if (processed <= buffer_size) {
-                buf[processed] = 0;
-            }
-
-            return cp_index;
-        }
+    // A chunk does not end in the lead half of a pair the text goes on with.
+    if (processed > 1 && start + processed < ut->a && U16_IS_LEAD(buf[processed - 1])) {
+        processed--;
     }
 
-    return cp_index;
+    buf[processed] = 0;
+
+    ut->chunkNativeStart    = start;
+    ut->chunkNativeLimit    = start + processed;
+    ut->chunkLength         = static_cast<int32_t>(processed);
+    ut->nativeIndexingLimit = static_cast<int32_t>(processed);
 }
 
+static void empty_chunk_at(UText* ut, int64_t index, char16_t* buf)
+{
+    buf[0] = 0;
+    ut->chunkOffset         = 0;
+    ut->chunkLength         = 0;
+    ut->chunkNativeStart    = index;
+    ut->chunkNativeLimit    = index;
+    ut->nativeIndexingLimit = 0;
+}
 
-static UBool U_CALLCONV
+static UBool
 codeunit_iterator_text_access_forward(UText *ut, int64_t index)
 {
     int64_t length = ut->a;
-
     char16_t* buf = ptr_cast<char16_t>(ut->pExtra);
+    int64_t buffer_size = ut->c - 1;
 
-    int64_t chunk_native_start{};
-
-    if (index >= 0 && index < length)
-    {
-        chunk_native_start = codeuint_iterator_access_inbound(ut, index, length, buf);
-        return true;
+    if (index < 0) {
+        index = 0;
     }
 
-    buf[0] = 0;
+    if (index >= length) {
+        empty_chunk_at(ut, length, buf);
+        return false;
+    }
 
+    CU16ProviderPtr& iter = *ptr_cast<CU16ProviderPtr>(ut->context);
+    int64_t start = iter->align_to_code_unit_start(index);
+
+    load_chunk(ut, start, std::min(length, start + buffer_size), buf);
     ut->chunkOffset = 0;
-    ut->chunkLength = 0;
-    ut->chunkNativeStart = chunk_native_start;
-    ut->chunkNativeLimit = 0;
-    ut->nativeIndexingLimit = 0;
-
-    return false;
+    return ut->chunkLength > 0;
 }
 
 
-static UBool U_CALLCONV
+static UBool
 codeunit_iterator_text_access_backward(UText *ut, int64_t index)
 {
     int64_t length = ut->a;
     char16_t* buf = ptr_cast<char16_t>(ut->pExtra);
+    int64_t buffer_size = ut->c - 1;
 
-    int64_t chunk_native_start{};
-
-    if (index >= 0 && index <= length)
-    {
-        chunk_native_start = codeuint_iterator_access_inbound(ut, index, length, buf);
-        return true;
+    if (index > length) {
+        index = length;
     }
 
-    buf[0] = 0;
+    if (index <= 0) {
+        empty_chunk_at(ut, 0, buf);
+        return false;
+    }
 
-    ut->chunkOffset = 0;
-    ut->chunkLength = 0;
-    ut->chunkNativeStart = chunk_native_start;
-    ut->chunkNativeLimit = 0;
-    ut->nativeIndexingLimit = 0;
+    CU16ProviderPtr& iter = *ptr_cast<CU16ProviderPtr>(ut->context);
+    index = iter->align_to_code_unit_start(index);
+    if (index <= 0) {
+        empty_chunk_at(ut, 0, buf);
+        return false;
+    }
 
-    return false;
+    int64_t start = std::max<int64_t>(0, index - buffer_size);
+    if (start > 0 && iter->align_to_code_unit_start(start) != start) {
+        start++;   // the trail half of a pair: the chunk starts after it
+    }
+
+    load_chunk(ut, start, index, buf);
+    ut->chunkOffset = ut->chunkLength;
+    return ut->chunkLength > 0;
 }
 
 
@@ -198,35 +202,29 @@ codeunit_iterator_text_access(UText *ut, int64_t index, UBool forward)
     try {
         if (forward)
         {
-            if (index > ut->chunkNativeStart && index < ut->chunkNativeLimit)
+            if (index >= ut->chunkNativeStart && index < ut->chunkNativeLimit)
             {
-                ut->chunkOffset = get_chunk_index_for(ut, index);
-
-                U16_SET_CP_START(ut->chunkContents, 0, ut->chunkOffset);
+                int32_t offset = static_cast<int32_t>(index - ut->chunkNativeStart);
+                U16_SET_CP_START(ut->chunkContents, 0, offset);
+                ut->chunkOffset = offset;
                 return true;
             }
-            else {
-                return codeunit_iterator_text_access_forward(ut, index);
-            }
+            return codeunit_iterator_text_access_forward(ut, index);
         }
         else {
-            if (index > ut->chunkNativeStart && index < ut->chunkNativeLimit)
+            if (index > ut->chunkNativeStart && index <= ut->chunkNativeLimit)
             {
-                int64_t chunk_offset = get_chunk_index_for(ut, index);
-                U16_SET_CP_START(ut->chunkContents, 0, chunk_offset);
-
-                if (chunk_offset > 0)
+                int32_t offset = static_cast<int32_t>(index - ut->chunkNativeStart);
+                if (offset < ut->chunkLength) {
+                    U16_SET_CP_START(ut->chunkContents, 0, offset);
+                }
+                if (offset > 0)
                 {
-                    ut->chunkOffset = chunk_offset;
+                    ut->chunkOffset = offset;
                     return true;
                 }
-                else {
-                    return codeunit_iterator_text_access_backward(ut, index);
-                }
             }
-            else {
-                return codeunit_iterator_text_access_backward(ut, index);
-            }
+            return codeunit_iterator_text_access_backward(ut, index);
         }
     }
     catch (MemoriaThrowable& ex) {
@@ -319,7 +317,8 @@ codeunit_iterator_text_extract(
         }
 
         codeunit_iterator_text_access(ut, srci + processed, 1);
-        terminate_uchars(dest, dest_capacity, srci + processed, status);
+        // The length written, not the index it ends at (M-R2).
+        terminate_uchars(dest, dest_capacity, processed + extra, status);
 
         return processed + extra;
     }

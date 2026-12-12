@@ -57,6 +57,18 @@ std::string lower_trim(std::string_view s)
     return r;
 }
 
+// A date's or time's text as ParseDateTime reads it: punctuation that is no
+// part of a field (a quote, a comma, a parenthesis, ...) only separates
+// ("'2022-07-04'" is 2022-07-04); '.', '-', '+', ':', '/', '_' and '@' are kept.
+std::string datetime_text(std::string_view s)
+{
+    std::string r(s);
+    for (auto& c: r) {
+        if (std::string_view("'\",;!?()[]{}<>|`~=#$%&*^\\").find(c) != std::string_view::npos) c = ' ';
+    }
+    return lower_trim(r);
+}
+
 bool is_digit(char c) noexcept
 {
     return c >= '0' && c <= '9';
@@ -144,9 +156,10 @@ bool time_of(Cur& c, int64_t& us, bool& range)
         c.p = start;
         return false;
     }
-    if (!c.number(m, &nd) || nd != 2) return false;
+    // A minute and a second of one digit too, PostgreSQL's ('1:2:3', Q-R19).
+    if (!c.number(m, &nd) || nd > 2) return false;
     if (c.eat(':')) {
-        if (!c.number(s, &nd) || nd != 2) return false;
+        if (!c.number(s, &nd) || nd > 2) return false;
         if (c.eat('.')) f = c.micros();
     }
     else if (c.eat('.')) {
@@ -159,7 +172,7 @@ bool time_of(Cur& c, int64_t& us, bool& range)
 }
 
 // A zone: z, utc, gmt, [+-]HH[:MM[:SS]] or [+-]HHMM; its offset east of UTC.
-bool zone_of(Cur& c, int64_t& off)
+bool zone_of(Cur& c, int64_t& off, bool* out_of_range = nullptr)
 {
     if (c.word("z") || c.word("utc") || c.word("gmt") || c.word("zulu")) {
         off = 0;
@@ -195,6 +208,8 @@ bool zone_of(Cur& c, int64_t& off)
             return false;
         }
     }
+    // PostgreSQL's displacement: 15 hours at most (Q-R13: +99 was taken).
+    if (out_of_range && (h > 15 || m > 59 || sec > 59)) *out_of_range = true;
     off = ((h * 60 + m) * 60 + sec) * USECS_PER_SEC * (sign == '-' ? -1 : 1);
     return true;
 }
@@ -205,12 +220,14 @@ struct Fields {
     int64_t time{};
     bool has_zone{};
     int64_t zone{};
+    bool has_time{};   // a time after the date
+    bool iso_t{};      // separated by 'T'
 };
 
 // date [T| ] [time] [zone] [bc|ad]
 Expected<Fields> datetime_of(std::string_view text, std::string_view type)
 {
-    const std::string s = lower_trim(text);
+    const std::string s = datetime_text(text);
     auto bad = [&] { return err("22007", std::format("invalid input syntax for type {}: \"{}\"", type, text)); };
     auto range = [&] { return err("22008", std::format("date/time field value out of range: \"{}\"", text)); };
     Cur c{s};
@@ -218,26 +235,33 @@ Expected<Fields> datetime_of(std::string_view text, std::string_view type)
     int64_t y, m, d;
     size_t nd = 0;
     if (!c.number(y, &nd) || !c.eat('-')) return bad();
+    // A year of one or two digits is PostgreSQL's month or day (DateStyle
+    // MDY: '01-02-03' is 2003-01-02): refused, not year 1 (Q-R13).
+    if (nd < 3) return range();
     if (!c.number(m, &nd) || nd > 2 || !c.eat('-')) return bad();
     if (!c.number(d, &nd) || nd > 2) return bad();
     bool out = false;
-    if (c.eat('t') || std::isspace(static_cast<unsigned char>(c.peek()))) {
+    const bool iso_t = c.eat('t');
+    if (iso_t || std::isspace(static_cast<unsigned char>(c.peek()))) {
         c.spaces();
         if (is_digit(c.peek())) {
             if (!time_of(c, f.time, out)) return bad();
+            f.has_time = true;
+            f.iso_t = iso_t;
         }
     }
     // A zone and an era, in either order (pgjdbc sends "0001-12-31 BC -05").
-    bool bc = false, era = false;
+    bool bc = false, era = false, zone_range = false;
     for (int k = 0; k < 2; k++) {
         c.spaces();
-        if (!f.has_zone && zone_of(c, f.zone)) f.has_zone = true;
+        if (!f.has_zone && zone_of(c, f.zone, &zone_range)) f.has_zone = true;
         c.spaces();
         if (!era && c.word("bc")) era = bc = true;
         else if (!era && c.word("ad")) era = true;
     }
     c.spaces();
     if (!c.end()) return bad();
+    if (zone_range) return err("22009", std::format("time zone displacement out of range: \"{}\"", text));
     if (y == 0 || m < 1 || m > 12) return range();
     if (bc) y = 1 - y;
     if (d < 1 || d > days_in_month(y, int(m)) || out) return range();
@@ -262,7 +286,7 @@ bool ts_ok(int64_t ts) noexcept
 
 bool date_valid(int64_t days) noexcept
 {
-    return !date_finite(days) || (days >= MIN_TS_DAYS - 1 && days <= MAX_DATE_DAYS);
+    return !date_finite(days) || (days >= MIN_TS_DAYS - 1 && days < MAX_DATE_DAYS);
 }
 
 bool ts_valid(int64_t us) noexcept
@@ -517,19 +541,19 @@ int days_in_month(int64_t y, int m) noexcept
 
 Expected<int64_t> parse_date(std::string_view text)
 {
-    const std::string s = lower_trim(text);
+    const std::string s = datetime_text(text);
     if (s == "epoch") return UNIX_EPOCH_DAYS;
     if (s == "infinity" || s == "+infinity") return DATE_NOEND;
     if (s == "-infinity") return DATE_NOBEGIN;
     LOGOS_TRY(auto f, datetime_of(text, "date"));
     const int64_t days = days_of(f.y, f.m, f.d);
-    if (days < MIN_TS_DAYS - 1 || days > MAX_DATE_DAYS) return err("22008", std::format("date out of range: \"{}\"", text));
+    if (days < MIN_TS_DAYS - 1 || days >= MAX_DATE_DAYS) return err("22008", std::format("date out of range: \"{}\"", text));
     return days;
 }
 
 Expected<int64_t> parse_time(std::string_view text)
 {
-    const std::string s = lower_trim(text);
+    const std::string s = datetime_text(text);
     if (s == "allballs") return int64_t(0);
     Cur c{s};
     // A date before it is taken and ignored, as PostgreSQL's.
@@ -538,6 +562,8 @@ Expected<int64_t> parse_time(std::string_view text)
         int64_t x;
         if (d.number(x) && d.eat('-')) {
             LOGOS_TRY(auto f, datetime_of(text, "time without time zone"));
+            // A date alone, or with 'T', is not a time (Q-R24).
+            if (!f.has_time || f.iso_t) return err("22007", std::format("invalid input syntax for type time: \"{}\"", text));
             return f.time;
         }
     }
@@ -557,7 +583,7 @@ Expected<int64_t> parse_time(std::string_view text)
 
 Expected<int64_t> parse_timestamp(std::string_view text, bool tz)
 {
-    const std::string s = lower_trim(text);
+    const std::string s = datetime_text(text);
     if (s == "epoch") return UNIX_EPOCH_DAYS * USECS_PER_DAY;
     if (s == "infinity" || s == "+infinity") return TS_NOEND;
     if (s == "-infinity") return TS_NOBEGIN;
@@ -671,6 +697,7 @@ Expected<Interval> parse_interval(std::string_view text)
         if (!any) return bad();
     }
     else {
+        bool bare_seconds = false;
         while (true) {
             c.spaces();
             if (c.end()) break;
@@ -682,6 +709,24 @@ Expected<Interval> parse_interval(std::string_view text)
             const size_t tok = c.p;
             if (sign == '+' || sign == '-') c.p++;
             if (!is_digit(c.peek()) && c.peek() != '.') return bad();
+            // SQL's year-month: [+-]Y-M (Q-R13: read as two numbers of
+            // seconds).
+            {
+                size_t q = c.p;
+                while (q < s.size() && is_digit(s[q])) q++;
+                if (q > c.p && q + 1 < s.size() && s[q] == '-' && is_digit(s[q + 1])) {
+                    int64_t y = 0, mo = 0;
+                    c.number(y);
+                    c.eat('-');
+                    size_t nd = 0;
+                    if (!c.number(mo, &nd)) return bad();
+                    if (mo > 11) return err("22015", std::format("interval field value out of range: \"{}\"", text));
+                    const __int128 t = __int128(y) * 12 + mo;
+                    months += sign == '-' ? -t : t;
+                    any = true;
+                    continue;
+                }
+            }
             // A time: [+-]H:M[:S[.f]] (H past 24 allowed).
             {
                 size_t q = c.p;
@@ -721,9 +766,25 @@ Expected<Interval> parse_interval(std::string_view text)
             while (std::isalpha(static_cast<unsigned char>(c.peek()))) c.p++;
             const std::string_view unit = std::string_view(s).substr(us0, c.p - us0);
             if (unit.empty() || unit == "ago") {
-                // A bare number: seconds.
+                // A bare number: days before a time (SQL's `D H:M:S`),
+                // else seconds, once (PostgreSQL's; Q-R13: `1 2:03` was
+                // 02:03:01, `1 2` three seconds).
                 if (unit == "ago") ago = true;
-                apply(whole, frac, "second");
+                size_t q = c.p;
+                while (q < s.size() && s[q] == ' ') q++;
+                if (q < s.size() && (s[q] == '+' || s[q] == '-')) q++;
+                const size_t d0 = q;
+                while (q < s.size() && is_digit(s[q])) q++;
+                const bool before_time = unit.empty() && q > d0 && q < s.size() && s[q] == ':';
+                if (before_time) {
+                    if (frac != 0) return bad();
+                    apply(whole, 0, "day");
+                }
+                else {
+                    if (bare_seconds) return bad();
+                    bare_seconds = true;
+                    apply(whole, frac, "second");
+                }
             }
             else if (!apply(whole, frac, unit)) {
                 return bad();
@@ -1058,7 +1119,8 @@ Expected<Numeric> extract_field(std::string_view field, char kind, int64_t x, In
         if (u == "hour") return num(h);
         if (u == "day") return num(iv.days);
         if (u == "month") return num(iv.months % 12);
-        if (u == "quarter") return num((iv.months % 12) / 3 + 1);
+        // A negative interval's quarter is negative (PostgreSQL's; Q-R13).
+        if (u == "quarter") return num(iv.months >= 0 ? (iv.months % 12) / 3 + 1 : -((-(iv.months % 12)) / 3 + 1));
         if (u == "year") return num(year);
         if (u == "decade") return num(year / 10);
         if (u == "century") return num(year / 100);

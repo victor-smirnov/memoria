@@ -19,6 +19,7 @@
 // (clean, or from a crash image) finds the dead IDs again. check() holds the
 // law after every step.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/core/error_adapters.hpp>
@@ -73,7 +74,8 @@ std::string check(const StorePtr& st)
     return errors;
 }
 
-void change(const SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>>& snp, std::mt19937_64& rng,
+template <typename Snp>
+void change(Snp& snp, std::mt19937_64& rng,
             int c, Entries& model)
 {
     auto map = find<MapT>(snp, map_id());
@@ -107,13 +109,14 @@ TEST_CASE("cow: the BlockMap's dead IDs are removed in sweeps", "[store][cow]")
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE),
                                            SWMRProfileKind::COW);
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < 20000; k++) {
-                map->upsert_key(k, k);
-                model[k] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < 20000; k++) {
+                    map->upsert_key(k, k);
+                    model[k] = k;
+                }
+            }));
         }
 
         SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>> reader;
@@ -123,17 +126,18 @@ TEST_CASE("cow: the BlockMap's dead IDs are removed in sweeps", "[store][cow]")
             // A prepared commit rolled back: its sweep and its frees are
             // forgotten, the store's dead IDs are as before.
             if (c % 37 == 5) {
-                auto snp = st->begin();
+                auto snp = ::memoria::store::internal::begin(*st);
                 Entries scratch = model;
                 change(snp, rng, c, scratch);
-                snp->prepare(ConsistencyPoint::NO);
-                snp->rollback();
+                ::memoria::store::internal::prepare(snp, ConsistencyPoint::NO);
+                ::memoria::store::internal::rollback(snp);
                 REQUIRE(check(st).empty());
             }
 
-            auto snp = st->begin();
-            change(snp, rng, c, model);
-            snp->commit(c % 10 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(c % 10 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                change(snp, rng, c, model);
+            }));
 
             // A reader of an old snapshot across sweeps.
             if (c == 50) {
@@ -169,9 +173,10 @@ TEST_CASE("cow: the BlockMap's dead IDs are removed in sweeps", "[store][cow]")
         CHECK(read(st->open()) == model);
         CHECK(check(st).empty());
         for (int c = 0; c < 60; c++) {
-            auto snp = st->begin();
-            change(snp, rng, 1000 + c, model);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                change(snp, rng, 1000 + c, model);
+            }));
         }
         CHECK(read(st->open()) == model);
         CHECK(check(st).empty());
@@ -187,9 +192,10 @@ TEST_CASE("cow: the BlockMap's dead IDs are removed in sweeps", "[store][cow]")
         CHECK(read(st->open()) == crash_model);
         CHECK(check(st).empty());
         for (int c = 0; c < 60; c++) {
-            auto snp = st->begin();
-            change(snp, rng, 2000 + c, crash_model);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                change(snp, rng, 2000 + c, crash_model);
+            }));
         }
         CHECK(read(st->open()) == crash_model);
         CHECK(check(st).empty());
@@ -211,18 +217,19 @@ TEST_CASE("cow: the sweeps keep up with commits that free many IDs", "[store][co
     constexpr int64_t KEYS = 200000;
     Entries model;
     {
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        int64_t next = 0;
-        map->append([&](auto& buf) {
-            for (int c = 0; c < 10000 && next < KEYS; c++, next++) {
-                buf.keys().append(next);
-                buf.values().append(next);
-                model[next] = next;
-            }
-            return next >= KEYS;
-        });
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            int64_t next = 0;
+            map->append([&](auto& buf) {
+                for (int c = 0; c < 10000 && next < KEYS; c++, next++) {
+                    buf.keys().append(next);
+                    buf.values().append(next);
+                    model[next] = next;
+                }
+                return next >= KEYS;
+            });
+        }));
     }
 
     auto blockmap_entries = [&]() {
@@ -247,14 +254,15 @@ TEST_CASE("cow: the sweeps keep up with commits that free many IDs", "[store][co
     std::mt19937_64 rng(5);
     for (int c = 0; c < 40; c++)
     {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, map_id());
-        for (int k = 0; k < 4000; k++) {
-            int64_t key = static_cast<int64_t>(rng() % KEYS);
-            map->upsert_key(key, key + c);
-            model[key] = key + c;
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, map_id());
+            for (int k = 0; k < 4000; k++) {
+                int64_t key = static_cast<int64_t>(rng() % KEYS);
+                map->upsert_key(key, key + c);
+                model[key] = key + c;
+            }
+        }));
     }
 
     REQUIRE(read(st->open()) == model);
@@ -278,13 +286,14 @@ TEST_CASE("cow: IDs given again after rollbacks resolve to their new blocks", "[
                                        SWMRProfileKind::COW);
     Entries model;
     {
-        auto snp = st->begin();
-        auto map = create(snp, MapT(), map_id());
-        for (int64_t k = 0; k < 20000; k++) {
-            map->upsert_key(k, k);
-            model[k] = k;
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = create(snp, MapT(), map_id());
+            for (int64_t k = 0; k < 20000; k++) {
+                map->upsert_key(k, k);
+                model[k] = k;
+            }
+        }));
     }
 
     auto reader = st->open();
@@ -293,7 +302,7 @@ TEST_CASE("cow: IDs given again after rollbacks resolve to their new blocks", "[
     std::mt19937_64 rng(17);
     for (int c = 0; c < 60; c++)
     {
-        auto snp = st->begin();
+        auto snp = ::memoria::store::internal::begin(*st);
         Entries scratch = model;
         // Enough changes for a refill and a sweep in most commits.
         for (int r = 0; r < 8; r++) {
@@ -301,14 +310,14 @@ TEST_CASE("cow: IDs given again after rollbacks resolve to their new blocks", "[
         }
         switch (c % 4) {
             case 0:
-                snp->rollback();
+                ::memoria::store::internal::rollback(snp);
                 break;
             case 1:
-                snp->prepare(c % 8 == 1 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
-                snp->rollback();
+                ::memoria::store::internal::prepare(snp, c % 8 == 1 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                ::memoria::store::internal::rollback(snp);
                 break;
             default:
-                snp->commit(c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                ::memoria::store::internal::commit(snp, c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
                 model = std::move(scratch);
         }
 
@@ -342,9 +351,10 @@ TEST_CASE("cow: out of space in the BlockMap's batches fails the snapshot, a rol
                                        SWMRProfileKind::COW);
     Entries model;
     {
-        auto snp = st->begin();
-        create(snp, MapT(), map_id());
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            create(snp, MapT(), map_id());
+        }));
     }
 
     std::mt19937_64 rng(23);
@@ -352,26 +362,30 @@ TEST_CASE("cow: out of space in the BlockMap's batches fails the snapshot, a rol
     int64_t next = 0;
     for (int c = 0; c < 400 && failures < 6; c++)
     {
-        auto snp = st->begin();
         Entries scratch = model;
         bool failed = false;
+        // A failed mutation throws out of write(), a failed commit is its
+        // error; write() rolls back either way.
         try {
-            auto map = find<MapT>(snp, map_id());
-            // Grow until the space runs out, then rewrite what is there.
-            if (failures == 0) {
-                for (int k = 0; k < 2000; k++, next++) {
-                    map->upsert_key(next, next);
-                    scratch[next] = next;
+            auto r = st->write([&](auto& snp) {
+                snp.set_consistency_point(c % 5 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                auto map = find<MapT>(snp, map_id());
+                // Grow until the space runs out, then rewrite what is there.
+                if (failures == 0) {
+                    for (int k = 0; k < 2000; k++, next++) {
+                        map->upsert_key(next, next);
+                        scratch[next] = next;
+                    }
                 }
-            }
-            else {
-                for (int k = 0; k < 3000; k++) {
-                    int64_t key = static_cast<int64_t>(rng() % static_cast<uint64_t>(next));
-                    map->upsert_key(key, key + c);
-                    scratch[key] = key + c;
+                else {
+                    for (int k = 0; k < 3000; k++) {
+                        int64_t key = static_cast<int64_t>(rng() % static_cast<uint64_t>(next));
+                        map->upsert_key(key, key + c);
+                        scratch[key] = key + c;
+                    }
                 }
-            }
-            snp->commit(c % 5 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            });
+            failed = !r.has_value();
         }
         catch (...) {
             failed = true;
@@ -379,22 +393,22 @@ TEST_CASE("cow: out of space in the BlockMap's batches fails the snapshot, a rol
 
         if (failed) {
             failures++;
-            snp->rollback();
             // Make room: remove the largest fifth of the keys, a range (a
             // removal scattered over the tree copies all of it, and a full
             // copy-on-write store has no room for that). An upsert refused
             // for space leaves the room of removals: a range's removal
             // reserves two paths, an upsert one and one more for removals.
-            auto snp2 = st->begin();
             Entries room = model;
             try {
-                auto map = find<MapT>(snp2, map_id());
-                const auto size = map->size();
-                map->remove_from(size - size / 5);
-                for (int64_t r = 0; r < size / 5; r++) {
-                    room.erase(std::prev(room.end()));
-                }
-                snp2->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp2) {
+                    snp2.set_consistency_point(ConsistencyPoint::YES);
+                    auto map = find<MapT>(snp2, map_id());
+                    const auto size = map->size();
+                    map->remove_from(size - size / 5);
+                    for (int64_t r = 0; r < size / 5; r++) {
+                        room.erase(std::prev(room.end()));
+                    }
+                }));
                 model = std::move(room);
                 next = model.empty() ? 0 : model.rbegin()->first + 1;
             }
@@ -434,9 +448,10 @@ TEST_CASE("stores: a snapshot refused a mutation for space commits what it did",
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), map_id());
+            }));
         }
 
         std::mt19937_64 rng(31);
@@ -444,33 +459,32 @@ TEST_CASE("stores: a snapshot refused a mutation for space commits what it did",
         int refused = 0;
         for (int c = 0; c < 200 && refused < 8; c++)
         {
-            auto snp = st->begin();
-            auto map = find<MapT>(snp, map_id());
             Entries scratch = model;
             bool was_refused = false;
-            for (int k = 0; k < 3000; k++) {
-                // New keys until the first refusal, then updates of old ones.
-                int64_t key = refused == 0 ? next : static_cast<int64_t>(rng() % static_cast<uint64_t>(next));
-                try {
-                    map->upsert_key(key, key + c);
+            auto committed = st->write([&](auto& snp) {
+                snp.set_consistency_point(c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                auto map = find<MapT>(snp, map_id());
+                for (int k = 0; k < 3000; k++) {
+                    // New keys until the first refusal, then updates of old ones.
+                    int64_t key = refused == 0 ? next : static_cast<int64_t>(rng() % static_cast<uint64_t>(next));
+                    try {
+                        map->upsert_key(key, key + c);
+                    }
+                    catch (const std::exception& ex) {
+                        INFO(ex.what());
+                        REQUIRE_FALSE(snp.is_failed());
+                        was_refused = true;
+                        break;
+                    }
+                    scratch[key] = key + c;
+                    if (refused == 0) {
+                        next++;
+                    }
                 }
-                catch (const std::exception& ex) {
-                    INFO(ex.what());
-                    REQUIRE_FALSE(snp->is_failed());
-                    was_refused = true;
-                    break;
-                }
-                scratch[key] = key + c;
-                if (refused == 0) {
-                    next++;
-                }
-            }
-            try {
-                snp->commit(c % 3 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
-            }
-            catch (const std::exception& ex) {
-                FAIL("the commit after " << (was_refused ? "a refusal" : "no refusal") << " failed: " << ex.what()
-                     << "; commit " << c);
+            });
+            if (!committed) {
+                FAIL("the commit after " << (was_refused ? "a refusal" : "no refusal") << " failed: "
+                     << to_string(committed.error()) << "; commit " << c);
             }
             model = std::move(scratch);
             refused += was_refused;
@@ -508,10 +522,11 @@ TEST_CASE("stores: a store refused an insert for space removes", "[store]")
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            map->set_new_block_size(block_size);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                map->set_new_block_size(block_size);
+            }));
         }
 
         int64_t next = 0;
@@ -519,39 +534,41 @@ TEST_CASE("stores: a store refused an insert for space removes", "[store]")
         for (int c = 0; c < 400 && refused < 6; c++)
         {
             INFO("commit " << c << ", refused " << refused);
-            auto snp = st->begin();
-            auto map = find<MapT>(snp, map_id());
             Entries scratch = model;
             bool was_refused = false;
-            for (int k = 0; k < 5000; k++) {
-                try {
-                    map->upsert_key(next, next + c);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                auto map = find<MapT>(snp, map_id());
+                for (int k = 0; k < 5000; k++) {
+                    try {
+                        map->upsert_key(next, next + c);
+                    }
+                    catch (const std::exception& ex) {
+                        INFO(ex.what());
+                        REQUIRE_FALSE(snp.is_failed());
+                        was_refused = true;
+                        break;
+                    }
+                    scratch[next] = next + c;
+                    next++;
                 }
-                catch (const std::exception& ex) {
-                    INFO(ex.what());
-                    REQUIRE_FALSE(snp->is_failed());
-                    was_refused = true;
-                    break;
-                }
-                scratch[next] = next + c;
-                next++;
-            }
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            }));
             model = std::move(scratch);
 
             if (was_refused) {
                 refused++;
-                auto snp2 = st->begin();
-                auto map2 = find<MapT>(snp2, map_id());
-                const auto size = map2->size();
-                try {
-                    map2->remove_from(size - size / 4);
-                }
-                catch (const std::exception& ex) {
-                    FAIL("the removal after a refusal: " << ex.what());
-                }
-                model.erase(std::next(model.begin(), size - size / 4), model.end());
-                snp2->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp2) {
+                    snp2.set_consistency_point(ConsistencyPoint::YES);
+                    auto map2 = find<MapT>(snp2, map_id());
+                    const auto size = map2->size();
+                    try {
+                        map2->remove_from(size - size / 4);
+                    }
+                    catch (const std::exception& ex) {
+                        FAIL("the removal after a refusal: " << ex.what());
+                    }
+                    model.erase(std::next(model.begin(), size - size / 4), model.end());
+                }));
                 next = model.empty() ? 0 : model.rbegin()->first + 1;
                 const std::string errors = check(st);
                 INFO(errors);
@@ -585,9 +602,10 @@ TEST_CASE("stores: varchar values in a store refused for space", "[store]")
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
         VEntries model;
         {
-            auto snp = st->begin();
-            create(snp, VMapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, VMapT(), map_id());
+            }));
         }
         auto read_v = [&](auto snp) {
             VEntries out;
@@ -602,44 +620,46 @@ TEST_CASE("stores: varchar values in a store refused for space", "[store]")
         for (int c = 0; c < 300 && refused < 6; c++)
         {
             INFO("commit " << c << ", refused " << refused);
-            auto snp = st->begin();
-            auto map = find<VMapT>(snp, map_id());
             VEntries scratch = model;
             bool was_refused = false;
-            for (int k = 0; k < 400; k++) {
-                const bool update = !scratch.empty() && rng() % 3 == 0;
-                const int64_t key = update ? static_cast<int64_t>(rng() % static_cast<uint64_t>(next)) : next;
-                const std::string value(static_cast<size_t>(rng() % 1500), static_cast<char>('a' + rng() % 26));
-                try {
-                    map->upsert_key(key, value);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                auto map = find<VMapT>(snp, map_id());
+                for (int k = 0; k < 400; k++) {
+                    const bool update = !scratch.empty() && rng() % 3 == 0;
+                    const int64_t key = update ? static_cast<int64_t>(rng() % static_cast<uint64_t>(next)) : next;
+                    const std::string value(static_cast<size_t>(rng() % 1500), static_cast<char>('a' + rng() % 26));
+                    try {
+                        map->upsert_key(key, value);
+                    }
+                    catch (const std::exception& ex) {
+                        INFO(ex.what());
+                        REQUIRE_FALSE(snp.is_failed());
+                        was_refused = true;
+                        break;
+                    }
+                    scratch[key] = value;
+                    if (!update) {
+                        next++;
+                    }
                 }
-                catch (const std::exception& ex) {
-                    INFO(ex.what());
-                    REQUIRE_FALSE(snp->is_failed());
-                    was_refused = true;
-                    break;
-                }
-                scratch[key] = value;
-                if (!update) {
-                    next++;
-                }
-            }
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            }));
             model = std::move(scratch);
 
             if (was_refused) {
                 refused++;
-                auto snp2 = st->begin();
-                auto map2 = find<VMapT>(snp2, map_id());
-                const auto size = map2->size();
-                try {
-                    map2->remove_from(size - size / 3);
-                }
-                catch (const std::exception& ex) {
-                    FAIL("the removal after a refusal: " << ex.what());
-                }
-                model.erase(std::next(model.begin(), size - size / 3), model.end());
-                snp2->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp2) {
+                    snp2.set_consistency_point(ConsistencyPoint::YES);
+                    auto map2 = find<VMapT>(snp2, map_id());
+                    const auto size = map2->size();
+                    try {
+                        map2->remove_from(size - size / 3);
+                    }
+                    catch (const std::exception& ex) {
+                        FAIL("the removal after a refusal: " << ex.what());
+                    }
+                    model.erase(std::next(model.begin(), size - size / 3), model.end());
+                }));
                 next = model.empty() ? 0 : model.rbegin()->first + 1;
                 const std::string errors = check(st);
                 INFO(errors);
@@ -672,47 +692,52 @@ TEST_CASE("stores: a batch out of space fails the snapshot, a rollback keeps the
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < 20000; k++) {
-                map->upsert_key(k, k);
-                model[k] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < 20000; k++) {
+                    map->upsert_key(k, k);
+                    model[k] = k;
+                }
+            }));
         }
 
         bool failed = false;
         {
-            auto snp = st->begin();
-            auto map = find<MapT>(snp, map_id());
             int64_t next = 20000;
+            // A failed mutation throws out of write(), a failed commit is its
+            // error; write() rolls back either way.
             try {
-                map->append([&](auto& buf) {
-                    for (int c = 0; c < 4096; c++, next++) {
-                        buf.keys().append(next);
-                        buf.values().append(next);
-                    }
-                    return next >= 20000 + 4'000'000;
+                auto r = st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    auto map = find<MapT>(snp, map_id());
+                    map->append([&](auto& buf) {
+                        for (int c = 0; c < 4096; c++, next++) {
+                            buf.keys().append(next);
+                            buf.values().append(next);
+                        }
+                        return next >= 20000 + 4'000'000;
+                    });
                 });
-                snp->commit(ConsistencyPoint::YES);
+                failed = !r.has_value();
             }
             catch (const std::exception& ex) {
                 INFO(ex.what());
                 failed = true;
-                snp->rollback();
             }
         }
         CHECK(failed);
 
         REQUIRE(read(st->open()) == model);
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
-            auto map = find<MapT>(snp, map_id());
-            for (int64_t k = 0; k < 500; k++) {
-                map->upsert_key(k * 13 % 20000, c);
-                model[k * 13 % 20000] = c;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = find<MapT>(snp, map_id());
+                for (int64_t k = 0; k < 500; k++) {
+                    map->upsert_key(k * 13 % 20000, c);
+                    model[k * 13 % 20000] = c;
+                }
+            }));
         }
         REQUIRE(read(st->open()) == model);
         const std::string errors = check(st);
@@ -761,41 +786,46 @@ TEST_CASE("stores: containers created and dropped", "[store][cow]")
         for (int c = 0; c < 30; c++)
         {
             INFO("commit " << c);
-            auto snp = st->begin();
             auto scratch = model;
-            const int ops = 1 + static_cast<int>(rng() % 4);
-            for (int o = 0; o < ops; o++) {
-                const uint64_t what = rng() % 5;
-                if (what <= 1 || scratch.empty()) {
-                    const uint64_t n = next_id++;
-                    auto map = create(snp, MapT(), id_of(n));
-                    fill(map, scratch[n], 0, static_cast<int64_t>(rng() % 3000));
+            bool rolled_back = false;
+            auto r = st->write([&](auto& snp) {
+                const int ops = 1 + static_cast<int>(rng() % 4);
+                for (int o = 0; o < ops; o++) {
+                    const uint64_t what = rng() % 5;
+                    if (what <= 1 || scratch.empty()) {
+                        const uint64_t n = next_id++;
+                        auto map = create(snp, MapT(), id_of(n));
+                        fill(map, scratch[n], 0, static_cast<int64_t>(rng() % 3000));
+                    }
+                    else if (what == 2 && clones) {
+                        auto from = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
+                        const uint64_t n = next_id++;
+                        snp.clone_ctr(id_of(from->first), id_of(n));
+                        scratch[n] = from->second;
+                        // The clone and its source change apart.
+                        auto map = find<MapT>(snp, id_of(n));
+                        fill(map, scratch[n], 5000, 200);
+                    }
+                    else if (what == 3) {
+                        auto victim = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
+                        REQUIRE(snp.drop_ctr(id_of(victim->first)));
+                        scratch.erase(victim);
+                    }
+                    else {
+                        auto victim = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
+                        auto map = find<MapT>(snp, id_of(victim->first));
+                        fill(map, victim->second, static_cast<int64_t>(rng() % 4000), 300);
+                    }
                 }
-                else if (what == 2 && clones) {
-                    auto from = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
-                    const uint64_t n = next_id++;
-                    snp->clone_ctr(id_of(from->first), id_of(n));
-                    scratch[n] = from->second;
-                    // The clone and its source change apart.
-                    auto map = find<MapT>(snp, id_of(n));
-                    fill(map, scratch[n], 5000, 200);
+                if (rng() % 5 == 0) {
+                    rolled_back = true;
+                    snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                    return;
                 }
-                else if (what == 3) {
-                    auto victim = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
-                    REQUIRE(snp->drop_ctr(id_of(victim->first)));
-                    scratch.erase(victim);
-                }
-                else {
-                    auto victim = std::next(scratch.begin(), static_cast<ptrdiff_t>(rng() % scratch.size()));
-                    auto map = find<MapT>(snp, id_of(victim->first));
-                    fill(map, victim->second, static_cast<int64_t>(rng() % 4000), 300);
-                }
-            }
-            if (rng() % 5 == 0) {
-                snp->rollback();
-            }
-            else {
-                snp->commit(rng() % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                snp.set_consistency_point(rng() % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            });
+            if (!rolled_back) {
+                value_or_throw(std::move(r));
                 model = std::move(scratch);
             }
 
@@ -848,17 +878,18 @@ TEST_CASE("stores: large nodes on branches, removed", "[store][cow]")
         // branch -> container -> entries
         std::map<std::string, std::map<uint64_t, Entries>> model;
         {
-            auto snp = st->begin();
-            const int32_t sizes[] = {4096, 16384, 65536};
-            for (uint64_t n = 0; n < 3; n++) {
-                auto map = create(snp, MapT(), id_of(n));
-                map->set_new_block_size(sizes[n]);
-                for (int64_t k = 0; k < 4000; k++) {
-                    map->upsert_key(k, k);
-                    model["main"][n][k] = k;
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                const int32_t sizes[] = {4096, 16384, 65536};
+                for (uint64_t n = 0; n < 3; n++) {
+                    auto map = create(snp, MapT(), id_of(n));
+                    map->set_new_block_size(sizes[n]);
+                    for (int64_t k = 0; k < 4000; k++) {
+                        map->upsert_key(k, k);
+                        model["main"][n][k] = k;
+                    }
                 }
-            }
-            snp->commit(ConsistencyPoint::YES);
+            }));
         }
 
         std::mt19937_64 rng(5);
@@ -870,37 +901,40 @@ TEST_CASE("stores: large nodes on branches, removed", "[store][cow]")
             if (what == 0 && model.size() < 4) {
                 const std::string from = std::next(model.begin(), static_cast<ptrdiff_t>(rng() % model.size()))->first;
                 const std::string name = "b" + std::to_string(branch_no++);
-                auto snp = st->branch_from(U8String(from), U8String(name));
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write_branch_from(U8String(from), U8String(name), [&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                }));
                 model[name] = model[from];
             }
             else if (what == 1 && model.size() > 1) {
                 auto victim = std::next(model.begin(), static_cast<ptrdiff_t>(rng() % model.size()));
                 if (victim->first != "main") {
-                    auto snp = st->begin();
-                    REQUIRE(snp->remove_branch(U8String(victim->first)));
-                    snp->commit(ConsistencyPoint::YES);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        REQUIRE(snp.remove_branch(U8String(victim->first)));
+                    }));
                     model.erase(victim);
                 }
             }
             else {
                 auto br = std::next(model.begin(), static_cast<ptrdiff_t>(rng() % model.size()));
-                auto snp = st->begin(U8String(br->first));
-                for (auto& [n, m]: br->second) {
-                    auto map = find<MapT>(snp, id_of(n));
-                    for (int k = 0; k < 200; k++) {
-                        const int64_t key = static_cast<int64_t>(rng() % 12000);
-                        if (rng() % 3 == 0) {
-                            map->remove_key(key);
-                            m.erase(key);
-                        }
-                        else {
-                            map->upsert_key(key, key + c);
-                            m[key] = key + c;
+                value_or_throw(st->write(U8String(br->first), [&](auto& snp) {
+                    snp.set_consistency_point(rng() % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
+                    for (auto& [n, m]: br->second) {
+                        auto map = find<MapT>(snp, id_of(n));
+                        for (int k = 0; k < 200; k++) {
+                            const int64_t key = static_cast<int64_t>(rng() % 12000);
+                            if (rng() % 3 == 0) {
+                                map->remove_key(key);
+                                m.erase(key);
+                            }
+                            else {
+                                map->upsert_key(key, key + c);
+                                m[key] = key + c;
+                            }
                         }
                     }
-                }
-                snp->commit(rng() % 3 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
+                }));
             }
 
             for (const auto& [b, ctrs]: model) {
@@ -951,32 +985,33 @@ TEST_CASE("stores: a prepared snapshot rolled back", "[store][cow]")
         std::mt19937_64 rng(23);
         Entries model;
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < 10000; k++) {
-                map->upsert_key(k, k);
-                model[k] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < 10000; k++) {
+                    map->upsert_key(k, k);
+                    model[k] = k;
+                }
+            }));
         }
         for (int c = 0; c < 40; c++)
         {
             INFO("commit " << c);
-            auto snp = st->begin();
+            auto snp = ::memoria::store::internal::begin(*st);
             Entries scratch = model;
             change(snp, rng, c, scratch);
             if (c % 3 == 1) {
-                snp->prepare(cp);
-                snp->rollback();
+                ::memoria::store::internal::prepare(snp, cp);
+                ::memoria::store::internal::rollback(snp);
             }
             else if (c % 6 == 2) {
                 // Dropped without a rollback: the destructor rolls back (it
                 // called a virtual of the destroyed derived class: abort).
-                snp->prepare(cp);
+                ::memoria::store::internal::prepare(snp, cp);
                 snp.reset();
             }
             else {
-                snp->commit(c % 2 ? cp : ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, c % 2 ? cp : ConsistencyPoint::YES);
                 model = std::move(scratch);
             }
             REQUIRE(read(st->open()) == model);
@@ -1005,19 +1040,21 @@ TEST_CASE("cow: an inspected store checks clean with dead IDs in its BlockMap", 
         auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE),
                                            SWMRProfileKind::COW);
         {
-            auto snp = st->begin();
-            auto map = create(snp, MapT(), map_id());
-            for (int64_t k = 0; k < 20000; k++) {
-                map->upsert_key(k, k);
-                model[k] = k;
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), map_id());
+                for (int64_t k = 0; k < 20000; k++) {
+                    map->upsert_key(k, k);
+                    model[k] = k;
+                }
+            }));
         }
         // A few commits: dead IDs, fewer than a sweep's trigger.
         for (int c = 0; c < 4; c++) {
-            auto snp = st->begin();
-            change(snp, rng, c, model);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                change(snp, rng, c, model);
+            }));
         }
         st->close();
     }
@@ -1045,28 +1082,30 @@ TEST_CASE("stores: a rollback after prepare() keeps what prepare() freed", "[sto
             std::mt19937_64 rng(5);
             auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
             {
-                auto snp = st->begin();
-                auto map = create(snp, MapT(), map_id());
-                for (int64_t k = 0; k < 20000; k++) {
-                    map->upsert_key(k, k);
-                    model[k] = k;
-                }
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    auto map = create(snp, MapT(), map_id());
+                    for (int64_t k = 0; k < 20000; k++) {
+                        map->upsert_key(k, k);
+                        model[k] = k;
+                    }
+                }));
             }
             for (int c = 0; c < 80; c++)
             {
                 if (c % 3 == 1) {
-                    auto snp = st->begin();
+                    auto snp = ::memoria::store::internal::begin(*st);
                     Entries scratch = model;
                     change(snp, rng, c, scratch);
-                    snp->prepare(c % 2 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
-                    snp->rollback();
+                    ::memoria::store::internal::prepare(snp, c % 2 ? ConsistencyPoint::NO : ConsistencyPoint::YES);
+                    ::memoria::store::internal::rollback(snp);
                     REQUIRE(read(st->open()) == model);
                     REQUIRE(check(st).empty());
                 }
-                auto snp = st->begin();
-                change(snp, rng, c, model);
-                snp->commit(c % 5 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(c % 5 == 0 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    change(snp, rng, c, model);
+                }));
             }
             CHECK(read(st->open()) == model);
             CHECK(check(st).empty());
@@ -1098,26 +1137,28 @@ TEST_CASE("stores: a crash after a rolled-back consistency point", "[store]")
             {
                 auto st = create_device_swmr_store(std::make_unique<store::RamDevice>(region.span(), STORE), kind);
                 {
-                    auto snp = st->begin();
-                    auto map = create(snp, MapT(), map_id());
-                    for (int64_t k = 0; k < 20000; k++) {
-                        map->upsert_key(k, k);
-                        model[k] = k;
-                    }
-                    snp->commit(ConsistencyPoint::YES);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        auto map = create(snp, MapT(), map_id());
+                        for (int64_t k = 0; k < 20000; k++) {
+                            map->upsert_key(k, k);
+                            model[k] = k;
+                        }
+                    }));
                 }
                 base = model;
                 {
-                    auto snp = st->begin();
+                    auto snp = ::memoria::store::internal::begin(*st);
                     prepared = model;
                     change(snp, rng, 1, prepared);
-                    snp->prepare(ConsistencyPoint::YES);
-                    snp->rollback();
+                    ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES);
+                    ::memoria::store::internal::rollback(snp);
                 }
                 for (int c = 0; c < 30; c++) {
-                    auto snp = st->begin();
-                    change(snp, rng, 100 + c, model);
-                    snp->commit(ConsistencyPoint::NO);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::NO);
+                        change(snp, rng, 100 + c, model);
+                    }));
                 }
                 image.assign(region.span().data(), region.span().data() + REGION);
                 st->close();
@@ -1167,26 +1208,28 @@ TEST_CASE("stores: a crash after a rolled-back consistency point, small cache", 
             {
                 auto st = kind.create(path, params);
                 {
-                    auto snp = st->begin();
-                    auto map = create(snp, MapT(), map_id());
-                    for (int64_t k = 0; k < 20000; k++) {
-                        map->upsert_key(k, k);
-                        base[k] = k;
-                    }
-                    snp->commit(ConsistencyPoint::YES);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        auto map = create(snp, MapT(), map_id());
+                        for (int64_t k = 0; k < 20000; k++) {
+                            map->upsert_key(k, k);
+                            base[k] = k;
+                        }
+                    }));
                 }
                 {
-                    auto snp = st->begin();
+                    auto snp = ::memoria::store::internal::begin(*st);
                     prepared = base;
                     change(snp, rng, 1, prepared);
-                    snp->prepare(ConsistencyPoint::YES);
-                    snp->rollback();
+                    ::memoria::store::internal::prepare(snp, ConsistencyPoint::YES);
+                    ::memoria::store::internal::rollback(snp);
                 }
                 Entries model = base;
                 for (int c = 0; c < 40; c++) {
-                    auto snp = st->begin();
-                    change(snp, rng, 100 + c, model);
-                    snp->commit(ConsistencyPoint::NO);
+                    value_or_throw(st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::NO);
+                        change(snp, rng, 100 + c, model);
+                    }));
                 }
                 std::filesystem::copy_file(path, crash);
             }

@@ -282,6 +282,29 @@ Routes test_routes()
             }
         }
     }, RouteOptions{.max_body_bytes = 64 * 1024 * 1024});
+    routes.add(Method::GET, "/kib", [](Request&) -> Expected<Response> {
+        return Response::text(200, std::string(1024, 'k'));
+    });
+    // Answers at once, then reads its body to the end and records how it
+    // ended (M-R7's open item).
+    routes.add_streaming(Method::POST, "/answer-then-read", [](Request&, BodyReader& body, ResponseWriter& w) -> Expected<void> {
+        LOGOS_TRY_VOID(w.start(200, {}, 2));
+        LOGOS_TRY_VOID(w.write("ok"));
+        LOGOS_TRY_VOID(w.finish());
+        while (true)
+        {
+            auto piece = body.read();
+            if (!piece) {
+                seen.read_error = error_code(piece.error());
+                seen.read_done = true;
+                return {};
+            }
+            if (piece->empty()) {
+                seen.read_done = true;
+                return {};
+            }
+        }
+    }, RouteOptions{.max_body_bytes = 64 * 1024 * 1024});
     routes.add(Method::GET, "/big", [](Request&) -> Expected<Response> {
         return Response::text(200, std::string(8 * 1024 * 1024, 'b'));
     });
@@ -1270,5 +1293,84 @@ HTTP_TEST(h3_curl_interop)
     auto [status, out] = run_program("/usr/bin/curl", {"-sS", "--http3-only", "--cacert", pki().ca_file,
                                                         "-w", "\n%{http_version}", url + "/version"});
     CHECK(status == 0 && out == "3.0\n3", fmt::format("curl --http3-only: exit {}, '{}'", status, out));
+    REQUIRE_OK(server->stop());
+}
+
+
+// M-R7 (docs/memoria-review.md): as h2_mr7_connection_window_returned, over
+// QUIC's connection flow control.
+HTTP_TEST(h3_mr7_connection_window_returned)
+{
+    auto server = REQUIRE_OK(Server::start(h3_config(), test_routes()));
+    Http3ClientConfig config = client_config();
+    config.connection_window_bytes = 64 * 1024;
+    auto c = h3(server->h3_port(), std::move(config));
+    int ok = 0;
+    bool done = false;
+    fibers::fiber client([&] {
+        for (int i = 0; i < 200; i++) {
+            auto r = c->request({.method = "GET", .target = "/kib"});
+            if (!r || r->body.size() != 1024) {
+                break;
+            }
+            ok++;
+        }
+        done = true;
+    });
+    bool in_time = wait_until([&] { return done; }, 20s);
+    if (!in_time) {
+        c.reset();
+    }
+    (void)client.join();
+    CHECK(in_time && ok == 200, fmt::format("200 responses of 1 KiB through a window of 64 KiB: {}", ok));
+    if (c) {
+        (void)c->close();
+    }
+    REQUIRE_OK(server->stop());
+}
+
+// M-R20 (M-R7's open item): a request body cut short by the client after an
+// early response must not read as a clean end in the handler.
+HTTP_TEST(h3_mr20_body_cut_after_early_response)
+{
+    auto server = REQUIRE_OK(Server::start(h3_config(), test_routes()));
+    auto client = h3(server->h3_port());
+    seen = {};
+    auto stream = REQUIRE_OK(client->open({.method = "POST", .target = "/answer-then-read"}));
+    REQUIRE_OK(stream->write(std::string(1000, 'x')));
+    auto head = stream->response();
+    CHECK(head && head->status == 200, "the early response arrives");
+    stream.reset();
+    CHECK(wait_until([] { return seen.read_done; }, 3s), "the handler's read ends");
+    CHECK(seen.read_error == ErrorCode::CLOSED,
+          fmt::format("the cut body is an error, not a clean end: {}", seen.read_error ? int(*seen.read_error) : -1));
+    REQUIRE_OK(client->close());
+    REQUIRE_OK(server->stop());
+}
+
+// M-R20 (M-R7's open item): a stream held its client by a raw pointer; one
+// used after the client was destroyed read freed memory. Each operation
+// fails with ErrorCode::CLOSED.
+HTTP_TEST(h3_mr20_stream_outlives_client)
+{
+    auto server = REQUIRE_OK(Server::start(h3_config(), test_routes()));
+    auto c = h3(server->h3_port());
+    seen = {};
+    auto s = REQUIRE_OK(c->open({.method = "POST", .target = "/wait-body"}));
+    REQUIRE_OK(s->write("some"));
+    fibers::this_fiber::sleep_for(50ms);
+    CHECK(!seen.read_done, "the handler waits for more body");
+    c.reset();
+    auto w = s->write("more");
+    auto f = s->finish();
+    auto h = s->response();
+    auto r = s->read();
+    CHECK(!w && error_code(w.error()) == ErrorCode::CLOSED, "write() after the client: CLOSED");
+    CHECK(!f && error_code(f.error()) == ErrorCode::CLOSED, "finish() after the client: CLOSED");
+    CHECK(!h && error_code(h.error()) == ErrorCode::CLOSED, "response() after the client: CLOSED");
+    CHECK(!r && error_code(r.error()) == ErrorCode::CLOSED, "read() after the client: CLOSED");
+    s->reset();
+    s.reset();
+    CHECK(wait_until([] { return seen.read_done; }, 3s), "the handler's read ends");
     REQUIRE_OK(server->stop());
 }

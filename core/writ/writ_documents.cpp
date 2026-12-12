@@ -18,6 +18,8 @@
 #include <logos/writ/image_check.hpp>
 #include <logos/writ/user_datatype.hpp>
 
+#include <memoria/core/tools/writ_datatypes.hpp>
+
 #include <cstring>
 #include <vector>
 
@@ -33,28 +35,51 @@ const char* check_user_value(void*, uint64_t type_code, const uint8_t* obj, size
     if (!dt) {
         return "a datatype that is not registered";
     }
+#if defined(LOGOS_WRIT_VARIABLE_USER_DATATYPES)
+    // A variable type's object: its header (the length), then the value.
+    if (avail < (dt->size ? dt->size : logos::writ::USER_VALUE_HEADER) ||
+        avail < logos::writ::user_object_size(*dt, obj)) {
+        return "a datatype's value past the end of the image";
+    }
+    const auto v = logos::writ::user_value_of(*dt, obj);
+    return writ_udt::run_check(*dt, v.data, v.len);
+#else
     if (avail < dt->size) {
         return "a datatype's value past the end of the image";
     }
-    return dt->check ? dt->check(obj) : nullptr;
+    return writ_udt::run_check(*dt, obj, dt->size);
+#endif
 }
 
 }
 
-Expected<logos::writ::WritCtr> writ_image(const logos::writ::WritCtr& doc)
+Expected<logos::writ::WritCtr> writ_image(const logos::writ::WritCtr& doc, WritImageMode mode)
 {
     if (doc.is_null()) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "A null Writ document has no image");
     }
     // An image is whole words (check_image()): a document in one chunk
     // that ends inside a word is compactified too.
-    if (doc.arena().chunk_count() == 1 && doc.blob_size() % sizeof(uint64_t) == 0) {
+    // One taken as it is is checked as a read checks it (Q-R18: a boxed
+    // f32 4-aligned was written, every read refused it, "misaligned ref");
+    // one that fails is compactified, and the compactified one checked: a
+    // document's image is checked when written (writ_image_root()).
+    // Only a document that owns its memory: one read in place is a
+    // container's leaf, and put back into that container it was read while
+    // the upsert moved the leaf (M-R16). Its compactified copy is put.
+    if (mode == WritImageMode::AS_IS && doc.arena().chunk_count() == 1 && doc.arena().head().memory.get_deleter().res != nullptr &&
+        doc.blob_size() % sizeof(uint64_t) == 0 &&
+        writ_check_image(writ_image_bytes(doc))) {
         return doc;
     }
     LOGOS_TRY(auto image, logos::writ::compactify(doc));
     if (image.arena().chunk_count() != 1 || image.blob_size() % sizeof(uint64_t) != 0) [[unlikely]] {
         return make_error(ErrorCode::INTERNAL, "A compactified Writ document is not an image: {} chunks, {} bytes",
                           image.arena().chunk_count(), image.blob_size());
+    }
+    if (auto checked = writ_check_image(writ_image_bytes(image)); !checked) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "A Writ document that is not a valid image: {}",
+                          to_string(checked.error()));
     }
     return image;
 }
@@ -85,11 +110,15 @@ Expected<logos::writ::WritCtr> writ_load_image(std::span<const uint8_t> image)
     return logos::writ::WritCtr::from_bytes(image.data(), image.size());
 }
 
-logos::writ::AnyVal writ_image_root(std::span<const uint64_t> image) noexcept
+Expected<logos::writ::AnyVal> writ_image_root(std::span<const uint64_t> image)
 {
     if (image.empty()) {
         return logos::writ::AnyVal{};
     }
+    // Checked here (M-R20, M-R16's open item): a container's words are not
+    // all checked when written (upsert_key() of a WritDocView, the batch
+    // API), so a read in place does not trust them.
+    LOGOS_TRY_VOID(writ_check_image({reinterpret_cast<const uint8_t*>(image.data()), image.size() * sizeof(uint64_t)}));
     // A copy of the root re-anchors its reference: the value stays in the image.
     return reinterpret_cast<const logos::writ::DocumentHeader*>(image.data())->root;
 }

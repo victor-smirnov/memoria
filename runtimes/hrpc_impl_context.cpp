@@ -70,15 +70,18 @@ bool HRPCContextImpl::close_channel(bool input, ChannelCode code)
 void HRPCContextImpl::cancel_call()
 {
     for (auto i_s: input_channels_) {
-        i_s->do_close_channel();
+        i_s->do_cancel_channel();
     }
 
     for (auto o_s: output_channels_) {
         o_s->stop_channel();
     }
 
+    // Once: a CANCEL_CALL, the session's end and the read loop's end each
+    // cancel (M-R6: the listener ran two or three times).
+    const bool first = !cancelled_;
     cancelled_ = true;
-    if (cancel_listener_) {
+    if (first && cancel_listener_) {
         run_async(cancel_listener_);
     }
 }

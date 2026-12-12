@@ -18,7 +18,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <csignal>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -143,4 +145,29 @@ TEST_CASE("ChildProcess::spawn fails for a missing program", "[child_process]")
 {
     std::vector<std::string> args;
     CHECK_ERROR(ChildProcess::spawn("/nonexistent/program", args), ErrorCode::IO);
+}
+
+// M-R15 (docs/memoria-review.md): posix_spawn passed the parent's signal
+// mask on, and SIG_IGN dispositions: a child of a process that blocks its
+// stop signals (msqld, datascope) ignored SIGTERM.
+TEST_CASE("ChildProcess starts with default signals and an empty mask", "[child_process]")
+{
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTERM);
+    REQUIRE(pthread_sigmask(SIG_BLOCK, &block, &old) == 0);
+    auto old_pipe = std::signal(SIGPIPE, SIG_IGN);
+
+    // Not a shell: dash unblocks signals itself.
+    std::vector<std::string> args{"10"};
+    auto child = require_ok(ChildProcess::spawn("/bin/sleep", args, {}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    child.kill(SIGTERM);
+    ExitStatus status = require_ok(child.wait());
+
+    std::signal(SIGPIPE, old_pipe);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
+
+    CHECK(status.is_signaled());
+    CHECK(status.signal() == SIGTERM);
 }

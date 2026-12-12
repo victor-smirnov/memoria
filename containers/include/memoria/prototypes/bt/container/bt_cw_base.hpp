@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/api/common/ordered_batch.hpp>
 #include <memoria/core/container/container.hpp>
 #include <memoria/core/types/algo.hpp>
 #include <memoria/core/tools/static_array.hpp>
@@ -553,6 +554,44 @@ struct MEMORIA_PART(bt::Access::write) BaseWPart {
             ctr_smallest_node_size<LeafNode, LeafNodeSO>(self, true, leaf_fits)
         );
         return limits;
+    }
+
+    // The longest key of a keyed container (Q-R4): four of them fit a new
+    // branch node's streams, with room for the children's IDs and sizes. A
+    // branch that holds fewer could not be split (each split made a root of
+    // one child: the tree grew without end, or past the rides' 32 levels).
+    // A margin of 256 bytes a key, for the entries' other substreams.
+    size_t ctr_max_key_bytes(this const MyType& self)
+    {
+        const int32_t size = self.ctr_node_size(false, false, -1);
+        const size_t space = ctr_node_streams_space<BranchNode, BranchNodeSO>(self, size, false);
+        const size_t per_key = space / MinBranchChildren;
+        return per_key > 256 ? per_key - 256 : 0;
+    }
+
+    // A key for an insert: refused, INVALID_ARGUMENT, when it is longer
+    // than the longest (keys up to 256 bytes are not measured against it).
+    template <typename KeyDT>
+    void ctr_check_key_bytes(this const MyType& self, const typename DataTypeTraits<KeyDT>::ViewType& key)
+    {
+        if constexpr (!DataTypeTraits<KeyDT>::isFixedSize) {
+            if (MMA_UNLIKELY(dt_view_data_size<KeyDT>(key) > 256)) {
+                check_key_bytes<KeyDT>(key, self.ctr_max_key_bytes());
+            }
+        }
+    }
+
+    // The bound ordered_batches() checks a batch's keys against: none for
+    // fixed-size keys.
+    template <typename KeyDT>
+    size_t ctr_batch_key_bytes(this const MyType& self)
+    {
+        if constexpr (DataTypeTraits<KeyDT>::isFixedSize) {
+            return std::numeric_limits<size_t>::max();
+        }
+        else {
+            return self.ctr_max_key_bytes();
+        }
     }
 
     // Found once for this type of container.

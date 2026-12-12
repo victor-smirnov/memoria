@@ -989,6 +989,9 @@ public:
         }
         else {
             RunSizeT rr = RunTraits::pattern_rank(run, symbol);
+            if (MMA_UNLIKELY(rr == 0)) {
+                return run.full_run_length();   // not found (M-R2: a division by 0)
+            }
 
             RunSizeT rank_base = rank / rr;
             RunSizeT rank_local = rank - rank_base * rr;
@@ -1066,6 +1069,9 @@ public:
         }
         else {
             size_t rr = RunTraits::pattern_rank_fn(run, symbol, std::forward<Fn>(compare));
+            if (MMA_UNLIKELY(rr == 0)) {
+                return run.full_run_length();
+            }
             size_t rank_base = rank / rr;
             size_t rank_local = rank - rank_base * rr;
 
@@ -1265,11 +1271,6 @@ public:
     typename SSRLERunTraits<Bps>::SplitResult split(RunSizeT at) const
     {
         return Traits::split(*this, at);
-    }
-
-    SSRLERunArray<Bps> remove(RunSizeT from, RunSizeT to) const
-    {
-        return Traits::remove(*this, from, to);
     }
 
     SSRLERunArray<Bps> insert(const SSRLERun& run, RunSizeT at) const

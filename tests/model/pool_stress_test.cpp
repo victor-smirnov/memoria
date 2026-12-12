@@ -385,8 +385,13 @@ Content load_content(const std::string& path)
 template <typename SnpPtr>
 CtrPtr<VectorT> find_vector(SnpPtr& snp, uint64_t id)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
-    return memoria::find<VectorT>(ro, ctr_id(id));
+    if constexpr (requires { snp.is_aborted(); }) {
+        return memoria::find<VectorT>(snp, ctr_id(id));    // a write transaction's
+    }
+    else {
+        auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+        return memoria::find<VectorT>(ro, ctr_id(id));
+    }
 }
 
 // The containers of a snapshot against the model: sizes, and the content in
@@ -540,7 +545,7 @@ struct Driver {
             uint64_t id = next_id++;
             int32_t bs = BLOCK_SIZES[rng(std::size(BLOCK_SIZES))];
             trace.begin(step, "create vector " + std::to_string(id) + " with " + std::to_string(bs / 1024) + "K nodes");
-            auto ctr = memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), VectorT(), ctr_id(id));
+            auto ctr = memoria::create(snp, VectorT(), ctr_id(id));
             ctr->set_new_block_size(bs);
             cur[id] = CtrModel{bs, {}};
             return;
@@ -590,56 +595,25 @@ struct Driver {
     // the consistency point of the commit, none for a rollback.
     Optional<ConsistencyPoint> snapshot(size_t& step, bool expect_space, Optional<ConsistencyPoint> force_cp = {})
     {
-        auto snp = store->begin();
         Content cur = committed;
         size_t ops = rng.in(1, 10);
 
-        // Removed persistent snapshots free their blocks at the next commits.
         Optional<SnapshotID> removed;
-        if (persistent.size() > 3) {
-            trace.begin(step, "remove a persistent snapshot");
-            removed = persistent.front();
-            snp->remove_snapshot(persistent.front());
-            persistent.erase(persistent.begin());
-        }
+        Optional<SnapshotID> sid;
+        bool rolled_back = false;
+        ConsistencyPoint cp_out{};
         auto not_committed = [&] {
             if (removed) {
                 persistent.insert(persistent.begin(), *removed);
             }
         };
-
-        try {
-            for (size_t c = 0; c < ops; c++) {
-                operation(snp, cur, ++step);
-            }
-
-            uint64_t r = force_cp ? 50 : rng(100);
-            if (r < 15) {
-                trace.begin(++step, "rollback");
-                snp->rollback();
-                not_committed();
-                return {};
-            }
-
-            ConsistencyPoint cp = force_cp ? *force_cp :
-                                  r < 55 ? ConsistencyPoint::NO : r < 85 ? ConsistencyPoint::YES : ConsistencyPoint::FULL;
-            bool keep = rng.coin(0.15);
-            trace.begin(++step, std::string("commit, cp ") + (cp == ConsistencyPoint::NO ? "NO" : cp == ConsistencyPoint::YES ? "YES" : "FULL") +
-                                (keep ? ", persistent" : ""));
-            if (keep) {
-                snp->set_transient(false);
-                persistent.push_back(snp->snapshot_id());
-            }
-            snp->commit(cp);
-            committed = std::move(cur);
-            return cp;
-        }
-        catch (const ErrorException& ex) {
-            std::string msg = to_string(ex.error());
+        // write() has rolled the snapshot back.
+        auto failed = [&](const auto& error) -> Optional<ConsistencyPoint> {
+            std::string msg = to_string(error);
             if (msg.find("reserve is exhausted") != std::string::npos) {
                 trace.fail("the pool ran out in the middle of an update: " + msg);
             }
-            if (!(error_code(ex.error()) == ErrorCode::OUT_OF_SPACE)) {
+            if (!(error_code(error) == ErrorCode::OUT_OF_SPACE)) {
                 trace.fail("unexpected error: " + msg);
             }
             if (expect_space) {
@@ -650,13 +624,61 @@ struct Driver {
             // A failed reservation leaves the snapshot usable, a failed
             // mutation does not; the model may be ahead of it by the failed
             // operation either way, so it is rolled back.
-            trace.begin(step, "rollback after out of space");
-            snp->rollback();
-            if (!persistent.empty() && persistent.back() == snp->snapshot_id()) {
+            trace.begin(step, "rolled back after out of space");
+            if (sid && !persistent.empty() && persistent.back() == *sid) {
                 persistent.pop_back();
             }
             not_committed();
             return {};
+        };
+
+        try {
+            auto r = store->write([&](auto& snp) {
+                sid = snp.snapshot_id();
+                // Removed persistent snapshots free their blocks at the next commits.
+                if (persistent.size() > 3) {
+                    trace.begin(step, "remove a persistent snapshot");
+                    removed = persistent.front();
+                    snp.remove_snapshot(persistent.front());
+                    persistent.erase(persistent.begin());
+                }
+
+                for (size_t c = 0; c < ops; c++) {
+                    operation(snp, cur, ++step);
+                }
+
+                uint64_t r = force_cp ? 50 : rng(100);
+                if (r < 15) {
+                    trace.begin(++step, "rollback");
+                    rolled_back = true;
+                    snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                    return;
+                }
+
+                ConsistencyPoint cp = force_cp ? *force_cp :
+                                      r < 55 ? ConsistencyPoint::NO : r < 85 ? ConsistencyPoint::YES : ConsistencyPoint::FULL;
+                bool keep = rng.coin(0.15);
+                trace.begin(++step, std::string("commit, cp ") + (cp == ConsistencyPoint::NO ? "NO" : cp == ConsistencyPoint::YES ? "YES" : "FULL") +
+                                    (keep ? ", persistent" : ""));
+                if (keep) {
+                    snp.set_transient(false);
+                    persistent.push_back(*sid);
+                }
+                snp.set_consistency_point(cp);
+                cp_out = cp;
+            });
+            if (rolled_back) {
+                not_committed();
+                return {};
+            }
+            if (!r) {
+                return failed(r.error());
+            }
+            committed = std::move(cur);
+            return cp_out;
+        }
+        catch (const ErrorException& ex) {
+            return failed(ex.error());
         }
     }
 };
@@ -775,20 +797,22 @@ void crash_test(Kind kind, const std::string& test, uint64_t seed0)
                 for (size_t c = 0; c < lost; c++) {
                     d.snapshot(step, true, ConsistencyPoint::NO);
                 }
-                auto snp = d.store->begin();
-                Content cur = d.committed;
-                for (size_t c = 0; c < 4; c++) {
-                    d.operation(snp, cur, ++step);
-                }
+                (void)(d.store->write([&](auto& snp) {
+                    Content cur = d.committed;
+                    for (size_t c = 0; c < 4; c++) {
+                        d.operation(snp, cur, ++step);
+                    }
 
-                // What the crash leaves: no block of the last consistency
-                // point's history may be free in the writer's map.
-                ctrace.begin(++step, "the blocks of the last consistency point at the crash");
-                std::filesystem::copy_file(path, path + ".crash", std::filesystem::copy_options::overwrite_existing);
-                check_cp_blocks_reserved(ctrace, kind, d.store, path + ".crash");
-                std::filesystem::remove(path + ".crash");
-                std::cout.flush();
-                std::_Exit(0);
+                    // What the crash leaves: no block of the last consistency
+                    // point's history may be free in the writer's map.
+                    ctrace.begin(++step, "the blocks of the last consistency point at the crash");
+                    std::filesystem::copy_file(path, path + ".crash", std::filesystem::copy_options::overwrite_existing);
+                    check_cp_blocks_reserved(ctrace, kind, d.store, path + ".crash");
+                    std::filesystem::remove(path + ".crash");
+                    std::cout.flush();
+                    std::_Exit(0);
+                    snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                }));
             }
             catch (const std::exception& ex) {
                 std::cerr << ex.what() << std::endl;
@@ -871,24 +895,28 @@ void quiet_commits_test(Kind kind, const std::string& test, uint64_t seed0)
             size_t step = 0;
             for (size_t s = 0; s < 40; s++)
             {
-                auto snp = d.store->begin();
                 Content cur = d.committed;
                 try {
-                    if (cur.empty()) {
-                        trace.begin(++step, "create vector 1, refill limit " + std::to_string(extra));
-                        memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), VectorT(), ctr_id(1));
-                        cur[1] = CtrModel{4096, {}};
-                    }
-                    auto ctr = find_vector(snp, 1);
-                    auto v = d.bytes(rng.in(1, 3000));
-                    std::vector<DTTViewType<UTinyInt>> views(v.begin(), v.end());
-                    trace.begin(++step, "append " + std::to_string(v.size()) + ", refill limit " + std::to_string(extra));
-                    ctr->append(Span<const DTTViewType<UTinyInt>>(views.data(), views.size()));
-                    cur[1].data.insert(cur[1].data.end(), v.begin(), v.end());
+                    auto r = d.store->write([&](auto& snp) {
+                        if (cur.empty()) {
+                            trace.begin(++step, "create vector 1, refill limit " + std::to_string(extra));
+                            memoria::create(snp, VectorT(), ctr_id(1));
+                            cur[1] = CtrModel{4096, {}};
+                        }
+                        auto ctr = find_vector(snp, 1);
+                        auto v = d.bytes(rng.in(1, 3000));
+                        std::vector<DTTViewType<UTinyInt>> views(v.begin(), v.end());
+                        trace.begin(++step, "append " + std::to_string(v.size()) + ", refill limit " + std::to_string(extra));
+                        ctr->append(Span<const DTTViewType<UTinyInt>>(views.data(), views.size()));
+                        cur[1].data.insert(cur[1].data.end(), v.begin(), v.end());
 
-                    trace.begin(++step, "persistent commit, cp NO");
-                    snp->set_transient(false);
-                    snp->commit(ConsistencyPoint::NO);
+                        trace.begin(++step, "persistent commit, cp NO");
+                        snp.set_transient(false);
+                        snp.set_consistency_point(ConsistencyPoint::NO);
+                    });
+                    if (!r) {
+                        trace.fail("snapshot " + std::to_string(s) + ": " + to_string(r.error()) + "; " + free_units(d.store));
+                    }
                 }
                 catch (const ErrorException& ex) {
                     trace.fail("snapshot " + std::to_string(s) + ": " + to_string(ex.error()) + "; " + free_units(d.store));
@@ -929,40 +957,44 @@ void rollback_deferred_test(Kind kind, const std::string& test, uint64_t seed0)
 
         trace.begin(1, "a vector, commit YES");
         {
-            auto snp = d.store->begin();
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), VectorT(), ctr_id(1));
-            d.committed[1] = CtrModel{4096, {}};
-            append(snp, 1, 20000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                memoria::create(snp, VectorT(), ctr_id(1));
+                d.committed[1] = CtrModel{4096, {}};
+                append(snp, 1, 20000);
+            }));
         }
 
         trace.begin(2, "append, commit NO");
         {
-            auto snp = d.store->begin();
-            append(snp, 1, 5000);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                append(snp, 1, 5000);
+            }));
         }
 
         for (size_t round = 0; round < 3; round++)
         {
             trace.begin(3 + round * 2, "a vector of pool blocks created and dropped, rollback");
             {
-                auto snp = d.store->begin();
-                memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), VectorT(), ctr_id(2));
-                auto ctr = find_vector(snp, 2);
-                auto v = d.bytes(200000);
-                std::vector<DTTViewType<UTinyInt>> views(v.begin(), v.end());
-                ctr->append(Span<const DTTViewType<UTinyInt>>(views.data(), views.size()));
-                ctr.reset();
-                snp->drop_ctr(ctr_id(2));
-                snp->rollback();
+                (void)(d.store->write([&](auto& snp) {
+                    memoria::create(snp, VectorT(), ctr_id(2));
+                    auto ctr = find_vector(snp, 2);
+                    auto v = d.bytes(200000);
+                    std::vector<DTTViewType<UTinyInt>> views(v.begin(), v.end());
+                    ctr->append(Span<const DTTViewType<UTinyInt>>(views.data(), views.size()));
+                    ctr.reset();
+                    snp.drop_ctr(ctr_id(2));
+                    snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                }));
             }
 
             trace.begin(4 + round * 2, "append, commit " + std::string(round == 2 ? "YES" : "NO"));
             {
-                auto snp = d.store->begin();
-                append(snp, 1, 3000);
-                snp->commit(round == 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(d.store->write([&](auto& snp) {
+                    snp.set_consistency_point(round == 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    append(snp, 1, 3000);
+                }));
             }
             d.check_after_commit(round == 2, round == 2, "after the commit");
         }
@@ -1035,7 +1067,7 @@ void crash_evicted_test(Kind kind, const std::string& test, uint64_t seed0)
             c[id].data.insert(c[id].data.end(), v.begin(), v.end());
         };
         auto create = [&](auto& snp, Content& c, uint64_t id) {
-            memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), VectorT(), ctr_id(id));
+            memoria::create(snp, VectorT(), ctr_id(id));
             c[id] = CtrModel{4096, {}};
         };
         auto remove_front = [&](auto& snp, Content& c, uint64_t id, size_t n) {
@@ -1046,34 +1078,38 @@ void crash_evicted_test(Kind kind, const std::string& test, uint64_t seed0)
 
         trace.begin(1, "a vector, commit YES");
         {
-            auto snp = d.store->begin();
-            create(snp, d.committed, 1);
-            append(snp, d.committed, 1, 200000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, d.committed, 1);
+                append(snp, d.committed, 1, 200000);
+            }));
         }
 
         trace.begin(2, "rewrite the vector, transient commit NO");
         {
-            auto snp = d.store->begin();
-            remove_front(snp, d.committed, 1, 200000);
-            append(snp, d.committed, 1, 200000);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                remove_front(snp, d.committed, 1, 200000);
+                append(snp, d.committed, 1, 200000);
+            }));
         }
 
         trace.begin(3, "rewrite the vector, commit YES");
         {
-            auto snp = d.store->begin();
-            remove_front(snp, d.committed, 1, 200000);
-            append(snp, d.committed, 1, 200000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                remove_front(snp, d.committed, 1, 200000);
+                append(snp, d.committed, 1, 200000);
+            }));
         }
         Content durable = d.committed;
 
         trace.begin(4, "append, commit NO: evicts the snapshot of step 2");
         {
-            auto snp = d.store->begin();
-            append(snp, d.committed, 1, 1000);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                append(snp, d.committed, 1, 1000);
+            }));
         }
 
         // The writer's map is checked directly against the copy's history;
@@ -1082,21 +1118,22 @@ void crash_evicted_test(Kind kind, const std::string& test, uint64_t seed0)
         for (size_t c = 0; c < 16; c++)
         {
             trace.begin(5 + c, "append 1 MiB to another vector, commit NO");
-            auto snp = d.store->begin();
-            if (c == 0) {
-                create(snp, d.committed, 2);
-            }
-            append(snp, d.committed, 2, 1024 * 1024);
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(d.store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                if (c == 0) {
+                    create(snp, d.committed, 2);
+                }
+                append(snp, d.committed, 2, 1024 * 1024);
+            }));
         }
 
-        auto snp = d.store->begin();
-        Content cur = d.committed;
-        append(snp, cur, 2, 300000);
-        check_crash_copy(trace, rng, kind, d.store, path, copy, durable);
+        (void)(d.store->write([&](auto& snp) {
+            Content cur = d.committed;
+            append(snp, cur, 2, 300000);
+            check_crash_copy(trace, rng, kind, d.store, path, copy, durable);
 
-        snp->rollback();
-        snp.reset();
+            snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+        }));
         d.store->close();
         d.store.reset();
         std::filesystem::remove(path);

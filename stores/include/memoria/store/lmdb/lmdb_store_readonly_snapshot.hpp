@@ -95,6 +95,9 @@ public:
             superblock_ = ptr_cast<Superblock>(superblock_ptr.mv_data);
         }
         else {
+            // The constructor throws: no destructor aborts the transaction
+            // (M-R20, M-R9's open item: it was kept).
+            mdb_txn_abort(std::exchange(transaction_, nullptr));
             make_generic_error("Superblock is empty!").do_throw();
         }
 
@@ -110,7 +113,7 @@ public:
                 directory_ctr_ = this->template internal_find_by_root_typed<DirectoryCtrType>(root_block_id);
             }
             catch (...) {
-                mdb_txn_abort(transaction_);
+                mdb_txn_abort(std::exchange(transaction_, nullptr));    // once (M-R9)
                 throw;
             }
             directory_ctr_->internal_detouch_from_store();
@@ -156,6 +159,20 @@ protected:
         });
     }
 
+    // An inspection's blocks that failed their load validation (few).
+    std::vector<std::pair<BlockID, std::string>> inspected_corrupt_;
+
+    void check_inspected_block(const BlockID& id)
+    {
+        if (MMA_UNLIKELY(!inspected_corrupt_.empty()) && !inspect_raw_reads_active) {
+            for (auto& [bad, msg]: inspected_corrupt_) {
+                if (bad == id) {
+                    throw_error(make_error(ErrorCode::CORRUPT_DATA, "{}", msg));
+                }
+            }
+        }
+    }
+
     virtual SharedBlockConstPtr get_block_legacy(const BlockID& id)
     {
         if (MMA_UNLIKELY(id.is_null())) {
@@ -164,6 +181,7 @@ protected:
 
         auto block = block_shared_cache_.get(id);
         if (block) {
+            check_inspected_block(id);
             return block.value();
         }
         else {
@@ -171,13 +189,20 @@ protected:
             if (block_ptr.mv_data) {
                 BlockType* block = ptr_cast<BlockType>(block_ptr.mv_data);
 
-                // Load-time validation, once per block entering the cache. An
-                // inspection open reads blocks unvalidated, to show corrupt
-                // ones; introspection validates each node it shows.
-                if (!this->store_->is_inspection()) {
+                // Load-time validation, once per block entering the cache.
+                // An inspection (docs/store-spec.md ST5) loads a block that
+                // fails too, to show it, and gives it only to InspectRawReads:
+                // the containers' code that lists, sizes and reads the blocks
+                // trusts what it loads (Q-R20: a damaged block crashed
+                // datascope).
+                {
                     auto valid = validate_loaded_block<Profile>(block, block_ptr.mv_size, id);
                     if (MMA_UNLIKELY(!valid)) {
-                        throw_error(std::move(valid.error()));
+                        if (!this->store_->is_inspection()) {
+                            throw_error(std::move(valid.error()));
+                        }
+                        inspected_corrupt_.emplace_back(id, memoria::to_string(valid.error()));
+                        check_inspected_block(id);
                     }
                 }
 

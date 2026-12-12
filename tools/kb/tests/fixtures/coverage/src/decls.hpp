@@ -47,5 +47,22 @@ T twice(T t)
 // kb-anchor: demo.raw_string
 inline const char* text = R"x(a } raw ; string)x";
 
+// kb-anchor: demo.constrained
+template <class T>
+auto get(T t) requires requires { t.x; } {
+    return t.x + 1;
+}
+
+// kb-anchor: demo.requires_params
+template <class T>
+concept HasX = requires (T t) { t.x; }
+    && sizeof(T) > 4;
+
+// kb-anchor: demo.requires_clause
+template <class T>
+auto put(T t) requires (sizeof(T) > 1) {
+    return t;
+}
+
 // kb-anchor: demo.nothing
 }

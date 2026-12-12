@@ -31,6 +31,7 @@
 // when the window allows; a handler's write() blocks while the buffer holds
 // Http2Config::stream_output_bytes.
 
+#include <memoria/fibers/scheduler.hpp>
 #include "h2_connection.hpp"
 
 #include <memoria/http/tls.hpp>
@@ -102,7 +103,8 @@ bool is_peer_gone(const Error& error) noexcept
 
 std::chrono::steady_clock::time_point after(std::chrono::milliseconds timeout) noexcept
 {
-    return timeout.count() > 0 ? std::chrono::steady_clock::now() + timeout
+    // Saturated (M-R7: milliseconds::max() overflowed into the past).
+    return timeout.count() > 0 ? fibers::detail::deadline_after(timeout)
                                : std::chrono::steady_clock::time_point::max();
 }
 
@@ -943,7 +945,7 @@ void H2Connection::keepalive(Clock::time_point now) noexcept
     {
         if (nghttp2_submit_ping(session_, NGHTTP2_FLAG_NONE, KEEPALIVE_PING) == 0) {
             server_.stats.keepalive_pings++;
-            ping_deadline_ = sc.keepalive_timeout.count() > 0 ? now + sc.keepalive_timeout : now + sc.keepalive;
+            ping_deadline_ = fibers::detail::deadline_after(sc.keepalive_timeout.count() > 0 ? sc.keepalive_timeout : sc.keepalive);
             kick();
         }
     }

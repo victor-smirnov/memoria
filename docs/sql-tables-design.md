@@ -477,7 +477,9 @@ references and `ALTER ... RENAME TO`, c3 schemas (`CREATE`/`DROP SCHEMA`, qualif
   reverse references, `Set<WritKey>` of `WritTuple` keys `[referenced, referencing]`
   (dense keys at T-e). The tables' containers are numbered from 4, given when an object is
   made and recorded in its document; the next number is the largest recorded plus one.
-- The bootstrap, when a store is made: OID 1 the database `memoria`, 2 the tablespace
+- The bootstrap, when a store is made: OID 1 the database `memoria` (its name in the
+  catalog; `pg_database.datname` and `current_database()` give the file's name, `memory` in
+  memory, P-b), 2 the tablespace
   `pg_default`, 3 the schema `pg_catalog`, 4 the schema `public`, 5 the schema
   `information_schema` (T-c4) (a schema refers to the database).
 - An object's document, a Writ map: `kind` (`database`, `tablespace`, `schema`, `table`,
@@ -521,7 +523,9 @@ relation is named (FROM, DML's targets, DDL), `schema.table.column` and `schema.
 - The engine's catalog keys a relation by its schema's OID and its name (`rel_key`,
   never shown); `Storage::resolve(schema, name)` gives the key of a qualified name, or of
   a name by the search path: pg_catalog first unless the path names it, then the path's
-  schemas that exist (`"$user"`: none, there are no roles yet). Tables, views, indexes and
+  schemas that exist (`"$user"`: the schema of the session's user's name, its
+  `session_authorization`, when there is one; for creation too. Until V8, 2026-12-11, only
+  `current_schema` read it so, and names and creation skipped it). Tables, views, indexes and
   external relations share one namespace a schema, as `pg_class`.
 - A relation is made in the named schema or the first of the path that exists (3F000
   otherwise); an index in its table's schema. The search path is the session's; a
@@ -556,13 +560,15 @@ columns, a subset (`dsl-engine/sql/lib/catalog_relations.cpp`; records in
   each; their rows are the catalog's as it is when they are opened (in a transaction, its
   own DDL included), so the planner's filters and joins apply as to any relation.
 - A unique key is an index, as PostgreSQL's (`<table>_pkey`, `<table>_<cols>_key`), in
-  `pg_class` and `pg_indexes`; it is part of its table's object, of no OID of its own
-  (`pg_class.oid` NULL), till the keys become objects. A view's columns are its query's,
-  bound when the relation is read.
-- Not there yet: owners and ACLs (no roles), types' OIDs (no `pg_type`;
-  `information_schema.columns.data_type` is the type's name), column defaults' texts, an
-  index's attributes in `pg_attribute`; `definition` is the view's stored query text (its
-  references qualified, T-c3), not PostgreSQL's deparsed one.
+  `pg_class` and `pg_indexes`; it is part of its table's object. (T-c4 gave it no OID;
+  P-d gave keys OIDs of their own, docs/sql-pg-compat-design.md.) A view's columns are its
+  query's, bound when the relation is read.
+- The relations and columns above are T-c4's; P-d added `pg_type`, `pg_index`,
+  `pg_constraint`, `pg_attrdef` and the columns drivers read (docs/sql-pg-compat-design.md,
+  "P-d as built"), and the defaults' texts and the indexes' attributes in `pg_attribute`.
+  Not there yet: owners and ACLs (`pg_roles` and `pg_user` have the one user); `definition`
+  is the view's stored query text (its references qualified, T-c3), not PostgreSQL's
+  deparsed one.
 
 ### T8. What stays Writ
 

@@ -323,7 +323,7 @@ TEST_CASE("profile rules: service containers, monomorphized per profile", "[prof
     int idx = find_slot(profile_slots<CowLiteProfile>, runtime("service_containers"));
     REQUIRE(idx >= 0);
     CHECK(profile_slots<CowLiteProfile>[idx].kind == SlotKind::rules);
-    CHECK(profile_slots<CowLiteProfile>[idx].number == 5);
+    CHECK(profile_slots<CowLiteProfile>[idx].number == 6);
     CHECK(defs::no_cow.service_containers.empty());
 }
 

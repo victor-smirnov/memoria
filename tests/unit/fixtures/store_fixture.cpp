@@ -74,86 +74,89 @@ std::map<CtrID, std::uint64_t> sizes(SnpPtr& snp) {
     return out;
 }
 
-template <typename StorePtr, typename SnpPtr>
-void commit(StorePtr& store, SnpPtr& snp, ConsistencyPoint cp, const std::string& branch, Store& out) {
-    snp->set_transient(false);
-    snp->commit(cp);
-    auto id = snp->snapshot_id();
+template <typename StorePtr>
+void record(StorePtr& store, const SnapshotID& id, const std::string& branch, Store& out) {
     auto ro = store->open(id);
     out.committed.push_back(Committed{id, branch, sizes(ro)});
+}
+
+// fn in a write transaction committed with `cp`, persistent; returns the
+// snapshot's ID.
+template <typename Fn>
+auto txn(ConsistencyPoint cp, Fn&& fn) {
+    return [cp, &fn](auto& snp) {
+        snp.set_transient(false);
+        snp.set_consistency_point(cp);
+        fn(snp);
+        return snp.snapshot_id();
+    };
 }
 
 void build_swmr(Kind kind, Store& out) {
     auto store = kind == Kind::swmr_cow ? create_swmr_store(out.path, SWMRParams(32))
                                         : create_lite_swmr_store(out.path, SWMRParams(32));
-    {
-        auto snp = store->begin();
+    auto id = value_or_throw(store->write(txn(ConsistencyPoint::YES, [&](auto& snp) {
         fill(snp, ctr_a(), "a", 0, 3000, true);
         fill(snp, ctr_b(), "b", 0, 10, true);
         label_a(snp);
-        commit(store, snp, ConsistencyPoint::YES, "main", out);
-    }
-    {
-        auto snp = store->begin();
+    })));
+    record(store, id, "main", out);
+
+    id = value_or_throw(store->write(txn(ConsistencyPoint::YES, [&](auto& snp) {
         fill(snp, ctr_a(), "a", 3000, 3500, false);
-        commit(store, snp, ConsistencyPoint::YES, "main", out);
-    }
-    {
-        auto snp = store->branch_from("main", "feature");
+    })));
+    record(store, id, "main", out);
+
+    id = value_or_throw(store->write_branch_from("main", "feature", txn(ConsistencyPoint::YES, [&](auto& snp) {
         fill(snp, ctr_c(), "c", 0, 200, true);
-        commit(store, snp, ConsistencyPoint::YES, "feature", out);
-    }
-    {
-        auto snp = store->branch_from("feature", "feature");
+    })));
+    record(store, id, "feature", out);
+
+    id = value_or_throw(store->write_branch_from("feature", "feature", txn(ConsistencyPoint::YES, [&](auto& snp) {
         fill(snp, ctr_c(), "c", 200, 300, false);
         fill(snp, ctr_a(), "a-feature", 0, 100, false);
-        commit(store, snp, ConsistencyPoint::YES, "feature", out);
-    }
-    {
-        auto snp = store->begin();
+    })));
+    record(store, id, "feature", out);
+
+    id = value_or_throw(store->write(txn(ConsistencyPoint::NO, [&](auto& snp) {
         fill(snp, ctr_b(), "b", 10, 50, false);
-        commit(store, snp, ConsistencyPoint::NO, "main", out);
-    }
+    })));
+    record(store, id, "main", out);
     store->close();
 }
 
 void build_lmdb(Store& out) {
     auto store = create_lmdb_store(out.path, 64);
-    {
-        auto snp = store->begin();
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
         fill(snp, ctr_a(), "a", 0, 3000, true);
         fill(snp, ctr_b(), "b", 0, 10, true);
         label_a(snp);
-        snp->commit(ConsistencyPoint::YES);
-    }
-    {
-        auto snp = store->begin();
+    }));
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
         fill(snp, ctr_a(), "a", 3000, 3500, false);
-        snp->commit(ConsistencyPoint::YES);
-    }
+    }));
     auto ro = store->open();
     out.committed.push_back(Committed{ro->snapshot_id(), "", sizes(ro)});
 }
 
 void build_oltp(Store& out) {
     auto store = create_oltp_store(out.path, SWMRParams(32));
-    {
-        auto snp = store->begin();
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
         fill(snp, ctr_a(), "a", 0, 3000, true);
         fill(snp, ctr_b(), "b", 0, 10, true);
         label_a(snp);
-        snp->commit(ConsistencyPoint::YES);
-    }
-    {
-        auto snp = store->begin();
+    }));
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
         fill(snp, ctr_a(), "a", 3000, 3500, false);
-        snp->commit(ConsistencyPoint::YES);
-    }
-    {
-        auto snp = store->begin();
+    }));
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::NO);
         fill(snp, ctr_b(), "b", 10, 50, false);
-        snp->commit(ConsistencyPoint::NO);
-    }
+    }));
     store->close();
 
     // close() made a consistency point, the only snapshot an open has.
@@ -166,41 +169,42 @@ void build_oltp(Store& out) {
 
 void build_memory(Store& out) {
     auto store = create_memory_store();
-    auto done = [&](auto& snp, const std::string& branch) {
-        snp->commit();
-        out.committed.push_back(Committed{snp->uuid(), branch, sizes(snp)});
+    // A write transaction on a child of `from`, recorded.
+    auto step = [&](auto from, const std::string& branch, auto&& fn) {
+        auto id = value_or_throw(from->write([&](auto& snp) {
+            fn(snp);
+            return snp.snapshot_id();
+        }));
+        auto ro = store->find(id);
+        out.committed.push_back(Committed{id, branch, sizes(ro)});
+        return id;
     };
 
-    auto s1 = store->master()->branch();
-    fill(s1, ctr_a(), "a", 0, 3000, true);
-    fill(s1, ctr_b(), "b", 0, 10, true);
-    label_a(s1);
-    done(s1, "master");
-    s1->set_as_master();
-
-    auto s2 = store->master()->branch();
-    fill(s2, ctr_a(), "a", 3000, 3500, false);
-    done(s2, "master");
-    s2->set_as_master();
-
-    auto f1 = s1->branch();
-    fill(f1, ctr_b(), "b-feature", 0, 100, false);
-    done(f1, "feature");
-    f1->set_as_branch("feature");
-
-    auto s3 = s2->branch();
-    fill(s3, ctr_c(), "c", 0, 200, true);
-    done(s3, "master");
-    s3->set_as_master();
-
-    auto f2 = f1->branch();
-    fill(f2, ctr_c(), "c", 0, 300, true);
-    done(f2, "feature");
-    f2->set_as_branch("feature");
+    auto s1 = step(store->master(), "master", [&](auto& snp) {
+        fill(snp, ctr_a(), "a", 0, 3000, true);
+        fill(snp, ctr_b(), "b", 0, 10, true);
+        label_a(snp);
+        snp.set_as_master();
+    });
+    auto s2 = step(store->master(), "master", [&](auto& snp) {
+        fill(snp, ctr_a(), "a", 3000, 3500, false);
+        snp.set_as_master();
+    });
+    auto f1 = step(store->find(s1), "feature", [&](auto& snp) {
+        fill(snp, ctr_b(), "b-feature", 0, 100, false);
+        snp.set_as_branch("feature");
+    });
+    step(store->find(s2), "master", [&](auto& snp) {
+        fill(snp, ctr_c(), "c", 0, 200, true);
+        snp.set_as_master();
+    });
+    step(store->find(f1), "feature", [&](auto& snp) {
+        fill(snp, ctr_c(), "c", 0, 300, true);
+        snp.set_as_branch("feature");
+    });
 
     store->store(out.path);
 }
-
 }
 
 const char* kind_name(Kind k) {

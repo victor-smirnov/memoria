@@ -17,6 +17,7 @@
 // next leaves of the parent it walks, and its reads find them loaded. The
 // scan's result is the map's, with and without the thread's io_uring.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/core/io/io_ring.hpp>
@@ -84,12 +85,13 @@ void scan_cold(const Kind& kind, bool ringed)
 
     {
         StorePtr store = kind.create(path, SWMRParams(64));
-        auto snp = store->begin();
-        auto map = create(snp, MapT(), ctr_id);
-        for (int64_t k = 0; k < ENTRIES; k++) {
-            map->upsert_key(k, k * 3);
-        }
-        snp->commit(ConsistencyPoint::FULL);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::FULL);
+            auto map = create(snp, MapT(), ctr_id);
+            for (int64_t k = 0; k < ENTRIES; k++) {
+                map->upsert_key(k, k * 3);
+            }
+        }));
         store->close();
     }
 
@@ -175,12 +177,13 @@ TEST_CASE("swmr: close() while a reader's load is in flight", "[swmr][readahead]
         CtrID ctr_id{CtrID::make_random()};
         {
             StorePtr store = kind.create(path, SWMRParams(64));
-            auto snp = store->begin();
-            auto map = create(snp, MapT(), ctr_id);
-            for (int64_t k = 0; k < ENTRIES; k++) {
-                map->upsert_key(k, k * 3);
-            }
-            snp->commit(ConsistencyPoint::FULL);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::FULL);
+                auto map = create(snp, MapT(), ctr_id);
+                for (int64_t k = 0; k < ENTRIES; k++) {
+                    map->upsert_key(k, k * 3);
+                }
+            }));
             store->close();
         }
         auto made = io::IoRing::make(64);
@@ -240,20 +243,22 @@ TEST_CASE("OLTP copy_to() while a writer commits", "[swmr][readahead]")
     {
         auto store = create_oltp_store(U8String(path), SWMRParams(64));
         {
-            auto snp = store->begin();
-            auto map = create(snp, MapT(), ctr_id);
-            for (int64_t k = 0; k < ENTRIES; k++) {
-                map->upsert_key(k, k * 3);
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), ctr_id);
+                for (int64_t k = 0; k < ENTRIES; k++) {
+                    map->upsert_key(k, k * 3);
+                }
+            }));
         }
         for (int c = 0; c < 4; c++) {
-            auto snp = store->begin();
-            auto map = find<MapT>(snp, ctr_id);
-            for (int64_t k = c; k < ENTRIES; k += 7) {
-                map->upsert_key(k, k * 3);
-            }
-            snp->commit(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(c % 2 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                auto map = find<MapT>(snp, ctr_id);
+                for (int64_t k = c; k < ENTRIES; k += 7) {
+                    map->upsert_key(k, k * 3);
+                }
+            }));
         }
         store->close();
     }
@@ -280,12 +285,13 @@ TEST_CASE("OLTP copy_to() while a writer commits", "[swmr][readahead]")
                     fibers::this_fiber::yield();
                 }
                 for (int c = 0; c < 3; c++) {
-                    auto snp = store->begin();
-                    auto map = find<MapT>(snp, ctr_id);
-                    for (int64_t k = c; k < ENTRIES; k += 5) {
-                        map->upsert_key(k, k * 3);
-                    }
-                    snp->commit(ConsistencyPoint::YES);
+                    value_or_throw(store->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        auto map = find<MapT>(snp, ctr_id);
+                        for (int64_t k = c; k < ENTRIES; k += 5) {
+                            map->upsert_key(k, k * 3);
+                        }
+                    }));
                 }
             }
             catch (const std::exception& ex) { errors += std::string("writer: ") + ex.what(); }
@@ -307,12 +313,13 @@ TEST_CASE("OLTP copy_to() while a writer commits", "[swmr][readahead]")
     // blocks), then a check and a full read.
     auto st = open_oltp_store(U8String(copy), SWMRParams());
     for (int c = 0; c < 4; c++) {
-        auto snp = st->begin();
-        auto map = find<MapT>(snp, ctr_id);
-        for (int64_t k = c; k < ENTRIES; k += 3) {
-            map->upsert_key(k, k * 3);
-        }
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(st->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            auto map = find<MapT>(snp, ctr_id);
+            for (int64_t k = c; k < ENTRIES; k += 3) {
+                map->upsert_key(k, k * 3);
+            }
+        }));
     }
     int64_t count = 0;
     std::string bad;
@@ -342,12 +349,13 @@ TEST_CASE("open(id, true) beside another fiber's writer", "[swmr][readahead]")
     {
         CtrID ctr_id{CtrID::make_random()};
         {
-            auto snp = store->begin();
-            auto map = create(snp, MapT(), ctr_id);
-            for (int64_t k = 0; k < 1000; k++) {
-                map->upsert_key(k, k);
-            }
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                auto map = create(snp, MapT(), ctr_id);
+                for (int64_t k = 0; k < 1000; k++) {
+                    map->upsert_key(k, k);
+                }
+            }));
         }
         const auto head = store->open()->snapshot_id();
         bool writing = false, read_before_commit = false, committed = false;
@@ -355,12 +363,13 @@ TEST_CASE("open(id, true) beside another fiber's writer", "[swmr][readahead]")
         std::string errors;
         fibers::fiber writer([&] {
             try {
-                auto snp = store->begin();
-                writing = true;
-                for (int y = 0; y < 1000 && !read_before_commit; y++) {
-                    fibers::this_fiber::yield();
-                }
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    writing = true;
+                    for (int y = 0; y < 1000 && !read_before_commit; y++) {
+                        fibers::this_fiber::yield();
+                    }
+                }));
                 committed = true;
             }
             catch (const std::exception& ex) { errors += std::string("writer: ") + ex.what(); }
@@ -404,12 +413,13 @@ TEST_CASE("swmr: the main context's begin() behind a fiber's writer on a ring", 
         CtrID ctr_id{CtrID::make_random()};
         {
             StorePtr store = kind.create(path, SWMRParams(64));
-            auto snp = store->begin();
-            auto map = create(snp, MapT(), ctr_id);
-            for (int64_t k = 0; k < ENTRIES; k++) {
-                map->upsert_key(k, k * 3);
-            }
-            snp->commit(ConsistencyPoint::FULL);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::FULL);
+                auto map = create(snp, MapT(), ctr_id);
+                for (int64_t k = 0; k < ENTRIES; k++) {
+                    map->upsert_key(k, k * 3);
+                }
+            }));
             store->close();
         }
         auto made = io::IoRing::make(64);
@@ -421,13 +431,14 @@ TEST_CASE("swmr: the main context's begin() behind a fiber's writer on a ring", 
         std::string errors;
         fibers::fiber writer([&] {
             try {
-                auto snp = store->begin();
-                auto map = find<MapT>(snp, ctr_id);
-                writing = true;
-                for (int64_t k = 0; k < ENTRIES; k += 997) {
-                    map->upsert_key(k, k);
-                }
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(store->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    auto map = find<MapT>(snp, ctr_id);
+                    writing = true;
+                    for (int64_t k = 0; k < ENTRIES; k += 997) {
+                        map->upsert_key(k, k);
+                    }
+                }));
             }
             catch (const std::exception& ex) { errors += std::string("writer: ") + ex.what(); }
         });
@@ -438,8 +449,9 @@ TEST_CASE("swmr: the main context's begin() behind a fiber's writer on a ring", 
             }
         }
         {
-            auto snp = store->begin();
-            snp->rollback();
+            (void)(store->write([&](auto& snp) {
+                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+            }));
         }
         REQUIRE(writer.join());
         INFO(errors);
@@ -463,19 +475,21 @@ TEST_CASE("swmr: begin() queued behind close()", "[swmr][readahead]")
         StorePtr store = kind.create(path, SWMRParams(64));
         CtrID ctr_id{CtrID::make_random()};
         {
-            auto snp = store->begin();
-            create(snp, MapT(), ctr_id)->upsert_key(1, 1);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), ctr_id)->upsert_key(1, 1);
+            }));
         }
         int stage = 0;
         std::string begin_error = "accepted";
         fibers::fiber writer([&] {
-            auto snp = store->begin();
-            stage = 1;
-            for (int y = 0; y < 100; y++) {
-                fibers::this_fiber::yield();
-            }
-            snp->commit(ConsistencyPoint::NO);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::NO);
+                stage = 1;
+                for (int y = 0; y < 100; y++) {
+                    fibers::this_fiber::yield();
+                }
+            }));
         });
         fibers::fiber closer([&] {
             while (stage < 1) {
@@ -488,11 +502,11 @@ TEST_CASE("swmr: begin() queued behind close()", "[swmr][readahead]")
             while (stage < 2) {
                 fibers::this_fiber::yield();
             }
-            try {
-                auto snp = store->begin();
-                snp->rollback();
+            // A writer can't begin: write()'s error.
+            auto r = store->write([&](auto&) {});
+            if (!r) {
+                begin_error = to_string(r.error());
             }
-            catch (const std::exception& ex) { begin_error = ex.what(); }
         });
         REQUIRE(writer.join());
         REQUIRE(closer.join());
@@ -514,21 +528,76 @@ TEST_CASE("swmr: a writer committed by another fiber", "[swmr][readahead]")
         CtrID ctr_id{CtrID::make_random()};
         SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>> snp;
         fibers::fiber beginner([&] {
-            snp = store->begin();
+            snp = ::memoria::store::internal::begin(*store);
             create(snp, MapT(), ctr_id)->upsert_key(1, 1);
         });
         REQUIRE(beginner.join());
         std::string res = "accepted";
         fibers::fiber committer([&] {
-            try { snp->commit(ConsistencyPoint::YES); }
+            try { ::memoria::store::internal::commit(snp, ConsistencyPoint::YES); }
             catch (const std::exception& ex) { res = ex.what(); }
             snp.reset();
         });
         REQUIRE(committer.join());
         INFO(res);
         CHECK(res == "accepted");
-        auto w = store->begin();
-        w->rollback();
+        (void)(store->write([&](auto& w) {
+            w.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+        }));
+        store->close();
+    }
+}
+
+// M-R19 (docs/memoria-review.md): a rollback from another fiber while the
+// commit was suspended in its I/O was accepted: it gave the commit's blocks
+// back to the pool and released the writer lock, and the commit attached
+// its head over them. A second operation is refused while one is running.
+TEST_CASE("M-R19: a writer's rollback during its commit on another fiber", "[swmr][readahead][memoria-review]")
+{
+    init_memoria();
+    for (const Kind& kind: KINDS) {
+        INFO(kind.name);
+        TempDir dir;
+        U8String path = U8String((dir.path() / "store").string());
+        // On the thread's ring: the commit's I/O suspends its fiber.
+        auto made = io::IoRing::make(64);
+        REQUIRE(made);
+        std::unique_ptr<io::IoRing> ring = std::move(*made);
+        io::IoRing::Binding binding(*ring);
+        StorePtr store = kind.create(path, SWMRParams(64));
+        CtrID ctr_id{CtrID::make_random()};
+        // The internal writer handle: a commit and a rollback on two fibers
+        // is what write() makes impossible (docs/write-transactions.md).
+        auto snp = ::memoria::store::internal::begin(*store);
+        {
+            auto ctr = create(snp, MapT(), ctr_id);
+            for (int64_t k = 0; k < 2000; k++) {
+                ctr->upsert_key(k, k);
+            }
+        }
+        std::string committed = "accepted", rolled_back = "accepted";
+        fibers::fiber committer([&] {
+            try { ::memoria::store::internal::commit(snp, ConsistencyPoint::YES); }
+            catch (const std::exception& ex) { committed = ex.what(); }
+        });
+        fibers::fiber roller([&] {
+            try { ::memoria::store::internal::rollback(snp); }
+            catch (const std::exception& ex) { rolled_back = ex.what(); }
+        });
+        REQUIRE(committer.join());
+        REQUIRE(roller.join());
+        INFO(committed << " / " << rolled_back);
+        CHECK(committed == "accepted");
+        CHECK(rolled_back.find("in progress") != std::string::npos);
+        snp.reset();
+        auto r = store->open();
+        auto ctr = find<MapT>(r, ctr_id);
+        REQUIRE(ctr);
+        CHECK(ctr->size() == 2000);
+        r.reset();
+        (void)(store->write([&](auto& w) {
+            w.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+        }));
         store->close();
     }
 }

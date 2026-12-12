@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/fibers/scheduler.hpp>
 #include <memoria/quic/server.hpp>
 
 #include <memoria/reactor/reactor.hpp>
@@ -77,7 +78,7 @@ Expected<void> QuicServer::stop(std::chrono::milliseconds drain)
     endpoint_->drain_connections();
     {
         std::unique_lock<fibers::mutex> lock(mutex_);
-        auto until = std::chrono::steady_clock::now() + drain;
+        auto until = fibers::detail::deadline_after(drain);
         while (endpoint_->live_connections() > 0 && std::chrono::steady_clock::now() < until) {
             changed_.wait_until(lock, until);
         }

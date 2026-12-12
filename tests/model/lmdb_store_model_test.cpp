@@ -27,6 +27,7 @@
 // the model; the store's check() runs every MEMORIA_STORE_CHECK_EVERY steps
 // (default 8) and on every copy and reopen.
 
+#include <memoria/store/internal/writer.hpp>
 #include "store_model_support.hpp"
 
 #include <memoria/core/error_adapters.hpp>
@@ -129,27 +130,32 @@ private:
     void write()
     {
         begin("begin");
-        auto snp = store->begin();
         Content cur = head;
-        size_t ops = rng.in(1, 8);
-        for (size_t c = 0; c < ops; c++) {
-            map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
-        }
+        bool rolled_back = false;
+        auto r = store->write([&](auto& snp) {
+            size_t ops = rng.in(1, 8);
+            for (size_t c = 0; c < ops; c++) {
+                map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
+            }
 
-        if (rng.coin(0.15)) {
-            begin("roll back");
-            snp->rollback();
-            return;
-        }
+            if (rng.coin(0.15)) {
+                begin("roll back");
+                rolled_back = true;
+                snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                return;
+            }
 
-        SnapshotID id = snp->snapshot_id();
-        begin(format_u8("commit {}", id).to_std_string());
-        if (readers_contents) {
-            std::lock_guard<std::mutex> lock(*readers_mutex);
-            (*readers_contents)[id] = cur;
+            SnapshotID id = snp.snapshot_id();
+            begin(format_u8("commit {}", id).to_std_string());
+            if (readers_contents) {
+                std::lock_guard<std::mutex> lock(*readers_mutex);
+                (*readers_contents)[id] = cur;
+            }
+        });
+        if (!rolled_back) {
+            value_or_throw(std::move(r));
+            head = std::move(cur);
         }
-        snp->commit(ConsistencyPoint::AUTO);
-        head = std::move(cur);
     }
 
     void hold()
@@ -347,9 +353,10 @@ TEST_CASE("model.store.lmdb") {
 namespace {
 
 // Appends `len` keys after the map's last one, in the model too.
-void append_keys(const WSnapshotPtr& snp, Content& content, uint64_t n, size_t len)
+template <typename Snp>
+void append_keys(Snp& snp, Content& content, uint64_t n, size_t len)
 {
-    auto ro = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(snp);
+    auto&& ro = find_ops(snp);
     auto ctr = memoria::find<MapT>(ro, ctr_id(n));
     Entries& m = content[n];
     int64_t k = m.empty() ? 1000 : m.rbegin()->first;
@@ -372,9 +379,11 @@ void append_keys(const WSnapshotPtr& snp, Content& content, uint64_t n, size_t l
     }
 }
 
-void create_map(const WSnapshotPtr& snp, Content& content, uint64_t n)
+template <typename Snp>
+void create_map(Snp& snp, Content& content, uint64_t n)
 {
-    memoria::create(memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<Profile>>(snp), MapT(), ctr_id(n));
+    auto&& ops = create_ops(snp);
+    memoria::create(ops, MapT(), ctr_id(n));
     content[n] = {};
 }
 
@@ -418,33 +427,42 @@ TEST_CASE("model.store.lmdb.regressions.rollback_keeps_the_superblock")
         auto store = create_lmdb_store(path, 256);
         Content head;
         {
-            auto snp = store->begin();
-            create_map(snp, head, 1);
-            append_keys(snp, head, 1, 3000);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create_map(snp, head, 1);
+                append_keys(snp, head, 1, 3000);
+            }));
         }
 
+        // A writer dropped without a commit: the internal writer handle
+        // (docs/write-transactions.md); a rollback: an aborted write().
         for (bool dropped: {false, true}) {
-            auto snp = store->begin();
             Content cur = head;
-            create_map(snp, cur, 2);
-            append_keys(snp, cur, 2, 3000);
-            append_keys(snp, cur, 1, 3000);
             if (dropped) {
+                auto snp = ::memoria::store::internal::begin(*store);
+                create_map(snp, cur, 2);
+                append_keys(snp, cur, 2, 3000);
+                append_keys(snp, cur, 1, 3000);
                 snp.reset();
             }
             else {
-                snp->rollback();
+                (void)store->write([&](auto& snp) {
+                    create_map(snp, cur, 2);
+                    append_keys(snp, cur, 2, 3000);
+                    append_keys(snp, cur, 1, 3000);
+                    snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                });
             }
             expect_content(store, head, dropped ? "after a dropped snapshot" : "after a rollback");
         }
 
         {
-            auto snp = store->begin();
-            create_map(snp, head, 3);
-            append_keys(snp, head, 3, 3000);
-            append_keys(snp, head, 1, 100);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create_map(snp, head, 3);
+                append_keys(snp, head, 3, 3000);
+                append_keys(snp, head, 1, 100);
+            }));
         }
         expect_content(store, head, "a commit after them");
 
@@ -470,15 +488,17 @@ TEST_CASE("model.store.lmdb.regressions.batch_insertion_updates_the_branch_node"
         auto store = create_lmdb_store(path, 512);
         Content head;
         {
-            auto snp = store->begin();
-            create_map(snp, head, 1);
-            append_keys(snp, head, 1, 28343);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create_map(snp, head, 1);
+                append_keys(snp, head, 1, 28343);
+            }));
         }
         {
-            auto snp = store->begin();
-            append_keys(snp, head, 1, 201);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(store->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                append_keys(snp, head, 1, 201);
+            }));
         }
         expect_content(store, head, "after the second append");
     }

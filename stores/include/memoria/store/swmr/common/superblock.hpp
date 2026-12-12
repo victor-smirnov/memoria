@@ -24,6 +24,7 @@
 #include <cstring>
 #include <span>
 #include <memoria/core/tools/generic_error.hpp>
+#include <memoria/core/tools/block_hash.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
 #include <memoria/core/reflection/typehash.hpp>
@@ -65,8 +66,17 @@ public:
     // counters run (docs/swmr-file-growth-design.md, G1, G4).
     // 6 (2026-12-07): Cow's block IDs from a counter, block_id_base and
     // next_block_id (docs/cow-block-ids.md, B4).
+    // 7 (2026-12-09): blocks sealed (XXH3-128 in a node's header, in a chain
+    // block's last 16 bytes; superblock copies by their check word), the
+    // check word XXH3 (docs/merkle-design.md, stage 1).
+    // 8 (2026-12-09): the system roots' hashes; a branch node's child
+    // references and the directory's values carry hashes (docs/merkle-design.md,
+    // stage 2).
+    // 9 (2026-12-10): a counters or eviction queue block names its
+    // consistency point (review M-R12: a lost write left a sealed block of
+    // an older one in the area, read as the current one).
     // Older files are refused (no migration).
-    static constexpr uint64_t VERSION = 6;
+    static constexpr uint64_t VERSION = 9;
 
     // b18ba23f-fb6d-4c70-a2c5-f759a3c38b5a
     static constexpr UUID MAGICK1 = UUID(8091963556349774769ull, 6524523591532791202ull);
@@ -90,13 +100,15 @@ private:
     UUID magick2_;
     uint64_t profile_hash_;
     uint64_t version_;
-    // A header slot's check word: an FNV-1a hash of its 4096 bytes with this
-    // field zero (seal()). A torn slot fails it, and the other slot stands.
+    // A header slot's check word: the low half of XXH3-128 of its 4096 bytes
+    // with this field zero (seal()). A torn slot fails it, and the other slot
+    // stands.
     uint64_t check_word_;
 
-    // 440 bytes: with the check word, the retired counters run and the block
-    // ID counter the superblock stays within its 4 KiB.
-    char magic_buffer_[440];
+    // 376 bytes: with the check word, the retired counters run, the block
+    // ID counter and the roots' hashes the superblock stays within its 4 KiB
+    // (the description is under 300 characters).
+    char magic_buffer_[376];
     SequenceID sequence_id_;
     SequenceID consistency_point_sequence_id_;
     SnapshotID snapshot_id_;
@@ -113,6 +125,13 @@ private:
     BlockID directory_root_id_;
     BlockID allocator_root_id_;
     BlockID blockmap_root_id_;
+
+    // The roots' seals (docs/merkle-design.md 2.3), zero for a root the
+    // running snapshot set (R1) until its commit.
+    Hash128 history_root_hash_;
+    Hash128 directory_root_hash_;
+    Hash128 allocator_root_hash_;
+    Hash128 blockmap_root_hash_;
 
     SWMRStoreStatus store_status_;
 
@@ -166,6 +185,16 @@ public:
     const BlockID& directory_root_id() const  {return directory_root_id_;}
     const BlockID& allocator_root_id() const  {return allocator_root_id_;}
     const BlockID& blockmap_root_id() const  {return blockmap_root_id_;}
+
+    Hash128& history_root_hash()    {return history_root_hash_;}
+    Hash128& directory_root_hash()  {return directory_root_hash_;}
+    Hash128& allocator_root_hash()  {return allocator_root_hash_;}
+    Hash128& blockmap_root_hash()   {return blockmap_root_hash_;}
+
+    const Hash128& history_root_hash() const    {return history_root_hash_;}
+    const Hash128& directory_root_hash() const  {return directory_root_hash_;}
+    const Hash128& allocator_root_hash() const  {return allocator_root_hash_;}
+    const Hash128& blockmap_root_hash() const   {return blockmap_root_hash_;}
 
     auto& allocation_pool_data() {
         return allocation_pool_data_;
@@ -290,15 +319,12 @@ public:
 
     static constexpr size_t SLOT_SIZE = 4096;
 
+    // XXH3-128's low half of the slot, its check word hashed as zeros
+    // (VERSION 7; it was FNV-1a, a byte a step).
     static uint64_t slot_hash(std::span<const uint8_t> slot) noexcept
     {
-        constexpr size_t at = offsetof(SWMRSuperblock, check_word_);
-        uint64_t h = 14695981039346656037ull;
-        for (size_t c = 0; c < SLOT_SIZE; c++) {
-            uint8_t byte = (c >= at && c < at + sizeof(uint64_t)) ? 0 : slot[c];
-            h = (h ^ byte) * 1099511628211ull;
-        }
-        return h;
+        const HashHole hole[] = {{offsetof(SWMRSuperblock, check_word_), sizeof(uint64_t)}};
+        return block_hash(slot.first(SLOT_SIZE), std::span<const HashHole>(hole)).lo;
     }
 
     // Sets the check word of a header slot's bytes.
@@ -369,6 +395,11 @@ public:
         allocator_root_id_ = BlockID{};
         blockmap_root_id_  = BlockID{};
 
+        history_root_hash_   = Hash128{};
+        directory_root_hash_ = Hash128{};
+        allocator_root_hash_ = Hash128{};
+        blockmap_root_hash_  = Hash128{};
+
         store_status_ = SWMRStoreStatus::UNCLEAN;
 
         reclamation_ = SWMRReclamation::COUNTERS;
@@ -417,6 +448,11 @@ public:
         directory_root_id_ = parent.directory_root_id_;
         allocator_root_id_ = other.allocator_root_id_;
         blockmap_root_id_  = other.blockmap_root_id_;
+
+        history_root_hash_   = other.history_root_hash_;
+        directory_root_hash_ = parent.directory_root_hash_;
+        allocator_root_hash_ = other.allocator_root_hash_;
+        blockmap_root_hash_  = other.blockmap_root_hash_;
 
         sequence_id_ = other.sequence_id_ + 1;
         consistency_point_sequence_id_ = other.consistency_point_sequence_id_;

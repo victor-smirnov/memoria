@@ -20,8 +20,14 @@
 
 namespace memoria::fibers {
 
-// A fiber stack: one private anonymous mapping whose lowest page is a
-// PROT_NONE guard page. Move-only; the destructor unmaps it.
+// A fiber stack: one private anonymous mapping whose lowest GUARD_SIZE bytes
+// are PROT_NONE guard pages. Move-only; the destructor unmaps it.
+//
+// The guard is 64 KiB, not a page: a frame larger than the guard jumps it
+// (the code is not built with -fstack-clash-protection), and the stack below
+// is another fiber's, whose control block sits at its top (M-R4: a 96 KiB
+// frame in a fiber of 64 KiB wrote into the next stack's control block with
+// a one-page guard). The guard costs address space only.
 //
 //   base()                guard_end()                           top()
 //   | guard page (no access) | usable stack, grows downwards  <-- |
@@ -67,11 +73,11 @@ public:
 
     std::byte* base() const noexcept {return base_;}
     std::byte* top() const noexcept {return base_ + size_;}
-    std::byte* guard_end() const noexcept {return base_ + page_size();}
+    std::byte* guard_end() const noexcept {return base_ + guard_size();}
 
-    // Bytes available to the fiber, guard page excluded.
+    // Bytes available to the fiber, guard pages excluded.
     std::size_t usable_size() const noexcept {
-        return size_ > 0 ? size_ - page_size() : 0;
+        return size_ > 0 ? size_ - guard_size() : 0;
     }
 
     bool in_guard_page(const void* addr) const noexcept
@@ -89,6 +95,12 @@ public:
     }
 
     static std::size_t page_size() noexcept;
+
+    static constexpr std::size_t GUARD_SIZE = 64 * 1024;
+
+    static std::size_t guard_size() noexcept {
+        return round_to_pages(GUARD_SIZE);
+    }
 
     static std::size_t round_to_pages(std::size_t size) noexcept
     {

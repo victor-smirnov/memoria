@@ -713,7 +713,8 @@ Expected<void> QuicServerConnection::init(const ngtcp2_pkt_hd& hd, const ngtcp2_
 
     // The default application's until the ALPN chooses (select_alpn()).
     info_->params.apply(params);
-    params.max_idle_timeout = config_.idle_timeout.count() > 0 ? to_quic_duration(config_.idle_timeout) : 0;
+    params.max_idle_timeout = config_.idle_timeout.count() > 0 && to_quic_duration(config_.idle_timeout) != UINT64_MAX
+                              ? to_quic_duration(config_.idle_timeout) : 0;
     // The most ngtcp2 keeps.
     params.active_connection_id_limit = 8;
     params.stateless_reset_token_present = 1;

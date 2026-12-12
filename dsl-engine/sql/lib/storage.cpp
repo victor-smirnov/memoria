@@ -22,9 +22,14 @@
 // reloads the catalog from the master.
 
 #include "engine.hpp"
+#include "gin.hpp"
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <memoria/sql/dense_key.hpp>
 #include <memoria/sql/inspect.hpp>
 #include <memoria/sql/dense_row.hpp>
+#include <memoria/store/internal/writer.hpp>
 #include "temporal_cells.hpp"
 
 #include <memoria/sql/parser.hpp>
@@ -164,17 +169,189 @@ int Table::find(std::string_view col) const noexcept
     return -1;
 }
 
+namespace {
+thread_local const char* stack_top = nullptr;
+}
+
+StackAnchor::StackAnchor() noexcept: prev_(stack_top)
+{
+    if (!stack_top) stack_top = static_cast<const char*>(__builtin_frame_address(0));
+}
+
+StackAnchor::~StackAnchor() noexcept
+{
+    stack_top = prev_;
+}
+
+StackSuspend::StackSuspend() noexcept: saved_(stack_top)
+{
+    stack_top = nullptr;
+}
+
+StackSuspend::~StackSuspend() noexcept
+{
+    stack_top = saved_;
+}
+
+bool stack_too_deep() noexcept
+{
+    const char* here = static_cast<const char*>(__builtin_frame_address(0));
+    return stack_top && here < stack_top && size_t(stack_top - here) > MaxStackDepth;
+}
+
+Unexpected stack_depth_error()
+{
+    return sql_error_detail("54001", "stack depth limit exceeded",
+                            std::format("The statement nests deeper than {} kB of stack.", MaxStackDepth / 1024));
+}
+
+Expected<void> check_nesting(std::string_view src)
+{
+    // The parser's recursion: a level a parenthesis, a bracket, a prefix
+    // operator (NOT, unary + - ~) not followed yet by its operand.
+    constexpr int MaxNesting = 200;
+    int depth = 0, prefix = 0, worst = 0;
+    bool operand_next = true;   // an operator now is a prefix one
+    const size_t n = src.size();
+    for (size_t i = 0; i < n;) {
+        const char c = src[i];
+        if (c == '-' && i + 1 < n && src[i + 1] == '-') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            int level = 0;
+            while (i < n) {
+                if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') { level++; i += 2; }
+                else if (src[i] == '*' && i + 1 < n && src[i + 1] == '/') { level--; i += 2; if (level == 0) break; }
+                else i++;
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            const bool escapes = c == '\'' && i > 0 && (src[i - 1] == 'E' || src[i - 1] == 'e');
+            i++;
+            while (i < n) {
+                if (escapes && src[i] == '\\') { i += 2; continue; }
+                if (src[i] == c) {
+                    if (i + 1 < n && src[i + 1] == c) { i += 2; continue; }
+                    break;
+                }
+                i++;
+            }
+            i++;
+            operand_next = false;
+            prefix = 0;
+            continue;
+        }
+        if (c == '$') {
+            // A dollar quote: $tag$ ... $tag$ (a parameter $1 is an operand).
+            size_t j = i + 1;
+            while (j < n && (std::isalnum(uint8_t(src[j])) || src[j] == '_')) j++;
+            if (j < n && src[j] == '$' && !(j > i + 1 && std::isdigit(uint8_t(src[i + 1])))) {
+                const std::string_view tag = src.substr(i, j - i + 1);
+                const size_t end = src.find(tag, j + 1);
+                i = end == std::string_view::npos ? n : end + tag.size();
+                operand_next = false;
+                prefix = 0;
+                continue;
+            }
+            i = j;
+            operand_next = false;
+            prefix = 0;
+            continue;
+        }
+        if (c == '(' || c == '[') {
+            depth++;
+            operand_next = true;
+            worst = std::max(worst, depth + prefix);
+            i++;
+            continue;
+        }
+        if (c == ')' || c == ']') {
+            if (depth > 0) depth--;
+            operand_next = false;
+            prefix = 0;
+            i++;
+            continue;
+        }
+        if (std::isalpha(uint8_t(c)) || c == '_' || uint8_t(c) >= 0x80) {
+            size_t j = i;
+            while (j < n && (std::isalnum(uint8_t(src[j])) || src[j] == '_' || src[j] == '$' || uint8_t(src[j]) >= 0x80)) j++;
+            std::string w(src.substr(i, j - i));
+            for (auto& ch: w) ch = char(std::tolower(uint8_t(ch)));
+            i = j;
+            if (w == "not" && operand_next) {
+                prefix++;
+                worst = std::max(worst, depth + prefix);
+            }
+            else if (w == "not" || w == "and" || w == "or" || w == "select" || w == "where" || w == "array" ||
+                     w == "case" || w == "when" || w == "then" || w == "else" || w == "exists" || w == "in" ||
+                     w == "is" || w == "like" || w == "between" || w == "from" || w == "on" || w == "having" ||
+                     w == "by" || w == "values" || w == "set" || w == "return" || w == "as") {
+                operand_next = true;
+            }
+            else {
+                operand_next = false;
+                prefix = 0;
+            }
+            continue;
+        }
+        if (std::isdigit(uint8_t(c)) || (c == '.' && i + 1 < n && std::isdigit(uint8_t(src[i + 1])))) {
+            while (i < n && (std::isalnum(uint8_t(src[i])) || src[i] == '.' || src[i] == '_')) i++;
+            operand_next = false;
+            prefix = 0;
+            continue;
+        }
+        if ((c == '-' || c == '+' || c == '~' || c == '@') && operand_next) {
+            prefix++;
+            worst = std::max(worst, depth + prefix);
+            i++;
+            continue;
+        }
+        if (!std::isspace(uint8_t(c))) operand_next = true;
+        if (c == ';') { depth = 0; prefix = 0; }
+        i++;
+        if (worst > MaxNesting) break;
+    }
+    if (worst > MaxNesting) {
+        return sql_error_detail("54001", "stack depth limit exceeded",
+                                std::format("The statement nests deeper than {} levels.", MaxNesting));
+    }
+    return {};
+}
+
 Unexpected sql_error(std::string_view state, std::string message)
 {
     return make_error(ErrorCode::INVALID_ARGUMENT, "{} (SQLSTATE {})", message, state);
 }
 
-// The DETAIL is in the text between the message and the tail, after this mark.
+// The fields after the message, each after its mark, in this order: the
+// DETAIL, the HINT, the CONTEXT (F59), then the tail.
 constexpr std::string_view DetailMark = "\nDETAIL:  ";
+constexpr std::string_view HintMark = "\nHINT:  ";
+constexpr std::string_view ContextMark = "\nCONTEXT:  ";
 
 Unexpected sql_error_detail(std::string_view state, std::string message, std::string_view detail)
 {
     return make_error(ErrorCode::INVALID_ARGUMENT, "{}{}{} (SQLSTATE {})", message, DetailMark, detail, state);
+}
+
+Unexpected sql_error_fields(std::string_view state, std::string message, std::string_view detail, std::string_view hint,
+                            std::string_view context)
+{
+    return make_error(ErrorCode::INVALID_ARGUMENT, "{}{}{}{}{}{}{} (SQLSTATE {})", message, detail.empty() ? "" : DetailMark, detail,
+                      hint.empty() ? "" : HintMark, hint, context.empty() ? "" : ContextMark, context, state);
+}
+
+Unexpected sql_error_context(std::string_view state, std::string message, std::string_view detail, std::string_view context)
+{
+    return sql_error_fields(state, std::move(message), detail, {}, context);
+}
+
+Unexpected sql_error_detail_hint(std::string_view state, std::string message, std::string_view detail, std::string_view hint)
+{
+    return sql_error_fields(state, std::move(message), detail, hint, {});
 }
 
 Unexpected sql_error_at(std::string_view state, std::string message, uint32_t pos)
@@ -190,6 +367,7 @@ struct SqlTail {
     size_t at = std::string::npos;   // where the tail starts
     std::string state;
     int position = 0;                // N + 1; 0: none
+    bool unplaced = false;           // "at none": no position, and none to be added
 };
 
 SqlTail sql_tail(std::string_view text)
@@ -201,11 +379,33 @@ SqlTail sql_tail(std::string_view text)
     if (rest.size() == 5) {
         t = SqlTail{at, std::string(rest), 0};
     }
+    else if (rest.size() == 13 && rest.substr(5) == " at none") {
+        t = SqlTail{at, std::string(rest.substr(0, 5)), 0, true};
+    }
     else if (rest.size() > 9 && rest.substr(5, 4) == " at " &&
              rest.substr(9).find_first_not_of("0123456789") == std::string_view::npos) {
         t = SqlTail{at, std::string(rest.substr(0, 5)), int(std::stoul(std::string(rest.substr(9)))) + 1};
     }
     return t;
+}
+
+}
+
+namespace {
+
+// The field after `mark` up to the next field or the tail; empty: none.
+std::string sql_field(const Error& e, std::string_view mark)
+{
+    const std::string text = to_string(e);
+    const auto t = sql_tail(text);
+    if (t.at == std::string::npos) return {};
+    const auto f = text.find(mark);
+    if (f == std::string::npos || f > t.at) return {};
+    size_t end = t.at;
+    for (auto m: {DetailMark, HintMark, ContextMark}) {
+        if (const auto n = text.find(m, f + mark.size()); n != std::string::npos && n < end) end = n;
+    }
+    return text.substr(f + mark.size(), end - f - mark.size());
 }
 
 }
@@ -216,20 +416,16 @@ std::string sql_message(const Error& e)
     const auto t = sql_tail(text);
     if (t.at != std::string::npos) {
         text.resize(t.at);
-        if (const auto d = text.find(DetailMark); d != std::string::npos) text.resize(d);
+        for (auto m: {DetailMark, HintMark, ContextMark}) {
+            if (const auto d = text.find(m); d != std::string::npos) text.resize(d);
+        }
     }
     return text;
 }
 
-std::string sql_detail(const Error& e)
-{
-    std::string text = to_string(e);
-    const auto t = sql_tail(text);
-    if (t.at == std::string::npos) return {};
-    const auto d = text.find(DetailMark);
-    if (d == std::string::npos || d > t.at) return {};
-    return text.substr(d + DetailMark.size(), t.at - d - DetailMark.size());
-}
+std::string sql_detail(const Error& e) { return sql_field(e, DetailMark); }
+std::string sql_hint(const Error& e) { return sql_field(e, HintMark); }
+std::string sql_context(const Error& e) { return sql_field(e, ContextMark); }
 
 std::string sqlstate(const Error& e)
 {
@@ -252,17 +448,35 @@ int pg_error_position(const Error& e, std::string_view text, size_t offset)
     return chars;
 }
 
+Error with_context(Error&& e, std::string_view context)
+{
+    const std::string own = sql_context(e);
+    const std::string all = own.empty() ? std::string(context) : own + "\n" + std::string(context);
+    return std::move(sql_error_fields(sqlstate(e), sql_message(e), sql_detail(e), sql_hint(e), all).error());
+}
+
 Error with_position(Error&& e, uint32_t pos)
 {
     const std::string text = to_string(e);
     const auto t = sql_tail(text);
-    if (t.at == std::string::npos || t.position) return std::move(e);
+    if (t.at == std::string::npos || t.position || t.unplaced) return std::move(e);
     return make_error(error_code(e), "{} (SQLSTATE {} at {})", text.substr(0, t.at), t.state, pos);
+}
+
+Error unplaced(Error&& e)
+{
+    const std::string text = to_string(e);
+    const auto t = sql_tail(text);
+    if (t.at == std::string::npos || t.position || t.unplaced) return std::move(e);
+    return make_error(error_code(e), "{} (SQLSTATE {} at none)", text.substr(0, t.at), t.state);
 }
 
 struct Storage::Impl {
     IMemoryStorePtr<P> store;
-    decltype(std::declval<IMemoryStorePtr<P>>()->master()->branch()) snp;
+    // The open transaction's writer: an interactive transaction spans
+    // statements, so the internal writer handle, not write()
+    // (docs/write-transactions.md).
+    SnpSharedPtr<IMemoryWritableSnapshot<P>> snp;
     std::unordered_map<uint64_t, CtrSharedPtr<ICtrApi<Heap, P>>> heaps;
     std::unordered_map<uint64_t, CtrSharedPtr<ICtrApi<Clustered, P>>> clustereds;
     CtrSharedPtr<ICtrApi<Objects, P>> objects;
@@ -289,17 +503,39 @@ struct Storage::Impl {
     // The session's search path (SET search_path): PostgreSQL's default; as
     // it was when the transaction began and at its savepoints.
     std::vector<std::string> path{"$user", "public"};
+    std::shared_ptr<TempSchema> temp;   // the session's temporary schema
+    uint32_t next_temp{1};
     std::vector<std::string> txn_path;
+    const std::map<std::string, std::string>* settings{};
+    // "$user": the session's user (PostgreSQL's: a schema of the user's name, when there is one).
+    std::string user() const
+    {
+        if (settings) {
+            if (auto it = settings->find("session_authorization"); it != settings->end()) return it->second;
+        }
+        return "memoria";
+    }
     std::vector<std::vector<std::string>> sp_paths;
 
     // The schemas searched: pg_catalog first unless the path names it, then
-    // the path's that exist ("$user": no roles yet, none).
+    // the path's that exist ("$user": the schema of the user's name).
+    // The session's temporary schema is searched first (PostgreSQL's, for
+    // relations) unless the path names pg_temp.
     std::vector<uint64_t> path_oids() const
     {
         std::vector<uint64_t> r;
+        std::optional<uint64_t> tmp;
+        if (temp && !temp->name.empty()) {
+            if (auto it = schemas.find(temp->name); it != schemas.end()) tmp = it->second;
+        }
+        if (tmp && std::find(path.begin(), path.end(), "pg_temp") == path.end()) r.push_back(*tmp);
         if (std::find(path.begin(), path.end(), "pg_catalog") == path.end()) r.push_back(PgCatalogOid);
         for (const auto& p: path) {
-            if (auto it = schemas.find(p); it != schemas.end()) r.push_back(it->second);
+            if (p == "pg_temp") {
+                if (tmp) r.push_back(*tmp);
+                continue;
+            }
+            if (auto it = schemas.find(p == "$user" ? user() : p); it != schemas.end()) r.push_back(it->second);
         }
         return r;
     }
@@ -329,7 +565,7 @@ struct Storage::Impl {
     Expected<void> branch()
     {
         return catch_as_error([&]{
-            snp = store->master()->branch();
+            snp = store::internal::branch(*store->master());
             heaps.clear();
             clustereds.clear();
             index_ctrs.clear();
@@ -344,7 +580,17 @@ struct Storage::Impl {
         index_ctrs.clear();
         reset_catalog();
         snp.reset();
+        // The dropped snapshots' history nodes stay in the store's history
+        // until it is packed (store() packs it): every 64 statements here
+        // (Q-R16: an in-memory database slowed by every statement, read-only
+        // ones too, 0.07 ms to 6 ms a `select 1` after 500000).
+        if (++since_pack >= 64) {
+            since_pack = 0;
+            auto r = catch_as_error([&]{ store->pack(); });
+            (void)r;
+        }
     }
+    uint32_t since_pack{};
 
     // The transaction's savepoints, and every snapshot it committed on its way
     // (marks): dropped when it ends, none of them a master.
@@ -496,8 +742,9 @@ struct Storage::Impl {
     {
         return [this, &t, &pool](uint64_t rid, size_t size) -> Expected<std::string_view> {
             LOGOS_TRY(auto* h, heap(t.large));
+            // Not reserved by `size`, the row's word (M-R18: a damaged one
+            // reserved up to 2^63 bytes, the exception outside the capture).
             std::string& v = pool.emplace_back();
-            v.reserve(size);
             LOGOS_TRY(bool found, catch_as_error([&]{
                 return h->read(rid, [&](Span<const uint8_t> b) { v.assign(reinterpret_cast<const char*>(b.data()), b.size()); });
             }));
@@ -707,11 +954,25 @@ struct Storage::Impl {
         return r;
     }
 
+    // An index key longer than its container takes (Q-R4: four keys fill a
+    // branch; longer ones crashed or hung the tree): PostgreSQL's 54000. The
+    // container refuses it before anything changes.
+    static Expected<void> index_key_error(Expected<void> r)
+    {
+        if (!r && error_code(r.error()) == ErrorCode::INVALID_ARGUMENT) {
+            const std::string what = to_string(r.error());
+            if (what.find("longer than the container's largest") != std::string::npos) {
+                return sql_error("54000", std::format("index row size exceeds the maximum: {}", what));
+            }
+        }
+        return r;
+    }
+
     Expected<void> index_add(uint64_t ctr, std::span<const Value> vals, int64_t rowid)
     {
         LOGOS_TRY(auto* ix, index_ctr(ctr));
         LOGOS_TRY(auto k, tuple_key(vals, rowid));
-        return catch_as_error([&]{ ix->upsert(k); });
+        return index_key_error(catch_as_error([&]{ ix->upsert(k); }));
     }
 
     // Keys of many rows: their images one after another.
@@ -738,9 +999,9 @@ struct Storage::Impl {
         std::iota(order.begin(), order.end(), 0u);
         std::ranges::sort(order, [&](uint32_t a, uint32_t b) { return run.key(a) < run.key(b); });
         LOGOS_TRY(auto* ix, index_ctr(ctr));
-        return catch_as_error([&]{
+        return index_key_error(catch_as_error([&]{
             ctr::upsert_sorted(*ix, order | std::views::transform([&](uint32_t i) { return run.key(i); }));
-        });
+        }));
     }
 
     Expected<void> index_remove(uint64_t ctr, std::span<const Value> vals, int64_t rowid)
@@ -758,9 +1019,89 @@ struct Storage::Impl {
             if (u.ctr && u.ctr != t.ctr) r.emplace_back(u.ctr, u.cols);
         }
         for (const auto& [n, ix]: indexes) {
-            if (ix.table == rel_key(t.schema, t.name) && ix.ctr && !ix.unique) r.emplace_back(ix.ctr, ix.cols);
+            if (ix.table == rel_key(t.schema, t.name) && ix.ctr && !ix.unique && !ix.gin) r.emplace_back(ix.ctr, ix.cols);
         }
         return r;
+    }
+
+    // The table's GIN indexes (G2).
+    std::vector<GinIndex> gin_cols(const Table& t)
+    {
+        std::vector<GinIndex> r;
+        for (const auto& [n, ix]: indexes) {
+            if (ix.table != rel_key(t.schema, t.name) || !ix.ctr || !ix.gin) continue;
+            const auto oc = gin_opclass(ix.opclass, t.cols[size_t(ix.cols[0])].type.id);
+            r.push_back(GinIndex{ix.ctr, ix.cols[0], uint8_t(oc ? *oc : GinOpclass::jsonb_ops), ix.name});
+        }
+        return r;
+    }
+
+    // A value's GIN keys: an entry's (as a T3 string), then the RID's.
+    Expected<std::vector<std::string>> gin_keys(const GinIndex& g, const Value& v, int64_t rowid)
+    {
+        LOGOS_TRY(auto es, gin_entries(GinOpclass(g.opclass), v));
+        std::vector<std::string> r;
+        r.reserve(es.size());
+        for (const auto& e: es) {
+            std::string k;
+            dense::key_append(Value::of_text(TypeId::bytea, e), k);
+            dense::key_append_int(rowid, k);
+            r.push_back(std::move(k));
+        }
+        return r;
+    }
+
+    Expected<void> gin_add(const GinIndex& g, const Value& v, int64_t rowid)
+    {
+        LOGOS_TRY(auto keys, gin_keys(g, v, rowid));
+        if (keys.empty()) return {};
+        LOGOS_TRY(auto* ix, index_ctr(g.ctr));
+        for (const auto& k: keys) {
+            LOGOS_TRY_VOID(index_key_error(catch_as_error([&]{ ix->upsert(U8StringView(k.data(), k.size())); })));
+        }
+        return {};
+    }
+
+    Expected<void> gin_remove(const GinIndex& g, const Value& v, int64_t rowid)
+    {
+        LOGOS_TRY(auto keys, gin_keys(g, v, rowid));
+        if (keys.empty()) return {};
+        LOGOS_TRY(auto* ix, index_ctr(g.ctr));
+        for (const auto& k: keys) {
+            LOGOS_TRY_VOID(catch_as_error([&]{ ix->remove(U8StringView(k.data(), k.size())); }));
+        }
+        return {};
+    }
+
+    Expected<void> gin_run_add(KeyRun& run, const GinIndex& g, const Value& v, int64_t rowid)
+    {
+        LOGOS_TRY(auto keys, gin_keys(g, v, rowid));
+        for (const auto& k: keys) {
+            run.bytes.append(k);
+            run.offsets.push_back(run.bytes.size());
+        }
+        return {};
+    }
+
+    // An index's container filled from the table's rows (CREATE INDEX, a table rewritten).
+    Expected<void> index_fill(const Index& ix, const Table& t, const std::pair<Rows, std::vector<int64_t>>& rows)
+    {
+        KeyRun run;
+        if (ix.gin) {
+            const auto oc = gin_opclass(ix.opclass, t.cols[size_t(ix.cols[0])].type.id);
+            const GinIndex g{ix.ctr, ix.cols[0], uint8_t(oc ? *oc : GinOpclass::jsonb_ops), ix.name};
+            for (size_t i = 0; i < rows.first.size(); i++) {
+                LOGOS_TRY_VOID(gin_run_add(run, g, rows.first.cell(i, size_t(g.col)), rows.second[i]));
+            }
+        }
+        else {
+            Row vals(ix.cols.size());
+            for (size_t i = 0; i < rows.first.size(); i++) {
+                for (size_t c = 0; c < ix.cols.size(); c++) vals[c] = rows.first.cell(i, size_t(ix.cols[c]));
+                LOGOS_TRY_VOID(key_run_add(run, vals, rows.second[i]));
+            }
+        }
+        return index_add_sorted(ix.ctr, run);
     }
 
     static Expected<WritKeyImage> key(std::string_view k)
@@ -993,7 +1334,7 @@ Expected<std::unique_ptr<Storage>> Storage::create()
     auto& m = *s->impl_;
     LOGOS_TRY_VOID(catch_as_error([&]{
         m.store = create_memory_store();
-        m.snp = m.store->master()->branch();
+        m.snp = store::internal::branch(*m.store->master());
         memoria::create(m.snp, Objects(), ctr_id(ObjectsCtr));
         memoria::create(m.snp, Names(WritKey::of<Varchar>(), WritDoc()), ctr_id(NamesCtr));
         memoria::create(m.snp, Depends(), ctr_id(DependsCtr));
@@ -1021,7 +1362,7 @@ Expected<std::unique_ptr<Storage>> Storage::create()
     m.schemas.emplace("public", PublicOid);
     m.schemas.emplace("information_schema", InformationSchemaOid);
     LOGOS_TRY_VOID(catch_as_error([&]{
-        m.snp->commit();
+        store::internal::commit(m.snp);
         m.snp->set_as_master();
     }));
     m.drop_branch();
@@ -1032,6 +1373,30 @@ Expected<std::unique_ptr<Storage>> Storage::create()
 Expected<std::unique_ptr<Storage>> Storage::open(std::string path)
 {
     std::error_code ec;
+    // The path resolved now, symbolic links followed: a save writes the file
+    // they point to, where the open was (review Q-R15: the link was replaced
+    // by a file, a loop taken for a new database, a relative path resolved
+    // against the working directory of the save).
+    {
+        namespace fs = std::filesystem;
+        const bool there = fs::exists(fs::symlink_status(path, ec)) && !ec;
+        ec.clear();
+        const fs::path resolved = there ? fs::canonical(path, ec) : fs::weakly_canonical(fs::absolute(path, ec), ec);
+        if (ec) {
+            return make_error(ErrorCode::IO, "{}: the database's path cannot be resolved: {}", path, ec.message());
+        }
+        path = resolved.string();
+    }
+    // A new database's file is made at its first checkpoint, beside it: its
+    // directory must take files now, not first then, when the data would be
+    // lost (Q-R10). (An existing file in a read-only directory is read.)
+    if (!std::filesystem::exists(path, ec)) {
+        const auto dir = std::filesystem::path(path).parent_path();
+        const std::string d = dir.empty() ? std::string(".") : dir.string();
+        if (::access(d.c_str(), W_OK | X_OK) != 0) {
+            return make_error(ErrorCode::IO, "{}: the database's directory {} cannot be written: {}", path, d, std::strerror(errno));
+        }
+    }
     if (!std::filesystem::exists(path, ec)) {
         LOGOS_TRY(auto s, create());
         s->path_ = std::move(path);
@@ -1068,13 +1433,59 @@ Expected<void> Storage::save()
         return sql_error("25001", "CHECKPOINT cannot run inside a transaction block");
     }
     auto& m = *impl_;
-    const std::string tmp = path_ + ".tmp";
+    // A database file we may not write is not replaced (review Q-R15: a
+    // 0444 file was).
+    struct stat old{};
+    const bool existed = ::stat(path_.c_str(), &old) == 0;
+    if (existed && ::access(path_.c_str(), W_OK) != 0) {
+        return make_error(ErrorCode::IO, "{} not written: {}", path_, std::strerror(errno));
+    }
+    // A file of this save's own beside the database (review Q-R15: a fixed
+    // name, two processes' saves wrote one file, the live one after the first
+    // rename), of the database's mode and owner (it was 0666 less the umask),
+    // removed when the save fails.
+    std::string tmp;
+    int tfd = -1;
+    for (int k = 0; k < 100 && tfd < 0; k++) {
+        tmp = std::format("{}.tmp.{}.{}", path_, ::getpid(), next_tmp_++);
+        tfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);   // less the umask, a new file's
+        if (tfd < 0 && errno != EEXIST) break;
+    }
+    if (tfd < 0) {
+        return make_error(ErrorCode::IO, "{} not written: {}", path_, std::strerror(errno));
+    }
+    ::close(tfd);
+    struct RemoveTmp {
+        const std::string& path;
+        bool keep{};
+        ~RemoveTmp() { if (!keep) ::unlink(path.c_str()); }
+    } remove_tmp{tmp};
     LOGOS_TRY_VOID(catch_as_error([&]{ m.store->store(U8String(tmp)); }));
+    if (existed) {
+        (void)::chown(tmp.c_str(), old.st_uid, old.st_gid);   // where we may
+        (void)::chmod(tmp.c_str(), old.st_mode & 07777);
+    }
+    // The file on the disk before it replaces the old one, and the rename
+    // too (Q-R5: a power loss after the rename could leave neither).
+    auto sync = [&](const std::string& path, int flags) -> Expected<void> {
+        const int fd = ::open(path.c_str(), flags | O_CLOEXEC);
+        if (fd < 0 || ::fsync(fd) != 0) {
+            const int err = errno;
+            if (fd >= 0) ::close(fd);
+            return make_error(ErrorCode::IO, "{} not written: {}", path_, std::strerror(err));
+        }
+        ::close(fd);
+        return {};
+    };
+    LOGOS_TRY_VOID(sync(tmp, O_RDONLY));
     std::error_code ec;
     std::filesystem::rename(tmp, path_, ec);
     if (ec) {
         return make_error(ErrorCode::IO, "{} not written: {}", path_, ec.message());
     }
+    remove_tmp.keep = true;
+    const auto dir = std::filesystem::path(path_).parent_path();
+    LOGOS_TRY_VOID(sync(dir.empty() ? std::string(".") : dir.string(), O_RDONLY | O_DIRECTORY));
     dirty_ = false;
     return {};
 }
@@ -1149,6 +1560,7 @@ Expected<void> Storage::Impl::load()
                 }
                 LOGOS_TRY_VOID(apply_alter(*t, *stmts[i]));
             }
+            unqualify_checks(*t);   // written with the names the table had
             t->name = o.name;   // the document's: a rename does not rewrite the SQL
             t->schema = o.schema;
             t->oid = oid;
@@ -1197,6 +1609,8 @@ Expected<void> Storage::Impl::load()
                 ix.cols.push_back(t->second->find(c));
             }
             ix.ctr = o.containers.empty() ? 0 : o.containers[0];
+            ix.gin = s.object_kind == "gin";
+            if (ix.gin && !s.opclasses.empty()) ix.opclass = s.opclasses[0];
             if (ix.unique) {
                 t->second->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr});
             }
@@ -1248,7 +1662,7 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
             // store's root), its blocks freed when no snapshot holds them,
             // and the transaction's savepoints' snapshots.
             auto before = m.marks.empty() ? m.snp->parent() : m.marks.front()->parent();
-            m.snp->commit();
+            store::internal::commit(m.snp);
             m.snp->set_as_master();
             m.drop_marks();
             if (before && before->has_parent()) {
@@ -1283,13 +1697,13 @@ Expected<void> Storage::savepoint(std::string_view name)
     }
     auto& m = *impl_;
     LOGOS_TRY_VOID(catch_as_error([&]{
-        m.snp->commit();
+        store::internal::commit(m.snp);
         auto mark = m.snp;
         m.marks.push_back(mark);
         m.savepoints.emplace_back(std::string(name), mark);
         m.sp_paths.resize(m.savepoints.size() - 1);
         m.sp_paths.push_back(m.path);
-        m.snp = mark->branch();
+        m.snp = store::internal::branch(*mark);
     }));
     return m.reopen();
 }
@@ -1310,7 +1724,7 @@ Expected<void> Storage::rollback_to(std::string_view name)
     m.path = m.sp_paths.back();
     auto mark = m.savepoints.back().second;
     m.drop_branch();
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.snp = mark->branch(); }));
+    LOGOS_TRY_VOID(catch_as_error([&]{ m.snp = store::internal::branch(*mark); }));
     LOGOS_TRY_VOID(m.reopen());
     version_++;
     aborted_ = false;
@@ -1368,6 +1782,17 @@ Expected<void> Storage::rollback()
 }
 
 // ---- the catalog
+
+bool Storage::key_named(uint64_t schema, std::string_view name) const
+{
+    for (const auto& [k, t]: impl_->tables) {
+        if (t->schema != schema) continue;
+        for (const auto& u: t->uniques) {
+            if (u.name == name) return true;
+        }
+    }
+    return false;
+}
 
 std::shared_ptr<Table> Storage::table(std::string_view name) const
 {
@@ -1489,9 +1914,10 @@ namespace {
 
 std::string index_sql(const Index& ix, const Table& t, std::string_view schema)
 {
-    std::string sql = std::format("CREATE {}INDEX {} ON {}.{} (", ix.unique ? "UNIQUE " : "", sql_ident(ix.name),
-                                  sql_ident(schema), sql_ident(t.name));
+    std::string sql = std::format("CREATE {}INDEX {} ON {}.{} {}(", ix.unique ? "UNIQUE " : "", sql_ident(ix.name),
+                                  sql_ident(schema), sql_ident(t.name), ix.gin ? "USING gin " : "");
     for (size_t i = 0; i < ix.cols.size(); i++) sql += (i ? ", " : "") + sql_ident(t.cols[size_t(ix.cols[i])].name);
+    if (ix.gin && !ix.opclass.empty()) sql += " " + ix.opclass;
     return sql + ")";
 }
 
@@ -1521,7 +1947,8 @@ Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt
 }
 
 Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt, size_t n,
-                                const std::function<void (size_t, Row&)>& row_at)
+                                const std::function<void (size_t, Row&)>& row_at,
+                                std::span<const int64_t> rids)
 {
     auto& m = *impl_;
     const std::string k(key);
@@ -1599,8 +2026,28 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
     m.clustereds.clear();
     version_++;
 
-    // The rows, then the kept indexes over them.
-    LOGOS_TRY_VOID(append_rows(*nt, n, row_at));
+    // The rows, then the kept indexes over them. A heap's rows at their RIDs
+    // (Q-R3: they were given RIDs from 1 again): runs of consecutive RIDs
+    // appended, the gaps between them skipped, and the old next RID kept.
+    if (nt->cluster >= 0 || rids.size() != n) {
+        LOGOS_TRY_VOID(append_rows(*nt, n, row_at));
+    }
+    else {
+        LOGOS_TRY(auto* h, m.heap(nt->ctr));
+        size_t i = 0;
+        while (i < n) {
+            size_t j = i + 1;
+            while (j < n && rids[j] == rids[j - 1] + 1) j++;
+            LOGOS_TRY_VOID(catch_as_error([&]{ h->advance_next_rid(uint64_t(rids[i])); }));
+            nt->next_rowid = rids[i];
+            LOGOS_TRY_VOID(append_rows(*nt, j - i, [&](size_t k, Row& row) { row_at(i + k, row); }));
+            i = j;
+        }
+        if (old->next_rowid > nt->next_rowid) {
+            LOGOS_TRY_VOID(catch_as_error([&]{ h->advance_next_rid(uint64_t(old->next_rowid)); }));
+            nt->next_rowid = old->next_rowid;
+        }
+    }
     const std::string schema = schema_name(nt->schema);
     for (auto& ix: kept) {
         ix.sql = index_sql(ix, *nt, schema);
@@ -1609,13 +2056,7 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
             ix.ctr = m.next_ctr++;
             LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.snp, IndexCtr(), ctr_id(ix.ctr)); }));
             LOGOS_TRY(auto rows, read(*nt));
-            Row vals(ix.cols.size());
-            Impl::KeyRun run;
-            for (size_t i = 0; i < rows.first.size(); i++) {
-                for (size_t c = 0; c < ix.cols.size(); c++) vals[c] = rows.first.cell(i, size_t(ix.cols[c]));
-                LOGOS_TRY_VOID(m.key_run_add(run, vals, rows.second[i]));
-            }
-            LOGOS_TRY_VOID(m.index_add_sorted(ix.ctr, run));
+            LOGOS_TRY_VOID(m.index_fill(ix, *nt, rows));
         }
         LOGOS_TRY(auto io, m.object(ix.oid));
         io.sql = ix.sql;
@@ -1674,16 +2115,10 @@ Expected<void> Storage::create_index(Index ix)
         // The container, filled from the rows there.
         ix.ctr = m.next_ctr++;
         LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.snp, IndexCtr(), ctr_id(ix.ctr)); }));
-        // The rows read first: the scan does not run under writes.
+        // The rows read first: the scan does not run under writes. Their keys
+        // sorted, one batch (C7).
         LOGOS_TRY(auto rows, read(*t));
-        // Their keys sorted, one batch (C7).
-        Row vals(ix.cols.size());
-        Impl::KeyRun run;
-        for (size_t i = 0; i < rows.first.size(); i++) {
-            for (size_t c = 0; c < ix.cols.size(); c++) vals[c] = rows.first.cell(i, size_t(ix.cols[c]));
-            LOGOS_TRY_VOID(m.key_run_add(run, vals, rows.second[i]));
-        }
-        LOGOS_TRY_VOID(m.index_add_sorted(ix.ctr, run));
+        LOGOS_TRY_VOID(m.index_fill(ix, *t, rows));
     }
     ix.schema = t->schema;
     ObjDoc o{.kind = "index", .name = ix.name, .schema = ix.schema, .tablespace = DefaultTablespaceOid,
@@ -1869,6 +2304,10 @@ uint32_t Storage::key_pg_oid(uint64_t rel, char kind, std::string_view name) con
 
 std::optional<uint64_t> Storage::schema_oid(std::string_view name) const
 {
+    if (name == "pg_temp") {
+        if (!impl_->temp || impl_->temp->name.empty()) return std::nullopt;
+        name = impl_->temp->name;
+    }
     auto it = impl_->schemas.find(name);
     if (it == impl_->schemas.end()) return std::nullopt;
     return it->second;
@@ -1887,7 +2326,7 @@ std::string Storage::resolve(std::string_view schema, std::string_view name) con
     auto& m = *impl_;
     if (!schema.empty()) {
         auto oid = schema_oid(schema);
-        if (!oid) return {};
+        if (!oid || other_temp(schema)) return {};
         auto key = rel_key(*oid, name);
         return m.relation_exists(key) ? key : std::string{};
     }
@@ -1916,7 +2355,7 @@ Expected<uint64_t> Storage::creation_schema(std::string_view schema) const
         return *oid;
     }
     for (const auto& p: impl_->path) {
-        if (auto oid = schema_oid(p)) return *oid;
+        if (auto oid = schema_oid(p == "$user" ? impl_->user() : p)) return *oid;
     }
     return sql_error("3F000", "no schema has been selected to create in");
 }
@@ -1989,10 +2428,66 @@ const std::vector<std::string>& Storage::search_path() const noexcept
     return impl_->path;
 }
 
+void Storage::set_settings_source(const std::map<std::string, std::string>* settings) noexcept
+{
+    impl_->settings = settings;
+}
+
 void Storage::set_search_path(std::vector<std::string> path)
 {
     impl_->path = std::move(path);
     version_++;
+}
+
+const std::shared_ptr<TempSchema>& Storage::temp() const noexcept
+{
+    return impl_->temp;
+}
+
+void Storage::set_temp(std::shared_ptr<TempSchema> t)
+{
+    if (t == impl_->temp) return;
+    impl_->temp = std::move(t);
+    version_++;
+}
+
+bool Storage::other_temp(std::string_view schema) const noexcept
+{
+    if (!is_temp_schema(schema)) return false;
+    return !impl_->temp || impl_->temp->name != schema;
+}
+
+Expected<std::optional<std::pair<std::string, std::string>>> Storage::temp_relation_read(const std::string& sql) const
+{
+    auto& m = *impl_;
+    std::optional<std::pair<std::string, std::string>> r;
+    if (!m.temp || m.temp->name.empty()) return r;
+    const auto tmp = schema_oid(m.temp->name);
+    if (!tmp) return r;
+    LOGOS_TRY(auto out, rewrite_view_refs(sql, [&](const ast::TableRef& t) -> std::optional<std::string> {
+        const auto key = resolve(t.schema, t.name);
+        if (!r && !key.empty() && key_schema(key) == *tmp) r.emplace(m.views.contains(key) ? "view" : "table", t.name);
+        return std::nullopt;
+    }));
+    (void)out;
+    return r;
+}
+
+Expected<uint64_t> Storage::temp_creation_schema()
+{
+    auto& m = *impl_;
+    if (!m.temp) m.temp = std::make_shared<TempSchema>();
+    if (!m.temp->name.empty()) {
+        if (auto it = m.schemas.find(m.temp->name); it != m.schemas.end()) return it->second;
+    }
+    else {
+        // A number no schema has (one a dead process left is dropped at the open).
+        do {
+            m.temp->name = std::format("pg_temp_{}", m.next_temp++);
+        } while (m.schemas.contains(m.temp->name));
+    }
+    LOGOS_TRY_VOID(create_schema(m.temp->name));
+    return m.schemas.find(m.temp->name)->second;
 }
 
 Expected<void> Storage::rename(std::string_view key, std::string_view to)
@@ -2146,9 +2641,9 @@ Expected<void> Storage::drop_view(std::string_view key)
 // ---- rows
 
 Expected<void> Storage::stream(const Table& t, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
-                               const std::vector<uint8_t>* used)
+                               const std::vector<uint8_t>* used, uint64_t from)
 {
-    return scan(t, nullptr, fn, used);
+    return scan(t, nullptr, fn, used, from);
 }
 
 Expected<void> Storage::fetch(const Table& t, std::span<const int64_t> ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
@@ -2158,7 +2653,7 @@ Expected<void> Storage::fetch(const Table& t, std::span<const int64_t> ids, cons
 }
 
 Expected<void> Storage::scan(const Table& t, const std::span<const int64_t>* ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
-                             const std::vector<uint8_t>* used)
+                             const std::vector<uint8_t>* used, uint64_t from)
 {
     auto& m = *impl_;
     std::vector<SqlType> types;
@@ -2215,7 +2710,7 @@ Expected<void> Storage::scan(const Table& t, const std::span<const int64_t>* ids
                 return;
             }
             // A leaf at a time: its frame's keys and rows in place.
-            for (auto cur = ctr::cursor(*c); cur; cur.advance()) {
+            for (auto cur = ctr::cursor(*c, from); cur; cur.advance()) {
                 if (!entry(int64_t(cur.key()), Impl::run_bytes(cur, buf))) return;
             }
         }));
@@ -2232,7 +2727,7 @@ Expected<void> Storage::scan(const Table& t, const std::span<const int64_t>* ids
             }
             return;
         }
-        h->scan(1, [&](uint64_t rid, Span<const uint8_t> r) { return one(int64_t(rid), {r.data(), r.size()}); });
+        h->scan_at(from, [&](uint64_t rid, Span<const uint8_t> r) { return one(int64_t(rid), {r.data(), r.size()}); });
     }));
     return status;
 }
@@ -2308,6 +2803,17 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
         }
         LOGOS_TRY_VOID(m.index_add(ctr, nvals, new_rid));
     }
+    for (const auto& g: m.gin_cols(t)) {
+        const Value& nv = row[size_t(g.col)];
+        if (old && !moved) {
+            const Value& ov = (*old)[size_t(g.col)];
+            if (ov.null == nv.null && (nv.null || (compare(ov, nv) == 0 && ov.s == nv.s))) continue;
+        }
+        if (old) {
+            LOGOS_TRY_VOID(m.gin_remove(g, (*old)[size_t(g.col)], *rid));
+        }
+        LOGOS_TRY_VOID(m.gin_add(g, nv, new_rid));
+    }
     // The old row's large values: deleted once the new row is written (T6).
     std::vector<uint64_t> old_moved;
     if (old) {
@@ -2379,7 +2885,8 @@ Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void
         }
     }
     const auto ixs = m.index_cols(t);
-    std::vector<Impl::KeyRun> runs(ixs.size());
+    const auto gins = m.gin_cols(t);
+    std::vector<Impl::KeyRun> runs(ixs.size()), gin_runs(gins.size());
     Row row(t.cols.size()), vals;
     const int64_t first = t.next_rowid;
     // A clustered table's RIDs are the rows' keys.
@@ -2394,9 +2901,15 @@ Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void
             for (size_t c = 0; c < cols.size(); c++) vals[c] = row[size_t(cols[c])];
             LOGOS_TRY_VOID(m.key_run_add(runs[x], vals, rid));
         }
+        for (size_t x = 0; x < gins.size(); x++) {
+            LOGOS_TRY_VOID(m.gin_run_add(gin_runs[x], gins[x], row[size_t(gins[x].col)], rid));
+        }
     }
     for (size_t x = 0; x < ixs.size(); x++) {
         LOGOS_TRY_VOID(m.index_add_sorted(ixs[x].first, runs[x]));
+    }
+    for (size_t x = 0; x < gins.size(); x++) {
+        LOGOS_TRY_VOID(m.index_add_sorted(gins[x].ctr, gin_runs[x]));
     }
 
     if (t.cluster >= 0) {
@@ -2461,6 +2974,60 @@ Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void
     return {};
 }
 
+std::vector<GinIndex> Storage::gin_indexes_of(const Table& t)
+{
+    return impl_->gin_cols(t);
+}
+
+// The RIDs of a GIN query's rows, ascending (G3): of all (any) of its entries, or of
+// its tree's (J5.3).
+Expected<std::vector<int64_t>> Storage::gin_lookup(uint64_t ctr, const GinQuery& q)
+{
+    auto& m = *impl_;
+    LOGOS_TRY(auto* ix, m.index_ctr(ctr));
+    const bool any = q.mode == GinQuery::Mode::any;
+    const bool tree = q.mode == GinQuery::Mode::tree;
+    std::vector<std::vector<int64_t>> per_entry;
+    std::vector<int64_t> r;
+    for (size_t i = 0; i < q.entries.size(); i++) {
+        const Value key = Value::of_text(TypeId::bytea, q.entries[i]);
+        LOGOS_TRY(auto ids, m.ids(*ix, std::span<const Value>(&key, 1)));
+        if (tree) {
+            per_entry.push_back(std::move(ids));
+            continue;
+        }
+        if (i == 0) {
+            r = std::move(ids);
+            continue;
+        }
+        std::vector<int64_t> x;
+        if (any) std::ranges::set_union(r, ids, std::back_inserter(x));
+        else std::ranges::set_intersection(r, ids, std::back_inserter(x));
+        r = std::move(x);
+        if (!any && r.empty()) break;
+    }
+    if (!tree) return r;
+    // The nodes' arguments come before them: one pass, the root last.
+    std::vector<std::vector<int64_t>> rows(q.nodes.size());
+    for (size_t n = 0; n < q.nodes.size(); n++) {
+        const auto& node = q.nodes[n];
+        if (node.kind == GinQuery::Node::Kind::entry) {
+            rows[n] = per_entry[node.entry];
+            continue;
+        }
+        const bool is_and = node.kind == GinQuery::Node::Kind::and_;
+        rows[n] = rows[node.args[0]];
+        for (size_t a = 1; a < node.args.size(); a++) {
+            std::vector<int64_t> x;
+            const auto& y = rows[node.args[a]];
+            if (is_and) std::ranges::set_intersection(rows[n], y, std::back_inserter(x));
+            else std::ranges::set_union(rows[n], y, std::back_inserter(x));
+            rows[n] = std::move(x);
+        }
+    }
+    return std::move(rows.back());
+}
+
 std::vector<std::pair<uint64_t, std::vector<int>>> Storage::indexes_of(const Table& t)
 {
     auto r = impl_->index_cols(t);
@@ -2499,6 +3066,9 @@ Expected<void> Storage::remove(const Table& t, int64_t rowid, const Row& old)
         for (size_t c = 0; c < cols.size(); c++) vals[c] = old[size_t(cols[c])];
         LOGOS_TRY_VOID(m.index_remove(ctr, vals, rowid));
     }
+    for (const auto& g: m.gin_cols(t)) {
+        LOGOS_TRY_VOID(m.gin_remove(g, old[size_t(g.col)], rowid));
+    }
     LOGOS_TRY(auto moved, m.moved_of(t, rowid));
     if (t.cluster >= 0) {
         LOGOS_TRY(auto* c, m.clustered(t.ctr));
@@ -2523,7 +3093,12 @@ Expected<std::optional<Inspection>> Inspection::open(SnpSharedPtr<IMemorySnapsho
     std::shared_ptr<Storage> s(new Storage());
     s->impl_ = std::make_unique<Storage::Impl>();
     auto& m = *s->impl_;
-    m.snp = std::move(snp);
+    // The catalog's handles are the writer's types; on a committed snapshot
+    // they only read (a mutation is refused: the snapshot is not active).
+    m.snp = memoria_dynamic_pointer_cast<IMemoryWritableSnapshot<CoreApiProfile>>(std::move(snp));
+    if (!m.snp) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "Inspection: not a memory store's snapshot");
+    }
     LOGOS_TRY_VOID(catch_as_error([&]{ m.find_catalog(); }));
     if (!m.objects || !m.names || !m.depends) {
         return std::optional<Inspection>{};
@@ -2580,7 +3155,8 @@ void json_string(std::string_view v, std::string& out)
 
 }
 
-Expected<void> Inspection::rows(uint64_t oid, const std::function<bool (int64_t rid, std::string_view json)>& fn) const
+Expected<void> Inspection::rows(uint64_t oid, const std::function<bool (int64_t rid, std::string_view json)>& fn,
+                                uint64_t from) const
 {
     const Table* t = nullptr;
     for (const auto& [k, tp]: st_->impl_->tables) {
@@ -2617,7 +3193,7 @@ Expected<void> Inspection::rows(uint64_t oid, const std::function<bool (int64_t 
         }
         json += "}";
         return fn(rid, json);
-    });
+    }, nullptr, from);
 }
 
 }

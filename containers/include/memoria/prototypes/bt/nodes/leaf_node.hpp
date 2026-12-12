@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/packed/tools/packed_allocator.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher.hpp>
@@ -124,11 +125,11 @@ public:
             return tree->serialize(*buf);
         }
 
-        template <typename SerializationData, typename IDResolver, bool Indexed, typename ValueHolder>
+        template <typename SerializationData, typename IDResolver, bool Indexed, CowBlockRefValue BlockRefT>
         void stream(
                 const PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<ValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -160,11 +161,11 @@ public:
         void stream(const Tree* tree, const IDResolver*)
         {}
 
-        template <typename IDResolver, bool Indexed, typename IDValueHolder>
+        template <typename IDResolver, bool Indexed, CowBlockRefValue BlockRefT>
         void stream(
                 PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<IDValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -173,7 +174,7 @@ public:
                 const IDResolver* id_resolver
         )
         {
-            using DataType = CowBlockID<IDValueHolder>;
+            using DataType = BlockRefT;
 
             using Buffer = PackedDataTypeBuffer<
                 PackedDataTypeBufferTypes<
@@ -197,7 +198,8 @@ public:
             size_t size = buffer_so.size();
             for (size_t c = 0; c < size; c++)
             {
-                auto memref_id = id_resolver->resolve_id(buffer_so.access(0, c));
+                const DataType old_ref = buffer_so.access(0, c);
+                const DataType memref_id = with_block_id(old_ref, id_resolver->resolve_id(block_id_of(old_ref)));
 
                 auto state = buffer_so.make_update_state();
                 buffer_so.commit_update(c, 1, state.first, [&](auto col, auto row)  {
@@ -220,11 +222,11 @@ public:
         template <typename Tree, typename CallbackFn>
         void stream(const Tree*, CallbackFn&&){}
 
-        template <typename IDValueHolder, bool Indexed, typename CallbackFn>
+        template <CowBlockRefValue BlockRefT, bool Indexed, typename CallbackFn>
         void stream(
                 const PackedDataTypeBuffer<
                         PackedDataTypeBufferTypes<
-                            CowBlockID<IDValueHolder>,
+                            BlockRefT,
                             Indexed,
                             1,
                             DTOrdering::UNORDERED
@@ -233,7 +235,7 @@ public:
                 CallbackFn&& callback
         )
         {
-            using DataType = CowBlockID<IDValueHolder>;
+            using DataType = BlockRefT;
 
             using Buffer = PackedDataTypeBuffer<
                 PackedDataTypeBufferTypes<
@@ -256,7 +258,7 @@ public:
 
             size_t size = buffer_so.size();
             for (size_t c = 0; c < size; c++) {
-                callback(buffer_so.access(0, c));
+                callback(block_id_of(buffer_so.access(0, c)));
             }
         }
     };
@@ -266,6 +268,57 @@ public:
     template <typename Fn>
     void for_each_child_node(Fn&& fn) const {
         return Dispatcher::dispatchNotEmpty(allocator(), CowForEachChildFn(), std::forward<Fn>(fn));
+    }
+
+    // M1 (docs/merkle-design.md 2.5): the leaf's ChildRef values, the
+    // directory's roots; a changed hash is written back.
+    struct ForEachChildRefFn {
+        template <typename Tree, typename CallbackFn>
+        void stream(Tree*, CallbackFn&&){}
+
+        template <typename ID, bool Indexed, typename CallbackFn>
+        void stream(
+                PackedDataTypeBuffer<
+                        PackedDataTypeBufferTypes<
+                            ChildRef<ID>,
+                            Indexed,
+                            1,
+                            DTOrdering::UNORDERED
+                        >
+                >* pkd_buffer,
+                CallbackFn&& callback
+        )
+        {
+            using DataType = ChildRef<ID>;
+            using Buffer = PackedDataTypeBuffer<
+                PackedDataTypeBufferTypes<DataType, Indexed, 1, DTOrdering::UNORDERED>
+            >;
+            using ExtData = typename DataTypeTraits<DataType>::TypeDimensionsTuple;
+            using BufferSO = PackedDataTypeBufferSO<ExtData, Buffer>;
+
+            ExtData ext_data{};
+            BufferSO buffer_so(&ext_data, pkd_buffer);
+
+            size_t size = buffer_so.size();
+            for (size_t c = 0; c < size; c++)
+            {
+                const DataType old_ref = buffer_so.access(0, c);
+                DataType ref = old_ref;
+                callback(ref);
+                if (ref.hash() != old_ref.hash())
+                {
+                    auto state = buffer_so.make_update_state();
+                    buffer_so.commit_update(c, 1, state.first, [&](auto, auto) {
+                        return ref;
+                    });
+                }
+            }
+        }
+    };
+
+    template <typename Fn>
+    void for_each_child_ref(Fn&& fn) {
+        return Dispatcher::dispatchNotEmpty(allocator(), ForEachChildRefFn(), std::forward<Fn>(fn));
     }
 
 
@@ -281,6 +334,10 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::template deserialize<RootMetadataList>(buf);
+        if (buf.overrun || allocator()->elements() < Dispatcher::AllocatorIdxEnd) {
+            buf.refuse("a leaf's streams the layout does not have");
+            return;
+        }
         Dispatcher::dispatchNotEmpty(allocator(), DeserializeFn(), &buf);
     }
 

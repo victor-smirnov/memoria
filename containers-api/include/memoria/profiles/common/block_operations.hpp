@@ -35,6 +35,7 @@
 #include <memoria/core/memory/memory.hpp>
 
 #include <memoria/profiles/common/common.hpp>
+#include <memoria/profiles/common/child_ref.hpp>
 
 #include <tuple>
 #include <functional>
@@ -136,7 +137,9 @@ struct IBlockOperationsBase {
             const IDValueResolver* resolver = nullptr
     ) const = 0;
 
-    virtual void deserialize(const void* buf, size_t buf_size, BlockType* block) const = 0;
+    // `buf_size` bytes into `block`, a buffer of `block_size` bytes: no read
+    // past the bytes, no write past the block (CORRUPT_DATA, M-R20).
+    virtual Expected<void> deserialize(const void* buf, size_t buf_size, BlockType* block, size_t block_size) const = 0;
 
     virtual void resize(const BlockType* block, void* buffer, size_t new_size) const = 0;
 
@@ -151,6 +154,14 @@ struct IBlockOperationsBase {
     virtual void for_each_child(
             const BlockType* block,
             std::function<void (const BlockID&)> callback
+    ) const = 0;
+
+    // The block's references with their hashes (docs/merkle-design.md 2.5,
+    // M1): a branch's children, a leaf's ChildRef values (the directory's
+    // roots). `fn` may change a reference's hash, not its ID.
+    virtual void for_each_child_ref(
+            BlockType* block,
+            std::function<void (ChildRef<BlockID>&)> fn
     ) const = 0;
 };
 

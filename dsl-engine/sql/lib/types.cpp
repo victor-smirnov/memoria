@@ -48,7 +48,7 @@ std::string type_name(SqlType t)
         case TypeId::float4:  return "real";
         case TypeId::float8:  return "double precision";
         case TypeId::numeric:
-            return t.mod < 0 ? "numeric" : std::format("numeric({},{})", t.mod >> 16, t.mod & 0xFFFF);
+            return t.mod < 0 ? "numeric" : std::format("numeric({},{})", numeric_mod_precision(t.mod), numeric_mod_scale(t.mod));
         case TypeId::text:    return "text";
         case TypeId::varchar: return t.mod < 0 ? "character varying" : std::format("character varying({})", t.mod);
         case TypeId::bpchar:  return t.mod < 0 ? "character" : std::format("character({})", t.mod);
@@ -69,6 +69,9 @@ std::string type_name(SqlType t)
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
+        case TypeId::json: return "json";
+        case TypeId::jsonb: return "jsonb";
+        case TypeId::jsonpath: return "jsonpath";
     }
     return "?";
 }
@@ -100,7 +103,7 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
     }
     if (n == "numeric" || n == "decimal") {
         if (m1 < 0) return SqlType{TypeId::numeric};
-        return SqlType{TypeId::numeric, (m1 << 16) | std::max(m2, 0)};
+        return SqlType{TypeId::numeric, numeric_mod(m1, m2 == INT32_MIN ? 0 : m2)};
     }
     if (n == "text") return SqlType{TypeId::text};
     if (n == "date") return SqlType{TypeId::date};
@@ -116,6 +119,9 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
     if (n == "regproc") return SqlType{TypeId::regproc};
     if (n == "regtype") return SqlType{TypeId::regtype};
     if (n == "regnamespace") return SqlType{TypeId::regnamespace};
+    if (n == "json") return SqlType{TypeId::json};
+    if (n == "jsonb") return SqlType{TypeId::jsonb};
+    if (n == "jsonpath") return SqlType{TypeId::jsonpath};
     // PostgreSQL's names of array types: _int4, int4[] (the binder's [] too).
     if (n.size() > 2 && n.ends_with("[]")) {
         auto e = type_of_name(std::string_view(n).substr(0, n.size() - 2), m1, m2);
@@ -128,7 +134,9 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
         return std::nullopt;
     }
     if (n == "varchar" || n == "character varying") return SqlType{TypeId::varchar, m1};
-    if (n == "char" || n == "character" || n == "bpchar") return SqlType{TypeId::bpchar, m1 < 0 ? 1 : m1};
+    if (n == "char" || n == "character") return SqlType{TypeId::bpchar, m1 < 0 ? 1 : m1};
+    // A bare bpchar is of no length (Q-R13: char(1), 'hello'::bpchar was h).
+    if (n == "bpchar") return SqlType{TypeId::bpchar, m1};
     return std::nullopt;
 }
 
@@ -183,6 +191,20 @@ std::optional<SqlType> common_type(SqlType a, SqlType b)
     return std::nullopt;
 }
 
+std::optional<SqlType> result_common_type(SqlType a, SqlType b)
+{
+    const auto oidlike = [](TypeId t) { return t == TypeId::oid || is_reg(t); };
+    // pg_cast: int2, int4 and int8 to oid and the reg types implicitly; oid
+    // and the reg types to int8 implicitly, to int4 by assignment only; oid
+    // and a reg type each to the other implicitly.
+    if (oidlike(a.id) && (oidlike(b.id) || is_integer(b.id))) {
+        if (oidlike(b.id) && a.id != b.id && a.id != TypeId::oid && b.id != TypeId::oid) return SqlType{TypeId::oid};
+        return SqlType{a.id};
+    }
+    if (is_integer(a.id) && oidlike(b.id)) return SqlType{a.id == TypeId::int8 ? TypeId::int8 : b.id};
+    return common_type(a, b);
+}
+
 std::optional<TypeId> datetime_common(TypeId a, TypeId b)
 {
     // date < timestamp < timestamptz, as PostgreSQL's implicit casts.
@@ -222,6 +244,9 @@ uint32_t pg_type_oid(TypeId t) noexcept
         case TypeId::regproc: return 24;
         case TypeId::regtype: return 2206;
         case TypeId::regnamespace: return 4089;
+        case TypeId::json: return 114;
+        case TypeId::jsonb: return 3802;
+        case TypeId::jsonpath: return 4072;
     }
     return 705;
 }
@@ -290,7 +315,8 @@ constexpr TypeInput Inputs[] = {
     {TypeId::interval, {1160, "interval_in"}}, {TypeId::numeric, {1701, "numeric_in"}},
     {TypeId::record, {2290, "record_in"}},  {TypeId::regclass, {2218, "regclassin"}},
     {TypeId::regtype, {2220, "regtypein"}}, {TypeId::regnamespace, {4084, "regnamespacein"}},
-    {TypeId::array, {750, "array_in"}},
+    {TypeId::array, {750, "array_in"}},     {TypeId::json, {321, "json_in"}},
+    {TypeId::jsonb, {3806, "jsonb_in"}},     {TypeId::jsonpath, {4001, "jsonpath_in"}},
 };
 
 constexpr auto procs_of_inputs()

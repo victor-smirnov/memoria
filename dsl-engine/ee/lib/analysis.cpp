@@ -25,7 +25,7 @@ namespace memoria::ee {
 namespace {
 
 enum class FClass { arith, bits, logic, cmp_eq, cmp_ord, cat, strlen, substr, ord, to_number, to_string,
-                    to_unsigned, to_float, match, boolean, negate, autoinc };
+                    to_unsigned, to_float, match, boolean, negate, autoinc, pack, rec_field };
 
 struct FunctorInfo {
     FClass cls;
@@ -57,6 +57,9 @@ const std::map<std::string, FunctorInfo, std::less<>>& functors()
         // range(from, to[, step]): the values, one tuple each; only as `X = range(...)`.
         {"range", {FClass::arith, 2, 3}},
         {"autoinc", {FClass::autoinc, 0, 0}},
+        // The records' (docs/sql-engine-design.md, 5.2.1, V7.2): the reader's lowering makes them.
+        {"@pack", {FClass::pack, 0, -1}},
+        {"@rf", {FClass::rec_field, 2, 2}},
     };
     return f;
 }
@@ -181,6 +184,20 @@ private:
             }
         };
         resolve(r_.head, LitKind::atom);
+        // An aggregate is bound in the body (`c = count : {...}`): one in the
+        // head's arguments was not resolved, typed nor in the dependency graph
+        // (M-R13: the type check read relation -1, a segfault).
+        if (!error) {
+            for (const auto& a: r_.head.args) {
+                bool aggregate = false;
+                for_each_expr(a, [&](const ExprPtr& x) { aggregate = aggregate || x->op == ExprOp::aggregate; });
+                if (aggregate) {
+                    error = err(a->loc.line ? a->loc : r_.loc,
+                                "an aggregate in the head; bind it in the body: x = count : { ... }");
+                    break;
+                }
+            }
+        }
         for_each_atom(r_.body, resolve);
         return error;
     }
@@ -405,6 +422,26 @@ private:
                 return result(Kind::boolean);
             case FClass::autoinc:
                 return result(Kind::number);
+            case FClass::pack: {
+                // text: the record type, when the place tells it; its fields' kinds.
+                auto it = p_.records.find(e->text);
+                for (size_t i = 0; i < e->args.size(); i++) {
+                    type(e->args[i], it != p_.records.end() && i < it->second.size() ? std::optional(it->second[i].kind)
+                                                                                     : std::nullopt);
+                }
+                return result(Kind::number);
+            }
+            case FClass::rec_field: {
+                type(e->args[0], Kind::number);
+                type(e->args[1], Kind::number);
+                // text: the field's kind, or empty: the place's.
+                for (Kind k: {Kind::number, Kind::unsigned_, Kind::float_, Kind::symbol}) {
+                    if (e->text == to_string(k)) return result(k);
+                }
+                if (expected) return result(*expected);
+                if (strict_) error_ = err(e->loc, "the type of a record's field is not known");
+                return std::nullopt;
+            }
             case FClass::negate:
                 all(Kind::boolean);
                 return result(Kind::boolean);
@@ -695,16 +732,50 @@ private:
                 return err(e->loc.line ? e->loc : where, "an unnamed variable '_' in the head");
             }
         }
+        // '_' stands for an atom's argument, or for the value of `_ = aggregate`
+        // (its witnesses): in an expression it was taken for 0 or "" (M-R13).
+        // (An aggregate's body is its own scope, checked below.)
+        auto no_unnamed = [&](const ExprPtr& e) -> std::optional<std::string> {
+            bool unnamed = false;
+            std::function<void(const ExprPtr&)> walk = [&](const ExprPtr& x) {
+                if (!x || unnamed) {
+                    return;
+                }
+                unnamed = x->op == ExprOp::unnamed;
+                for (const auto& a: x->args) {
+                    walk(a);
+                }
+            };
+            walk(e);
+            if (unnamed) {
+                return err(e->loc.line ? e->loc : where, "an unnamed variable '_' in an expression");
+            }
+            return std::nullopt;
+        };
         for (const auto& l: body) {
             if (l.kind == LitKind::constraint) {
                 if (auto x = check(l.cond, "in a constraint")) {
                     return x;
+                }
+                const auto& c = l.cond;
+                const bool witness_form = c->name == "=" && c->args.size() == 2 &&
+                    ((c->args[0]->op == ExprOp::unnamed && c->args[1]->op == ExprOp::aggregate) ||
+                     (c->args[1]->op == ExprOp::unnamed && c->args[0]->op == ExprOp::aggregate));
+                if (!witness_form) {
+                    for (const auto& side: c->args) {
+                        if (auto x = no_unnamed(side)) {
+                            return x;
+                        }
+                    }
                 }
             }
             else {
                 for (const auto& a: l.atom.args) {
                     if (a->op == ExprOp::var || a->op == ExprOp::unnamed) {
                         continue;
+                    }
+                    if (auto x = no_unnamed(a)) {
+                        return x;
                     }
                     if (auto x = check(a, "in an argument")) {
                         return x;

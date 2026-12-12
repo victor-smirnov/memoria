@@ -102,12 +102,18 @@ int main(int argc, char** argv)
 
     {
         auto store = create_memory_store();
-        auto snp = store->master()->branch();
-        auto ctr = create<MapT>(snp, MapT{});
-        fill(ctr, n);
-        snp->commit();
+        ApiProfileCtrID<CoreApiProfile> ctr_id;
+        value_or_throw(store->write([&](auto& snp) {
+            auto ctr = create<MapT>(snp, MapT{});
+            ctr_id = ctr->name();
+            fill(ctr, n);
+            snp.set_as_master();
+        }));
 
-        measure("memory", ctr, n, rounds);
+        // The committed snapshot's container (a read-only one, as the SWMR
+        // store's below).
+        auto ro_ctr = find<MapT>(store->master(), ctr_id);
+        measure("memory", ro_ctr, n, rounds);
     }
 
     {
@@ -115,11 +121,11 @@ int main(int argc, char** argv)
         auto store = create_swmr_store(file, SWMRParams(1024));
         ApiProfileCtrID<CoreApiProfile> ctr_id;
         {
-            auto snp = store->begin();
-            auto ctr = create<MapT>(snp, MapT{});
-            ctr_id = ctr->name();
-            fill(ctr, n);
-            snp->commit();
+            value_or_throw(store->write([&](auto& snp) {
+                auto ctr = create<MapT>(snp, MapT{});
+                ctr_id = ctr->name();
+                fill(ctr, n);
+            }));
         }
 
         auto ro = store->open();

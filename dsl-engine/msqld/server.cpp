@@ -13,8 +13,9 @@
 // limitations under the License.
 
 #include "server.hpp"
-#include "binary.hpp"
+#include <memoria/sql/binary_codec.hpp>
 
+#include <memoria/fibers/fiber.hpp>
 #include <memoria/pgwire/messages.hpp>
 #include <memoria/sql/parser.hpp>
 #include <memoria/sql/types.hpp>
@@ -22,6 +23,8 @@
 #include <openssl/rand.h>
 
 #include <charconv>
+#include <mutex>
+#include <cmath>
 #include <cstdio>
 #include <format>
 
@@ -36,6 +39,41 @@ Unexpected sql_failure(std::string_view state, std::string message)
     return make_error(ErrorCode::INVALID_ARGUMENT, "{} (SQLSTATE {})", message, state);
 }
 
+// Text from a client in the server's encoding, UTF8, with no NUL: else
+// PostgreSQL's 22021 (Q-R9: NULs in a value cut an error's fields, and
+// invalid bytes reached the catalog).
+Expected<void> check_text(std::string_view s)
+{
+    const auto bad = [&](size_t i, size_t len) -> Expected<void> {
+        std::string hex;
+        for (size_t k = i; k < std::min(s.size(), i + std::max<size_t>(len, 1)); k++) {
+            hex += std::format("{}0x{:02x}", hex.empty() ? "" : " ", uint8_t(s[k]));
+        }
+        return sql_failure("22021", std::format("invalid byte sequence for encoding \"UTF8\": {}", hex));
+    };
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = uint8_t(s[i]);
+        if (c == 0) return bad(i, 1);
+        if (c < 0x80) { i++; continue; }
+        size_t len = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else return bad(i, 1);
+        if (i + len > s.size()) return bad(i, s.size() - i);
+        for (size_t k = 1; k < len; k++) {
+            const uint8_t d = uint8_t(s[i + k]);
+            if ((d & 0xC0) != 0x80) return bad(i, k + 1);
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        const bool overlong = (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000);
+        if (overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return bad(i, len);
+        i += len;
+    }
+    return {};
+}
+
 // A statement that changes nothing a checkpoint writes.
 bool reads_only(SK k)
 {
@@ -48,20 +86,32 @@ bool ends_transaction(SK k) { return k == SK::commit || k == SK::rollback; }
 
 // The session's settings only: run without the transaction lock, as
 // PostgreSQL's SET and SHOW wait for no one's.
-bool lock_free(SK k) { return k == SK::set || k == SK::show || k == SK::deallocate; }
+// LISTEN, UNLISTEN, NOTIFY write nothing to the store: outside a transaction
+// block they run beside another session's transaction (docs/sql-notify-design.md).
+bool lock_free(SK k)
+{
+    return k == SK::set || k == SK::show || k == SK::deallocate || k == SK::listen || k == SK::unlisten || k == SK::notify;
+}
 
-// lock_timeout's text: an integer with an optional unit (ms by default).
+// lock_timeout's text: a number with an optional unit (ms by default), as
+// PostgreSQL's (us, ms, s, min, h, d; a fraction rounded up to a
+// millisecond; Q-R16: '0.3s' was the default, 'us' milliseconds).
 std::chrono::milliseconds parse_ms(std::string_view t, std::chrono::milliseconds dflt)
 {
-    int64_t n = 0;
+    double n = 0;
     auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), n);
-    if (ec != std::errc{} || n <= 0) return dflt;
+    if (ec != std::errc{} || !(n > 0)) return dflt;
     std::string_view unit(p, size_t(t.data() + t.size() - p));
     while (!unit.empty() && unit[0] == ' ') unit.remove_prefix(1);
-    if (unit == "s") return std::chrono::seconds(n);
-    if (unit == "min") return std::chrono::minutes(n);
-    if (unit == "h") return std::chrono::hours(n);
-    return std::chrono::milliseconds(n);
+    double ms = n;
+    if (unit == "us") ms = n / 1000;
+    else if (unit == "ms" || unit.empty()) ms = n;
+    else if (unit == "s") ms = n * 1000;
+    else if (unit == "min") ms = n * 60000;
+    else if (unit == "h") ms = n * 3600000;
+    else if (unit == "d") ms = n * 86400000;
+    else return dflt;
+    return std::chrono::milliseconds(int64_t(std::min(std::ceil(ms), 2147483647.0)));
 }
 
 int32_t random_key()
@@ -125,8 +175,16 @@ public:
         if (io_) io_->abort();
     }
 
+    // The server stopping: PostgreSQL's FATAL to a session idle or waiting.
+    void goodbye()
+    {
+        if (idle || waiting) fatal("57P01", "terminating connection due to administrator command");
+    }
+
     int32_t pid{}, key{};
     bool cancel_requested{};
+    bool waiting{};   // in acquire(): a cancel ends the wait; at another time it is dropped (Q-R9)
+    bool idle{};      // reading the client's next bytes: nothing of ours being written
     sql::Database::Settings settings;   // installed in the database while this session holds the lock
 
 private:
@@ -139,9 +197,10 @@ private:
         std::vector<uint32_t> declared;   // Parse's parameter types (0: unspecified)
     };
     struct Portal {
-        std::shared_ptr<Prep> prep;
+        std::shared_ptr<Prep> prep;       // the statement it runs: its own when another portal ran origin's (Q-R9)
         std::vector<int16_t> formats;     // Bind's result formats
         bool started{}, done{};
+        std::shared_ptr<Prep> origin;     // the session's statement it was bound of
     };
 
     // I/O
@@ -149,7 +208,9 @@ private:
     Expected<void> flush();
     // The next message (the untyped first ones before startup), or nothing at
     // the connection's end.
-    Expected<std::optional<pgwire::Frame>> next(bool untyped = false);
+    // `max_len`, `types`: FrameBuffer::next's (a state's bounds; Q-R9).
+    Expected<std::optional<pgwire::Frame>> next(bool untyped = false, size_t max_len = pgwire::MaxMessage,
+                                                std::string_view types = {});
 
     Expected<bool> startup();
     Expected<bool> authenticate(const std::string& user);
@@ -165,6 +226,10 @@ private:
     auto with_settings(Fn&& fn);
 
     Expected<void> simple_query(std::string_view text);
+    // COPY's protocol (docs/sql-copy-design.md): CopyIn/OutResponse and the
+    // statement's streams over CopyData before its run; CopyDone after.
+    Expected<void> copy_start(sql::Statement& st);
+    void copy_end(const sql::Statement& st);
     Expected<void> parse(std::string_view body);
     Expected<void> bind(std::string_view body);
     Expected<void> describe(std::string_view body);
@@ -179,6 +244,9 @@ private:
     std::shared_ptr<Prep> find_statement(const std::string& name);
     // A statement and its portals dropped (Close's, DEALLOCATE's).
     std::map<std::string, std::shared_ptr<Prep>>::iterator drop_statement(std::map<std::string, std::shared_ptr<Prep>>::iterator it);
+    // DISCARD ALL's part of the protocol's (Q-R26: kept): its named statements
+    // and its portals, the running one (`keep`) apart.
+    void discard_protocol(const Portal* keep);
 
     // An implicit transaction around a Query's statements and an extended
     // batch's (PostgreSQL's): opened before a statement when none is open.
@@ -190,6 +258,20 @@ private:
     // The statement's notices (S2 of docs/sql-session-messages-design.md), as
     // client_min_messages lets through.
     void send_notices(const sql::Statement& st);
+    // Notifications for this session (another's commit): sent now when it is
+    // idle outside a transaction, else before its next ReadyForQuery.
+    void notify_idle();
+    // The fiber that writes them (Q-R26: the notifier's fiber wrote them,
+    // blocking its statement on a client that does not read, and the session
+    // could end under that write): one at a time, the session's end waits for it.
+    void notifier();
+    bool notify_wanted_{}, notifier_running_{}, ending_{};
+    // Its notifications received, as NotificationResponses into `out`.
+    void put_notifications(std::string& out);
+    fibers::mutex write_mutex_;   // the socket's writes: the session's and notify_idle's
+    // A step of the statement; its notices sent before its error (PostgreSQL's:
+    // a NOTICE raised before the ERROR reaches the client first).
+    Expected<bool> step(sql::Statement& st);
     Expected<void> data_row(const sql::Statement& st, const std::vector<int16_t>& formats);
     bool returns_rows(const Prep& p) const { return !p.empty && p.st && p.st->column_count() > 0; }
 
@@ -203,35 +285,93 @@ private:
     size_t err_offset_ = 0;
     std::string parse_text_;   // the last Parse's query (err_text_ while its errors are reported)
     std::string out_;
+    std::string copy_chunk_;   // a COPY FROM STDIN's CopyData, until the next
     std::string user_;
     std::map<std::string, std::shared_ptr<Prep>> preps_;
     std::map<std::string, Portal> portals_;
     bool implicit_{};          // the open transaction is an implicit one
     bool ignore_till_sync_{};  // an extended batch failed: its messages to Sync dropped
+    // A FATAL sent: nothing more goes out, the session ends (Q-R21: an ERROR
+    // and ReadyForQuery followed it).
+    bool closing_{};
     bool extended_{};          // an extended batch since the last Sync
+    // The parameters the client was told (ParameterStatus): any change sent
+    // before the next ReadyForQuery (Q-R27: only a SET's and a DISCARD's were,
+    // not a ROLLBACK's, a set_config's, a SET LOCAL's end).
+    std::vector<std::pair<std::string, std::string>> reported_;
+    void report_changes();
+    // An extended batch's settings-only statements run beside another's
+    // transaction: their implicit block opened, the settings before it (put
+    // back when the batch fails, Q-R27).
+    struct SettingsSnapshot {
+        std::map<std::string, std::string> values;
+        std::vector<std::string> search_path;
+    };
+    std::optional<SettingsSnapshot> batch_snapshot_;
+    SettingsSnapshot snapshot() const { return {settings.values, settings.search_path}; }
+    void restore(const SettingsSnapshot& s);
 };
 
 Expected<bool> Session::fill()
 {
     uint8_t buf[16384];
+    idle = true;
+    struct Idle {
+        bool& f;
+        ~Idle() { f = false; }
+    } idle_guard{idle};
     LOGOS_TRY(size_t n, io_->read(buf, sizeof buf));
     if (n == 0) return false;
     in_.feed(std::string_view(reinterpret_cast<const char*>(buf), n));
     return true;
 }
 
+void Session::put_notifications(std::string& out)
+{
+    for (const auto& n: settings.take_notifications()) pgwire::notification_response(out, n.pid, n.channel, n.payload);
+}
+
+void Session::notify_idle()
+{
+    // In a transaction (holding the database): at its end, PostgreSQL's.
+    if (!idle || srv_.owner_ == this || !io_ || ending_) return;
+    notify_wanted_ = true;
+    if (notifier_running_) return;
+    notifier_running_ = true;
+    // Posted: the notifying statement goes on, no fiber switch inside it.
+    fibers::fiber(fibers::launch::post, [this] { notifier(); }).detach();
+}
+
+void Session::notifier()
+{
+    while (notify_wanted_ && !ending_) {
+        notify_wanted_ = false;
+        // Busy again: its ReadyForQuery sends them.
+        if (!idle || srv_.owner_ == this) break;
+        std::string out;
+        put_notifications(out);
+        if (out.empty()) continue;
+        std::lock_guard lk(write_mutex_);
+        if (!io_->write(reinterpret_cast<const uint8_t*>(out.data()), out.size()) || !io_->flush()) break;
+    }
+    notifier_running_ = false;
+}
+
 Expected<void> Session::flush()
 {
     if (out_.empty()) return {};
+    std::lock_guard lk(write_mutex_);
     LOGOS_TRY_VOID(io_->write(reinterpret_cast<const uint8_t*>(out_.data()), out_.size()));
     out_.clear();
     return io_->flush();
 }
 
-Expected<std::optional<pgwire::Frame>> Session::next(bool untyped)
+constexpr size_t AuthMessageMax = 65535;
+
+Expected<std::optional<pgwire::Frame>> Session::next(bool untyped, size_t max_len, std::string_view types)
 {
     while (true) {
-        auto f = untyped ? in_.next_untyped() : in_.next();
+        auto f = untyped ? in_.next_untyped() : in_.next(max_len, types);
         if (f) return f;
         if (!in_.error().empty()) {
             fatal("08P01", in_.error());
@@ -244,19 +384,31 @@ Expected<std::optional<pgwire::Frame>> Session::next(bool untyped)
 
 void Session::fatal(std::string_view state, std::string_view message)
 {
+    if (closing_) return;
     pgwire::error_response(out_, pgwire::error_fields("FATAL", state, message));
     (void)flush();
+    closing_ = true;
 }
 
 void Session::error(std::string_view state, std::string_view message)
 {
+    if (closing_) return;
     pgwire::error_response(out_, pgwire::error_fields("ERROR", state, message));
 }
 
 void Session::error(const Error& e)
 {
+    if (closing_) return;
     auto n = pgwire::error_fields("ERROR", sql::sqlstate(e), sql::sql_message(e));
     if (auto d = sql::sql_detail(e); !d.empty()) n.set('D', std::move(d));
+    if (auto h = sql::sql_hint(e); !h.empty()) n.set('H', std::move(h));
+    if (auto c = sql::sql_context(e); !c.empty()) n.set('W', std::move(c));
+    // PostgreSQL's routine of a re-planned statement whose result changed:
+    // the drivers (pgjdbc, asyncpg) prepare their cached statement again on
+    // it (Q-R19: without it every later run failed).
+    if (sql::sqlstate(e) == "0A000" && sql::sql_message(e) == "cached plan must not change result type") {
+        n.set('R', "RevalidateCachedQuery");
+    }
     if (const int p = sql::pg_error_position(e, err_text_, err_offset_); p > 0 && !err_text_.empty()) {
         n.set('P', std::to_string(p));
     }
@@ -276,7 +428,9 @@ auto Session::with_settings(Fn&& fn)
     // fiber switch between, so the holder never sees them.
     auto theirs = db_.settings();
     db_.set_settings(settings);
+    db_.set_detached(true);
     auto r = fn();
+    db_.set_detached(false);
     settings = db_.settings();
     db_.set_settings(std::move(theirs));
     return r;
@@ -288,7 +442,15 @@ void Session::run()
         LOGOS_TRY(bool go, startup());
         if (!go) return {};
         while (true) {
-            LOGOS_TRY(auto f, next());
+            // The other sessions' turn between two messages: a client's
+            // pipelined batch already buffered ran without a switch, every
+            // other session (a lock wait's timeout, SHOW, a new connection)
+            // stalled until it ended (Q-R16).
+            fibers::this_fiber::yield();
+            // The types a session takes: another is refused from its first
+            // byte, its body not read (Q-R9).
+            if (closing_) return {};
+            LOGOS_TRY(auto f, next(false, pgwire::MaxMessage, "QPBDECSHXFdcf"));
             if (!f) return {};
             const char type = f->type;
             if (ignore_till_sync_ && type != 'S' && type != 'X') continue;
@@ -297,8 +459,11 @@ void Session::run()
                     pgwire::Reader rd(f->body);
                     auto text = std::string(rd.str());
                     if (!rd.done()) {
-                        fatal("08P01", "invalid Query message");
-                        return {};
+                        // PostgreSQL's: an ERROR, the session goes on (Q-R9).
+                        error("08P01", "invalid message format");
+                        if (srv_.owner_ == this) db_.fail_transaction();
+                        LOGOS_TRY_VOID(ready());
+                        break;
                     }
                     LOGOS_TRY_VOID(simple_query(text));
                     break;
@@ -314,6 +479,8 @@ void Session::run()
                     if (!step) {
                         error(step.error());
                         ignore_till_sync_ = true;
+                        // Any error in a transaction aborts it (Q-R5).
+                        if (srv_.owner_ == this) db_.fail_transaction();
                         // PostgreSQL's: the error goes out at once; a Flush after
                         // it is dropped with the batch's other messages, and a
                         // client waiting on that Flush (asyncpg's prepare) waits
@@ -348,11 +515,32 @@ void Session::run()
         }
     }();
     (void)r;
-    // A transaction left open is rolled back.
-    if (srv_.owner_ == this) {
-        if (db_.in_transaction()) (void)db_.exec("ROLLBACK");
-        srv_.release(*this);
+    // No more notifications for it (its wake refers to this session); a write
+    // of them in progress ended (the socket closed under it) and waited for.
+    settings.end_session();
+    ending_ = true;
+    if (notifier_running_) {
+        if (io_) io_->abort();
+        while (notifier_running_) fibers::this_fiber::yield();
     }
+    // A transaction left open is rolled back.
+    if (srv_.owner_ == this && db_.in_transaction()) (void)db_.exec("ROLLBACK");
+    // The session's temporary relations go with it (docs/sql-temp-tables-design.md):
+    // the lock waited for as long as it takes. A server stopping leaves them to
+    // the next open of its file.
+    // (Holding the lock, the session's settings are the database's.)
+    if (srv_.owner_ == this ? db_.settings().has_temp() : settings.has_temp()) {
+        while (srv_.owner_ != this && !srv_.stopping_) {
+            if (srv_.acquire(*this)) break;
+        }
+        if (srv_.owner_ == this) {
+            if (auto r = db_.exec("DISCARD TEMP"); !r) {
+                std::fprintf(stderr, "msqld: a session's temporary relations not dropped: %s\n", to_string(r.error()).c_str());
+            }
+            srv_.dirty_ = true;
+        }
+    }
+    if (srv_.owner_ == this) srv_.release(*this);
     portals_.clear();
     preps_.clear();
     if (io_) {
@@ -427,6 +615,9 @@ Expected<bool> Session::startup()
         // The session's settings: the defaults, the user, the startup's
         // parameters (unknown ones ignored), `options`' -c pairs.
         settings = sql::Database::Settings{};
+        // Its entry in the engine's registry of sessions: NOTIFY's sender ID, and
+        // the wake that sends an idle session its notifications (docs/sql-notify-design.md).
+        with_settings([&] { db_.set_session(pid, [this] { notify_idle(); }); return true; });
         std::vector<std::pair<std::string, std::string>> given;
         given.emplace_back("session_authorization", user_);
         for (const auto& [k, v]: st->params) {
@@ -440,7 +631,7 @@ Expected<bool> Session::startup()
         std::optional<Error> bad;
         auto reported = with_settings([&] {
             for (const auto& [k, v]: given) {
-                auto r = db_.set(k, v);
+                auto r = db_.set_startup(k, v);
                 if (!r && sql::sqlstate(r.error()) != "42704" && !bad) bad = std::move(r.error());
             }
             return db_.reported();
@@ -451,6 +642,7 @@ Expected<bool> Session::startup()
         }
         pgwire::auth_ok(out_);
         for (const auto& [k, v]: reported) pgwire::parameter_status(out_, k, v);
+        reported_ = std::move(reported);
         pgwire::backend_key_data(out_, pid, key);
         LOGOS_TRY_VOID(ready());
         return true;
@@ -468,7 +660,9 @@ Expected<bool> Session::authenticate(const std::string& user)
         fatal("28P01", std::format("password authentication failed for user \"{}\"", user));
         return false;
     };
-    LOGOS_TRY(auto f1, next());
+    // PostgreSQL's PG_MAX_AUTH_TOKEN_LENGTH: an unauthenticated client's
+    // message is small (Q-R9: one of 1 GB was buffered whole).
+    LOGOS_TRY(auto f1, next(false, AuthMessageMax, "p"));
     if (!f1) return false;
     if (f1->type != 'p') {
         fatal("08P01", std::format("expected SASL response, got message type {}", int(uint8_t(f1->type))));
@@ -494,7 +688,7 @@ Expected<bool> Session::authenticate(const std::string& user)
     pgwire::auth_sasl_continue(out_, *server_first);
     LOGOS_TRY_VOID(flush());
 
-    LOGOS_TRY(auto f2, next());
+    LOGOS_TRY(auto f2, next(false, AuthMessageMax, "p"));
     if (!f2) return false;
     if (f2->type != 'p') return failed();
     auto server_final = scram.final(f2->body);
@@ -514,6 +708,7 @@ Expected<void> Session::enter()
 
 Expected<void> Session::ready()
 {
+    if (closing_) return {};
     char status = 'I';
     if (srv_.owner_ == this) {
         status = db_.transaction_status();
@@ -522,6 +717,9 @@ Expected<void> Session::ready()
             srv_.release(*this);
         }
     }
+    report_changes();
+    // Notifications at a transaction's end (and an idle session's not sent yet).
+    if (status == 'I') put_notifications(out_);
     pgwire::ready_for_query(out_, status);
     return flush();
 }
@@ -544,6 +742,11 @@ Expected<void> Session::before_statement(SK kind, bool& skip)
         }
         if (kind == SK::checkpoint) {
             LOGOS_TRY_VOID(end_implicit(true));
+        }
+        // PostgreSQL's: an implicit transaction is not a block (Q-R5).
+        if (kind == SK::savepoint || kind == SK::release || kind == SK::rollback_to) {
+            const char* what = kind == SK::savepoint ? "SAVEPOINT" : kind == SK::release ? "RELEASE SAVEPOINT" : "ROLLBACK TO SAVEPOINT";
+            return sql_failure("25P01", std::format("{} can only be used in transaction blocks", what));
         }
         return {};
     }
@@ -575,20 +778,53 @@ void Session::after_statement(SK kind, const std::vector<std::pair<std::string, 
 {
     if (!reads_only(kind)) srv_.dirty_ = true;
     settings = db_.settings();
-    if (before) {
-        // A SET of a reported parameter: its new value to the client.
-        const auto now = db_.reported();
-        for (const auto& [k, v]: now) {
-            bool same = false;
-            for (const auto& [bk, bv]: *before) {
-                if (bk == k) {
-                    same = bv == v;
-                    break;
-                }
+    // A SET of a reported parameter: its new value to the client now (others
+    // before the ReadyForQuery).
+    if (before) report_changes();
+}
+
+void Session::report_changes()
+{
+    // The session's settings: the database's while it holds it, else its own
+    // (no swap). The told values are replaced only when one changed.
+    size_t i = 0;
+    auto each = [&](std::string_view k, std::string_view v) {
+        if (i < reported_.size() && reported_[i].first == k) {
+            if (reported_[i].second != v) {
+                reported_[i].second = v;
+                pgwire::parameter_status(out_, k, v);
             }
-            if (!same) pgwire::parameter_status(out_, k, v);
         }
-    }
+        else {
+            pgwire::parameter_status(out_, k, v);
+            auto it = std::ranges::find(reported_, k, &std::pair<std::string, std::string>::first);
+            if (it != reported_.end()) it->second = v;
+            else reported_.emplace_back(k, v);
+        }
+        i++;
+    };
+    if (srv_.owner_ == this) db_.each_reported(each);
+    else sql::Database::each_reported(settings, each);
+}
+
+void Session::restore(const SettingsSnapshot& snap)
+{
+    with_settings([&] {
+        auto s = db_.settings();
+        s.values = snap.values;
+        s.search_path = snap.search_path;
+        s.local_saved.clear();
+        s.local_search_path.reset();
+        db_.set_settings(std::move(s));
+        return true;
+    });
+}
+
+Expected<bool> Session::step(sql::Statement& st)
+{
+    auto r = st.step();
+    if (!r) send_notices(st);
+    return r;
 }
 
 void Session::send_notices(const sql::Statement& st)
@@ -605,7 +841,9 @@ void Session::send_notices(const sql::Statement& st)
     for (const auto& n: st.notices()) {
         const bool warning = n.severity == "WARNING";
         if (level == "error" || (level == "warning" && !warning)) continue;
-        pgwire::notice_response(out_, pgwire::error_fields(n.severity, n.sqlstate, n.message, n.detail));
+        auto f = pgwire::error_fields(n.severity, n.sqlstate, n.message, n.detail);
+        if (!n.context.empty()) f.set('W', n.context);
+        pgwire::notice_response(out_, f);
     }
 }
 
@@ -620,12 +858,11 @@ void Session::row_description(const sql::Statement& st, const std::vector<int16_
         f.table_oid = origin.table_oid;
         f.column = origin.column;
         const auto t = st.column_type(i);
-        f.type_oid = result_oid(t);
+        f.type_oid = sql::result_oid(t);
         f.type_len = t.id == sql::TypeId::unknown ? int16_t(-1) : sql::pg_type_len(t.id);
-        f.type_mod = t.id == sql::TypeId::record ? -1 : t.mod;   // a record's mod is its shape's id
-        if ((t.id == sql::TypeId::varchar || t.id == sql::TypeId::bpchar) && t.mod >= 0) f.type_mod = t.mod + 4;   // VARHDRSZ
-        else if (t.id == sql::TypeId::numeric && t.mod >= 0) f.type_mod = t.mod + 4;
-        else if (t.id != sql::TypeId::varchar && t.id != sql::TypeId::bpchar && t.id != sql::TypeId::numeric) f.type_mod = -1;
+        // The catalog's typmod (Q-R19: a timestamp(p)'s, an interval's, an
+        // array's were -1; a record's mod is its shape's id, not one).
+        f.type_mod = t.id == sql::TypeId::record ? -1 : sql::pg_typmod(t);
         f.format = formats.empty() ? 0 : formats.size() == 1 ? formats[0] : formats[i];
         fs.push_back(std::move(f));
     }
@@ -645,7 +882,7 @@ Expected<void> Session::data_row(const sql::Statement& st, const std::vector<int
             continue;
         }
         const int16_t fmt = formats.empty() ? 0 : formats.size() == 1 ? formats[0] : formats[i];
-        std::optional<std::string> bytes = fmt == 1 ? to_binary(v) : sql::format(v);
+        std::optional<std::string> bytes = fmt == 1 ? sql::to_binary(v) : sql::format(v);
         if (!bytes) {
             out_.resize(start);   // the row unsent
             return sql_failure("0A000", std::format("no {} format for the type of column \"{}\"", fmt == 1 ? "binary" : "text",
@@ -657,13 +894,68 @@ Expected<void> Session::data_row(const sql::Statement& st, const std::vector<int
     return {};
 }
 
+Expected<void> Session::copy_start(sql::Statement& st)
+{
+    const auto dir = st.copy_direction();
+    if (dir == sql::CopyDir::none) return {};
+    if (dir == sql::CopyDir::out) {
+        pgwire::copy_out_response(out_, st.copy_binary(), st.copy_column_count());
+        st.copy_streams({.in = {}, .out = [this](std::string_view b) -> Expected<void> {
+            pgwire::copy_data(out_, b);
+            if (out_.size() > 65536) return flush();
+            return {};
+        }});
+        return {};
+    }
+    // COPY FROM STDIN: CopyData until CopyDone or CopyFail (copyfromparse.c's
+    // CopyGetData); Flush and Sync ignored, another message an error.
+    pgwire::copy_in_response(out_, st.copy_binary(), st.copy_column_count());
+    LOGOS_TRY_VOID(flush());
+    st.copy_streams({.in = [this]() -> Expected<std::optional<std::string_view>> {
+        while (true) {
+            LOGOS_TRY(auto f, next(false, pgwire::MaxMessage, "QPBDECSHXFdcf"));
+            if (!f) return sql_failure("08P01", "unexpected EOF on client connection with an open transaction");
+            switch (f->type) {
+                case 'd':
+                    copy_chunk_.assign(f->body);
+                    return std::optional<std::string_view>(copy_chunk_);
+                case 'c': return std::optional<std::string_view>();
+                case 'f': {
+                    pgwire::Reader rd(f->body);
+                    return sql_failure("57014", std::format("COPY from stdin failed: {}", rd.str()));
+                }
+                case 'H': case 'S': continue;
+                default: {
+                    // CopyGetData's ERROR, raised with the message unread: the
+                    // error recovery's FATAL ends the connection.
+                    error("08P01", std::format("unexpected message type 0x{:02X} during COPY from stdin", int(uint8_t(f->type))));
+                    fatal("08P01", "terminating connection because protocol synchronization was lost");
+                    return sql_failure("08P01", "protocol synchronization was lost");
+                }
+            }
+        }
+    }, .out = {}});
+    return {};
+}
+
+void Session::copy_end(const sql::Statement& st)
+{
+    if (st.copy_direction() == sql::CopyDir::out) pgwire::copy_done(out_);
+}
+
 Expected<void> Session::simple_query(std::string_view text)
 {
+    if (auto c = check_text(text); !c) {
+        error(c.error());
+        if (srv_.owner_ == this) db_.fail_transaction();
+        return ready();
+    }
     // A Query ends the extended batch's unnamed statement and portal.
     preps_.erase("");
     portals_.erase("");
     err_text_ = text;
     err_offset_ = 0;
+    settings.set_client_query(std::string(text));   // pg_stat_activity's (Q-R26)
     auto run = [&]() -> Expected<void> {
         LOGOS_TRY(auto stmts, sql::parse_sql(text));
         if (stmts.empty()) {
@@ -672,8 +964,25 @@ Expected<void> Session::simple_query(std::string_view text)
         }
         bool settings_only = true;
         for (const auto& s: stmts) settings_only &= lock_free(s->kind);
+        // More than one statement with a LISTEN, UNLISTEN or NOTIFY: the
+        // Query's implicit transaction's, its NOTIFYs folded (Q-R26).
+        if (stmts.size() > 1) {
+            for (const auto& s: stmts) {
+                if (s->kind == SK::listen || s->kind == SK::unlisten || s->kind == SK::notify) settings_only = false;
+            }
+        }
         if (settings_only && srv_.owner_ != this) {
-            return with_settings([&]() -> Expected<void> {
+            // More than one: PostgreSQL's implicit block (SET LOCAL lasts to its
+            // end; a failure undoes its SETs).
+            const bool block = stmts.size() > 1;
+            const auto snap = snapshot();
+            auto r = with_settings([&]() -> Expected<void> {
+                if (block) db_.set_implicit_block(true);
+                struct End {
+                    sql::Database& db;
+                    bool on;
+                    ~End() { if (on) db.end_implicit_block(); }
+                } end{db_, block};
                 for (const auto& s: stmts) {
                     if (s->kind == SK::deallocate) {
                         LOGOS_TRY(auto tag, deallocate(s->name));
@@ -683,9 +992,10 @@ Expected<void> Session::simple_query(std::string_view text)
                     auto before = db_.reported();
                     err_offset_ = s->pos;
                     LOGOS_TRY(auto st, db_.prepare(s->text));
+                    LOGOS_TRY_VOID(st.require_no_params());
                     if (st.column_count() > 0) row_description(st, {});
                     while (true) {
-                        LOGOS_TRY(bool more, st.step());
+                        LOGOS_TRY(bool more, step(st));
                         if (!more) break;
                         LOGOS_TRY_VOID(data_row(st, {}));
                     }
@@ -695,6 +1005,8 @@ Expected<void> Session::simple_query(std::string_view text)
                 }
                 return {};
             });
+            if (!r && block) restore(snap);
+            return r;
         }
         LOGOS_TRY_VOID(enter());
         const bool many = stmts.size() > 1;
@@ -716,13 +1028,15 @@ Expected<void> Session::simple_query(std::string_view text)
                 pgwire::command_complete(out_, "BEGIN");
                 continue;
             }
-            auto before = kind == SK::set ? std::optional(db_.reported()) : std::nullopt;
+            auto before = kind == SK::set || kind == SK::discard ? std::optional(db_.reported()) : std::nullopt;
             err_offset_ = s->pos;
             LOGOS_TRY(auto st, db_.prepare(s->text));
+            LOGOS_TRY_VOID(st.require_no_params());
+            LOGOS_TRY_VOID(copy_start(st));
             const bool rows = st.column_count() > 0;
             if (rows) row_description(st, {});
             while (true) {
-                LOGOS_TRY(bool more, st.step());
+                LOGOS_TRY(bool more, step(st));
                 if (!more) break;
                 LOGOS_TRY_VOID(data_row(st, {}));
                 if (out_.size() > 65536) {
@@ -730,14 +1044,20 @@ Expected<void> Session::simple_query(std::string_view text)
                 }
             }
             send_notices(st);
+            copy_end(st);
             pgwire::command_complete(out_, st.tag());
             after_statement(kind, before ? &*before : nullptr);
+            if (kind == SK::discard && st.tag() == "DISCARD ALL") discard_protocol(nullptr);
         }
         return end_implicit(true);
     };
     if (auto r = run(); !r) {
         error(r.error());
-        if (srv_.owner_ == this) (void)end_implicit(false);
+        if (srv_.owner_ == this) {
+            // Any error in a transaction aborts it, a parse's too (Q-R5).
+            if (!implicit_) db_.fail_transaction();
+            (void)end_implicit(false);
+        }
     }
     return ready();
 }
@@ -749,6 +1069,7 @@ Expected<void> Session::parse(std::string_view body)
     if (!m->name.empty() && (preps_.contains(m->name) || with_settings([&] { return db_.find_prepared(m->name).has_value(); }))) {
         return sql_failure("42P05", std::format("prepared statement \"{}\" already exists", m->name));
     }
+    LOGOS_TRY_VOID(check_text(m->query));
     parse_text_ = std::move(m->query);
     err_text_ = parse_text_;
     err_offset_ = 0;
@@ -769,6 +1090,7 @@ Expected<void> Session::parse(std::string_view body)
         std::vector<sql::SqlType> declared;
         for (uint32_t o: p->declared) declared.push_back(sql::type_of_oid(o).value_or(sql::SqlType{sql::TypeId::unknown}));
         LOGOS_TRY(auto st, with_settings([&] { return db_.prepare(parse_text_, declared); }));
+        st.fix_result_shape();   // its client holds its description (Q-R16)
         p->st = std::move(st);
         // A named one is EXECUTE's too.
         if (!m->name.empty()) {
@@ -797,7 +1119,7 @@ Expected<void> Session::bind(std::string_view body)
         return sql_failure("08P01", std::format("bind message has {} parameter formats but {} parameters", m->param_formats.size(), np));
     }
     const size_t needed = p.empty ? 0 : std::max(p.st->param_count(), p.declared.size());
-    if (np < needed || (p.empty && np > 0)) {
+    if (np != needed) {
         return sql_failure("08P01", std::format("bind message supplies {} parameters, but prepared statement \"{}\" requires {}", np,
                                                 m->statement, needed));
     }
@@ -811,8 +1133,26 @@ Expected<void> Session::bind(std::string_view body)
     if (!p.empty && !lock_free(p.kind)) {
         LOGOS_TRY_VOID(enter());
     }
+    // Another open portal of the statement keeps its run in the statement:
+    // this one runs a statement of its own (Q-R9: two portals shared one
+    // cursor, and a Bind reset the other's).
+    std::shared_ptr<Prep> run = prep;
     if (!p.empty) {
-        auto& st = *p.st;
+        for (const auto& [name, q]: portals_) {
+            if (name != m->portal && q.prep == prep && !q.done) {
+                auto own = std::make_shared<Prep>(p);
+                std::vector<sql::SqlType> declared;
+                for (uint32_t o: p.declared) declared.push_back(sql::type_of_oid(o).value_or(sql::SqlType{sql::TypeId::unknown}));
+                LOGOS_TRY(auto st, with_settings([&] { return db_.prepare(p.text, declared); }));
+                st.fix_result_shape();   // its client holds its description (Q-R16)
+                own->st = std::move(st);
+                run = own;
+                break;
+            }
+        }
+    }
+    if (!p.empty) {
+        auto& st = *run->st;
         st.reset();
         st.clear_bindings();
         std::string keep;
@@ -824,12 +1164,16 @@ Expected<void> Session::bind(std::string_view body)
                 x = sql::Value::null_of(sql::TypeId::unknown);
             }
             else if (fmt == 0) {
+                LOGOS_TRY_VOID(check_text(*v));
                 x = sql::Value::of_text(sql::TypeId::unknown, *v);
             }
             else if (fmt == 1) {
                 uint32_t oid = i < p.declared.size() ? p.declared[i] : 0;
                 if (oid == 0) oid = sql::pg_type_oid(st.param_type(i));
-                LOGOS_TRY(x, from_binary(oid, *v, keep));
+                LOGOS_TRY(x, sql::from_binary(oid, *v, keep, int(i + 1)));
+                if (!x.null && (sql::is_string(x.type) || x.type == sql::TypeId::unknown)) {
+                    LOGOS_TRY_VOID(check_text(x.s));
+                }
             }
             else {
                 return sql_failure("22023", std::format("unsupported format code: {}", fmt));
@@ -837,7 +1181,7 @@ Expected<void> Session::bind(std::string_view body)
             LOGOS_TRY_VOID(st.bind(int(i + 1), x));
         }
     }
-    portals_[m->portal] = Portal{prep, m->result_formats, false, false};
+    portals_[m->portal] = Portal{run, m->result_formats, false, false, prep};
     pgwire::bind_complete(out_);
     return {};
 }
@@ -854,7 +1198,7 @@ Expected<void> Session::describe(std::string_view body)
         const size_t n = p.empty ? p.declared.size() : std::max(p.st->param_count(), p.declared.size());
         for (size_t i = 0; i < n; i++) {
             uint32_t o = i < p.declared.size() ? p.declared[i] : 0;
-            if (o == 0) o = p.empty ? 25 : result_oid(p.st->param_type(i));
+            if (o == 0) o = p.empty ? 25 : sql::result_oid(p.st->param_type(i));
             oids.push_back(o);
         }
         pgwire::parameter_description(out_, oids);
@@ -895,6 +1239,7 @@ Expected<void> Session::execute(std::string_view body)
     }
     err_text_ = p.text;
     err_offset_ = 0;
+    settings.set_client_query(p.text);   // pg_stat_activity's: the Parse's text (Q-R26)
     if (p.kind == SK::deallocate) {
         if (db_.transaction_status() == 'E' && srv_.owner_ == this) {
             return sql_failure("25P02", "current transaction is aborted, commands ignored until end of transaction block");
@@ -905,12 +1250,24 @@ Expected<void> Session::execute(std::string_view body)
         pgwire::command_complete(out_, tag);
         return {};
     }
-    if (lock_free(p.kind) && srv_.owner_ != this) {
+    // LISTEN, UNLISTEN, NOTIFY in an extended batch are its implicit
+    // transaction's: delivered at its end, none if it fails (Q-R26: they were
+    // delivered at once, a failing batch's too, duplicates not folded).
+    const bool batch_txn = p.kind == SK::listen || p.kind == SK::unlisten || p.kind == SK::notify;
+    if (lock_free(p.kind) && !batch_txn && srv_.owner_ != this) {
+        // The batch's implicit block: SET LOCAL lasts to its Sync, a failure
+        // undoes its SETs (Q-R27).
+        if (!batch_snapshot_) batch_snapshot_ = snapshot();
         return with_settings([&]() -> Expected<void> {
+            db_.set_implicit_block(true, true);
+            struct Off {
+                sql::Database& db;
+                ~Off() { db.set_implicit_block(false); }
+            } off{db_};
             auto& st = *p.st;
             auto before = db_.reported();
             while (true) {
-                LOGOS_TRY(bool more, st.step());
+                LOGOS_TRY(bool more, step(st));
                 if (!more) break;
                 LOGOS_TRY_VOID(data_row(st, portal.formats));
             }
@@ -940,7 +1297,8 @@ Expected<void> Session::execute(std::string_view body)
             return {};
         }
         portal.started = true;
-        if (p.kind == SK::set) before = db_.reported();
+        if (p.kind == SK::set || p.kind == SK::discard) before = db_.reported();   // DISCARD ALL: RESET ALL's
+        LOGOS_TRY_VOID(copy_start(st));
     }
     const bool rows = st.column_count() > 0;
     int32_t sent = 0;
@@ -949,7 +1307,7 @@ Expected<void> Session::execute(std::string_view body)
             pgwire::portal_suspended(out_);
             return {};
         }
-        LOGOS_TRY(bool more, st.step());
+        LOGOS_TRY(bool more, step(st));
         if (!more) break;
         LOGOS_TRY_VOID(data_row(st, portal.formats));
         sent++;
@@ -959,8 +1317,19 @@ Expected<void> Session::execute(std::string_view body)
     }
     portal.done = true;
     send_notices(st);
+    copy_end(st);
     pgwire::command_complete(out_, st.tag());
     after_statement(p.kind, before ? &*before : nullptr);
+    if (p.kind == SK::discard && st.tag() == "DISCARD ALL") {
+        discard_protocol(&portal);   // this portal and its statement kept to the return
+        return {};
+    }
+    // A transaction's end ends its portals (PostgreSQL's), a batch's COMMIT
+    // too, not only its Sync (Q-R9).
+    if ((p.kind == SK::commit || p.kind == SK::rollback) && !db_.in_transaction()) {
+        const auto keep = portal.prep;
+        portals_.clear();
+    }
     return {};
 }
 
@@ -1001,10 +1370,17 @@ std::map<std::string, std::shared_ptr<Session::Prep>>::iterator Session::drop_st
     std::map<std::string, std::shared_ptr<Prep>>::iterator it)
 {
     for (auto pi = portals_.begin(); pi != portals_.end();) {
-        pi = pi->second.prep == it->second ? portals_.erase(pi) : std::next(pi);
+        pi = pi->second.origin == it->second ? portals_.erase(pi) : std::next(pi);
     }
     if (!it->first.empty()) with_settings([&] { return db_.drop_prepared(it->first); });
     return preps_.erase(it);
+}
+
+void Session::discard_protocol(const Portal* keep)
+{
+    // (The running portal holds its statements: they go with it.)
+    std::erase_if(portals_, [&](const auto& kv) { return &kv.second != keep; });
+    std::erase_if(preps_, [](const auto& kv) { return !kv.first.empty(); });
 }
 
 Expected<std::string> Session::deallocate(const std::string& name)
@@ -1028,6 +1404,10 @@ Expected<void> Session::sync()
 {
     if (srv_.owner_ == this) {
         if (auto r = end_implicit(!ignore_till_sync_); !r) error(r.error());
+    }
+    if (auto snap = std::exchange(batch_snapshot_, std::nullopt)) {
+        if (ignore_till_sync_) restore(*snap);
+        else with_settings([&] { db_.end_implicit_block(); return true; });
     }
     ignore_till_sync_ = false;
     extended_ = false;
@@ -1055,9 +1435,28 @@ Expected<void> Server::acquire(Session& s)
     std::unique_lock lk(mutex_);
     std::chrono::milliseconds timeout = options_.lock_timeout;
     if (auto it = s.settings.values.find("lock_timeout"); it != s.settings.values.end()) {
-        timeout = parse_ms(it->second, options_.lock_timeout);
+        // 0 set: no limit, PostgreSQL's (Q-R27: the server's default).
+        timeout = it->second == "0" ? std::chrono::milliseconds(std::chrono::hours(24 * 365)) : parse_ms(it->second, options_.lock_timeout);
     }
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    // statement_timeout bounds the wait too (Q-R26: only lock_timeout did).
+    std::optional<std::chrono::milliseconds> stmt_timeout;
+    if (auto it = s.settings.values.find("statement_timeout"); it != s.settings.values.end()) {
+        const auto t = parse_ms(it->second, std::chrono::milliseconds(0));
+        if (t.count() > 0 && t < timeout) stmt_timeout = t;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + (stmt_timeout ? *stmt_timeout : timeout);
+    s.waiting = true;
+    const bool blocked = owner_ && owner_ != &s;
+    if (blocked) s.settings.set_waiting(true);
+    struct Waiting {
+        Session& s;
+        bool blocked, acquired = false;
+        ~Waiting()
+        {
+            s.waiting = false;
+            if (blocked) s.settings.set_waiting(false, acquired);
+        }
+    } waiting{s, blocked};
     while (owner_ && owner_ != &s) {
         if (s.cancel_requested) {
             s.cancel_requested = false;
@@ -1065,13 +1464,18 @@ Expected<void> Server::acquire(Session& s)
         }
         if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
         if (cv_.wait_until(lk, deadline) == fibers::cv_status::timeout && owner_ && owner_ != &s) {
+            if (stmt_timeout) return sql_failure("57014", "canceling statement due to statement timeout");
             // PostgreSQL's message; why, in the DETAIL: one transaction at a time.
             return sql::sql_error_detail("55P03", "canceling statement due to lock timeout",
                                          "Another session's transaction holds the database (one writer at a time).");
         }
     }
+    // A server stopping does not run a statement that waited (Q-R16: it ran
+    // and was written after its connection was closed).
+    if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
     s.cancel_requested = false;
     owner_ = &s;
+    waiting.acquired = true;
     db_.set_settings(s.settings);
     return {};
 }
@@ -1081,6 +1485,10 @@ void Server::release(Session& s)
     if (owner_ != &s) return;
     s.settings = db_.settings();
     owner_ = nullptr;
+    // A checkpoint due is written between two transactions: under steady
+    // load the timer's tick rarely finds the database free (Q-R16: a file
+    // not written for the whole of a load).
+    checkpoint_if_due(false);
     cv_.notify_all();
 }
 
@@ -1088,6 +1496,9 @@ void Server::cancel(int32_t pid, int32_t key)
 {
     auto it = sessions_.find(pid);
     if (it == sessions_.end() || it->second->key != key) return;
+    // PostgreSQL ignores a cancel when nothing runs: one sent while the
+    // session was idle cancelled its next wait.
+    if (!it->second->waiting) return;
     it->second->cancel_requested = true;
     cv_.notify_all();
 }
@@ -1117,6 +1528,11 @@ void Server::checkpoint_now()
 void Server::stop()
 {
     stopping_ = true;
+    // PostgreSQL's goodbye to a session idle or waiting (Q-R16: a bare EOF);
+    // one running a statement is cut.
+    for (auto& [pid, s]: sessions_) {
+        s->goodbye();
+    }
     for (auto& [pid, s]: sessions_) s->abort();
     cv_.notify_all();
 }

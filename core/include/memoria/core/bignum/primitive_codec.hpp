@@ -62,8 +62,12 @@ public:
         return codec_.length(value);
     }
 
+    // 0 when the encoding does not fit before `limit` (ValueCodec<int64_t>).
     size_t decode(const T* buffer, V& value, size_t idx, size_t limit) const
     {
+        if (length(buffer, idx, limit) == 0) {
+            return 0;
+        }
         return decode(buffer, value, idx);
     }
 

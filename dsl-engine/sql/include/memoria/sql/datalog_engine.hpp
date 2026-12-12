@@ -77,6 +77,13 @@ public:
     // values of the attributes' types (type_of), strings copied.
     Expected<void> add_tuple(std::string_view rel, std::span<const Value> t);
 
+    // A tuple of the relation from its fields' text, as a facts file has them (a
+    // record's as `[f, ...]` or nil, docs/sql-engine-design.md, 5.2.1, V7.2):
+    // the values to add_tuple or step. A record is a reference into this engine's
+    // record table, so another engine's tuple with records goes over as text.
+    // Strings are views into `fields`.
+    Expected<std::vector<Value>> parse_tuple(std::string_view rel, std::span<const std::string_view> fields);
+
     // .input relations from `dir` as Soufflé reads them: `<name>.facts` (or the
     // directive's filename), tab-separated (or its delimiter).
     Expected<void> load_inputs(const std::string& dir);
@@ -103,6 +110,8 @@ public:
 
     // The rows of a relation as text, in the values' order.
     std::vector<std::string> lines(std::string_view rel, std::string_view delimiter = "\t") const;
+    // A value of the relation's attribute as text (as lines and the outputs write it).
+    std::string field_text(std::string_view rel, size_t attr, const Value& v) const;
 
 private:
     struct Impl;

@@ -54,9 +54,14 @@ public:
 
     bool had_error() const noexcept { return had_error_; }
 
+    // The session's end: the connection's finish() (an embedded file
+    // written); false, its error reported, when that failed.
+    bool finish();
+
 private:
     End statement(const std::string& sql, const std::string& where);
     End meta(const std::string& line, const std::string& where, Scanner& sc);
+    End copy_meta(const std::string& args, const std::string& where);   // \copy
     void report(const RunError& e, const std::string& where);
     void print_notices(const std::string& where);
     void emit(const std::string& text);   // results: to \o's file or stdout, paged on a terminal
@@ -73,6 +78,15 @@ private:
     bool had_error_{};
     int depth_{};   // \i's nesting
     std::vector<std::string> dirs_;   // the directories of the scripts being run (\ir's)
+    // COPY FROM STDIN's data: the lines of the source being run (a script's
+    // after the statement, the terminal's, stdin's), as psql's cur_cmd_source.
+    std::function<bool (std::string&)> copy_lines_;
+    // The input's place now ("file:line"; none: -c): a COPY's messages are at
+    // its data's end, as psql's (pset.lineno).
+    std::function<std::string ()> where_now_;
+    // \copy's file in place of the stream (docs/sql-copy-design.md, C2).
+    CopyIO copy_override_;
+    bool copy_banner_{};   // the terminal's COPY prompt shown for this statement
 };
 
 }

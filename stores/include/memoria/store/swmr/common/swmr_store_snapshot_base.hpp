@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/core/container/ctr_impl.hpp>
@@ -108,7 +109,8 @@ protected:
     using Superblock                = SWMRSuperblock<Profile>;
     using CtrSizeT                  = ProfileCtrSizeT<Profile>;
 
-    using DirectoryCtrType  = Map<CtrID, BlockID>;
+    // A container's root and its hash (docs/merkle-design.md 2.3).
+    using DirectoryCtrType  = Map<CtrID, ChildRef<BlockID>>;
     using DirectoryCtr      = ICtrApi<DirectoryCtrType, ApiProfileT>;
 
     using AllocationMapCtrType = AllocationMap;
@@ -331,25 +333,27 @@ public:
         return object_pools_;
     }
 
-    virtual BlockID get_root_id_legacy(const CtrID& ctr_id)
+    // A container's root and its hash (docs/merkle-design.md 2.3): the
+    // superblock's for the system containers, the directory's for the rest.
+    ChildRef<BlockID> root_ref(const CtrID& ctr_id)
     {
         auto sb = get_superblock();
 
         if (MMA_UNLIKELY(ctr_id == DirectoryCtrID))
         {
-            return sb->directory_root_id();
+            return ChildRef<BlockID>(sb->directory_root_id(), sb->directory_root_hash());
         }
         else if (MMA_UNLIKELY(ctr_id == AllocationMapCtrID))
         {
-            return sb->allocator_root_id();
+            return ChildRef<BlockID>(sb->allocator_root_id(), sb->allocator_root_hash());
         }
         else if (MMA_UNLIKELY(ctr_id == HistoryCtrID))
         {
-            return sb->history_root_id();
+            return ChildRef<BlockID>(sb->history_root_id(), sb->history_root_hash());
         }
         else if (MMA_UNLIKELY(ctr_id == BlockMapCtrID))
         {
-            return sb->blockmap_root_id();
+            return ChildRef<BlockID>(sb->blockmap_root_id(), sb->blockmap_root_hash());
         }
         else if (directory_ctr_)
         {
@@ -361,8 +365,14 @@ public:
             }
         }
 
-        return BlockID{};
+        return ChildRef<BlockID>{};
     }
+
+    virtual BlockID get_root_id_legacy(const CtrID& ctr_id)
+    {
+        return root_ref(ctr_id).id();
+    }
+
 
 
 
@@ -443,30 +453,50 @@ public:
     virtual void flush_open_containers() {}
 
 
+    // The system containers' IDs are the store's (B18): the writer refuses
+    // them.
+    static bool is_system_ctr_id(const CtrID& ctr_id) noexcept {
+        return ctr_id == DirectoryCtrID || ctr_id == AllocationMapCtrID ||
+               ctr_id == HistoryCtrID || ctr_id == BlockMapCtrID;
+    }
+
+    static void check_user_ctr_id(const CtrID& ctr_id, const char* what)
+    {
+        if (MMA_UNLIKELY(is_system_ctr_id(ctr_id))) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "{}: {} is a system container's ID", what, ctr_id));
+        }
+    }
+
+    // A reader's find() of a system container returned the snapshot's own
+    // handle, which the snapshot detaches from itself (a cycle otherwise):
+    // it did not keep the snapshot, and used after it read freed memory; a
+    // user's handle on one was detached by a later check() (M-R17). It gets
+    // an instance of its own, outside the snapshot's pool, that keeps the
+    // snapshot. The store's own code opens them with find_pooled().
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id)
     {
-        auto sb = get_superblock();
+        if (MMA_UNLIKELY(is_system_ctr_id(ctr_id))) {
+            const ChildRef<BlockID> root = root_ref(ctr_id);
+            if (!root.id().is_set()) {
+                return CtrSharedPtr<CtrReferenceable<ApiProfileT>>{};
+            }
+            auto block = this->get_block_legacy(root.id(), root.hash());
+            auto ctr_intf = ProfileMetadata<Profile>::local()->get_container_operations(block->ctr_type_hash());
+            auto pool = std::make_shared<CtrInstancePool<Profile>>();
+            return pool->put_new_instance(ctr_id, ctr_intf->create_ctr_instance(this->self_ptr(), block, false));
+        }
+        return find_pooled(ctr_id);
+    }
 
-        BlockID root_id;
-        if (ctr_id == HistoryCtrID) {
-            root_id = sb->history_root_id();
-        }
-        else if (ctr_id == DirectoryCtrID) {
-            root_id = sb->directory_root_id();
-        }
-        else if (ctr_id == AllocationMapCtrID) {
-            root_id = sb->allocator_root_id();
-        }
-        else if (ctr_id == BlockMapCtrID) {
-            root_id = sb->blockmap_root_id();
-        }
-        else {
-            root_id = get_root_id_legacy(ctr_id);
-        }
+    CtrSharedPtr<CtrReferenceable<ApiProfileT>> find_pooled(const CtrID& ctr_id)
+    {
+        const ChildRef<BlockID> root = root_ref(ctr_id);
+        const BlockID& root_id = root.id();
 
         if (root_id.is_set())
         {
-            auto block = this->get_block_legacy(root_id);
+            auto block = this->get_block_legacy(root_id, root.hash());
             return this->find_ctr_instance(ctr_id, block);
         }
 
@@ -852,8 +882,12 @@ public:
     }
 
     template<typename CtrName>
-    CtrSharedPtr<ICtrApi<CtrName, ApiProfileT>> internal_find_by_root_typed(const BlockID& root_block_id)
+    CtrSharedPtr<ICtrApi<CtrName, ApiProfileT>> internal_find_by_root_typed(const BlockID& root_block_id, const Hash128& root_hash = {})
     {
+        if (!root_hash.is_zero()) {
+            // E1 at the load; from_root_id() then finds the block resident.
+            this->get_block_legacy(root_block_id, root_hash);
+        }
         auto ref = from_root_id(root_block_id);
         // Loaded data: a superblock's root may be a real block of another
         // container (a damaged ID); called through CtrName's interface it
@@ -900,7 +934,7 @@ public:
             auto root_block_id = get_superblock()->allocator_root_id();
             if (root_block_id.is_set())
             {
-                auto ctr_ref = this->template internal_find_by_root_typed<AllocationMapCtrType>(root_block_id);
+                auto ctr_ref = this->template internal_find_by_root_typed<AllocationMapCtrType>(root_block_id, get_superblock()->allocator_root_hash());
 
                 allocation_map_ctr_ = ctr_ref;
                 allocation_map_ctr_->internal_detouch_from_store();
@@ -916,7 +950,7 @@ public:
             auto root_block_id = get_superblock()->history_root_id();
             if (root_block_id.is_set())
             {
-                auto ctr_ref = this->template internal_find_by_root_typed<HistoryCtrType>(root_block_id);
+                auto ctr_ref = this->template internal_find_by_root_typed<HistoryCtrType>(root_block_id, get_superblock()->history_root_hash());
                 history_ctr_ = ctr_ref;
                 history_ctr_->internal_detouch_from_store();
             }
@@ -977,7 +1011,15 @@ public:
         SharedBlockConstPtr block;
     };
 
-    virtual ResolvedBlock resolve_block(const BlockID& block_id) = 0;
+    // What a load validator checks: the block's ID and the seal its reference
+    // carries (E1). Captured by reference with `this`, two words.
+    struct LoadAsk {
+        const BlockID& id;
+        const Hash128& seal;
+    };
+
+    // `expected_seal`: E1 at the load (verify_block_seal()).
+    virtual ResolvedBlock resolve_block(const BlockID& block_id, const Hash128& expected_seal = {}) = 0;
 
     // Load-time validation of a block of the store (docs/error-model.md):
     // the allocation at `at` (in 4K units) of `level` holds BASIC_BLOCK_SIZE <<
@@ -985,12 +1027,12 @@ public:
     // validate_loaded_block(), must say the same. Throws the CORRUPT_DATA error
     // (TEMPORARY: getBlock() catches it at the store boundary).
     //
-    // An inspection open (SWMRParams::inspect()) reads blocks unvalidated: it
-    // is how the inspector shows a corrupt node, and it validates each node it
-    // shows itself; its reads run in introspection's AssertionScope.
+    // An inspection open (SWMRParams::inspect()) validates the blocks it
+    // loads (validate_block_image()) but not their extent: a corrupt node is
+    // shown by its load error; its reads run in introspection's AssertionScope.
     // Where a block is, checked before it is read (docs/error-model.md): its
     // allocation level, and its extent inside the store (not in an
-    // inspection, which reads unvalidated).
+    // inspection, which reads what the file has).
     void check_block_placement(uint64_t at, int64_t level, const BlockID& block_id)
     {
         if (MMA_UNLIKELY(level < 0 || level >= ALLOCATION_MAP_LEVELS)) {
@@ -1039,12 +1081,93 @@ public:
     }
 
     // Validation where a block enters memory: when the store's cache loads it.
-    Expected<void> validate_block_image(std::span<const uint8_t> bytes, const BlockID& block_id)
+    // An inspection (ST5) loads a block that fails too, to show it, and
+    // records the failure: check_inspected_block() gives it only to
+    // InspectRawReads; the containers' code that lists, sizes and reads the
+    // blocks trusts what it loads (Q-R20: a damaged directory or allocation
+    // map crashed datascope).
+    Expected<void> validate_block_image(uint64_t pos, std::span<const uint8_t> bytes, const BlockID& block_id, const Hash128& expected_seal = {})
     {
-        if (store_->read_only_ && !store_->validating_open_) {
+        auto valid = verify_block_seal(bytes, block_id, expected_seal);
+        if (valid) {
+            valid = validate_loaded_block<Profile>(ptr_cast<const BlockType>(bytes.data()), bytes.size(), block_id);
+        }
+        if (MMA_UNLIKELY(!valid) && store_->read_only_ && !store_->validating_open_) {
+            store_->inspected_corrupt_[pos] = memoria::to_string(valid.error());
             return {};
         }
-        return validate_loaded_block<Profile>(ptr_cast<const BlockType>(bytes.data()), bytes.size(), block_id);
+        return valid;
+    }
+
+    // S3 (docs/merkle-design.md): a node's bytes hash to its seal. Before any
+    // other check: a damaged block is refused before its fields are read.
+    //
+    // E1: and its seal is the hash of the reference it is loaded through
+    // (zero: none, R1). At the load only.
+    Expected<void> verify_block_seal(std::span<const uint8_t> bytes, const BlockID& block_id, const Hash128& expected_seal = {})
+    {
+        if (MMA_UNLIKELY(bytes.size() < sizeof(BlockType))) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "block {}: {} bytes, less than its header of {}", block_id, bytes.size(), sizeof(BlockType));
+        }
+        const BlockType* block = ptr_cast<const BlockType>(bytes.data());
+        const Hash128 actual = block->seal_hash(bytes.size());
+        if (MMA_UNLIKELY(actual != block->seal())) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "block {}: its bytes hash to {}, its seal is {}", block_id, actual.to_string(), block->seal().to_string());
+        }
+        if (MMA_UNLIKELY(!expected_seal.is_zero() && block->seal() != expected_seal)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "block {} is not the block its parent sealed: its seal is {}, the parent's hash {}",
+                block_id, block->seal().to_string(), expected_seal.to_string());
+        }
+        return {};
+    }
+
+    // E1 for a block the cache gave (review MR-1): one loaded with no
+    // reference to check it against (by its ID: a container's type, a walk)
+    // is checked the first time it is got through one, by its seal; a block
+    // loaded through a reference was checked by the load. One test of a
+    // flag on a hit.
+    template <typename Pin>
+    [[gnu::always_inline]] void attest_cached(const Pin& pin, uint64_t pos, const BlockID& block_id, const Hash128& expected_seal)
+    {
+        if (MMA_UNLIKELY(!pin.attested()) && !expected_seal.is_zero()) {
+            attest_first(pin, pos, block_id, expected_seal);
+        }
+    }
+
+    template <typename Pin>
+    [[gnu::noinline]] void attest_first(const Pin& pin, uint64_t pos, const BlockID& block_id, const Hash128& expected_seal)
+    {
+        const BlockType* block = ptr_cast<const BlockType>(pin.data());
+        if (MMA_UNLIKELY(block->seal() != expected_seal)) {
+            auto error = [&] {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "block {} is not the block its parent sealed: its seal is {}, the parent's hash {}",
+                    block_id, block->seal().to_string(), expected_seal.to_string());
+            };
+            if (store_->read_only_ && !store_->validating_open_) {
+                // An inspection: recorded, refused by check_inspected_block().
+                Expected<void> e = error();
+                store_->inspected_corrupt_[pos] = memoria::to_string(e.error());
+                return;
+            }
+            throw_error(error());
+        }
+        pin.mark_attested();
+    }
+
+    // An inspection's block that failed its load validation is CORRUPT_DATA
+    // outside InspectRawReads. One test of a flag on other stores.
+    void check_inspected_block(uint64_t pos, const BlockID& block_id)
+    {
+        if (MMA_UNLIKELY(store_->read_only_) && !store_->inspected_corrupt_.empty() && !inspect_raw_reads_active) {
+            if (auto it = store_->inspected_corrupt_.find(pos); it != store_->inspected_corrupt_.end()) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA, "{}", it->second));
+            }
+        }
+        (void)block_id;
     }
 
     virtual AllocationMetadataT resolve_block_allocation(const BlockID& block_id) = 0;
@@ -1055,6 +1178,10 @@ public:
 
     Expected<SharedBlockConstPtr> getBlock(const BlockID& id) override {
         return catch_as_error([&]{ return this->get_block_legacy(id); });
+    }
+
+    Expected<SharedBlockConstPtr> getChildBlock(const BlockID& id, const Hash128& expected_seal) override {
+        return catch_as_error([&]{ return this->get_block_legacy(id, expected_seal); });
     }
 
     Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) override {
@@ -1103,8 +1230,8 @@ public:
 
     virtual void update_block_legacy(Shared* block) = 0;
 
-    SharedBlockConstPtr get_block_legacy(const BlockID& block_id) {
-        return resolve_block(block_id).block;
+    SharedBlockConstPtr get_block_legacy(const BlockID& block_id, const Hash128& expected_seal = {}) {
+        return resolve_block(block_id, expected_seal).block;
     }
 
     void for_each_history_entry_batch(const std::function<void (Span<const SnapshotID>, Span<const SnapshotMetadataT>)>& fn)

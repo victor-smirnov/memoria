@@ -32,17 +32,42 @@ add_custom_command(
     DEPENDS $<TARGET_FILE:Logos::peg_gen_cpp> ${MEMORIA_SQL_GRAMMAR}
     COMMENT "Generating the SQL parser from sql.peg")
 
+# jsonpath's parser (docs/sql-json-design.md, J3.1), from grammars/jsonpath.peg.
+set(MEMORIA_JSONPATH_GRAMMAR ${CMAKE_CURRENT_SOURCE_DIR}/grammars/jsonpath.peg)
+add_custom_command(
+    OUTPUT  ${MEMORIA_SQL_GEN_DIR}/jsonpath_parser.hpp ${MEMORIA_SQL_GEN_DIR}/jsonpath_parser.cpp
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${MEMORIA_SQL_GEN_DIR}
+    COMMAND Logos::peg_gen_cpp ${MEMORIA_JSONPATH_GRAMMAR} --out-dir ${MEMORIA_SQL_GEN_DIR}
+    DEPENDS $<TARGET_FILE:Logos::peg_gen_cpp> ${MEMORIA_JSONPATH_GRAMMAR}
+    COMMENT "Generating the jsonpath parser from jsonpath.peg")
+
 add_library(MemoriaSql STATIC)
 
 file(GLOB MEMORIA_SQL_SOURCES CONFIGURE_DEPENDS lib/*.cpp)
-target_sources(MemoriaSql PRIVATE ${MEMORIA_SQL_SOURCES} ${MEMORIA_SQL_GEN_DIR}/datalog_parser.cpp ${MEMORIA_SQL_GEN_DIR}/sql_parser.cpp)
+target_sources(MemoriaSql PRIVATE ${MEMORIA_SQL_SOURCES} ${MEMORIA_SQL_GEN_DIR}/datalog_parser.cpp ${MEMORIA_SQL_GEN_DIR}/sql_parser.cpp
+  ${MEMORIA_SQL_GEN_DIR}/jsonpath_parser.cpp)
 target_include_directories(MemoriaSql PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 target_include_directories(MemoriaSql PRIVATE ${MEMORIA_SQL_GEN_DIR})
-set_source_files_properties(${MEMORIA_SQL_GEN_DIR}/datalog_parser.cpp ${MEMORIA_SQL_GEN_DIR}/sql_parser.cpp PROPERTIES
+set_source_files_properties(${MEMORIA_SQL_GEN_DIR}/datalog_parser.cpp ${MEMORIA_SQL_GEN_DIR}/sql_parser.cpp
+  ${MEMORIA_SQL_GEN_DIR}/jsonpath_parser.cpp PROPERTIES
   COMPILE_OPTIONS "-Wno-unused-variable;-Wno-unused-label;-Wno-unused-but-set-variable")
+# PostgreSQL's regular expressions, ported (docs/sql-regex-design.md): their
+# sources include the server's headers by name, the stand-ins in lib/pg_regex.
+set(MEMORIA_SQL_PG_REGEX ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regcomp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regexec.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regerror.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regfree.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regex_c.cpp)
+# The sources are C: -fpermissive takes their void* conversions, -w its warnings of them.
+# C++26 zeroes their uninitialized locals (P2795): pg_regexec's `struct vars` and
+# DFAs, written before they are read, cost a memset of kilobytes a match (R4);
+# -ftrivial-auto-var-init=uninitialized keeps C's semantics.
+set_source_files_properties(${MEMORIA_SQL_PG_REGEX} PROPERTIES
+  INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regex
+  COMPILE_OPTIONS "-fpermissive;-w;-ftrivial-auto-var-init=uninitialized")
 target_link_libraries(MemoriaSql PUBLIC MemoriaEE AppInit Stores Containers)
+# numeric power, sqrt, exp, ln in binary128 (numeric.cpp)
+target_link_libraries(MemoriaSql PRIVATE quadmath)
 set_target_properties(MemoriaSql PROPERTIES OUTPUT_NAME memoria_sql)
 
 # The JIT (docs/sql-engine-design.md, 9.1, J1): LLVM 20 through its C API only.

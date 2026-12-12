@@ -97,6 +97,14 @@ async function main () {
   } catch (e) {
     log('parameters miscounted', e.code || 'client')
   }
+  // Review Q-R10: a script with parameters is refused before it runs.
+  try {
+    await c.query("INSERT INTO t(id, name) VALUES ($1, 'm'); SELECT 1", [13])
+  } catch (e) {
+    log('a script with parameters', e.code || 'client')
+  }
+  r = await c.query('SELECT count(*)::int AS n FROM t WHERE id = 13')
+  log('nothing of it ran', r.rows)
 
   await c.query('BEGIN')
   await c.query("INSERT INTO t(id, name) VALUES (10, 'ten')")
@@ -157,6 +165,36 @@ async function main () {
   db.on('notice', (n) => notices.push(n.message))
   db.prepare('DROP TABLE IF EXISTS nope2').run()
   assert.deepStrictEqual(notices, ['table "nope2" does not exist, skipping'])
+  // F58 C4: COPY through copyFrom and copyTo.
+  db.exec('CREATE TABLE cp(a int, b text)')
+  assert.deepStrictEqual(db.copyFrom('COPY cp FROM STDIN', '1\tone\n2\t\\N\n'), { changes: 2, command: 'COPY 2' })
+  function * gen () {
+    yield Buffer.from('3\tth')
+    yield ''
+    yield 'ree\n4\tfour\n'
+  }
+  assert.deepStrictEqual(db.copyFrom('COPY cp FROM STDIN', gen()), { changes: 2, command: 'COPY 2' })
+  assert.deepStrictEqual(db.copyFrom('COPY cp FROM STDIN (FORMAT csv)', ['5,"a, b"\n', '6,\n']).changes, 2)
+  const all = db.copyTo('COPY (SELECT * FROM cp ORDER BY a) TO STDOUT')
+  assert.strictEqual(all.data.toString(), '1\tone\n2\t\\N\n3\tthree\n4\tfour\n5\ta, b\n6\t\\N\n')
+  assert.strictEqual(all.command, 'COPY 6')
+  const parts = []
+  assert.deepStrictEqual(db.copyTo('COPY (SELECT a FROM cp WHERE a < 3 ORDER BY a) TO STDOUT (FORMAT csv, HEADER)', (b) => parts.push(b.toString())),
+    { changes: 2, command: 'COPY 2' })
+  assert.deepStrictEqual(parts, ['a\n', '1\n', '2\n'])
+  const bin = db.copyTo('COPY cp TO STDOUT (FORMAT binary)').data
+  db.exec('CREATE TABLE cp2 (LIKE cp)')
+  db.copyFrom('COPY cp2 FROM STDIN (FORMAT binary)', bin)
+  assert.deepStrictEqual(db.prepare('SELECT count(*)::int AS n FROM (SELECT * FROM cp EXCEPT SELECT * FROM cp2) x').get(), { n: 0 })
+  assert.throws(() => db.copyFrom('COPY cp FROM STDIN', (function * () { yield '7\tx\n'; throw new RangeError('source broke') })()),
+    (e) => e.code === '57014' && e.message === 'COPY from stdin failed: source broke' && e.cause instanceof RangeError)
+  assert.throws(() => db.copyTo('COPY cp TO STDOUT', () => { throw new Error('sink broke') }),
+    (e) => e.code === '57014' && e.message === 'COPY to stdout failed: sink broke' && e.cause.message === 'sink broke')
+  assert.throws(() => db.copyFrom('COPY cp FROM STDIN', 'x\ty\n'),
+    (e) => e.code === '22P02' && e.message === 'invalid input syntax for type integer: "x"')
+  assert.throws(() => db.copyFrom('COPY cp TO STDOUT', ''), /copyFrom needs a COPY ... FROM STDIN/)
+  assert.throws(() => db.copyTo('SELECT 1'), /copyTo needs a COPY ... TO STDOUT/)
+  assert.strictEqual(db.prepare('SELECT count(*)::int AS n FROM cp').get().n, 6)
   ins.close()
   db.close()
   assert.throws(() => db.prepare('SELECT 1'), /not open/)

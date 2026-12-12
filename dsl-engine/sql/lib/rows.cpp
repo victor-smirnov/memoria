@@ -100,7 +100,7 @@ RowLayout::RowLayout(std::span<const SqlType> t): types(t.begin(), t.end())
         const Kind k = kind_of(ty.id);
         kinds.push_back(k);
         bytes_order.push_back(k == Kind::string && ty.id != TypeId::bpchar && ty.id != TypeId::array &&
-                              ty.id != TypeId::record && !is_reg(ty.id));
+                              ty.id != TypeId::record && ty.id != TypeId::jsonb && !is_reg(ty.id));
         slot.push_back(at);
         at += k == Kind::numeric ? 3 : 1;
         strings += k == Kind::string;
@@ -242,10 +242,20 @@ Expected<uint32_t> Rows::append(RowRef a, RowRef b)
             case Kind::integer: s[0] = uint64_t(v.i); break;
             case Kind::real: std::memcpy(s, &v.f, 8); break;
             case Kind::numeric: {
+                // The scale, and above it the kind, the long form and its sign
+                // (docs/sql-numeric-design.md, N4); a long value's digits in
+                // the batch's table.
+                s[2] = uint64_t(uint32_t(v.n.scale)) | uint64_t(v.n.kind) << 32 | uint64_t(v.n.is_long) << 40
+                       | uint64_t(v.n.negative) << 41;
+                if (v.n.is_long && v.n.kind == Numeric::Kind::finite) {
+                    LOGOS_TRY(uint32_t idx, bt->intern(std::string_view(v.n.lng.bytes, v.n.lng.size)));
+                    s[0] = idx;
+                    s[1] = 0;
+                    break;
+                }
                 const auto u = static_cast<unsigned __int128>(v.n.coef);
                 s[0] = uint64_t(u);
                 s[1] = uint64_t(u >> 64);
-                s[2] = uint64_t(uint32_t(v.n.scale));
                 break;
             }
             case Kind::string: {
@@ -282,8 +292,17 @@ Value Rows::cell_of(const Batch& b, const uint64_t* w, size_t c) const noexcept
         }
         case Kind::numeric: {
             Numeric n;
-            n.coef = static_cast<__int128>((static_cast<unsigned __int128>(s[1]) << 64) | s[0]);
             n.scale = int32_t(uint32_t(s[2]));
+            n.kind = Numeric::Kind(uint8_t(s[2] >> 32));
+            n.is_long = (s[2] >> 40) & 1;
+            n.negative = (s[2] >> 41) & 1;
+            if (n.is_long && n.kind == Numeric::Kind::finite) {
+                const std::string_view d = b.texts[uint32_t(s[0])];
+                n.lng = Numeric::Long{d.data(), uint32_t(d.size())};
+            }
+            else {
+                n.coef = static_cast<__int128>((static_cast<unsigned __int128>(s[1]) << 64) | s[0]);
+            }
             Value v = Value::of_numeric(n);
             v.type = t;   // numeric or interval
             return v;

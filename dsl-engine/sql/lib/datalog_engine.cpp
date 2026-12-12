@@ -24,6 +24,9 @@
 #include <memoria/sql/datalog_engine.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <cctype>
+#include <unordered_set>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -114,6 +117,7 @@ const std::map<std::string, DlFn, std::less<>>& dl_functors()
         {"to_number", DlFn::to_number}, {"to_string", DlFn::to_string}, {"to_unsigned", DlFn::to_unsigned},
         {"to_float", DlFn::to_float}, {"match", DlFn::match}, {"contains", DlFn::contains},
         {"true", DlFn::true_}, {"false", DlFn::false_}, {"not", DlFn::not_}, {"autoinc", DlFn::autoinc},
+        {"@pack", DlFn::pack}, {"@rf", DlFn::rec_field},
     };
     return m;
 }
@@ -581,6 +585,40 @@ struct DatalogEngine::Impl {
         return {proj, r.head.rel_id};
     }
 
+    // ---- choice-domain (V7.5)
+
+    // The keys' values each choice relation has taken.
+    std::vector<std::vector<std::unordered_set<std::string>>> chosen;
+
+    // Whether the tuple may go in: no tuple there has its values of a key.
+    // Taken, the values are the tuple's from then on.
+    bool choose(int rel, RowRef t)
+    {
+        const auto& keys = p().rels[size_t(rel)].choice;
+        if (keys.empty()) return true;
+        if (chosen.size() < rels.size()) chosen.resize(rels.size());
+        auto& sets = chosen[size_t(rel)];
+        sets.resize(keys.size());
+        std::vector<std::string> ks(keys.size());
+        for (size_t k = 0; k < keys.size(); k++) {
+            for (int c: keys[k]) {
+                const Value& v = t[size_t(c)];
+                if (v.type == TypeId::text) {
+                    const uint32_t len = uint32_t(v.s.size());
+                    ks[k].append(reinterpret_cast<const char*>(&len), 4);
+                    ks[k] += v.s;
+                }
+                else {
+                    const int64_t bits = v.type == TypeId::float8 ? std::bit_cast<int64_t>(v.f == 0 ? 0.0 : v.f) : v.i;
+                    ks[k].append(reinterpret_cast<const char*>(&bits), 8);
+                }
+            }
+            if (sets[k].contains(ks[k])) return false;
+        }
+        for (size_t k = 0; k < keys.size(); k++) sets[k].insert(std::move(ks[k]));
+        return true;
+    }
+
     // ---- evaluation
 
     Expected<void> run_rule(const Compiled& c)
@@ -592,6 +630,7 @@ struct DatalogEngine::Impl {
             for (const auto& v: t) {
                 if (v.null) return true;
             }
+            if (to.contains(t) || !choose(c.head, t)) return true;
             LOGOS_TRY(bool fresh, to.insert(t));
             if (fresh) stats.derived++;
             return true;
@@ -623,6 +662,7 @@ struct DatalogEngine::Impl {
             }
         }
         Relation& to = *rels[size_t(r.head.rel_id)];
+        if (!to.contains(t) && !choose(r.head.rel_id, t)) return true;
         LOGOS_TRY(bool fresh, to.insert(t));
         LOGOS_TRY(uint32_t row, to.row_of(t));
         to.set_edb(row, true);
@@ -985,6 +1025,13 @@ struct DatalogEngine::Impl {
         if (!ran) {
             return make_error(ErrorCode::INVALID_ARGUMENT, "a step before the program's first run");
         }
+        // A choice depends on the order the tuples come in: a deletion would
+        // have to choose again from what the others' choices left.
+        for (const auto& rel: p().rels) {
+            if (!rel.choice.empty()) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "relation '{}' is choice-domain: it is not incremental", rel.name);
+            }
+        }
         // The rows dead since the last step's outputs were read: a recursive
         // stratum's relations keep none (its rounds read windows of row
         // numbers), the others while they are fewer than the live.
@@ -1127,11 +1174,138 @@ struct DatalogEngine::Impl {
             if (v.type == TypeId::text) dl.ordinal(v.s);
         }
         Relation& r = *rels[size_t(rel)];
+        if (!r.contains(t) && !choose(rel, t)) return {};
         LOGOS_TRY(bool fresh, r.insert(t));
         (void)fresh;
         LOGOS_TRY(uint32_t row, r.row_of(t));
         r.set_edb(row, true);
         return {};
+    }
+
+    // A record's text as Soufflé writes it: `[f, ...]`, nil (V7.2).
+    std::string format_field(const std::string& rtype, const Value& v) const
+    {
+        if (rtype.empty() || v.null) return dl_format(v);
+        // An ADT's value (V7.3): `$B`, `$B(f, ...)`.
+        if (auto a = p().adts.find(rtype); a != p().adts.end()) {
+            const auto& names = a->second;
+            if (p().is_enum(rtype)) {
+                return v.i >= 0 && size_t(v.i) < names.size() ? "$" + names[size_t(v.i)] : dl_format(v);
+            }
+            auto tag = dl.field(v.i, 0);
+            if (!tag || tag->i < 0 || size_t(tag->i) >= names.size()) return dl_format(v);
+            const std::string b = "$" + names[size_t(tag->i)];
+            const auto& fs = p().records.at(b);
+            if (fs.size() == 1) return b;
+            std::string r = b + "(";
+            for (size_t i = 1; i < fs.size(); i++) {
+                auto f = dl.field(v.i, i);
+                if (!f) return dl_format(v);
+                if (i > 1) r += ", ";
+                r += format_field(fs[i].record, *f);
+            }
+            return r + ")";
+        }
+        auto it = p().records.find(rtype);
+        if (it == p().records.end()) return dl_format(v);
+        if (v.i == 0) return "nil";
+        std::string r = "[";
+        for (size_t i = 0; i < it->second.size(); i++) {
+            auto f = dl.field(v.i, i);
+            if (!f) return dl_format(v);
+            if (i) r += ", ";
+            r += format_field(it->second[i].record, *f);
+        }
+        return r + "]";
+    }
+
+    // A record read from its text (the facts'): its reference; the text after it in `s`.
+    std::optional<Value> parse_record(const std::string& rtype, std::string_view& s)
+    {
+        auto skip = [&] { while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1); };
+        skip();
+        std::vector<Value> vals;
+        if (auto a = p().adts.find(rtype); a != p().adts.end()) {
+            // `$B`, `$B(f, ...)` (V7.3).
+            if (s.empty() || s[0] != '$') return std::nullopt;
+            size_t e = 1;
+            while (e < s.size() && (std::isalnum(uint8_t(s[e])) || s[e] == '_' || s[e] == '?')) e++;
+            const auto b = s.substr(1, e - 1);
+            s.remove_prefix(e);
+            auto tag = std::ranges::find(a->second, b);
+            if (tag == a->second.end()) return std::nullopt;
+            const auto t = Value::of_int(TypeId::int8, int64_t(tag - a->second.begin()));
+            if (p().is_enum(rtype)) return t;
+            const auto& fs = p().records.at("$" + std::string(b));
+            vals.push_back(t);
+            if (fs.size() == 1) return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
+            skip();
+            if (s.empty() || s[0] != '(') return std::nullopt;
+            s.remove_prefix(1);
+            if (!parse_fields(fs, 1, ')', s, vals)) return std::nullopt;
+            return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
+        }
+        if (s.starts_with("nil")) {
+            s.remove_prefix(3);
+            return Value::of_int(TypeId::int8, 0);
+        }
+        auto it = p().records.find(rtype);
+        if (it == p().records.end() || s.empty() || s[0] != '[') return std::nullopt;
+        s.remove_prefix(1);
+        if (!parse_fields(it->second, 0, ']', s, vals)) return std::nullopt;
+        return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
+    }
+
+    // A record's fields from `from` on, separated by commas, up to `close`.
+    bool parse_fields(const std::vector<Attr>& fs, size_t from, char close, std::string_view& s, std::vector<Value>& vals)
+    {
+        auto skip = [&] { while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1); };
+        for (size_t i = from; i < fs.size(); i++) {
+            skip();
+            if (!fs[i].record.empty()) {
+                auto v = parse_record(fs[i].record, s);
+                if (!v) return false;
+                vals.push_back(*v);
+            }
+            else {
+                std::string_view tok;
+                if (!s.empty() && s[0] == '"') {
+                    const size_t e = s.find('"', 1);
+                    if (e == std::string_view::npos) return false;
+                    tok = s.substr(1, e - 1);
+                    s.remove_prefix(e + 1);
+                }
+                else {
+                    size_t e = 0;
+                    while (e < s.size() && s[e] != ',' && s[e] != close) e++;
+                    tok = s.substr(0, e);
+                    s.remove_prefix(e);
+                    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                }
+                auto v = dl_parse(type_of(fs[i].kind).id, tok);
+                if (!v) return false;
+                vals.push_back(*v);
+            }
+            skip();
+            const char want = i + 1 < fs.size() ? ',' : close;
+            if (s.empty() || s[0] != want) return false;
+            s.remove_prefix(1);
+        }
+        if (fs.size() <= from) {
+            skip();
+            if (s.empty() || s[0] != close) return false;
+            s.remove_prefix(1);
+        }
+        return true;
+    }
+
+    std::optional<Value> parse_field(const Attr& a, TypeId t, std::string_view text)
+    {
+        if (a.record.empty()) return dl_parse(t, text);
+        auto v = parse_record(a.record, text);
+        while (v && !text.empty() && (text[0] == ' ' || text[0] == '\t')) text.remove_prefix(1);
+        if (!text.empty()) return std::nullopt;
+        return v;
     }
 
     std::vector<std::string> lines(int rel, std::string_view delim) const
@@ -1157,7 +1331,7 @@ struct DatalogEngine::Impl {
             std::string line = k == 0 ? "()" : "";
             for (size_t c = 0; c < k; c++) {
                 if (c) line += delim;
-                line += dl_format(row[c]);
+                line += format_field(p().rels[size_t(rel)].attrs[c].record, row[c]);
             }
             out.push_back(std::move(line));
         }
@@ -1192,6 +1366,36 @@ Expected<void> DatalogEngine::add_tuple(std::string_view rel, std::span<const Va
     return impl_->insert(id, t);
 }
 
+std::string DatalogEngine::field_text(std::string_view rel, size_t attr, const Value& v) const
+{
+    const int id = impl_->p().find_rel(rel);
+    if (id < 0 || attr >= impl_->p().rels[size_t(id)].attrs.size()) return dl_format(v);
+    return impl_->format_field(impl_->p().rels[size_t(id)].attrs[attr].record, v);
+}
+
+Expected<std::vector<Value>> DatalogEngine::parse_tuple(std::string_view rel, std::span<const std::string_view> fields)
+{
+    const int id = impl_->p().find_rel(rel);
+    if (id < 0) {
+        return make_error(ErrorCode::NOT_FOUND, "relation '{}' is not declared", rel);
+    }
+    const auto& attrs = impl_->p().rels[size_t(id)].attrs;
+    const auto& types = impl_->rels[size_t(id)]->types();
+    if (fields.size() != attrs.size()) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "relation '{}' has {} attributes, not {}", rel, attrs.size(), fields.size());
+    }
+    std::vector<Value> t;
+    for (size_t c = 0; c < fields.size(); c++) {
+        auto v = impl_->parse_field(attrs[c], types[c].id, fields[c]);
+        if (!v) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "relation '{}': '{}' is not a {}", rel, fields[c],
+                              attrs[c].record.empty() ? std::string(to_string(attrs[c].kind)) : attrs[c].record);
+        }
+        t.push_back(*v);
+    }
+    return t;
+}
+
 Expected<void> DatalogEngine::load_inputs(const std::string& dir)
 {
     const auto& p = impl_->p();
@@ -1212,6 +1416,11 @@ Expected<void> DatalogEngine::load_inputs(const std::string& dir)
             path = std::filesystem::path(dir) / path;
         }
         const std::string delim = param("delimiter", "\t");
+        // M-R13: an empty one was found at 0 for ever (a loop until memory
+        // ran out).
+        if (delim.empty()) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "{}: an empty .input delimiter", rel.name);
+        }
         std::ifstream in(path);
         if (!in) {
             return make_error(ErrorCode::NOT_FOUND, "{}: cannot open the facts file {}", rel.name, path.string());
@@ -1246,7 +1455,7 @@ Expected<void> DatalogEngine::load_inputs(const std::string& dir)
                                   path.string(), ln, fields.size(), rel.name, rel.attrs.size());
             }
             for (size_t c = 0; c < fields.size(); c++) {
-                auto v = dl_parse(types[c].id, fields[c]);
+                auto v = impl_->parse_field(rel.attrs[c], types[c].id, fields[c]);
                 if (!v) {
                     return make_error(ErrorCode::PARSE_ERROR, "{}:{}: '{}' is not a {}", path.string(), ln, fields[c],
                                       to_string(rel.attrs[c].kind));
@@ -1289,7 +1498,7 @@ Expected<void> DatalogEngine::write_outputs(const std::string& dir, std::ostream
     for (size_t r = 0; r < p.rels.size(); r++) {
         const auto& rel = p.rels[r];
         if (rel.printsize) {
-            out << rel.name << "\t" << impl_->rels[r]->size() << "\n";
+            out << rel.name << "\t" << impl_->rels[r]->live() << "\n";   // as size() (M-R13: dead rows counted)
         }
         if (!rel.output) {
             continue;
@@ -1317,6 +1526,11 @@ Expected<void> DatalogEngine::write_outputs(const std::string& dir, std::ostream
         }
         for (const auto& l: impl_->lines(int(r), delim)) {
             f << l << "\n";
+        }
+        // A full disk is an error, not a short file (M-R13).
+        f.close();
+        if (!f) {
+            return make_error(ErrorCode::IO, "{}: cannot write {}", rel.name, path.string());
         }
     }
     return {};

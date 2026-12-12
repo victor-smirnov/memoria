@@ -748,8 +748,8 @@ public:
     {
         SeqSizeT rank = get_rank_neq(index, runs, idx, symbol);
         if (rank) {
-            SeqSizeT next_idx = select_fw_neq(index, runs, rank - SeqSizeT{1}, symbol).global_pos();
-            return idx + SeqSizeT{1} - next_idx;
+            SeqSizeT prev_idx = select_fw_neq(index, runs, rank - SeqSizeT{1}, symbol).global_pos();
+            return idx - prev_idx;
         }
         else {
             return idx + SeqSizeT{1};

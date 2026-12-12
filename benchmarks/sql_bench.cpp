@@ -21,11 +21,16 @@
 // Tables: a(id int PRIMARY KEY, g int, v float8, s text) and b(id int PRIMARY
 // KEY, w int), n rows each (g = id % 100, w = id % 7, s = 'row' || id); c(k int),
 // 1000 rows (k = 1, 101, ...); d(id int PRIMARY KEY, g int), indexed by g, filled
-// by `insert` (its runs after the first fail on the key: run it alone). With
+// by `insert` (its runs after the first fail on the key: run it alone); k, a's
+// columns without keys, filled by `copy-from*` (a's rows as COPY's text or binary,
+// made before q_run, given in 64 KiB chunks) and by `insert-select` (the same rows
+// by INSERT ... SELECT: the cost COPY is held to); `copy-to*` write a's rows to a
+// counting sink, beside `select-all` stepping them (docs/sql-copy-design.md, C5). With
 // `query`, that query once, inside `q_run` (callgrind --toggle-collect=*q_run*);
 // without, every query: the best of 5 runs, in ns per row of a.
 
 #include <memoria/sql/database.hpp>
+#include <memoria/sql/json.hpp>
 
 #include <fmt/format.h>
 
@@ -43,6 +48,10 @@ namespace {
 const std::vector<std::pair<std::string, std::string>> queries = {
     {"scan", "SELECT count(*) FROM a"},
     {"filter", "SELECT count(*) FROM a WHERE s LIKE 'row9%'"},
+    // `~` (docs/sql-regex-design.md, R4): a literal prefix, a class, an alternation.
+    {"regex-prefix", "SELECT count(*) FROM a WHERE s ~ '^row9'"},
+    {"regex-class", "SELECT count(*) FROM a WHERE s ~ '[0-9]{3}7$'"},
+    {"regex-alt", "SELECT count(*) FROM a WHERE s ~ 'row(12|345|9999)'"},
     {"join", "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE b.w = 3"},
     {"group", "SELECT g, count(*), sum(v), max(s) FROM a GROUP BY g"},
     {"sort", "SELECT id FROM a ORDER BY s DESC LIMIT 10"},
@@ -51,6 +60,9 @@ const std::vector<std::pair<std::string, std::string>> queries = {
     {"recursive", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100000) SELECT count(*) FROM r"},
     {"in", "SELECT count(*) FROM a WHERE id IN (SELECT id FROM b WHERE w = 1)"},
     {"rows", "SELECT id, s FROM a"},
+    // numeric's short form (docs/sql-numeric-design.md, N6): casts, a product,
+    // sums and an average (a division) per group, a comparison.
+    {"numeric", "SELECT g, sum(id::numeric * 1.5), avg(id::numeric) FROM a WHERE id::numeric > 10.5 GROUP BY g"},
     // Reads by an index (12.1, C5), beside the same query planned without it
     // (`+ 0` hides the column): the plan before.
     {"point", "SELECT s FROM a WHERE id = 54321"},
@@ -65,6 +77,20 @@ const std::vector<std::pair<std::string, std::string>> queries = {
     {"ixleft", "SELECT count(a.id) FROM c LEFT JOIN a ON a.id BETWEEN c.k AND c.k + 9"},
     {"ixleft-scan", "SELECT count(a.id) FROM c LEFT JOIN a ON a.id + 0 BETWEEN c.k AND c.k + 9"},
     {"insert", "INSERT INTO d SELECT id, g FROM a"},
+    // GIN (docs/sql-gin-design.md, G5): e(id, j jsonb) indexed by gin (j); the reads
+    // beside the scan (`|| '{}'` hides the column); n rows into f (gin) and into h (none).
+    {"gin-contains", "SELECT count(*) FROM e WHERE j @> '{\"k\": 7}'"},
+    {"gin-contains-scan", "SELECT count(*) FROM e WHERE j || '{}' @> '{\"k\": 7}'"},
+    {"gin-path", "SELECT count(*) FROM e WHERE j @@ '$.k == 7'"},
+    {"gin-path-scan", "SELECT count(*) FROM e WHERE j || '{}' @@ '$.k == 7'"},
+    {"gin-insert", "INSERT INTO f SELECT id, j FROM e"},
+    {"copy-from", "COPY k FROM STDIN"},
+    {"copy-from-binary", "COPY k FROM STDIN (FORMAT binary)"},
+    {"insert-select", "INSERT INTO k SELECT id, g, v, s FROM a"},
+    {"copy-to", "COPY a TO STDOUT"},
+    {"copy-to-binary", "COPY a TO STDOUT (FORMAT binary)"},
+    {"select-all", "SELECT id, g, v, s FROM a"},
+    {"jsonb-insert", "INSERT INTO h SELECT id, j FROM e"},
 };
 
 void check(const Expected<void>& r)
@@ -107,17 +133,64 @@ int main(int argc, char** argv)
     check(db->exec("INSERT INTO a " + gen + "SELECT n, n % 100, n * 0.5, 'row' || n FROM r"));
     check(db->exec("INSERT INTO b " + gen + "SELECT n, n % 7 FROM r"));
     check(db->exec("CREATE TABLE c(k int); CREATE TABLE d(id int PRIMARY KEY, g int); CREATE INDEX d_g ON d(g)"));
+    check(db->exec("CREATE TABLE k(id int, g int, v float8, s text)"));
     check(db->exec("INSERT INTO c WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 100 FROM r WHERE n < 99901) SELECT n FROM r"));
+    const bool jsonb = jsonb_supported();
+    if (jsonb) {
+        check(db->exec("CREATE TABLE e(id int PRIMARY KEY, j jsonb); CREATE TABLE f(id int PRIMARY KEY, j jsonb); "
+                       "CREATE TABLE h(id int PRIMARY KEY, j jsonb); CREATE INDEX e_j ON e USING gin (j); CREATE INDEX f_j ON f USING gin (j)"));
+        check(db->exec("INSERT INTO e " + gen + "SELECT n, jsonb_build_object('k', n % 1000, 'g', n % 100, 't', jsonb_build_array('x' || (n % 3))) FROM r"));
+    }
 
+    // COPY's data: a's rows in the format, by COPY TO.
+    auto copied = [&](const char* sql) {
+        std::string data;
+        auto st = db->prepare(sql);
+        if (!st) {
+            fmt::print(stderr, "{}\n", to_string(st.error()));
+            std::exit(1);
+        }
+        st->copy_streams({{}, [&](std::string_view b) -> Expected<void> {
+            data += b;
+            return {};
+        }});
+        // Not by q_run: outside the count.
+        if (auto r = st->step(); !r) {
+            fmt::print(stderr, "{}\n", to_string(r.error()));
+            std::exit(1);
+        }
+        return data;
+    };
+    std::string source;
+    size_t at = 0;
+    size_t sunk = 0;
     for (const auto& [name, sql]: queries) {
-        if ((!only.empty() && name != only) || (only.empty() && name == "insert")) continue;
+        const bool load = name.ends_with("insert") || name.starts_with("copy-from") || name == "insert-select";
+        if ((!only.empty() && name != only) || (only.empty() && load)) continue;
+        if (!jsonb && (name.starts_with("gin") || name.starts_with("jsonb"))) continue;
         auto st = db->prepare(sql);
         if (!st) {
             fmt::print(stderr, "{}: {}\n", name, to_string(st.error()));
             return 1;
         }
+        if (name.starts_with("copy-from")) {
+            source = copied(name.ends_with("binary") ? "COPY a TO STDOUT (FORMAT binary)" : "COPY a TO STDOUT");
+            st->copy_streams({[&]() -> Expected<std::optional<std::string_view>> {
+                if (at == source.size()) return std::optional<std::string_view>();
+                const size_t m = std::min<size_t>(65536, source.size() - at);
+                at += m;
+                return std::optional<std::string_view>(std::string_view(source).substr(at - m, m));
+            }, {}});
+        }
+        if (name.starts_with("copy-to")) {
+            st->copy_streams({{}, [&](std::string_view b) -> Expected<void> {
+                sunk += b.size();
+                return {};
+            }});
+        }
         if (!only.empty()) {
-            fmt::print("{} {} rows\n", name, q_run(*st));
+            const int64_t rows = q_run(*st);
+            fmt::print("{} {} rows, {} changed, {} bytes in, {} bytes out\n", name, rows, st->changes(), source.size(), sunk);
             return 0;
         }
         double best = 1e300;

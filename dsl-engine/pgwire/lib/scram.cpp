@@ -254,7 +254,7 @@ std::optional<std::string> ScramClient::final(std::string_view server_first)
     if (!r || !s || !i || !r->starts_with(nonce_)) return std::nullopt;
     auto salt = base64_decode(*s);
     int iterations = 0;
-    if (!salt || std::from_chars(i->data(), i->data() + i->size(), iterations).ec != std::errc{} || iterations < 1) return std::nullopt;
+    if (!salt || std::from_chars(i->data(), i->data() + i->size(), iterations).ec != std::errc{} || iterations < 1 || iterations > MAX_ITERATIONS) return std::nullopt;
     const auto sp = salted_password(password_, *salt, iterations);
     const auto client_key = hmac(sp, "Client Key");
     const auto stored_key = sha256(client_key);

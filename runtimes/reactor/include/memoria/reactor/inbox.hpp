@@ -266,14 +266,17 @@ public:
         wake_waiters();
     }
 
-    // The owner, after its event loop ended: what is left would never run.
-    template <typename Fn>
-    void for_each_left(Fn&& fn) const
+    // What is left when the queue goes away (the Smp's teardown, after
+    // every thread that sends): messages sent after close() would never run;
+    // each is undelivered(), oldest first (M-R20, M-R14's open item).
+    ~ThreadInbox() noexcept
     {
-        for (Message* m = head_.load(std::memory_order_acquire); m; m = m->next_out_) {
-            fn(m);
-        }
+        (void)receive([](Message* m) { m->undelivered(); });
     }
+
+    ThreadInbox() = default;
+    ThreadInbox(const ThreadInbox&) = delete;
+    ThreadInbox& operator=(const ThreadInbox&) = delete;
 
     InboxStats stats() const noexcept
     {
@@ -476,8 +479,16 @@ public:
             if (d.ovf_head && stopped(static_cast<int>(cpu))) {
                 pending_ -= d.ovf_length;
                 stats_.dropped += d.ovf_length;
+                Message* m = d.ovf_head;
                 d.ovf_head = d.ovf_tail = nullptr;
                 d.ovf_length = 0;
+                // Never processed: undelivered (M-R20).
+                while (m) {
+                    Message* next = m->next_out_;
+                    m->next_out_ = nullptr;
+                    m->undelivered();
+                    m = next;
+                }
             }
         }
     }

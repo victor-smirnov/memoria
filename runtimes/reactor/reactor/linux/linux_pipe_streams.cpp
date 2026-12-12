@@ -82,6 +82,10 @@ protected:
             }
         }
 
+        // Fibers waiting in read() or write() return 0 (M-R5: they were
+        // never woken).
+        fiber_io_message_.wake_all();
+
         return result;
     }
 
@@ -91,8 +95,11 @@ protected:
 
     Expected<IOHandle> detach_end()
     {
-        if (end_closed()) {
-            return handle_;
+        // An end that saw its end of stream still owns its fd: it is
+        // detached as any other (M-R5: it was handed out and still owned,
+        // and the destructor closed the caller's fd). A closed end has none.
+        if (op_closed_) {
+            return make_error(ErrorCode::CLOSED, "the pipe end is closed: nothing to detach");
         }
 
         op_closed_ = true;
@@ -130,7 +137,7 @@ public:
 
     virtual Expected<size_t> read(uint8_t* data, size_t size)
     {
-        while (!data_closed_)
+        while (!data_closed_ && !op_closed_)
         {
             ssize_t result = ::read(handle_, data, size);
             if (result >= 0) {
@@ -193,7 +200,7 @@ public:
 
     Expected<size_t> write_(const uint8_t* data, size_t size)
     {
-        while (!data_closed_)
+        while (!data_closed_ && !op_closed_)
         {
             ssize_t result = ::write(handle_, data, size);
             if (result >= 0) {

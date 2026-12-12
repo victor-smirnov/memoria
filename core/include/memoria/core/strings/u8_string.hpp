@@ -307,11 +307,11 @@ public:
         return content_.find_last_of(str, pos, count);
     }
 
-    size_t find_last_of(const char* str, size_t pos = 0) const {
+    size_t find_last_of(const char* str, size_t pos = NPOS) const {
         return content_.find_last_of(str, pos);
     }
 
-    size_t find_last_of(char codeunit, size_t pos = 0) const {
+    size_t find_last_of(char codeunit, size_t pos = NPOS) const {
         return content_.find_last_of(codeunit, pos);
     }
 
@@ -324,11 +324,11 @@ public:
         return content_.find_last_not_of(str, pos, count);
     }
 
-    size_t find_last_not_of(const char* str, size_t pos = 0) const {
+    size_t find_last_not_of(const char* str, size_t pos = NPOS) const {
         return content_.find_last_not_of(str, pos);
     }
 
-    size_t find_last_not_of(char codeunit, size_t pos = 0) const {
+    size_t find_last_not_of(char codeunit, size_t pos = NPOS) const {
         return content_.find_last_not_of(codeunit, pos);
     }
 
@@ -384,7 +384,9 @@ public:
             --end_idx;
         }
 
-        if (end_idx < length - 1){
+        // Signed (M-R15: -1 compared as SIZE_MAX, and an all-whitespace
+        // string stayed).
+        if (end_idx + 1 < static_cast<int64_t>(length)) {
             content_.erase(end_idx + 1);
         }
 
@@ -413,7 +415,7 @@ public:
     }
 
 
-    size_t rfind(const U8String& other, size_t pos = 0) const
+    size_t rfind(const U8String& other, size_t pos = NPOS) const
     {
         return content_.rfind(other.content_, pos);
     }
@@ -423,12 +425,12 @@ public:
         return content_.rfind(other, pos, count);
     }
 
-    size_t rfind(const CharT* other, size_t pos = 0) const
+    size_t rfind(const CharT* other, size_t pos = NPOS) const
     {
         return content_.rfind(other, pos);
     }
 
-    size_t rfind(CharT codeunit, size_t pos = 0) const
+    size_t rfind(CharT codeunit, size_t pos = NPOS) const
     {
         return content_.rfind(codeunit, pos);
     }
@@ -452,7 +454,7 @@ public:
     bool starts_with(const char* str) const
     {
         size_t str_length = std::char_traits<char>::length(str);
-        if (size() <= str_length)
+        if (size() >= str_length)
         {
             for (size_t c = 0; c < str_length; c++) {
                 if (content_[c] != str[c]) {
@@ -469,7 +471,7 @@ public:
 
     bool starts_with(const U8String& str) const
     {
-        if (size() <= str.size())
+        if (size() >= str.size())
         {
             for (size_t c = 0; c < str.size(); c++) {
                 if (content_[c] != str.content_[c]) {
@@ -486,7 +488,7 @@ public:
 
     bool ends_with(const U8String& str) const
     {
-        if (size() <= str.size())
+        if (size() >= str.size())
         {
             size_t offset = size() - str.size();
             for (size_t c = 0; c < str.size(); c++) {
@@ -505,7 +507,7 @@ public:
     bool ends_with(const char* str) const
     {
         size_t str_length = std::char_traits<char>::length(str);
-        if (size() <= str_length)
+        if (size() >= str_length)
         {
             size_t offset = size() - str_length;
             for (size_t c = 0; c < str_length; c++) {

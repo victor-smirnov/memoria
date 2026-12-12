@@ -19,6 +19,7 @@
 
 
 
+#include <memoria/prototypes/bt/container/bt_cw_leaf_common.hpp>
 #include <memoria/containers/set/set_names.hpp>
 #include <memoria/containers/set/set_tools.hpp>
 #include <memoria/containers/set/set_api_impl.hpp>
@@ -109,7 +110,8 @@ public:
 
     ChunkSharedPtr append(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()));
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(self.size()),
+                                        self.template ctr_batch_key_bytes<Key>());
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(self.size()));
@@ -121,7 +123,8 @@ public:
 
     ChunkSharedPtr prepend(this MyType& self, CtrBatchInputFn<CtrInputBuffer> producer)
     {
-        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0));
+        producer = ordered_batches<Key>(std::move(producer), self.ctr_key_bounds(0),
+                                        self.template ctr_batch_key_bytes<Key>());
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(0));
             LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
@@ -133,19 +136,21 @@ public:
     {
         // Before the mutation: a refused key leaves the snapshot usable.
         value_or_throw(self.ctr_check_key(before));
+        // `before` is a place, not a key of the set (Q-R2: a generic error
+        // inside the mutation failed the snapshot). INVALID_ARGUMENT before
+        // anything changes.
+        if (self.find(before)->is_found(before)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Set::insert(): {} is a key of the set; insert() takes the place of a key it has not "
+                "(upsert() a key it has)", before));
+        }
         producer = ordered_batches<Key>(std::move(producer),
-                                        self.ctr_key_bounds(self.find(before)->entry_offset()));
+                                        self.ctr_key_bounds(self.find(before)->entry_offset()),
+                                        self.template ctr_batch_key_bytes<Key>());
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
-
             LOGOS_TRY(auto iter, self.ctr_set_find(before));
-
-            if (iter->is_found(before)) {
-                MEMORIA_MAKE_GENERIC_ERROR("Requested key is found. Can't insert enties this way.").do_throw();
-            }
-            else {
-                LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
-                return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
-            }
+            LOGOS_TRY(auto jj, self.ctr_insert_batch(std::move(iter), producer));
+            return memoria_static_pointer_cast<CollectionChunkImplT>(jj);
         });
     }
 
@@ -155,6 +160,22 @@ public:
     bool upsert(this MyType& self, const KeyView& k)
     {
         value_or_throw(self.ctr_check_key(k));
+        self.template ctr_check_key_bytes<Key>(k);
+        // Q-R2: a key larger than a leaf failed the snapshot; refused
+        // before the mutation (as Map's entries).
+        if constexpr (!DataTypeTraits<Key>::isFixedSize) {
+            const size_t data_size = bt::ctr_view_data_size<Key>(k);
+            const int32_t leaf_size = value_or_throw(self.ctr_new_leaf_size());
+            if (data_size > static_cast<size_t>(leaf_size) / 8) {
+                const bool fits = value_or_throw(
+                    self.template ctr_entry_fits_empty_leaf<0>(set::KeyEntry<KeyView, CtrSizeT>(k)));
+                if (MMA_UNLIKELY(!fits)) {
+                    throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                        "Set::upsert(): a key of {} bytes does not fit a leaf of {} bytes of container {}",
+                        data_size, leaf_size, self.name()));
+                }
+            }
+        }
         return self.ctr_mutate([&]() -> Expected<bool> {
             LOGOS_TRY(auto iter, self.ctr_set_find(k));
 

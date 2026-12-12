@@ -46,8 +46,14 @@ llhttp_settings_t Client::make_settings() noexcept
 {
     llhttp_settings_t s;
     llhttp_settings_init(&s);
+    // The head's bytes, reason and fields (and again the trailers'), are
+    // limited (M-R7: they grew without one).
     s.on_status = [](llhttp_t* p, const char* at, std::size_t size) {
-        self(p).current_.reason.append(at, size);
+        Client& c = self(p);
+        if (!c.count_head(size)) {
+            return static_cast<int>(HPE_USER);
+        }
+        c.current_.reason.append(at, size);
         return 0;
     };
     s.on_header_field = [](llhttp_t* p, const char* at, std::size_t size) {
@@ -55,12 +61,18 @@ llhttp_settings_t Client::make_settings() noexcept
         if (c.in_value_) {
             c.end_field();
         }
+        if (!c.count_head(size + 32)) {
+            return static_cast<int>(HPE_USER);
+        }
         c.field_.append(at, size);
         return 0;
     };
     s.on_header_value = [](llhttp_t* p, const char* at, std::size_t size) {
         Client& c = self(p);
         c.in_value_ = true;
+        if (!c.count_head(size)) {
+            return static_cast<int>(HPE_USER);
+        }
         c.value_.append(at, size);
         return 0;
     };
@@ -71,6 +83,7 @@ llhttp_settings_t Client::make_settings() noexcept
     s.on_headers_complete = [](llhttp_t* p) {
         Client& c = self(p);
         c.headers_done_ = true;
+        c.head_bytes_ = 0;      // the trailers count anew
         c.current_.status = llhttp_get_status_code(p);
         c.current_.version_minor = p->http_minor;
         // A response to HEAD has no body whatever its headers say.
@@ -99,6 +112,7 @@ llhttp_settings_t Client::make_settings() noexcept
         c.complete_.push_back(std::move(c.current_));
         c.current_ = ClientResponse{};
         c.headers_done_ = false;
+        c.head_bytes_ = 0;
         return 0;
     };
     return s;
@@ -158,8 +172,40 @@ Expected<std::unique_ptr<Client>> Client::connect(const reactor::IPAddress& addr
     return std::unique_ptr<Client>(new Client(std::move(stream), tls, std::move(config), std::move(host)));
 }
 
+Expected<void> check_client_request(const ClientRequest& request, bool h1)
+{
+    if (request.method.empty() || !valid_header_name(request.method)) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "a request's method '{}' is not a token", request.method);
+    }
+    if (request.target.empty()) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "a request's target is empty");
+    }
+    for (char ch: request.target) {
+        auto u = static_cast<unsigned char>(ch);
+        if (u <= 0x20 || u == 0x7f) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "a request's target has a space or a control character");
+        }
+    }
+    for (auto& [name, value]: request.headers) {
+        if (!valid_header_name(name)) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "request header name '{}' is not a token", name);
+        }
+        if (!valid_header_value(value)) {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "the value of request header '{}' has CR, LF or NUL", name);
+        }
+        if ((h1 && (iequals(name, "host") || iequals(name, "content-length"))) ||
+            iequals(name, "transfer-encoding") || iequals(name, "connection") || iequals(name, "keep-alive") ||
+            iequals(name, "upgrade") || iequals(name, "proxy-connection"))
+        {
+            return make_error(ErrorCode::INVALID_ARGUMENT, "request header '{}' is the client's own", name);
+        }
+    }
+    return {};
+}
+
 Expected<void> Client::send(const ClientRequest& request)
 {
+    LOGOS_TRY_VOID(check_client_request(request, true));
     std::string text;
     text.reserve(256 + (request.chunked ? 0 : request.body.size()));
     text += request.method;
@@ -247,6 +293,9 @@ Expected<void> Client::read_some()
     {
         if (too_large_) {
             return make_error(ErrorCode::OUT_OF_SPACE, "a response from {} is larger than {} bytes", stream_->peer(), config_.max_body_bytes);
+        }
+        if (head_too_large_) {
+            return make_error(ErrorCode::OUT_OF_SPACE, "a response's head from {} is larger than {} bytes", stream_->peer(), config_.max_head_bytes);
         }
         return make_error(ErrorCode::PARSE_ERROR, "malformed response from {}: {}: {}", stream_->peer(),
                           llhttp_errno_name(err), llhttp_get_error_reason(&parser_));

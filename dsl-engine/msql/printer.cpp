@@ -89,9 +89,8 @@ void aligned(const ResultSet& rs, const PrintOptions& o, std::ostream& out)
     std::vector<bool> right(nc);
     for (size_t c = 0; c < nc; c++) {
         right[c] = is_numeric_oid(rs.types[c]);
-        if (!o.tuples_only) {
-            for (auto l: lines_of(rs.names[c])) w[c] = std::max(w[c], display_width(l));
-        }
+        // The header's width counts in tuples only too (psql's print_aligned_text).
+        for (auto l: lines_of(rs.names[c])) w[c] = std::max(w[c], display_width(l));
     }
     for (const auto& row: rs.rows) {
         for (size_t c = 0; c < nc; c++) {

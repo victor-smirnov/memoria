@@ -224,7 +224,11 @@ public:
 template <typename Ctx>
 Expected<void> bt::ChecksPart<Ctx>::ctr_check_tree(this const MyType& self, const CheckResultConsumerFn& fn)
 {
-
+    // A dropped container: no root (ctr_get_root_node() refuses it).
+    if (!self.root().isSet()) {
+        fn(CheckSeverity::ERROR, format_u8("No root node is specified for container {}", self.name()));
+        return {};
+    }
     auto root_res = self.ctr_get_root_node();
     LOGOS_TRY(auto loaded, self.ctr_check_loaded(root_res, self.root(), fn));
     if (!loaded) {

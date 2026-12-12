@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/store/lmdb/lmdb_store_readonly_snapshot.hpp>
 #include <memoria/store/lmdb/lmdb_store_writable_snapshot.hpp>
 
@@ -84,6 +85,7 @@ class LMDBStore:
     MDB_dbi data_db_{};
 
     mutable std::recursive_mutex store_mutex_;
+    WeakPtr<LMDBStoreWritableSnapshot<Profile>> active_writer_;
 public:
     // create store
     LMDBStore(U8String file_name, uint64_t file_size_mb):
@@ -141,16 +143,18 @@ public:
         superblock_->init(BASIC_BLOCK_SIZE);
 
         if (const int rc = mdb_txn_commit(transaction)) {
+            // A failed commit has aborted the transaction (M-R9: aborted
+            // again, LMDB freed the environment's write transaction twice).
             mdb_dbi_close(mdb_env_, system_db_);
             mdb_dbi_close(mdb_env_, data_db_);
-            mdb_txn_abort(transaction);
             mdb_env_close(mdb_env_);
             make_generic_error("Can't commit transaction, error = {}", mdb_strerror(rc)).do_throw();
         }
 
     }
 
-    // An inspection open reads blocks unvalidated (see validate_lmdb_block()).
+    // An inspection open: read-only; a block that fails its load validation is
+    // given only to reads in an InspectRawReads scope (docs/store-spec.md ST5).
     bool is_inspection() const noexcept {
         return inspection_;
     }
@@ -237,10 +241,25 @@ public:
         superblock_ = ptr_cast<Superblock>(::malloc(BASIC_BLOCK_SIZE));
         std::memcpy(superblock_, val.mv_data, BASIC_BLOCK_SIZE);
 
-        if (const int rc = mdb_txn_commit(transaction)) {
+        // The superblock's own size field is trusted by every snapshot
+        // (copies of that many bytes; M-R9: a damaged one overflowed the
+        // record's buffer at the first commit).
+        if (superblock_->superblock_size() != BASIC_BLOCK_SIZE) {
+            const auto damaged = superblock_->superblock_size();
+            ::free(superblock_);
+            superblock_ = nullptr;
             mdb_dbi_close(mdb_env_, system_db_);
             mdb_dbi_close(mdb_env_, data_db_);
             mdb_txn_abort(transaction);
+            mdb_env_close(mdb_env_);
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "the superblock says it is {} bytes, not {}", damaged, BASIC_BLOCK_SIZE).error());
+        }
+
+        if (const int rc = mdb_txn_commit(transaction)) {
+            // A failed commit has aborted the transaction (M-R9: aborted
+            // again, LMDB freed the environment's write transaction twice).
+            mdb_dbi_close(mdb_env_, system_db_);
+            mdb_dbi_close(mdb_env_, data_db_);
             mdb_env_close(mdb_env_);
             make_generic_error("Can't commit reead-only transaction, error = {}", mdb_strerror(rc)).do_throw();
         }
@@ -287,14 +306,26 @@ public:
         return ReadOnlySnapshotPtr{};
     }
 
-    virtual WritableSnapshotPtr begin()
+    WritableSnapshotPtr begin_writer() override { return begin(); }
+
+    WritableSnapshotPtr begin()
     {
+        // W4 (docs/write-transactions.md): LMDB's writer lock is the
+        // thread's, and a second begin() on it hung.
+        if (auto active = active_writer_.lock()) {
+            if (active->is_open_writer() && active->owner().thread == std::this_thread::get_id()) {
+                throw_error(make_error(ErrorCode::CONFLICT,
+                    "A write transaction of this store is already running on this thread"));
+            }
+        }
+
         auto ptr = snp_make_shared<LMDBStoreWritableSnapshot<Profile>>(
             this->shared_from_this(), mdb_env_, superblock_, system_db_, data_db_
         );
 
         ptr->post_init();
         ptr->finish_snapshot_opening();
+        active_writer_ = ptr;
         return std::move(ptr);
     }
 
@@ -318,10 +349,13 @@ public:
                 auto memblock = allocate_system<uint8_t>(mdb_block_size);
 
                 int fd = ::open(name.c_str(), O_RDONLY);
-                int rr = ::read(fd, memblock.get(), mdb_block_size);
+                if (fd < 0) {
+                    return false;   // M-R9: -1 was read, closed and compared unsigned
+                }
+                ssize_t rr = ::read(fd, memblock.get(), mdb_block_size);
                 ::close(fd);
 
-                if (rr < mdb_block_size) {
+                if (rr < 0 || static_cast<size_t>(rr) < mdb_block_size) {
                     return false;
                 }
 

@@ -71,6 +71,7 @@ public final class JdbcStatement {
                 Arrays.fill(params, UNSET);
             }
         }
+        conn.statements.add(this);
     }
 
     <T> T proxy(Class<T> iface) {
@@ -205,6 +206,7 @@ public final class JdbcStatement {
     public void close() throws SQLException {
         if (closed) return;
         closed = true;
+        conn.statements.remove(this);
         if (current != null) current.close();
         if (prepared != null) prepared.close();
         prepared = null;

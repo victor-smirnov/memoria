@@ -297,9 +297,12 @@ values:
   the fast path of linear reads.
 
 A cursor, a ref, a span and a range keep their leaves borrowed while they live
-(`MEMORIA_PKD_CHECKS` panics when a leaf they borrow changes). A cursor must not live through a
-mutation of its container: take what is needed first (`auto pos = lower_bound(c, k).position();
-erase(c, pos, ...)`), not in one expression with the mutation.
+(`MEMORIA_PKD_CHECKS` panics when a leaf they borrow changes in place). A cursor must not live
+through a mutation of its container: take what is needed first (`auto pos = lower_bound(c,
+k).position(); erase(c, pos, ...)`), not in one expression with the mutation. The check sees
+only a change in place: in a snapshot branched from a committed one the first write to a leaf
+copies it, and a cursor on the old copy reads the values of before without a diagnostic (Q-R17,
+open: a per-container mutation count in the cursor would see it).
 
 Errors are the virtual functions' (thrown, as the containers' API does today). Ranges over
 `Expected` steps come with the error-model change of L0 (section 9).

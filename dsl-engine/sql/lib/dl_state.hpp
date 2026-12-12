@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace memoria::sql {
 
@@ -58,6 +59,19 @@ struct DlState {
         }
         return it->second ? &*it->second : nullptr;
     }
+
+    // The records (docs/sql-engine-design.md, 5.2.1, V7.2): a record is a number,
+    // its reference, interned by its fields; 0 is nil, the first one 1, in the
+    // order the run makes them (Soufflé's record table). A record's fields are
+    // kept encoded: a tag ('i' int8, 'u' ubigint, 'f' float8, 's' text) and the
+    // value (8 bytes; a text's length, 4 bytes, and its bytes).
+    std::unordered_map<std::string, int64_t, TextHash, std::equal_to<>> record_ids;
+    std::vector<const std::string*> records{nullptr};
+
+    int64_t pack(const Value* fields, size_t n);
+    // The field i of a record, or nullopt (nil, a reference not made, i past its end).
+    std::optional<Value> field(int64_t ref, size_t i) const;
+    size_t arity(int64_t ref) const;
 
     int64_t ordinal(std::string_view s)
     {

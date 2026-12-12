@@ -58,6 +58,13 @@ struct Http3ClientConfig {
     // the connection.
     uint64_t stream_window_bytes{1024 * 1024};
     uint64_t connection_window_bytes{16 * 1024 * 1024};
+    // The bytes of a response's head (its fields, and again its trailers:
+    // name and value plus 32 each, as HPACK counts them) this client keeps;
+    // a larger one fails the response with OUT_OF_SPACE (M-R7: a server's
+    // fields were kept without a limit, and HPACK and QPACK references made
+    // a few bytes on the wire into megabytes).
+    std::size_t max_head_bytes{64 * 1024};
+
     // A stream's write() blocks while this much of its request body is not
     // yet acknowledged.
     std::size_t stream_output_bytes{64 * 1024};
@@ -139,7 +146,9 @@ class Http3Client {
 public:
     struct Impl;
 private:
-    std::unique_ptr<Impl> impl_;
+    // Shared with the streams, which may outlive the client (they hold it
+    // weakly and fail with ErrorCode::CLOSED once it is gone).
+    std::shared_ptr<Impl> impl_;
     explicit Http3Client(std::unique_ptr<Impl> impl) noexcept;
 public:
     ~Http3Client() noexcept;

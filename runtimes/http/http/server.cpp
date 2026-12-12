@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/fibers/scheduler.hpp>
 #include <memoria/http/server.hpp>
 
 #include "h1_connection.hpp"
@@ -357,7 +358,7 @@ public:
 
     Opening(Stream& stream, ServerCore& core):
         stream_(stream), core_(core),
-        deadline_(core.config.timeouts.header.count() > 0 ? Clock::now() + core.config.timeouts.header
+        deadline_(core.config.timeouts.header.count() > 0 ? fibers::detail::deadline_after(core.config.timeouts.header)
                                                            : Clock::time_point::max())
     {}
 
@@ -618,7 +619,7 @@ Expected<void> Server::stop(std::chrono::milliseconds drain)
     }
     {
         std::unique_lock<fibers::mutex> lock(s.core.mutex);
-        auto until = std::chrono::steady_clock::now() + drain;
+        auto until = fibers::detail::deadline_after(drain);
         while (s.live_connections() > 0 && std::chrono::steady_clock::now() < until) {
             s.core.changed.wait_until(lock, until);
         }

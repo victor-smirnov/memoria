@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 #include <memoria/core/meta/list.hpp>
 #include <memoria/core/tools/reflection.hpp>
@@ -305,9 +306,13 @@ public:
     Expected<void> validate_metadata_slots() const
     {
         static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
+        // A root's metadata slots are all read without a check (properties,
+        // references, the root metadata): all required (M-R3: an empty one
+        // aliased the next slot).
+        const bool root = is_root();
         return ForEach<0, StreamsStart>::process_expected_fn([&](auto idx) {
             using T = meta::at<idx, MetadataTypesList>;
-            return validate_packed_slot<T>(&allocator_, idx);
+            return validate_packed_slot<T>(&allocator_, idx, root);
         });
     }
 
@@ -478,6 +483,15 @@ public:
         static bool process(DeserializationData& buf, PackedAllocator* allocator)
         {
             using T = meta::at<Idx, List>;
+            // Bounded (M-R20): nothing after an overrun; a segment the
+            // layout does not have is one.
+            if (buf.overrun) {
+                return true;
+            }
+            if (Idx >= allocator->elements()) {
+                buf.refuse("a node's metadata segment the layout does not have");
+                return true;
+            }
             if (!allocator->is_empty(Idx))
             {
                 T* value = get<T>(allocator, Idx);
@@ -501,6 +515,9 @@ public:
         next_leaf_id_ = BlockID{};
 
         allocator()->deserialize(buf);
+        if (buf.overrun) {
+            return;
+        }
 
         return ForEach<0, StreamsStart>::process(DeserializeFn<MetadataTypesList>(), buf, allocator());
     }
@@ -585,7 +602,9 @@ public:
     using BranchNodeEntry = typename Types::BranchNodeEntry;
     using Position = typename Types::Position;
 
-    using Value = typename Types::ID;
+    // A child's ID and hash (docs/merkle-design.md 2.3).
+    using ChildID = typename Types::ID;
+    using Value = ChildRef<ChildID>;
 
     template <template <typename> class, typename>
     friend class NodePageAdaptor;
@@ -758,6 +777,7 @@ public:
 
         auto size = this->size();
 
+        // Each child's ID, then its hash (docs/merkle-design.md 2.3).
         FieldFactory<Value>::serialize(buf, values(), size);
     }
 
@@ -775,8 +795,10 @@ public:
 
         for (size_t c = 0; c < size; c++)
         {
-            auto actual_id = id_resolver->resolve_id(child_ids[c]);
-            FieldFactory<Value>::serialize(buf, actual_id);
+            ChildID actual_id = id_resolver->resolve_id(child_ids[c].id());
+            FieldFactory<ChildID>::serialize(buf, actual_id);
+            FieldFactory<uint64_t>::serialize(buf, child_ids[c].hash().lo);
+            FieldFactory<uint64_t>::serialize(buf, child_ids[c].hash().hi);
         }
     }
 
@@ -791,8 +813,8 @@ public:
 
         for (size_t c = 0; c < size; c++)
         {
-            auto memref_id = id_resolver->resolve_id(child_ids[c]);
-            child_ids[c] = memref_id;
+            auto memref_id = id_resolver->resolve_id(child_ids[c].id());
+            child_ids[c].set_id_keep_hash(memref_id);
         }
     }
 
@@ -808,6 +830,16 @@ public:
         }
     }
 
+    template <typename Fn>
+    void for_each_child_ref(Fn&& fn)
+    {
+        auto size = this->size();
+        Value* refs = values();
+        for (size_t c = 0; c < size; c++) {
+            fn(refs[c]);
+        }
+    }
+
     struct DeserializeFn {
         template <typename StreamObj, typename DeserializationData>
         void stream(StreamObj* obj, DeserializationData* buf)
@@ -820,8 +852,15 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::template deserialize<RootMetadataList>(buf);
+        if (buf.overrun || allocator()->elements() < ValuesBlockIdx + 1) {
+            buf.refuse("a branch's streams the layout does not have");
+            return;
+        }
 
         Dispatcher::dispatchNotEmpty(allocator(), DeserializeFn(), &buf);
+        if (buf.overrun) {
+            return;
+        }
 
         auto size = this->size();
 
@@ -908,14 +947,23 @@ public:
             return data.total;
         }
 
-        virtual void deserialize(const void* buf, size_t buf_size, BlockType* block) const
+        virtual Expected<void> deserialize(const void* buf, size_t buf_size, BlockType* block, size_t block_size) const
         {
             MyType* node = ptr_cast<MyType>(block);
 
             DeserializationData data;
             data.buf = ptr_cast<const char>(buf);
+            data.end = data.buf + buf_size;
+            data.dst_begin = ptr_cast<const char>(block);
+            data.dst_end = data.dst_begin + block_size;
 
             node->deserialize(data);
+            if (MMA_UNLIKELY(data.overrun)) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "a serialized block of {} bytes, its block of {} bytes: {}",
+                    buf_size, block_size, data.why ? data.why : "overrun");
+            }
+            return {};
         }
 
         virtual void cow_resolve_ids(BlockType* block, const IDValueResolver* id_resolver) const
@@ -953,6 +1001,14 @@ public:
         ) const {
             MyType* node = ptr_cast<MyType>(block);
             node->for_each_child_node(callback);
+        }
+
+        virtual void for_each_child_ref(
+                BlockType* block,
+                std::function<void (ChildRef<BlockID>&)> fn
+        ) const {
+            MyType* node = ptr_cast<MyType>(block);
+            node->for_each_child_ref(fn);
         }
     };
 

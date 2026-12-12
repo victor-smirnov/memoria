@@ -19,6 +19,7 @@
 // barrier of a commit is the failing one in turn; with a small cache
 // (MEMORIA_SWMR_CACHE_BOUND) the mutations' write-backs too.
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/introspect/store/registry.hpp>
@@ -118,13 +119,8 @@ private:
 // Whether the store refuses writers (refuse_writers(): E59, HS8).
 bool writers_refused(const SharedPtr<ISWMRStore<CoreApiProfile>>& st)
 {
-    try {
-        st->begin()->rollback();
-        return false;
-    }
-    catch (const std::exception& ex) {
-        return std::string(ex.what()).find("takes no writers") != std::string::npos;
-    }
+    auto r = st->write([](auto& ctx) { ctx.abort(make_error(ErrorCode::CONFLICT, "a probe")); });
+    return !r && to_string(r.error()).find("takes no writers") != std::string::npos;
 }
 
 Entries read(const SharedPtr<ISWMRStoreReadOnlySnapshot<CoreApiProfile>>& snp)
@@ -149,7 +145,8 @@ std::string check(const SharedPtr<ISWMRStore<CoreApiProfile>>& st)
     return errors;
 }
 
-void change(const SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>>& snp, int c, Entries& model)
+template <typename Snp>
+void change(Snp& snp, int c, Entries& model)
 {
     auto map = find<MapT>(snp, map_id());
     for (int64_t k = 0; k < 400; k++) {
@@ -182,14 +179,16 @@ TEST_CASE("an I/O error in a commit fails it; the store goes on after a rollback
 
             Entries model, durable;
             {
-                auto snp = st->begin();
-                create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    create(snp, MapT(), map_id());
+                }));
             }
             for (int c = 0; c < 3; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(c == 1 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(c == 1 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    change(snp, c, model);
+                }));
                 if (c == 1) {
                     durable = model;
                 }
@@ -204,20 +203,25 @@ TEST_CASE("an I/O error in a commit fails it; the store goes on after a rollback
                 // With a small cache the error may come in a mutation (an
                 // eviction's write-back) as well as in the commit.
                 // (begin() too: its reads evict).
-                SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>> snp;
                 Entries scratch = model;
+                // A failed mutation throws out of write(), a failed commit
+                // is its error; write() rolls back either way.
                 try {
-                    snp = st->begin();
-                    change(snp, 10, scratch);
-                    snp->commit(cp);
-                    model = std::move(scratch);
+                    auto r = st->write([&](auto& snp) {
+                        snp.set_consistency_point(cp);
+                        change(snp, 10, scratch);
+                    });
+                    if (r) {
+                        model = std::move(scratch);
+                    }
+                    else {
+                        INFO(to_string(r.error()));
+                        failed = true;
+                    }
                 }
                 catch (const std::exception& ex) {
                     INFO(ex.what());
                     failed = true;
-                    if (snp) {
-                        snp->rollback();
-                    }
                 }
             }
             fail = 0;
@@ -239,9 +243,10 @@ TEST_CASE("an I/O error in a commit fails it; the store goes on after a rollback
             // The store goes on.
             REQUIRE(read(st->open()) == model);
             for (int c = 20; c < 23; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(c == 21 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(c == 21 ? ConsistencyPoint::YES : ConsistencyPoint::NO);
+                    change(snp, c, model);
+                }));
             }
             REQUIRE(read(st->open()) == model);
             const std::string errors = check(st);
@@ -296,34 +301,41 @@ TEST_CASE("an I/O error in a read fails the snapshot; the store goes on after a 
 
             Entries model;
             {
-                auto snp = st->begin();
-                create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    create(snp, MapT(), map_id());
+                }));
             }
             for (int c = 0; c < 3; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    change(snp, c, model);
+                }));
             }
 
             const uint64_t start = reads;
             read_fail = start + fail_at;
             bool failed = false;
             {
-                SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>> snp;
                 Entries scratch = model;
+                // A failed mutation throws out of write(), a failed commit
+                // is its error; write() rolls back either way.
                 try {
-                    snp = st->begin();
-                    change(snp, 10, scratch);
-                    snp->commit(ConsistencyPoint::YES);
-                    model = std::move(scratch);
+                    auto r = st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        change(snp, 10, scratch);
+                    });
+                    if (r) {
+                        model = std::move(scratch);
+                    }
+                    else {
+                        INFO(to_string(r.error()));
+                        failed = true;
+                    }
                 }
                 catch (const std::exception& ex) {
                     INFO(ex.what());
                     failed = true;
-                    if (snp) {
-                        snp->rollback();
-                    }
                 }
             }
             read_fail = 0;
@@ -333,9 +345,10 @@ TEST_CASE("an I/O error in a read fails the snapshot; the store goes on after a 
 
             REQUIRE(read(st->open()) == model);
             for (int c = 20; c < 22; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    change(snp, c, model);
+                }));
             }
             REQUIRE(read(st->open()) == model);
             const std::string errors = check(st);
@@ -382,14 +395,16 @@ TEST_CASE("a write that lands and fails: a crash after the rollback opens the la
 
             Entries model;
             {
-                auto snp = st->begin();
-                create(snp, MapT(), map_id());
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    create(snp, MapT(), map_id());
+                }));
             }
             for (int c = 0; c < 2; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(ConsistencyPoint::YES);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    change(snp, c, model);
+                }));
             }
             const Entries durable = model;
 
@@ -397,19 +412,25 @@ TEST_CASE("a write that lands and fails: a crash after the rollback opens the la
             fail = start + fail_at;
             bool failed = false;
             {
-                SharedPtr<ISWMRStoreWritableSnapshot<CoreApiProfile>> snp;
                 Entries scratch = model;
+                // A failed mutation throws out of write(), a failed commit
+                // is its error; write() rolls back either way.
                 try {
-                    snp = st->begin();
-                    change(snp, 10, scratch);
-                    snp->commit(ConsistencyPoint::YES);
-                    model = std::move(scratch);
-                }
-                catch (const std::exception&) {
-                    failed = true;
-                    if (snp) {
-                        snp->rollback();
+                    auto r = st->write([&](auto& snp) {
+                        snp.set_consistency_point(ConsistencyPoint::YES);
+                        change(snp, 10, scratch);
+                    });
+                    if (r) {
+                        model = std::move(scratch);
                     }
+                    else {
+                        INFO(to_string(r.error()));
+                        failed = true;
+                    }
+                }
+                catch (const std::exception& ex) {
+                    INFO(ex.what());
+                    failed = true;
                 }
             }
             fail = 0;
@@ -425,9 +446,10 @@ TEST_CASE("a write that lands and fails: a crash after the rollback opens the la
 
             // Commits on, without consistency points: blocks reused.
             for (int c = 30; c < 36; c++) {
-                auto snp = st->begin();
-                change(snp, c, model);
-                snp->commit(ConsistencyPoint::NO);
+                value_or_throw(st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::NO);
+                    change(snp, c, model);
+                }));
             }
             REQUIRE(read(st->open()) == model);
 
@@ -469,10 +491,11 @@ TEST_CASE("a header that can't be invalidated: no writers until a reopen", "[sto
         auto st = create_device_swmr_store(std::move(device), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            create(snp, MapT(), map_id());
-            change(snp, 0, model);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), map_id());
+                change(snp, 0, model);
+            }));
         }
         const Entries durable = model;
 
@@ -481,17 +504,20 @@ TEST_CASE("a header that can't be invalidated: no writers until a reopen", "[sto
         flaky->set_lands(true);
         bool refused = false;
         {
-            auto snp = st->begin();
+            // The rollback's own failure: the internal writer handle
+            // (write() does not report it over the commit's error;
+            // docs/write-transactions.md).
+            auto snp = ::memoria::store::internal::begin(*st);
             Entries scratch = model;
             change(snp, 1, scratch);
             fail = ops + 1;     // the commit's first write fails
             try {
-                snp->commit(ConsistencyPoint::YES);
+                ::memoria::store::internal::commit(snp, ConsistencyPoint::YES);
             }
             catch (const std::exception&) {
                 fail = ops + 1;   // the rollback's invalidation write fails too
                 try {
-                    snp->rollback();
+                    ::memoria::store::internal::rollback(snp);
                 }
                 catch (const std::exception&) {
                     refused = true;
@@ -501,8 +527,10 @@ TEST_CASE("a header that can't be invalidated: no writers until a reopen", "[sto
         fail = 0;
         if (refused) {
             try {
-                auto w = st->begin();
-                FAIL("a writer began after the failed invalidation");
+                (void)(st->write([&](auto& w) {
+                    FAIL("a writer began after the failed invalidation");
+                    w.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+                }));
             }
             catch (const std::exception& ex) {
                 CHECK(std::string(ex.what()).find("takes no writers") != std::string::npos);
@@ -554,14 +582,16 @@ TEST_CASE("a torn write of close()'s header keeps the last consistency point", "
         auto st = create_device_swmr_store(std::make_unique<RamDevice>(region.span(), 4ull << 20), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), map_id());
+            }));
         }
         for (int c = 0; c < 3; c++) {
-            auto snp = st->begin();
-            change(snp, c, model);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                change(snp, c, model);
+            }));
         }
         const std::vector<uint8_t> before(region.span().begin(), region.span().end());
         st->close();
@@ -610,29 +640,35 @@ TEST_CASE("a growth the device fails is reported as its error", "[store][swmr]")
         auto st = create_device_swmr_store(std::move(device), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            create(snp, MapT(), map_id());
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), map_id());
+            }));
         }
         flaky->set_grow_fails(true);
         uint64_t code = 0;
         for (int c = 0; c < 200 && !code; c++) {
-            auto snp = st->begin();
             Entries scratch = model;
             try {
-                change(snp, 100 + c, scratch);
-                auto map = find<MapT>(snp, map_id());
-                for (int64_t k = 0; k < 5000; k++) {
-                    map->upsert_key(c * 10000 + k, k);
-                    scratch[c * 10000 + k] = k;
+                auto r = st->write([&](auto& snp) {
+                    snp.set_consistency_point(ConsistencyPoint::YES);
+                    change(snp, 100 + c, scratch);
+                    auto map = find<MapT>(snp, map_id());
+                    for (int64_t k = 0; k < 5000; k++) {
+                        map->upsert_key(c * 10000 + k, k);
+                        scratch[c * 10000 + k] = k;
+                    }
+                });
+                if (r) {
+                    model = std::move(scratch);
                 }
-                snp->commit(ConsistencyPoint::YES);
-                model = std::move(scratch);
+                else {
+                    code = static_cast<uint64_t>(error_code(r.error()));
+                }
             }
             catch (const ErrorException& ex) {
                 code = static_cast<uint64_t>(error_code(ex.error()));
                 INFO(ex.what());
-                snp->rollback();
             }
         }
         CHECK(code == static_cast<uint64_t>(ErrorCode::IO));
@@ -659,34 +695,29 @@ TEST_CASE("a failed barrier: no writers until a reopen", "[store][swmr]")
         auto st = create_device_swmr_store(std::move(device), kind);
         Entries model;
         {
-            auto snp = st->begin();
-            create(snp, MapT(), map_id());
-            change(snp, 0, model);
-            snp->commit(ConsistencyPoint::YES);
+            value_or_throw(st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                create(snp, MapT(), map_id());
+                change(snp, 0, model);
+            }));
         }
         const Entries durable = model;
         {
-            auto snp = st->begin();
             Entries scratch = model;
-            change(snp, 1, scratch);
-            flaky->fail_next_barrier();
-            bool failed = false;
-            try {
-                snp->commit(ConsistencyPoint::YES);
-            }
-            catch (const std::exception&) {
-                failed = true;
-                try { snp->rollback(); } catch (const std::exception&) {}
-            }
-            CHECK(failed);
+            auto r = st->write([&](auto& snp) {
+                snp.set_consistency_point(ConsistencyPoint::YES);
+                change(snp, 1, scratch);
+                flaky->fail_next_barrier();
+            });
+            CHECK_FALSE(r.has_value());
         }
+        // A writer can't begin: write()'s error.
         std::string what;
-        try {
-            auto w = st->begin();
-            w->rollback();
-        }
-        catch (const std::exception& ex) {
-            what = ex.what();
+        auto refused = st->write([&](auto& w) {
+            w.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+        });
+        if (!refused) {
+            what = to_string(refused.error());
         }
         INFO(what);
         CHECK(what.find("a barrier failed") != std::string::npos);

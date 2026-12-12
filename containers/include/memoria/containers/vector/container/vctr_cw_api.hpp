@@ -18,6 +18,7 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/container/bt_cw_leaf_common.hpp>
 #include <memoria/containers/vector/vctr_names.hpp>
 
 #include <memoria/core/container/container.hpp>
@@ -69,8 +70,20 @@ public:
     using CollectionChunkTypes = typename collection::CtrApiRPart<Ctx>::CollectionChunkTypes;
     using CollectionChunkImplT = typename collection::CtrApiRPart<Ctx>::CollectionChunkImplT;
 
+    // An insert's position is in [0, size] (Q-R17: past the end it was an
+    // append, where remove() and set() refuse a position out of range).
+    void check_insert_at(this const MyType& self, CtrSizeT at)
+    {
+        const CtrSizeT size = self.size();
+        if (MMA_UNLIKELY(at > size)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Vector::insert(): position {} is not in [0, {}]", at, size));
+        }
+    }
+
     ChunkSharedPtr insert(this MyType& self, CtrSizeT at, CtrInputBuffer& buffer)
     {
+        self.check_insert_at(at);
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
@@ -82,6 +95,7 @@ public:
 
     ChunkSharedPtr insert(this MyType& self, CtrSizeT at, CtrBatchInputFn<CtrInputBuffer> producer)
     {
+        self.check_insert_at(at);
         return self.ctr_mutate([&]() -> Expected<ChunkSharedPtr> {
 
             LOGOS_TRY(auto iter, self.ctr_seek_entry(at));
@@ -104,8 +118,47 @@ public:
     };
 
 
+    // Q-R2: past the end the value was written past the leaf's data (a
+    // fixed-size one into the leaf's padding, a Varchar's offsets out of
+    // bounds); a value larger than a leaf failed the snapshot. Both are
+    // refused before the mutation, INVALID_ARGUMENT.
+    // An entry of one value (the leaf's size substream, then the value):
+    // what an empty leaf is tried with.
+    template <typename T>
+    class ValueEntry {
+        const T& value_;
+        CtrSizeT zero_{};
+    public:
+        ValueEntry(const T& value): value_(value) {}
+
+        const auto& get(bt::StreamTag<0>, bt::StreamTag<0>, size_t) const {
+            return zero_;
+        }
+        const auto& get(bt::StreamTag<0>, bt::StreamTag<1>, size_t) const {
+            return value_;
+        }
+    };
+
     void set(this MyType& self, CtrSizeT pos, ViewType view)
     {
+        const CtrSizeT size = self.size();
+        if (MMA_UNLIKELY(pos >= size)) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                "Vector::set(): position {} is not in [0, {})", pos, size));
+        }
+        if constexpr (!DataTypeTraits<ValueDataType>::isFixedSize) {
+            const size_t data_size = bt::ctr_view_data_size<ValueDataType>(view);
+            const int32_t leaf_size = value_or_throw(self.ctr_new_leaf_size());
+            if (data_size > static_cast<size_t>(leaf_size) / 8) {
+                const bool fits = value_or_throw(
+                    self.template ctr_entry_fits_empty_leaf<0>(ValueEntry<ViewType>(view)));
+                if (MMA_UNLIKELY(!fits)) {
+                    throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                        "Vector::set(): a value of {} bytes does not fit a leaf of {} bytes of container {}",
+                        data_size, leaf_size, self.name()));
+                }
+            }
+        }
         return self.ctr_mutate([&]() -> Expected<void> {
             LOGOS_TRY(auto iter, self.ctr_seek_entry(pos));
 

@@ -85,7 +85,7 @@ struct convert<memoria::UUID> {
         if (!node.IsScalar())
             return false;
 
-        rhs = memoria::UUID::parse(node.Scalar().c_str());
+        rhs = value_or_throw(memoria::UUID::parse(node.Scalar().c_str()));
 
         return true;
     }

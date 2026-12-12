@@ -369,10 +369,17 @@ class Database extends EventEmitter {
       try { [st, next] = this._handle().prepare(buf, offset) } catch (e) { throw sqlError(e) }
       if (!st) break
       try {
-        if (values && results.length) {
-          const e = new Error('cannot insert multiple commands into a prepared statement')
-          e.code = '42601'
-          throw e
+        if (values && results.length === 0) {
+          // node-postgres's: refused before anything runs (review Q-R10: the
+          // first statement had run).
+          let more
+          try { [more] = this._handle().prepare(buf, next) } catch (e) { more = true }
+          if (more) {
+            if (more !== true) more.close()
+            const e = new Error('cannot insert multiple commands into a prepared statement')
+            e.code = '42601'
+            throw e
+          }
         }
         st.bind((values || []).map(prepareValue))
         const raw = st.run()
@@ -387,6 +394,43 @@ class Database extends EventEmitter {
     }
     if (results.length === 0) return { command: null, rowCount: null, oid: null, rows: [], fields: [] }
     return results.length === 1 ? results[0] : results
+  }
+
+  // COPY ... FROM STDIN (docs/sql-copy-design.md) with `source` its data: a
+  // string, a Buffer, or an iterable of them (an array, a generator).
+  // {changes, command}. What the source throws ends the COPY (57014), the
+  // error's cause.
+  copyFrom (sql, source) {
+    const one = typeof source === 'string' || source instanceof Uint8Array
+    const it = (one ? [source] : source)[Symbol.iterator]()
+    return this._copy(sql, 1, () => {
+      const r = it.next()
+      return r.done ? null : r.value
+    }, null)
+  }
+
+  // COPY ... TO STDOUT: its data to `sink`, a Buffer a row; without one,
+  // all of it as `data` (a Buffer). {changes, command[, data]}.
+  copyTo (sql, sink) {
+    const chunks = []
+    const r = this._copy(sql, 2, null, sink || ((b) => chunks.push(b)))
+    if (!sink) r.data = Buffer.concat(chunks)
+    return r
+  }
+
+  _copy (sql, direction, reader, writer) {
+    const st = this.prepare(sql)
+    try {
+      if (st._st.copyDirection() !== direction) {
+        throw new TypeError(direction === 1 ? 'copyFrom needs a COPY ... FROM STDIN' : 'copyTo needs a COPY ... TO STDOUT')
+      }
+      let raw
+      try { raw = st._st.copyRun(reader, writer) } catch (e) { throw sqlError(e) }
+      this._notices(raw.notices)
+      return { changes: raw.changes, command: raw.tag }
+    } finally {
+      st.close()
+    }
   }
 
   checkpoint () {

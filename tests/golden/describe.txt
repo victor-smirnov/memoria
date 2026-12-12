@@ -7,8 +7,8 @@ memoria::Set<memoria::FixedArray<16> > for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::FixedArray<16> x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -46,8 +46,8 @@ memoria::Set<memoria::Varchar> for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::Varchar x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -84,8 +84,8 @@ memoria::Set<memoria::UUID> for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::UUID x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -123,8 +123,8 @@ memoria::Vector<memoria::Varchar> for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -161,8 +161,8 @@ memoria::Vector<memoria::UTinyInt> for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UTinyInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::UTinyInt x0: memoria::PackedEmptyStruct<memoria::UTinyInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -201,8 +201,8 @@ memoria::Map<memoria::Varchar, memoria::Varchar> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -238,8 +238,8 @@ memoria::Map<memoria::BigInt, memoria::Varchar> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -280,8 +280,8 @@ memoria::Multimap<memoria::Varchar, memoria::Varchar> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -317,8 +317,8 @@ memoria::Map<memoria::BigInt, memoria::BigInt> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::BigInt x0: memoria::PackedEmptyStruct<memoria::BigInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -355,8 +355,8 @@ memoria::Map<memoria::UID256, memoria::UID256> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID256 x0: memoria::PackedEmptyStruct<memoria::UID256, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -393,8 +393,8 @@ memoria::Map<memoria::UID256, memoria::UID64> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID64, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID64 x0: memoria::PackedEmptyStruct<memoria::UID64, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -436,8 +436,8 @@ memoria::Multimap<memoria::BigInt, memoria::UTinyInt> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -478,8 +478,8 @@ memoria::Multimap<memoria::UUID, memoria::UTinyInt> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -520,8 +520,8 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -557,8 +557,8 @@ memoria::Map<memoria::BigInt, memoria::WritDoc> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -594,8 +594,8 @@ memoria::Map<memoria::WritKey, memoria::WritDoc> for CowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -630,8 +630,8 @@ memoria::Set<memoria::WritKey> for CowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -674,8 +674,8 @@ memoria::Multimap<memoria::WritKey, memoria::UBigInt> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -716,8 +716,8 @@ memoria::Multimap<memoria::RowId, memoria::UTinyInt> for CowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -752,8 +752,8 @@ memoria::AllocationMap for CowProfile
     stream 0 group 1: leaf { memoria::PkdAllocationMap<memoria::PkdAllocationMapTypes> @0 } -> branch 1 SUM long unsigned int x9: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 9, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::AllocationMap> >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::AllocationMap> >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::AllocationMap> >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::AllocationMap> >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -790,8 +790,8 @@ memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> > for CowProf
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::CowBlockID<memoria::UID256>, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::CowBlockID<memoria::UID256> x0: memoria::PackedEmptyStruct<memoria::CowBlockID<memoria::UID256>, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> > > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> > > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> > > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> > > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -828,8 +828,8 @@ memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfil
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> x0: memoria::PackedEmptyStruct<memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -865,8 +865,8 @@ memoria::Sequence<2> for CowProfile
     stream 0 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 1 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<2> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<2> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<2> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<2> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -901,8 +901,8 @@ memoria::Sequence<4> for CowProfile
     stream 0 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> > @0 } -> branch 1 SUM long unsigned int x4: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<4> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<4> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<4> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Sequence<4> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -929,6 +929,44 @@ memoria::Sequence<4> for CowProfile
   read adaptors: memoria::sequence::ReadApi over memoria::bt::ReadApi
   write adaptors: memoria::sequence::WriteApi over memoria::bt::WriteApi
 
+memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > > for CowProfile
+  spec: 1 data stream; parameters key = memoria::UID256, value = memoria::ChildRef<memoria::CowBlockID<memoria::UID256> >
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::UID256 x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::ChildRef<memoria::CowBlockID<memoria::UID256> >, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > x0: memoria::PackedEmptyStruct<memoria::ChildRef<memoria::CowBlockID<memoria::UID256> >, memoria::PkdSearchType::MAX>
+    branch structs fixed, leaf structs fixed
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > > > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowProfileT<>, memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > > > >, sizeof 240
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::bt::LeafFixedPart (read, from bt; selected because the leaf structs have a fixed size)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > >)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::bt::BranchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID256> > >)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
 memoria::Set<memoria::FixedArray<16> > for CowLiteProfile
   spec: 1 data stream; parameters key = memoria::FixedArray<16>
   layout:
@@ -937,8 +975,8 @@ memoria::Set<memoria::FixedArray<16> > for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::FixedArray<16> x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -976,8 +1014,8 @@ memoria::Set<memoria::Varchar> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::Varchar x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1014,8 +1052,8 @@ memoria::Set<memoria::UUID> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::UUID x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1053,8 +1091,8 @@ memoria::Vector<memoria::Varchar> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1091,8 +1129,8 @@ memoria::Vector<memoria::UTinyInt> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UTinyInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::UTinyInt x0: memoria::PackedEmptyStruct<memoria::UTinyInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1131,8 +1169,8 @@ memoria::Map<memoria::Varchar, memoria::Varchar> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1168,8 +1206,8 @@ memoria::Map<memoria::BigInt, memoria::Varchar> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1210,8 +1248,8 @@ memoria::Multimap<memoria::Varchar, memoria::Varchar> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1247,8 +1285,8 @@ memoria::Map<memoria::BigInt, memoria::BigInt> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::BigInt x0: memoria::PackedEmptyStruct<memoria::BigInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1285,8 +1323,8 @@ memoria::Map<memoria::UID256, memoria::UID256> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID256 x0: memoria::PackedEmptyStruct<memoria::UID256, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1323,8 +1361,8 @@ memoria::Map<memoria::UID256, memoria::UID64> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID64, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID64 x0: memoria::PackedEmptyStruct<memoria::UID64, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1366,8 +1404,8 @@ memoria::Multimap<memoria::BigInt, memoria::UTinyInt> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1408,8 +1446,8 @@ memoria::Multimap<memoria::UUID, memoria::UTinyInt> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1450,8 +1488,8 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1487,8 +1525,8 @@ memoria::Map<memoria::BigInt, memoria::WritDoc> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1524,8 +1562,8 @@ memoria::Map<memoria::WritKey, memoria::WritDoc> for CowLiteProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1560,8 +1598,8 @@ memoria::Set<memoria::WritKey> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1604,8 +1642,8 @@ memoria::Multimap<memoria::WritKey, memoria::UBigInt> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1646,8 +1684,8 @@ memoria::Multimap<memoria::RowId, memoria::UTinyInt> for CowLiteProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1682,8 +1720,8 @@ memoria::AllocationMap for CowLiteProfile
     stream 0 group 1: leaf { memoria::PkdAllocationMap<memoria::PkdAllocationMapTypes> @0 } -> branch 1 SUM long unsigned int x9: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 9, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::AllocationMap> >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::AllocationMap> >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::AllocationMap> >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::AllocationMap> >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1720,8 +1758,8 @@ memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> > for CowLiteP
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::CowBlockID<memoria::UID64>, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::CowBlockID<memoria::UID64> x0: memoria::PackedEmptyStruct<memoria::CowBlockID<memoria::UID64>, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> > > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> > > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> > > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> > > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1758,8 +1796,8 @@ memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfil
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> x0: memoria::PackedEmptyStruct<memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> > > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1795,8 +1833,8 @@ memoria::Sequence<2> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 1 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<2> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<2> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<2> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<2> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1831,8 +1869,8 @@ memoria::Sequence<4> for CowLiteProfile
     stream 0 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<4, 256, true> > @0 } -> branch 1 SUM long unsigned int x4: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 4, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<4> > >, sizeof 152
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<4> > >, sizeof 152
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<4> > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Sequence<4> > >, sizeof 168
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1859,6 +1897,44 @@ memoria::Sequence<4> for CowLiteProfile
   read adaptors: memoria::sequence::ReadApi over memoria::bt::ReadApi
   write adaptors: memoria::sequence::WriteApi over memoria::bt::WriteApi
 
+memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > > for CowLiteProfile
+  spec: 1 data stream; parameters key = memoria::UID256, value = memoria::ChildRef<memoria::CowBlockID<memoria::UID64> >
+  layout:
+    stream 0: data, 3 groups, 3 leaf structs
+    stream 0 group 0: leaf { memoria::PackedSizedStruct<long int, 1, memoria::PkdSearchType::SUM> @0 } -> branch 0 SUM long unsigned int x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 1, memoria::DTOrdering::SUM> >
+    stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::UID256 x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, true, 1, memoria::DTOrdering::MAX> >
+    stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::ChildRef<memoria::CowBlockID<memoria::UID64> >, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > x0: memoria::PackedEmptyStruct<memoria::ChildRef<memoria::CowBlockID<memoria::UID64> >, memoria::PkdSearchType::MAX>
+    branch structs fixed, leaf structs fixed
+  nodes:
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > > > >, sizeof 168
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::CowLiteProfileT<>, memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > > > >, sizeof 168
+  read parts:
+    memoria::bt::BasePart (read, from bt)
+    memoria::bt::ToolsPart (read, from bt)
+    memoria::bt::ToolsPLPart (read, from bt)
+    memoria::bt::ChecksPart (read, from bt)
+    memoria::bt::FindPart (read, from bt)
+    memoria::bt::WalkRPart (read, from bt)
+    memoria::bt::BlockPart (read, from bt)
+    memoria::bt::CoWOpsRPart (read, from bt; selected because the profile is copy-on-write)
+    memoria::bt::LeafFixedPart (read, from bt; selected because the leaf structs have a fixed size)
+    memoria::map::CtrRApiPart (read, from memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > >)
+  write parts:
+    memoria::bt::BaseWPart (write, from bt)
+    memoria::bt::LeafLayoutPart (write, from bt)
+    memoria::bt::InsertBatchCommonPart (write, from bt)
+    memoria::bt::RemoveBatchPart (write, from bt)
+    memoria::bt::BranchCommonPart (write, from bt)
+    memoria::bt::LeafWCommonPart (write, from bt)
+    memoria::bt::InsertPart (write, from bt)
+    memoria::bt::NodeCommonPart (write, from bt)
+    memoria::bt::CoWOpsWPart (write, from bt; selected because the profile is copy-on-write)
+    memoria::bt::InsertBatchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::bt::BranchFixedPart (write, from bt; selected because the branch structs have a fixed size)
+    memoria::map::CtrWApiPart (write, from memoria::Map<memoria::UID256, memoria::ChildRef<memoria::CowBlockID<memoria::UID64> > >)
+  read adaptors: memoria::map::ReadApi over memoria::bt::ReadApi
+  write adaptors: memoria::map::WriteApi over memoria::bt::WriteApi
+
 memoria::Set<memoria::FixedArray<16> > for NoCowProfile
   spec: 1 data stream; parameters key = memoria::FixedArray<16>
   layout:
@@ -1867,8 +1943,8 @@ memoria::Set<memoria::FixedArray<16> > for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::FixedArray<16> x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::FixedArray<16>, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::FixedArray<16> > > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1905,8 +1981,8 @@ memoria::Set<memoria::Varchar> for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::Varchar x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1942,8 +2018,8 @@ memoria::Set<memoria::UUID> for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::UUID x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UUID, true, 1, memoria::DTOrdering::MAX> >
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::UUID> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -1980,8 +2056,8 @@ memoria::Vector<memoria::Varchar> for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2017,8 +2093,8 @@ memoria::Vector<memoria::UTinyInt> for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UTinyInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 1 MAX memoria::UTinyInt x0: memoria::PackedEmptyStruct<memoria::UTinyInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Vector<memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2056,8 +2132,8 @@ memoria::Map<memoria::Varchar, memoria::Varchar> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::Varchar, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2092,8 +2168,8 @@ memoria::Map<memoria::BigInt, memoria::Varchar> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::Varchar, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::Varchar x0: memoria::PackedEmptyStruct<memoria::Varchar, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2133,8 +2209,8 @@ memoria::Multimap<memoria::Varchar, memoria::Varchar> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::Varchar, memoria::Varchar> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2169,8 +2245,8 @@ memoria::Map<memoria::BigInt, memoria::BigInt> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::BigInt, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::BigInt x0: memoria::PackedEmptyStruct<memoria::BigInt, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::BigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2206,8 +2282,8 @@ memoria::Map<memoria::UID256, memoria::UID256> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID256, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID256 x0: memoria::PackedEmptyStruct<memoria::UID256, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID256> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2243,8 +2319,8 @@ memoria::Map<memoria::UID256, memoria::UID64> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::UID64, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::UID64 x0: memoria::PackedEmptyStruct<memoria::UID64, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs fixed
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::UID256, memoria::UID64> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2285,8 +2361,8 @@ memoria::Multimap<memoria::BigInt, memoria::UTinyInt> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::BigInt, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2326,8 +2402,8 @@ memoria::Multimap<memoria::UUID, memoria::UTinyInt> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UUID, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2367,8 +2443,8 @@ memoria::Multimap<memoria::UBigInt, memoria::UBigInt> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::UBigInt, memoria::UBigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2403,8 +2479,8 @@ memoria::Map<memoria::BigInt, memoria::WritDoc> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::BigInt, memoria::WritDoc> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2439,8 +2515,8 @@ memoria::Map<memoria::WritKey, memoria::WritDoc> for NoCowProfile
     stream 0 group 2: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritDoc, false, 1, memoria::DTOrdering::UNORDERED> > @0 } -> branch 2 MAX memoria::WritDoc x0: memoria::PackedEmptyStruct<memoria::WritDoc, memoria::PkdSearchType::MAX>
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Map<memoria::WritKey, memoria::WritDoc> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2474,8 +2550,8 @@ memoria::Set<memoria::WritKey> for NoCowProfile
     stream 0 group 1: leaf { memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> > @0 } -> branch 1 MAX memoria::WritKey x1: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<memoria::WritKey, true, 1, memoria::DTOrdering::MAX> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Set<memoria::WritKey> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2517,8 +2593,8 @@ memoria::Multimap<memoria::WritKey, memoria::UBigInt> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs variable, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::WritKey, memoria::UBigInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)
@@ -2558,8 +2634,8 @@ memoria::Multimap<memoria::RowId, memoria::UTinyInt> for NoCowProfile
     stream 2 group 1: leaf { memoria::PkdSSRLESeq<memoria::PkdSSRLSeqTypes<2, 256, true> > @0 } -> branch 5 SUM long unsigned int x2: memoria::PackedDataTypeBuffer<memoria::PackedDataTypeBufferTypes<long unsigned int, true, 2, memoria::DTOrdering::SUM> >
     branch structs fixed, leaf structs variable
   nodes:
-    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 224
-    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 224
+    branch memoria::bt::BranchNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 240
+    leaf   memoria::bt::LeafNode<memoria::bt::NodeTypes<memoria::NoCowProfileT<>, memoria::Multimap<memoria::RowId, memoria::UTinyInt> > >, sizeof 240
   read parts:
     memoria::bt::BasePart (read, from bt)
     memoria::bt::ToolsPart (read, from bt)

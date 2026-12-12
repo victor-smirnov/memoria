@@ -559,6 +559,11 @@ McpMessage parse_message(const Object& root) {
             }
         }
         if (auto n = str_field(*p, "name")) m.name = std::string(*n);
+        if (auto rid = p->get("requestId"); rid && (rid->as_str() || rid->as_i64())) {
+            JsonWriter w;
+            w.value(*rid);
+            m.cancel_id_json = w.take();
+        }
     }
     m.kind = id ? McpMessage::Kind::request : McpMessage::Kind::notification;
     return m;
@@ -762,14 +767,16 @@ McpReply McpServer::dispatch(const McpMessage& m, McpEra era, Session& session, 
     case McpMessage::Kind::invalid: return reply(m.error_json, 400);
     case McpMessage::Kind::response: return no_reply();
     case McpMessage::Kind::notification:
-        // notifications/cancelled and the rest: nothing to do (a request runs to
-        // its end before the next message is read).
+        // notifications/cancelled and the rest: nothing to do here. Over stdio a
+        // request runs to its end before the next message is read (its budget
+        // bounds it); the HTTP transport takes notifications/cancelled itself.
         if (era == McpEra::legacy && m.method == "notifications/initialized") peer.initialized = true;
         return no_reply();
     case McpMessage::Kind::request: break;
     }
 
     InFlight inflight(m.id_json);
+    session.db().set_budget(opts.query_budget);
     // A container assertion on a corrupt store throws AssertionFailure here (the
     // relations make it an error value, or the catch below an error response)
     // instead of terminating the server.

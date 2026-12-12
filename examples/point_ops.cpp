@@ -18,27 +18,29 @@ int main(int argc, char** argv) {
     int64_t n = argc > 1 ? std::atoll(argv[1]) : 1000000;
     using DT = Map<BigInt, BigInt>;
     auto store = create_memory_store();
-    auto snp = store->master()->branch();
-    auto ctr = create<DT>(snp, DT{});
-    int64_t s = 0;
-    auto t0 = std::chrono::steady_clock::now();
-    for (int64_t k = 0; k < n; k++) { ctr->upsert_key((k * 7919) % n, k); }
-    println("upsert (fresh): {:.0f} ms", ms_since(t0));
-    t0 = std::chrono::steady_clock::now();
-    for (int64_t k = 0; k < n; k++) { ctr->upsert_key((k * 104729) % n, k + 1); }
-    println("upsert (overwrite): {:.0f} ms", ms_since(t0));
-    t0 = std::chrono::steady_clock::now();
-    for (int64_t k = 0; k < n; k++) {
-        int64_t key = (k * 104729) % n;
-        auto it = ctr->find(key);
-        if (it->is_found(key)) { s += it->current_value(); }
-    }
-    println("find + value: {:.0f} ms", ms_since(t0));
-    t0 = std::chrono::steady_clock::now();
-    for (int64_t k = 0; k < n; k++) {
-        auto r = ctr->replace_and_return((k * 104729) % n, k + 2);
-        if (r) { s += r.value(); }
-    }
-    println("replace_and_return: {:.0f} ms", ms_since(t0));
-    println("{}", s % 7);
+    (void)(store->write([&](auto& snp) {
+        auto ctr = create<DT>(snp, DT{});
+        int64_t s = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; k++) { ctr->upsert_key((k * 7919) % n, k); }
+        println("upsert (fresh): {:.0f} ms", ms_since(t0));
+        t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; k++) { ctr->upsert_key((k * 104729) % n, k + 1); }
+        println("upsert (overwrite): {:.0f} ms", ms_since(t0));
+        t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; k++) {
+            int64_t key = (k * 104729) % n;
+            auto it = ctr->find(key);
+            if (it->is_found(key)) { s += it->current_value(); }
+        }
+        println("find + value: {:.0f} ms", ms_since(t0));
+        t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; k++) {
+            auto r = ctr->replace_and_return((k * 104729) % n, k + 2);
+            if (r) { s += r.value(); }
+        }
+        println("replace_and_return: {:.0f} ms", ms_since(t0));
+        println("{}", s % 7);
+        snp.abort(make_error(ErrorCode::CONFLICT, "rolled back"));
+    }));
 }

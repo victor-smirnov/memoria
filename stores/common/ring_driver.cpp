@@ -17,6 +17,7 @@
 #include <memoria/fibers/scheduler.hpp>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -95,7 +96,13 @@ struct RingDriver::Discarder final: io::RingOp {
         if (event_fd < 0) {
             panic("ring driver: can't make an eventfd for discards: {}", std::strerror(errno));
         }
-        thread = std::thread([this] { run(); });
+        try {
+            thread = std::thread([this] { run(); });
+        }
+        catch (...) {
+            ::close(event_fd);    // M-R5: it leaked when the thread could not start
+            throw;
+        }
     }
 
     ~Discarder() noexcept
@@ -180,16 +187,69 @@ void RingDriver::start_discard(io::IoRing& ring, Op* op)
 
 namespace {
 
+// The thread's eventfd that a wakeup from another thread writes while the
+// idle hook waits (the scheduler's park() waker).
+struct IdleWakeFd {
+    int fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    ~IdleWakeFd() noexcept {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+void wake_idle_reaper(void* arg) noexcept
+{
+    (void)::eventfd_write(*static_cast<int*>(arg), 1);
+}
+
 // The scheduler's idle hook (IQ12): with no context ready, the thread's
-// bound ring is reaped; its completions make the waiting contexts ready.
-bool reap_bound_ring(bool block) noexcept
+// bound ring is reaped; its completions make the waiting contexts ready. It
+// waits for the first of: a completion (the ring's eventfd), the earliest
+// timer (the timeout), a wakeup from another thread (the scheduler parked,
+// its waker writes the thread's eventfd). M-R4: it waited in the ring alone
+// (a remote wakeup held until a completion) or not at all when a timer was
+// pending (a completion held until the timer).
+bool reap_bound_ring(int64_t timeout_ns) noexcept
 {
     io::IoRing* ring = io::IoRing::current();
     if (!ring || ring->in_flight() == 0) {
         return false;
     }
     try {
-        return ring->reap(block) > 0;
+        if (ring->reap(false) > 0) {
+            return true;
+        }
+        if (timeout_ns == 0) {
+            return false;
+        }
+
+        thread_local IdleWakeFd wake;
+        if (wake.fd < 0) {
+            return ring->reap(timeout_ns < 0) > 0;
+        }
+
+        fibers::Scheduler& scheduler = fibers::Scheduler::current();
+        if (!scheduler.park(&wake_idle_reaper, &wake.fd)) {
+            return true;    // a context is ready, or a wakeup is queued
+        }
+
+        pollfd fds[2] = {{ring->event_fd(), POLLIN, 0}, {wake.fd, POLLIN, 0}};
+        timespec ts{};
+        timespec* tsp = nullptr;
+        if (timeout_ns > 0) {
+            ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000);
+            ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000);
+            tsp = &ts;
+        }
+        (void)::ppoll(fds, 2, tsp, nullptr);
+        scheduler.unpark();
+
+        eventfd_t value;
+        (void)::eventfd_read(wake.fd, &value);
+        ring->drain_event_fd();
+        ring->reap(false);
+        return true;
     }
     catch (...) {
         return false;
@@ -353,7 +413,30 @@ void RingDriver::finished(Op* op) noexcept
                 discards_unsubmitted_--;
             }
             io::IoRing* ring = io::IoRing::current();
-            if (err == EOPNOTSUPP || err == EINVAL) {
+            if (err == EINVAL) {
+                // This range only (an unaligned one on a partition, M-R5:
+                // it turned ring discards off for good): by the helper's
+                // BLKDISCARD, which reports its own error. The held ones
+                // and the later ones stay on the ring.
+                op->on_ring = Op::Ring::NO;
+                try {
+                    start_discard(*ring, op);
+                }
+                catch (...) {
+                    op->discarded = device_.discard(t.pos, t.bytes);
+                    finished(op);
+                }
+                if (!discards_in_kernel_ && !discards_unsubmitted_ && !discards_held_.empty()) {
+                    for (Op* held: discards_held_) {
+                        ring->discard(device_.fd(), held->transfer->pos, held->transfer->bytes, false, held);
+                    }
+                    discards_in_kernel_ = discards_held_.size();
+                    discards_held_.clear();
+                }
+                ring->submit();
+                return;
+            }
+            if (err == EOPNOTSUPP) {
                 // A kernel before 6.12 (or a device without discards): this
                 // one, the held ones and the later ones by the helper's
                 // BLKDISCARD (P5). The helper's thread starts here, in a
@@ -361,6 +444,11 @@ void RingDriver::finished(Op* op) noexcept
                 // the discards run here, synchronously.
                 ring_discards_ = false;
                 auto by_helper = [&](Op* d) noexcept {
+                    // A held one was COMMAND too: its helper's completion
+                    // then took the ring's path, its BLKDISCARD's result
+                    // lost and a counter of the kernel's decremented below
+                    // zero (M-R5).
+                    d->on_ring = Op::Ring::NO;
                     try {
                         start_discard(*ring, d);
                     }

@@ -134,9 +134,10 @@ TEST_CASE("read-only: a committed SWMR snapshot's containers are const and read 
         all.push_back(skey(c));
     }
     {
-        auto snp = store->begin();
-        ctr::build(snp, SetT(), id, all);
-        snp->commit(ConsistencyPoint::YES);
+        value_or_throw(store->write([&](auto& snp) {
+            snp.set_consistency_point(ConsistencyPoint::YES);
+            ctr::build(snp, SetT(), id, all);
+        }));
     }
 
     auto ro = store->open();
@@ -149,9 +150,10 @@ TEST_CASE("read-only: a committed SWMR snapshot's containers are const and read 
     CHECK(ctr::lower_bound(set, std::string("k004321x")).position() == 4322);
 
     // Its entries into a writable snapshot's container.
-    auto snp = store->begin();
-    auto copy = create(snp, SetT(), CtrID::make_random());
-    ctr::append(copy, ctr::source(set, 0, 100));
-    CHECK(copy->size() == 100);
-    snp->commit(ConsistencyPoint::YES);
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto copy = create(snp, SetT(), CtrID::make_random());
+        ctr::append(copy, ctr::source(set, 0, 100));
+        CHECK(copy->size() == 100);
+    }));
 }

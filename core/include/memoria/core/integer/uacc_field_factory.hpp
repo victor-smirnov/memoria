@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,8 +44,7 @@ struct FieldFactory<UnsignedAccumulator<BitLength>> {
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field)
     {
-        std::memcpy(field.value_, data.buf, Size);
-        data.buf += Size;
+        data.copy(field.value_, Size);
     }
 
     template <typename SerializationData>
@@ -63,8 +63,7 @@ struct FieldFactory<UnsignedAccumulator<BitLength>> {
     {
         for (int32_t c = 0; c < size; c++)
         {
-            std::memcpy(field[c].value_, data.buf, Size);
-            data.buf += Size;
+            data.copy(field[c].value_, Size);
         }
     }
 };

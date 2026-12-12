@@ -56,7 +56,7 @@ trap cleanup EXIT INT TERM
 
 "$PGBIN/initdb" -D "$tmp/data" -U postgres -A trust --locale=C -E UTF8 >/dev/null
 "$PGBIN/pg_ctl" -D "$tmp/data" -l "$tmp/log" -w \
-    -o "-k $tmp -p $port -c listen_addresses='' -c TimeZone=UTC -c DateStyle=ISO,YMD -c IntervalStyle=postgres" start >/dev/null
+    -o "-k $tmp -p $port -c listen_addresses='' -c TimeZone=UTC -c DateStyle=ISO,MDY -c IntervalStyle=postgres" start >/dev/null
 "$PGBIN/postgres" --version
 
 for f in "$@"; do

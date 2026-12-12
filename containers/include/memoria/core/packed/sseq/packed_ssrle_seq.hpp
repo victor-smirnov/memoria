@@ -417,6 +417,7 @@ public:
         LOGOS_TRY_VOID(Base::validate(available));
         LOGOS_TRY_VOID(Base::validate_elements(TOTAL_SEGMENTS_, NAME));
         LOGOS_TRY_VOID(Base::validate_slot_size(METADATA, sizeof(Metadata), NAME, "metadata"));
+        LOGOS_TRY_VOID(Base::validate_raw_slot(SYMBOLS, NAME, "the symbols block"));
 
         const Metadata* meta = this->metadata();
         size_t capacity = symbols_block_size() / sizeof(CodeUnitT);
@@ -446,6 +447,20 @@ public:
                 );
             }
 
+            // The pattern fits the run's code word: decode_unit_to() takes
+            // the run length's bits as what the pattern leaves (M-R3: a
+            // longer pattern made them wrap, and shifts by 64 or more).
+            {
+                size_t pattern_length = (units[idx] >> RunTraits::CODE_WORD_SIZE_BITS) & RunTraits::make_mask(RunTraits::LEN_BITS);
+                size_t header_bits = RunTraits::CODE_WORD_SIZE_BITS + RunTraits::LEN_BITS;
+                if (header_bits + pattern_length * BitsPerSymbol > unit_size * sizeof(CodeUnitT) * 8) {
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "{}: the run at code unit {} has a pattern of {} symbols, its {} units hold fewer",
+                        NAME, idx, pattern_length, unit_size
+                    );
+                }
+            }
+
             SymbolsRunT run;
             RunTraits::decode_unit_to(units + idx, run);
 
@@ -465,6 +480,15 @@ public:
                 if (length == 0 || idx + length > code_units) {
                     return make_error(ErrorCode::CORRUPT_DATA,
                         "{}: the padding at code unit {} has {} units, the code units end at {}", NAME, idx, length, code_units
+                    );
+                }
+                // A padding fills its segment to the end, as the writer puts
+                // it (M-R20, M-R3's open item: one ending elsewhere was seen
+                // only when a block's index row disagreed).
+                if ((idx + length) % SegmentSizeInAtoms != 0) {
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "{}: the padding at code unit {} has {} units, it ends inside a segment of {}",
+                        NAME, idx, length, SegmentSizeInAtoms
                     );
                 }
                 idx += length;
@@ -508,6 +532,14 @@ public:
                     "{}: the size index sums to {}, the size is {}", NAME, indexed, meta->size()
                 );
             }
+
+            // Each block's row, against its runs: rank, select and the
+            // optional buffers' value positions read the rows (M-R3: a row
+            // moved to another, the total kept, passed). One more walk of the
+            // runs, at load only, of a sequence that has an index.
+            ExtData seq_ext{};
+            SparseObject seq_so(&seq_ext, const_cast<MyType*>(this));
+            MEMORIA_TRY_VOID_CONTEXT(seq_so.check(), "{}: the indexes", NAME);
         }
 
         return {};
@@ -541,6 +573,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         Metadata* meta = this->metadata();
 
