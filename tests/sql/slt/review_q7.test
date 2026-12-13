@@ -115,7 +115,6 @@ query T rowsort
 SELECT conname FROM pg_constraint WHERE conrelid = 't7'::regclass
 ----
 t7_a_key
-t7_a_key1
 
 statement ok
 CREATE TABLE ck(a int, c int CHECK (ck.c > 0))

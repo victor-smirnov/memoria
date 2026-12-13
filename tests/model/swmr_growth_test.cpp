@@ -264,6 +264,94 @@ TEST_CASE("model.store.growth.bulk") {
     }
 }
 
+// Two bulk transactions with a consistency point between them (G4, format
+// 10). The first grows the store and moves its counters run: the old run is
+// retired until the consistency point after next. The second grows past the
+// new run's capacity while the first retired run still waits, so it retires
+// the current run into the second slot (format 9 had one slot: the second
+// transaction failed with OUT_OF_SPACE at the first new run's capacity, as an
+// msqld INSERT of 500,000 rows did at 132 MiB). Crash copies after each;
+// the consistency points after free both runs, never earlier.
+TEST_CASE("model.store.growth.retired_twice") {
+    for (GrowthKind kind: {GrowthKind::cowlite, GrowthKind::oltp, GrowthKind::cow})
+    {
+        INFO(kind_name(kind));
+        const std::string path = growth_path(std::string("model.store.growth.retired_twice.") + kind_name(kind));
+        const std::string copy = path + ".copy";
+        remove_file(path);
+
+        // The retired runs as the head's header shows them (the SWMR kinds).
+        auto retired = [&](GrowthStore& st) -> std::pair<uint64_t, uint64_t> {
+            if (!st.swmr) return {0, 0};
+            auto a = st.swmr->superblock_info(0);
+            auto b = st.swmr->superblock_info(4096);
+            if (!a || !b) return {~uint64_t{0}, ~uint64_t{0}};
+            const auto& h = a->cp_sequence_id > b->cp_sequence_id ? *a : *b;
+            return {h.retired_counters_blocks, h.retired_counters2_blocks};
+        };
+
+        const int64_t first = static_cast<int64_t>(scaled(3'000'000));
+        const int64_t second = static_cast<int64_t>(scaled(5'000'000));
+        GrowthStore st = GrowthStore::create(kind, path, SWMRParams(2));
+        Content head;
+        auto append = [&](ConsistencyPoint cp, int64_t from, int64_t to, bool create) {
+            value_or_throw(st.write(cp, [&](auto& snp) {
+                auto map = create ? memoria::create(snp, MapT(), ctr_id(1)) : memoria::find<MapT>(snp, ctr_id(1));
+                int64_t next = from;
+                map->append([&](auto& buf) {
+                    int64_t end = std::min(to, next + 10000);
+                    for (int64_t k = next; k < end; k++) {
+                        buf.keys().append(k * 2);
+                        buf.values().append(k * 3);
+                    }
+                    next = end;
+                    return next == to;
+                });
+            }));
+            for (int64_t k = from; k < to; k++) head[1][k * 2] = k * 3;
+        };
+        auto crash_copy = [&](const Content& durable, const std::string& when) {
+            remove_file(copy);
+            std::filesystem::copy_file(path, copy);
+            GrowthStore cs = GrowthStore::open(kind, copy);
+            CHECK(cs.check().empty());
+            CHECK(snapshot_differences(cs.head(), durable, when).empty());
+            cs.close();
+            remove_file(copy);
+        };
+
+        append(ConsistencyPoint::YES, 0, first, true);
+        const Content after_first = head;
+        const uint64_t size1 = std::filesystem::file_size(path);
+        crash_copy(after_first, "the crash copy after the first");
+
+        // Past the first new run's capacity: refused at format 9.
+        append(ConsistencyPoint::NO, first, first + second, false);
+        CHECK(std::filesystem::file_size(path) > size1 + (uint64_t{64} << 20));
+        CHECK(st.check().empty());
+        crash_copy(after_first, "the crash copy after the second (no consistency point)");
+        CHECK(snapshot_differences(st.head(), head, "the head").empty());
+
+        // Consistency points free the retired runs, each at its own.
+        Rng rng(9);
+        for (int c = 0; c < 3; c++) {
+            value_or_throw(st.write(ConsistencyPoint::YES, [&](auto& snp) {
+                upsert_keys(rng, snp, head[1], 100);
+            }));
+            CHECK(st.check().empty());
+        }
+        CHECK(retired(st) == std::pair<uint64_t, uint64_t>{0, 0});
+        crash_copy(head, "the crash copy at the end");
+
+        st.close();
+        st = GrowthStore::open(kind, path);
+        CHECK(snapshot_differences(st.head(), head, "opened again").empty());
+        CHECK(st.check().empty());
+        st.close();
+        remove_file(path);
+    }
+}
+
 // A store with a bound grows up to it and no further: a writer then fails
 // with OUT_OF_SPACE, its rollback leaves the store as it was, and the store
 // opens again with its content.

@@ -28,10 +28,27 @@ import io
 import datetime as _dt
 import decimal
 import json
+import logging
 import re
+import threading
 import uuid
 
 from . import _native
+
+_logger = logging.getLogger("memoria_sql")
+
+
+def _locked(fn):
+    # A connection's native calls one thread at a time (the engine's session is
+    # one; the native module lets go of the GIL in a step). Review Q-R29: two
+    # threads on one connection ran the engine at once, its state torn. An
+    # RLock: a COPY stream's call on its own thread gets the engine's 55000.
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    locked.__name__ = fn.__name__
+    locked.__doc__ = fn.__doc__
+    return locked
 
 apilevel = "2.0"
 threadsafety = 1
@@ -459,17 +476,27 @@ def _copy_reader(src, size):
     if hasattr(src, "read"):
         def read():
             c = src.read(size)
-            return c.encode() if isinstance(c, str) else (bytes(c) if c else None)
+            return _copy_chunk(c) if c else None
         return read
     it = iter([src] if isinstance(src, (str, bytes, bytearray, memoryview)) else src)
 
     def chunk():
         for c in it:
-            c = c.encode() if isinstance(c, str) else bytes(c)
+            c = _copy_chunk(c)
             if c:
                 return c
         return None
     return chunk
+
+
+def _copy_chunk(c):
+    # str as UTF-8, bytes-like as they are; anything else a TypeError (review
+    # Q-R29: an int n was bytes(n), n zero bytes sent).
+    if isinstance(c, str):
+        return c.encode()
+    if isinstance(c, (bytes, bytearray, memoryview)):
+        return bytes(c)
+    raise TypeError("a COPY source gives str or bytes, not %s" % type(c).__name__)
 
 
 def _copy_writer(dst):
@@ -773,7 +800,7 @@ class _Transaction:
 
     def __enter__(self):
         c = self.conn
-        if c._db.status() == "I":
+        if c.transaction_status == "I":
             c._simple("BEGIN")
         else:
             c._savepoints += 1
@@ -811,6 +838,7 @@ class Connection:
 
     def __init__(self, path=None, autocommit=False):
         self._db = _native.open(path)
+        self._lock = threading.RLock()
         self.autocommit = autocommit
         self._notice_handlers = []
         self._savepoints = 0
@@ -820,13 +848,16 @@ class Connection:
         if self.closed:
             raise InterfaceError("the connection is closed")
 
+    @_locked
     def _statement(self, data, offset):
         return self._db.prepare(data, offset)
 
+    @_locked
     def _simple(self, sql):
         self._check()
         self._db.exec(sql)
 
+    @_locked
     def _copy_direction(self, query, params):
         self._check()
         text, _ = _placeholders(query, params)
@@ -838,6 +869,7 @@ class Connection:
         finally:
             st.close()
 
+    @_locked
     def _run(self, query, params, copy=None):
         self._check()
         text, values = _placeholders(query, params)
@@ -871,7 +903,14 @@ class Connection:
                         st.copy_streams(copy[0] if callable(copy[0]) else _copy_reader(copy[0], copy[1]), None)
                     elif direction == 2:
                         st.copy_streams(None, copy[0] if copy[1] == 0 else _copy_writer(copy[0]))
-                rows = st.run()
+                try:
+                    rows = st.run()
+                except Error as e:
+                    # A COPY stream's KeyboardInterrupt or SystemExit is raised
+                    # as itself, not as the statement's error (review Q-R29).
+                    if e.__cause__ is not None and not isinstance(e.__cause__, Exception):
+                        raise e.__cause__ from None
+                    raise
                 columns = st.columns()
                 results.append(_Result(columns, rows if columns else None, st.tag(), st.changes()))
                 notices = st.notices()
@@ -880,7 +919,13 @@ class Connection:
             for n in notices:
                 d = Diagnostic(*n)
                 for h in self._notice_handlers:
-                    h(d)
+                    # psycopg's: a handler's exception is logged, the
+                    # statement's result kept (review Q-R29: it was raised
+                    # after the statement had run).
+                    try:
+                        h(d)
+                    except Exception as ex:
+                        _logger.exception("error processing notice callback '%s': %s", h, ex)
             offset = nxt
         if not results:
             results.append(_Result(None, None, "", 0))
@@ -893,11 +938,13 @@ class Connection:
     def execute(self, query, params=None):
         return self.cursor().execute(query, params)
 
+    @_locked
     def commit(self):
         self._check()
         if self._db.status() != "I":
             self._db.exec("COMMIT")
 
+    @_locked
     def rollback(self):
         self._check()
         if self._db.status() != "I":
@@ -907,6 +954,7 @@ class Connection:
         self._check()
         return _Transaction(self)
 
+    @_locked
     def checkpoint(self):
         """The database to its file (outside a transaction)."""
         self._check()
@@ -915,7 +963,8 @@ class Connection:
     @property
     def transaction_status(self):
         """'I' idle, 'T' in a transaction, 'E' in a failed one."""
-        return self._db.status()
+        with self._lock:
+            return self._db.status()
 
     def add_notice_handler(self, fn):
         self._notice_handlers.append(fn)
@@ -923,11 +972,19 @@ class Connection:
     def remove_notice_handler(self, fn):
         self._notice_handlers.remove(fn)
 
+    @_locked
     def close(self):
         if self.closed:
             return
+        try:
+            self._db.close()
+        except Error as e:
+            # Refused inside a COPY stream's call (55000): still open (review
+            # Q-R29: it was marked closed, its handle lost and never closed).
+            if e.sqlstate != "55000":
+                self.closed = True
+            raise
         self.closed = True
-        self._db.close()
 
     def __enter__(self):
         return self

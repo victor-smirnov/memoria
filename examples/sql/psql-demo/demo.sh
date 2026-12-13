@@ -58,8 +58,9 @@ export PATH="$(dirname "$psql"):$PATH"
 
 msqld_pid=""
 start_msqld() {
-    # Port 0: a free port; msqld's first line names it.
-    coproc MSQLD { exec "$msqld" --db "$dir/demo.mdb" --listen 127.0.0.1:0 2>>"$dir/msqld.log"; }
+    # Port 0: a free port; msqld's first line names it. The memory store: the
+    # demo shows savepoints (an OLTP store, msqld's default, has none).
+    coproc MSQLD { exec "$msqld" --db "$dir/demo.mdb" --store memory --listen 127.0.0.1:0 2>>"$dir/msqld.log"; }
     msqld_pid=$MSQLD_PID
     local line
     read -r line <&"${MSQLD[0]}"

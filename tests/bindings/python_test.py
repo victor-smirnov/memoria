@@ -241,6 +241,77 @@ if mode == "memory":
     assert r.err == ("55000", "another command is already in progress"), r.err
     assert cur.execute("SELECT count(*) FROM cx WHERE b = 'q'").fetchone() == (1,)
     print("# copy_expert re-entered", r.err)
+    # Review Q-R29: close() inside the source is refused (55000) and the
+    # connection stays open (it was marked closed, its handle lost, 58030).
+    class CloseIn:
+        n, err = 0, None
+        def read(self, size):
+            self.n += 1
+            if self.n > 1:
+                return ""
+            try:
+                conn.close()
+            except ms.Error as e:
+                self.err = (e.sqlstate, conn.closed)
+            return "8\tc\n"
+    r = CloseIn()
+    cur.copy_expert("COPY cx FROM STDIN", r)
+    assert r.err == ("55000", False), r.err
+    assert cur.execute("SELECT count(*) FROM cx WHERE b = 'c'").fetchone() == (1,)
+    # The native layer: the running statement's streams or finalize from its
+    # own callback are refused, its state kept (a crash: freed under the call).
+    st, _ = conn._db.prepare(b"COPY cx FROM STDIN", 0, ())
+    seen = []
+    def native_reader():
+        if seen:
+            return None
+        for f in (lambda: st.copy_streams(lambda: None, None), st.close):
+            try:
+                f()
+            except ms.Error as e:
+                seen.append(e.sqlstate)
+        return b"9\tn\n"
+    st.copy_streams(native_reader, None)
+    st.run()
+    assert seen == ["55000", "55000"] and st.tag() == "COPY 1", (seen, st.tag())
+    st.close()
+    # A source's chunk is str or bytes: an int was bytes(n), n zero bytes.
+    try:
+        cur.copy_expert("COPY cx FROM STDIN", [12])
+    except ms.Error as e:
+        assert (e.sqlstate, str(e.__cause__)) == ("57014", "a COPY source gives str or bytes, not int"), e
+        print("# copy_expert int chunk", e.sqlstate, repr(e.__cause__))
+    conn.rollback()
+    # A sink's KeyboardInterrupt is raised as itself (it was an OperationalError).
+    class Interrupt:
+        def write(self, b):
+            raise KeyboardInterrupt("stop")
+    try:
+        cur.copy_expert("COPY cx TO STDOUT", Interrupt())
+    except KeyboardInterrupt as e:
+        print("# copy_expert interrupted", repr(e))
+    conn.rollback()
+    # A notice handler's exception is logged, the statement's result kept.
+    import logging
+    logging.getLogger("memoria_sql").disabled = True
+    def broken(d):
+        raise RuntimeError("handler broke")
+    with ms.connect() as nc:
+        nc.add_notice_handler(broken)
+        ncur = nc.execute("DROP TABLE IF EXISTS nosuch")
+        print("# notice handler raised, statement kept", ncur.statusmessage)
+    # One connection, threads: its calls one at a time (they ran the engine at
+    # once, a crash).
+    import threading
+    with ms.connect(autocommit=True) as tc:
+        tc.execute("CREATE TABLE th(a int)")
+        def work():
+            for i in range(100):
+                tc.execute("INSERT INTO th VALUES (%s)", (i,))
+        ts = [threading.Thread(target=work) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        print("# threads", tc.execute("SELECT count(*) FROM th").fetchone())
     cur.execute("DROP TABLE cx")
 conn.close()
 log("closed", conn.closed)

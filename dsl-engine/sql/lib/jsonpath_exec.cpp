@@ -1268,14 +1268,7 @@ private:
                 break;
             case Jpi::str_ltrim: case Jpi::str_rtrim: case Jpi::str_btrim: {
                 const std::string_view chars = jsp.operand(0).is_null() ? std::string_view(" ") : arg_str(0);
-                std::string_view x = s;
-                if (t != Jpi::str_rtrim) {
-                    while (!x.empty() && chars.find(x.front()) != std::string_view::npos) x.remove_prefix(1);
-                }
-                if (t != Jpi::str_ltrim) {
-                    while (!x.empty() && chars.find(x.back()) != std::string_view::npos) x.remove_suffix(1);
-                }
-                r = x;
+                r = trim_chars(s, chars, t != Jpi::str_rtrim, t != Jpi::str_ltrim);
                 break;
             }
             case Jpi::str_initcap: {

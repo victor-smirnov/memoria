@@ -228,8 +228,12 @@ PyObject* db_close(Db* self, PyObject*)
 {
     if (self->db) {
         msql_db* db = self->db;
+        const int rc = msql_close(db);
+        // Refused inside a COPY stream's call: the handle stays (review Q-R29:
+        // it was dropped, never closed, and the error said 58030).
+        if (rc == MSQL_MISUSE) return db_error(db);
         self->db = nullptr;
-        if (msql_close(db) != MSQL_OK) return raise("the database could not be written to its file", "58030", 0);
+        if (rc != MSQL_OK) return raise("the database could not be written to its file", "58030", 0);
     }
     Py_RETURN_NONE;
 }
@@ -311,7 +315,7 @@ PyObject* stmt_bind(Stmt* self, PyObject* params)
     PyObject* seq = PySequence_Fast(params, "parameters must be a sequence");
     if (!seq) return nullptr;
     const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
-    msql_reset(st);
+    if (msql_reset(st) != MSQL_OK) return stmt_error(st);   // inside its COPY's stream: 55000
     msql_clear_bindings(st);
     if (n != msql_param_count(st)) {
         Py_DECREF(seq);
@@ -531,11 +535,17 @@ PyObject* stmt_copy_streams(Stmt* self, PyObject* args)
     PyObject* reader = nullptr;
     PyObject* writer = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &reader, &writer)) return nullptr;
+    auto* c = new CopyState;
+    if (reader != Py_None) c->reader = Py_NewRef(reader);
+    if (writer != Py_None) c->writer = Py_NewRef(writer);
+    // Refused inside the statement's own stream (55000): the state in use stays
+    // (review Q-R29: it was freed under the running callback).
+    if (msql_copy_streams(st, c->reader ? &copy_read : nullptr, c->writer ? &copy_write : nullptr, c) != MSQL_OK) {
+        delete c;
+        return stmt_error(st);
+    }
     delete self->copy;
-    self->copy = new CopyState;
-    if (reader != Py_None) self->copy->reader = Py_NewRef(reader);
-    if (writer != Py_None) self->copy->writer = Py_NewRef(writer);
-    msql_copy_streams(st, self->copy->reader ? &copy_read : nullptr, self->copy->writer ? &copy_write : nullptr, self->copy);
+    self->copy = c;
     Py_RETURN_NONE;
 }
 
@@ -557,7 +567,10 @@ PyObject* stmt_copy_binary(Stmt* self, PyObject*)
 PyObject* stmt_close(Stmt* self, PyObject*)
 {
     if (self->st) {
-        msql_finalize(self->st);
+        // Refused inside its COPY's stream (55000): the statement and its
+        // streams' state stay (review Q-R29: the state was freed under the
+        // running callback, a crash).
+        if (msql_finalize(self->st) != MSQL_OK) return stmt_error(self->st);
         self->st = nullptr;
     }
     delete self->copy;

@@ -142,7 +142,9 @@ std::optional<std::string> ask_password(const std::string& user)
     const int fd = ::open("/dev/tty", O_RDWR);
     if (fd < 0) return std::nullopt;
     const std::string prompt = "Password for user " + user + ": ";
-    (void)!::write(fd, prompt.data(), prompt.size());
+    // Echo off before the prompt, as psql's simple_prompt: what is typed after
+    // the prompt is neither echoed nor flushed (a flush after the prompt lost a
+    // quick answer, and the read waited).
     termios old{};
     const bool tty = tcgetattr(fd, &old) == 0;
     if (tty) {
@@ -150,10 +152,11 @@ std::optional<std::string> ask_password(const std::string& user)
         t.c_lflag &= ~tcflag_t(ECHO);
         tcsetattr(fd, TCSAFLUSH, &t);
     }
+    (void)!::write(fd, prompt.data(), prompt.size());
     std::string pw;
     char c;
     while (::read(fd, &c, 1) == 1 && c != '\n' && c != '\r') pw += c;
-    if (tty) tcsetattr(fd, TCSAFLUSH, &old);
+    if (tty) tcsetattr(fd, TCSANOW, &old);
     (void)!::write(fd, "\n", 1);
     ::close(fd);
     return pw;

@@ -439,8 +439,14 @@ class Database extends EventEmitter {
 
   close () {
     if (!this.open) return this
+    try {
+      this._db.close()
+    } catch (e) {
+      // Refused inside a COPY stream's call (55000): still open (review Q-R29).
+      if (e.code !== '55000') this.open = false
+      throw sqlError(e)
+    }
     this.open = false
-    try { this._db.close() } catch (e) { throw sqlError(e) }
     return this
   }
 }

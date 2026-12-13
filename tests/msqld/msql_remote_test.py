@@ -131,6 +131,52 @@ def against_msqld():
     finally:
         s.stop()
 
+    # A server of many databases (docs/msqld-databases-design.md, DB5):
+    # \l lists them, \c DBNAME [USER [HOST [PORT]]] goes to another of the
+    # server's ('-': the current one's); a database not there keeps the old.
+    data = os.path.join(WORK, "data")
+    subprocess.run(["rm", "-rf", data])
+    s = Msqld("--data", data)
+    try:
+        script = os.path.join(WORK, "dbs.sql")
+        with open(script, "w") as f:
+            f.write("CREATE DATABASE app;\n\\l\n\\c app\nSELECT current_database();\n\\c - - 127.0.0.1 -\nSELECT current_database();\n"
+                    "\\c nope\nSELECT current_database();\n\\c postgres tester\nSELECT current_database(), current_user;\n")
+        r = msql("-h", "127.0.0.1", "-p", s.port, "-U", "tester", "-d", "postgres", "-A", "-t", "-q", "-f", script)
+        check(r.stdout == "app|tester|UTF8|C|C\npostgres|tester|UTF8|C|C\napp\napp\napp\npostgres|tester\n"
+              and 'database "nope" does not exist' in r.stderr and "Previous connection kept" in r.stdout + r.stderr,
+              "\\l and \\c DBNAME: %r %r" % (r.stdout, r.stderr))
+        # A-R6: names with a '.', a space, quotes, as psql's \c reads them
+        # (were: a name with a '.' opened a file of that name in the working
+        # directory; double quotes were kept and a space split the name);
+        # short options together ("-Atq").
+        names = ["a.b", "My DB", "it's", 'q"x']
+        with open(script, "w") as f:
+            for n in names:
+                f.write('CREATE DATABASE "%s";\n' % n.replace('"', '""'))
+            f.write('\\c a.b\nSELECT current_database();\n\\c "My DB"\nSELECT current_database();\n'
+                    "\\c 'My DB'\nSELECT current_database();\n\\c \"it's\"\nSELECT current_database();\n"
+                    '\\c "q""x"\nSELECT current_database();\n\\c -\nSELECT current_database();\n'
+                    '\\c\nSELECT current_database();\n')
+        cwd = os.path.join(WORK, "cwd")
+        os.makedirs(cwd, exist_ok=True)
+        r = subprocess.run([MSQL, "-h", "127.0.0.1", "-p", s.port, "-U", "tester", "-d", "postgres", "-Atq", "-f", script],
+                           capture_output=True, text=True, cwd=cwd)
+        check(r.stdout == "a.b\nMy DB\nMy DB\nit's\nq\"x\nq\"x\nq\"x\n" and r.stderr == "" and os.listdir(cwd) == [],
+              "\\c NAME as psql reads it: %r %r %r" % (r.stdout, r.stderr, os.listdir(cwd)))
+        # A-R9: psql's \l+ and \db (pg_database_size, pg_tablespace,
+        # pg_has_role, pg_tablespace_location) against a server's databases.
+        if PSQL:
+            r = subprocess.run([PSQL, "-X", "-h", "127.0.0.1", "-p", s.port, "-U", "tester", "-d", "postgres", "-A", "-t",
+                                "-c", "\\l+", "-c", "\\db", "-c", "SELECT pg_database_size('a.b') > 0, pg_database_size(1) IS NULL"],
+                               capture_output=True, text=True, env=ENV)
+            lines = r.stdout.splitlines()
+            check(r.returncode == 0 and r.stderr == "" and any(l.startswith("a.b|") and "|pg_default|" in l and " kB|" in l for l in lines)
+                  and "pg_default|tester|" in lines and "pg_global|tester|" in lines and lines[-1] == "t|t",
+                  "psql's \\l+ and \\db: %r %r" % (r.stdout, r.stderr))
+    finally:
+        s.stop()
+
     verifier = subprocess.run([MSQLD, "--make-verifier"], input="pencil\n", capture_output=True, text=True).stdout.strip()
     passwords = os.path.join(WORK, "passwords")
     with open(passwords, "w") as f:

@@ -1097,17 +1097,23 @@ public:
             }
         }
 
-        // While a retired run waits for its consistency point, the current
-        // run is replaced only if no header has read it yet: no consistency
-        // point since it was made. Otherwise the step stays within its
-        // capacity.
+        // The current run, replaced: freed at once if no header has read it
+        // (a replacement since the last consistency point: a retired run
+        // with cp = last + 2), else retired into a free slot. Two slots: the
+        // other, if set, waits for the next consistency point (cp = last +
+        // 1). With both set (not reachable) the step stays within the
+        // current run's capacity (G4).
         bool free_current = false;
-        if (run_blocks > 0 && sb->has_retired_counters())
+        size_t retire_slot = Superblock::RETIRED_RUNS;
+        if (run_blocks > 0)
         {
-            if (sb->retired_counters_cp() == sb->consistency_point_sequence_id() + 2) {
-                free_current = true;
+            const uint64_t since = sb->consistency_point_sequence_id() + 2;
+            for (size_t i = 0; i < Superblock::RETIRED_RUNS; i++) {
+                const auto& r = sb->retired_run(i);
+                if (r.blocks > 0 && r.cp == since) free_current = true;
+                if (r.blocks == 0 && retire_slot == Superblock::RETIRED_RUNS) retire_slot = i;
             }
-            else {
+            if (!free_current && retire_slot == Superblock::RETIRED_RUNS) {
                 uint64_t cap = counters_run_capacity(sb->global_block_counters_blocks()) * BASIC_BLOCK_SIZE;
                 cap = cap / map_step * map_step;
                 step = cap > old_size ? std::min(step, cap - old_size) : 0;
@@ -1180,8 +1186,8 @@ public:
             else {
                 // Consistency point c + 1 writes one area of the new run; once
                 // c + 2 has written the other, no header reads the old one.
-                sb->set_retired_counters(old_pos * BASIC_BLOCK_SIZE, old_blocks,
-                                         sb->consistency_point_sequence_id() + 2);
+                sb->set_retired_run(retire_slot, old_pos * BASIC_BLOCK_SIZE, old_blocks,
+                                    sb->consistency_point_sequence_id() + 2);
             }
             sb->set_global_block_counters_file_pos(from * BASIC_BLOCK_SIZE);
             sb->set_global_block_counters_blocks(run_blocks);
@@ -1190,22 +1196,23 @@ public:
         return true;
     }
 
-    // The retired counters run's extents, freed by consistency point
-    // retired_counters_cp (G4).
+    // The retired counters runs' extents, each freed by its consistency
+    // point (G4).
     void free_retired_counters(Superblock* sb, ArenaBuffer<AllocationMetadataT>& frees)
     {
-        if (do_consistency_point_ && sb->has_retired_counters() &&
-            sb->consistency_point_sequence_id() + 1 >= sb->retired_counters_cp())
-        {
-            constexpr uint64_t max_units = AllocationMetadataT::ALC_SIZE_MAX - 1;
-            uint64_t p = sb->retired_counters_pos() / BASIC_BLOCK_SIZE;
-            for (uint64_t left = sb->retired_counters_blocks(); left > 0;) {
+        if (!do_consistency_point_) return;
+        constexpr uint64_t max_units = AllocationMetadataT::ALC_SIZE_MAX - 1;
+        for (size_t i = 0; i < Superblock::RETIRED_RUNS; i++) {
+            const auto r = sb->retired_run(i);
+            if (r.blocks == 0 || sb->consistency_point_sequence_id() + 1 < r.cp) continue;
+            uint64_t p = r.pos / BASIC_BLOCK_SIZE;
+            for (uint64_t left = r.blocks; left > 0;) {
                 uint64_t n = std::min(left, max_units);
                 frees.push_back(AllocationMetadataT::from_ln(p, n, 0));
                 p += n;
                 left -= n;
             }
-            sb->set_retired_counters(0, 0, 0);
+            sb->set_retired_run(i, 0, 0, 0);
         }
     }
 

@@ -103,6 +103,14 @@ int refuse_busy(ErrorState& err)
                                          "The connection is in a call of a COPY's stream.").error(), {});
 }
 
+// msql_close's and msql_finalize's refusal: the handle stays, so MSQL_MISUSE,
+// not the MSQL_ERROR of a close whose write failed and released it (Q-R29).
+int refuse_busy_release(ErrorState& err)
+{
+    refuse_busy(err);
+    return MSQL_MISUSE;
+}
+
 const sql::Value* value_at(const msql_stmt* s, int i) noexcept
 {
     if (!s || !s->row || i < 0 || size_t(i) >= s->st.column_count()) return nullptr;
@@ -242,7 +250,7 @@ int msql_open(const char* path, msql_db** out) noexcept
 int msql_close(msql_db* h) noexcept
 {
     if (!h) return MSQL_OK;
-    if (busy(h->busy)) return refuse_busy(h->err);
+    if (busy(h->busy)) return refuse_busy_release(h->err);
     int rc = MSQL_OK;
     if (h->db && !h->path.empty()) {
         if (h->db->in_transaction()) (void)h->db->exec("ROLLBACK");
@@ -443,6 +451,9 @@ int msql_step(msql_stmt* s) noexcept
         s->done = true;
         return s->err.set(r.error(), s->st.text());
     }
+    // A call refused from the step's own COPY stream set its error (55000); the
+    // step's success is the statement's last word (review Q-R29).
+    s->err.clear();
     s->row = *r;
     if (!*r) {
         s->done = true;
@@ -465,7 +476,7 @@ int msql_reset(msql_stmt* s) noexcept
 
 int msql_finalize(msql_stmt* s) noexcept
 {
-    if (s && busy(s->busy)) return refuse_busy(s->err);   // it may be the running one
+    if (s && busy(s->busy)) return refuse_busy_release(s->err);   // it may be the running one
     delete s;
     return MSQL_OK;
 }
@@ -591,6 +602,9 @@ int msql_copy_binary(const msql_stmt* s) noexcept
 int msql_copy_streams(msql_stmt* s, msql_copy_in_fn in, msql_copy_out_fn out, void* ctx) noexcept
 {
     if (!s) return MSQL_MISUSE;
+    // The running statement's streams are the callback being called (Q-R29:
+    // replaced from it, std::bad_function_call or a freed closure).
+    if (busy(s->busy)) return refuse_busy(s->err);
     sql::CopyStreams cs;
     auto failed = [](const char* what, const char* error) {
         return sql::sql_error_detail("57014", std::format("{} failed: {}", what, error ? error : "the application's stream failed"), "");

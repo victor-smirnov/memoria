@@ -23,6 +23,7 @@
 #include <memoria/sql/value.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 #include <cctype>
 #include <cstdio>
@@ -366,4 +367,91 @@ TEST_CASE("A regex's long match ends with its statement's interrupt", "[sql][reg
     CHECK(sqlstate(r.error()) == "57014");
     // The next statement runs (the port's state reset).
     REQUIRE(db->exec("SELECT 'ab' ~ '^(a)b$'"));
+}
+
+// P-R1 (docs/parallelism-review.md): with statements yielding (P6), two long
+// regex matches of one thread interleave; each polls its own statement's
+// interrupt (the regex engine's thread-local statement was the last one's: a
+// cancel of the first went unseen, its end left the other unpolled).
+TEST_CASE("Two regex matches of one thread's fibers each see their own interrupt (P-R1)", "[sql][regex]")
+{
+    struct Slice {
+        Slice() { set_statement_slice(std::chrono::microseconds(50)); }
+        ~Slice() { set_statement_slice(std::chrono::microseconds(0)); }
+    } slice;
+    auto db = Database::open();
+    REQUIRE(db);
+    auto a = db->session();
+    auto b = db->session();
+    const auto slow = "SELECT repeat('a', 40009) ~ '^(aa+)\\1+$'";
+    std::optional<Expected<void>> ra;
+    std::string rb_state = "none";
+    bool b_done = false;
+    fibers::fiber fa([&] { ra.emplace(a.exec(slow)); });
+    fibers::fiber fb([&] {
+        // b runs its match beside a's, both yielding; b is bounded by its own
+        // timeout, a by a cancel asked while b runs.
+        REQUIRE(b.exec("SET statement_timeout = '300ms'"));
+        auto r = b.exec(slow);
+        rb_state = r ? std::string("ok") : std::string(sqlstate(r.error())) + " " + sql_message(r.error());
+        b_done = true;
+    });
+    fibers::fiber canceller([&] {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < end) fibers::this_fiber::yield();
+        a.interrupt()->request();
+    });
+    canceller.join();
+    fa.join();
+    fb.join();
+    REQUIRE(ra);
+    REQUIRE_FALSE(*ra);
+    CHECK(sqlstate(ra->error()) == "57014");
+    CHECK(sql_message(ra->error()) == "canceling statement due to user request");
+    CHECK(rb_state == "57014 canceling statement due to statement timeout");
+    CHECK(b_done);
+    // Both sessions run their next statements.
+    CHECK(a.exec("SELECT 'ab' ~ '^(a)b$'"));
+    CHECK(b.exec("SELECT 'ab' ~ '^(a)b$'"));
+}
+
+// P-R1: a match suspended in its yield keeps its subject and its regex while
+// another statement of the thread matches other texts and compiles more
+// patterns than the cache holds (the thread's subject buffer was overwritten,
+// the evicted regex freed under the match).
+TEST_CASE("A regex match suspended in its yield keeps its text and regex (P-R1)", "[sql][regex]")
+{
+    struct Slice {
+        Slice() { set_statement_slice(std::chrono::microseconds(20)); }
+        ~Slice() { set_statement_slice(std::chrono::microseconds(0)); }
+    } slice;
+    auto db = Database::open();
+    REQUIRE(db);
+    auto a = db->session();
+    auto b = db->session();
+    // 3001 is prime: the back-reference dissection finds no factor (false);
+    // 3003 is not (true).
+    std::vector<std::string> got;
+    std::string error;
+    fibers::fiber fa([&] {
+        for (int n: {3001, 3003}) {
+            auto st = a.prepare(std::format("SELECT repeat('a', {}) ~ '^(aa+)\\1+$'", n));
+            if (!st) { error = to_string(st.error()); return; }
+            auto r = st->step();
+            if (!r || !*r) { error = r ? "no row" : to_string(r.error()); return; }
+            got.push_back(st->column(0).b ? "t" : "f");
+        }
+    });
+    fibers::fiber fb([&] {
+        for (int i = 0; i < 30; i++) {
+            auto r = b.exec(std::format("SELECT count(*) FROM generate_series(1, 40) g WHERE repeat('b', 5000 + {} * 1000) ~ ('b{{' || g || '}}c')", i));
+            if (!r) { error = to_string(r.error()); return; }
+            fibers::this_fiber::yield();
+        }
+    });
+    fa.join();
+    fb.join();
+    INFO(error);
+    CHECK(error.empty());
+    CHECK(got == std::vector<std::string>{"f", "t"});
 }

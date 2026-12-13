@@ -65,10 +65,17 @@
 //      blocks over it are pinned (or their writes failed);
 //   C7 a prefetched block, when got, has the device's bytes and is
 //      validated as a loaded one.
+//
+// A second level (set_domain(), docs/msqld-parallelism-design.md P3.3): a
+// read context's cache takes a missed block from its domain's cache when it
+// is there (its bytes were validated by the cache that put them; the call's
+// validator still checks it), and puts each block it loads and validates.
+// The hit path is unchanged.
 
 #pragma once
 
 #include <memoria/store/device/block_device.hpp>
+#include <memoria/store/device/domain_cache.hpp>
 #include <memoria/store/device/io_queue.hpp>
 
 #include <memoria/fibers/mutex.hpp>
@@ -100,6 +107,9 @@ struct CacheEntry {
     bool discarded{false};
     // Loaded by prefetch() and not yet got: validated by the first get().
     bool prefetched{false};
+    // Its bytes the domain's cache's (P3.3): the store's validator passed
+    // them where they were loaded.
+    bool from_domain{false};
     // Freed by a prepared commit: flush() leaves it dirty (R6): the commit
     // forgets it, a rollback keeps it.
     bool held{false};
@@ -190,6 +200,7 @@ struct BlockCacheStats {
     uint64_t prefetches{};      // prefetch() loads started
     uint64_t prefetch_hits{};   // get()s of a prefetched block
     uint64_t sealed{};          // seals made before writes (S2)
+    uint64_t domain_hits{};     // misses served by the domain's cache (P3.3)
 };
 
 class BlockCache {
@@ -294,6 +305,9 @@ public:
     // On the SWMR store's commits it costs more than it saves (S6: the
     // consistency point's sorted, merged writes beat its scattered ones).
     void set_dirty_thresholds(size_t background, size_t limit) noexcept;
+    // The second level (a read context's: its blocks are never dirty); null:
+    // none. The domain's cache outlives this one.
+    void set_domain(DomainCache* domain) noexcept { domain_ = domain; }
     size_t dirty_background() const noexcept { return dirty_background_; }
     size_t dirty_limit() const noexcept { return dirty_limit_; }
 
@@ -358,6 +372,8 @@ private:
 
     IoQueue queue_;
     Validator validator_;
+    DomainCache* domain_{};
+    uint64_t domain_hits_{};
     Sealer sealer_;
     size_t max_block_size_;
 

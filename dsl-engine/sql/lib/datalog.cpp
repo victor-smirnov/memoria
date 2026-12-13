@@ -501,6 +501,16 @@ void record_vars(const ExprPtr& e, std::set<std::string>& out)
 
 bool is_record(const ExprPtr& e) { return e && e->op == ExprOp::record; }
 
+// A record pattern with `_` among its fields (nested ones too): it can only be
+// read, never made (Q-R28: `p(x), x = [_, 1]` was "'_' in a record that is made").
+bool has_unnamed(const ExprPtr& e)
+{
+    if (!e) return false;
+    if (e->op == ExprOp::unnamed) return true;
+    if (!is_record(e)) return false;
+    return std::ranges::any_of(e->args, has_unnamed);
+}
+
 }
 
 void DatalogState::lower_records()
@@ -769,7 +779,7 @@ void DatalogState::lower_records()
                 record_vars(rec, need);
                 const bool fields_bound = std::ranges::all_of(need, [&](const std::string& n) { return g.contains(n); });
                 const bool last = !progress && k + 1 == pending.size();
-                if (g.contains(v->name) && !fields_bound) {
+                if (g.contains(v->name) && (!fields_bound || has_unnamed(rec))) {
                     auto it = var_record.find(v->name);
                     std::vector<Literal> out;
                     unpack(v, rec, it == var_record.end() ? std::string() : it->second, out);

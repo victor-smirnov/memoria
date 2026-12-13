@@ -131,6 +131,16 @@ std::string_view Reader::bytes(size_t n)
 
 // ---- FrameBuffer
 
+void FrameBuffer::feed(std::string_view bytes)
+{
+    if (at_ == buf_.size()) {
+        at_ = 0;
+        if (buf_.capacity() > (size_t(1) << 20)) std::string().swap(buf_);
+        else buf_.clear();
+    }
+    buf_.append(bytes);
+}
+
 void FrameBuffer::compact()
 {
     if (at_ > 65536 && at_ * 2 > buf_.size()) {
@@ -181,8 +191,10 @@ std::optional<Frame> FrameBuffer::next_untyped()
 
 std::string Startup::param(std::string_view name) const
 {
-    for (const auto& [k, v]: params) {
-        if (k == name) return v;
+    // The last one given (PostgreSQL's ProcessStartupPacket: a later value
+    // replaces an earlier; A-R5: was the first).
+    for (auto i = params.rbegin(); i != params.rend(); ++i) {
+        if (i->first == name) return i->second;
     }
     return {};
 }
@@ -489,10 +501,10 @@ void parameter_description(std::string& out, const std::vector<uint32_t>& oids)
     w.end();
 }
 
-void negotiate_protocol_version(std::string& out, int32_t minor, const std::vector<std::string>& unknown_options)
+void negotiate_protocol_version(std::string& out, int32_t version, const std::vector<std::string>& unknown_options)
 {
     Writer w(out);
-    w.begin('v').i32(minor).i32(int32_t(unknown_options.size()));
+    w.begin('v').i32(version).i32(int32_t(unknown_options.size()));
     for (const auto& o: unknown_options) w.str(o);
     w.end();
 }

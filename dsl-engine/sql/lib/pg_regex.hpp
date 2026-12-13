@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "pg_regex_raw.hpp"
 
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,7 +21,9 @@ struct Compiled;
 // 32 most recently used (regexp.c's). Valid until the thread compiles another.
 // Errors: 2201B "invalid regular expression: ...", 57014 (the statement's
 // interrupt, `ctx` none: never).
-Expected<const Compiled*> compile(std::string_view pattern, int cflags, Ctx* ctx = nullptr);
+// Shared: a match in progress keeps its regex while another statement of the
+// thread (its yield, P6) evicts it from the cache (P-R1).
+Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int cflags, Ctx* ctx = nullptr);
 
 // pg_regexec on code points from `start`: a match, its `spans` filled (the
 // whole match first, then the groups). 2201B "regular expression failed: ...".

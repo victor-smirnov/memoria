@@ -86,7 +86,10 @@ struct Frame {
 // Bytes in, whole messages out.
 class FrameBuffer {
 public:
-    void feed(std::string_view bytes) { buf_.append(bytes); }
+    // Bytes read. With nothing left of the earlier ones the buffer starts over,
+    // a large one released (Q-R32: one 100 MB message held 300 MB per idle
+    // session). Frames taken before are invalid after.
+    void feed(std::string_view bytes);
 
     // The next message, or nothing until its bytes are all here; an error
     // (`error()` set) for a length out of bounds (`max_len`: a state's own,
@@ -217,9 +220,10 @@ void close_complete(std::string& out);
 void no_data(std::string& out);
 void portal_suspended(std::string& out);
 void parameter_description(std::string& out, const std::vector<uint32_t>& oids);
-// The newest minor version of 3 the server speaks, and the startup's protocol
+// The newest version the server speaks, whole ((major << 16) | minor: 0x30000
+// for 3.0; Q-R32: a 0 told libpq "pre-3.0"), and the startup's protocol
 // options (`_pq_.*`) it does not know.
-void negotiate_protocol_version(std::string& out, int32_t minor, const std::vector<std::string>& unknown_options);
+void negotiate_protocol_version(std::string& out, int32_t version, const std::vector<std::string>& unknown_options);
 
 // An error's fields as PostgreSQL's server sends them: severity (localized and
 // not), the SQLSTATE, the message, the detail and hint when given.

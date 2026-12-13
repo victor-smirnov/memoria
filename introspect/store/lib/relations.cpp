@@ -123,6 +123,9 @@ struct SuperblockRow {
     std::int64_t retired_counters_pos;
     std::int64_t retired_counters_blocks;
     std::int64_t retired_counters_cp;
+    std::int64_t retired_counters2_pos;
+    std::int64_t retired_counters2_blocks;
+    std::int64_t retired_counters2_cp;
     std::string description;
     std::optional<std::string> error;
 };
@@ -142,6 +145,7 @@ SuperblockRow superblock_row(const InspectedStore& s, const SuperblockRecord& r)
         r.role, i.magic_ok && i.profile_ok, i64(i.file_size), i64(i.superblock_size), i64(i.counters_blocks),
         i.reclamation.to_std_string(), i64(i.eviction_queue_pos), i64(i.eviction_queue_size),
         i64(i.retired_counters_pos), i64(i.retired_counters_blocks), i64(i.retired_counters_cp),
+        i64(i.retired_counters2_pos), i64(i.retired_counters2_blocks), i64(i.retired_counters2_cp),
         i.description.to_std_string(),
         i.metadata_error.is_empty() ? std::nullopt : std::optional<std::string>(i.metadata_error.to_std_string()),
     };
@@ -567,6 +571,9 @@ Catalog make_store_catalog(RegistryPtr registry, Levels levels) {
         .column("retired_counters_pos", &SuperblockRow::retired_counters_pos, "File position of the counters run a growth retired; see retired_counters_blocks.")
         .column("retired_counters_blocks", &SuperblockRow::retired_counters_blocks, "Basic blocks of the retired counters run, 0 when there is none.")
         .column("retired_counters_cp", &SuperblockRow::retired_counters_cp, "The consistency point whose prepare frees the retired counters run.")
+        .column("retired_counters2_pos", &SuperblockRow::retired_counters2_pos, "The second retired run (format 10): one retired since the last consistency point while the first waits; its file position.")
+        .column("retired_counters2_blocks", &SuperblockRow::retired_counters2_blocks, "Basic blocks of the second retired counters run, 0 when there is none.")
+        .column("retired_counters2_cp", &SuperblockRow::retired_counters2_cp, "The consistency point whose prepare frees the second retired counters run.")
         .column("description", &SuperblockRow::description, "The text the store writes at the start of the superblock.")
         .column("error", &SuperblockRow::error, "Why the metadata could not be read; NULL when it could.")
         .pattern({"store_id", "file_pos"}, 2, 1)

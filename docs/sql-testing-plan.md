@@ -148,7 +148,7 @@ V8 (2026-12-11): the claims and what shows each. kb/embedded-sql.md:
 | autocommit; a transaction is a branch; ROLLBACK TO undoes DDL | unit `sql: transactions are branches...`, `sql: savepoints and aborted transactions`; slt savepoints.test |
 | a failed statement aborts the transaction (25P02); `fail_transaction()` | unit `sql: transactions' errors, modes and settings`, `claims: errors from outside the engine...` |
 | SET undone by ROLLBACK and ROLLBACK TO | unit `sql: transactions' errors, modes and settings` |
-| `set_detached(true)`: neither sees nor aborts the open transaction | unit `claims: errors from outside the engine, detached statements`; msqld_test.py `locking` |
+| another session's statements neither see nor abort the open transaction (was `set_detached`; sessions since P1 step 3) | unit `claims: errors from outside the engine, detached statements`; msqld_test.py `locking` |
 | temporary tables: the session's, dropped at its end and at the file's next open | tests/pgdiff/inputs/temp_tables.sql; msqld_test.py `temp_tables`, `temp_left_in_file` |
 | LISTEN / NOTIFY between a Database's sessions | unit `sql session: LISTEN and NOTIFY`; tests/pgdiff/inputs/notify.sql; msqld_test.py `notify` |
 | nesting past the stack or 200 parentheses: 54001 | slt review_q9.test; msqld_test.py `review_q9` |

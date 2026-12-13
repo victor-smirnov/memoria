@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import base64
 import os
+import random
 import signal
 import socket
 import ssl
@@ -48,7 +49,10 @@ def check(cond, what):
 
 class Server:
     def __init__(self, *args):
-        self.p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # MSQLD_ARGS: more arguments for every server (msqld.protocol_threads:
+        # "--threads 4", the sessions spread over threads, P3.2).
+        extra = os.environ.get("MSQLD_ARGS", "").split()
+        self.p = subprocess.Popen([MSQLD, *extra, "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.p.stdout.readline()
         if "listening on" not in line:
             sys.stderr.write("msqld did not start: %r %s\n" % (line, self.p.stderr.read()))
@@ -58,7 +62,8 @@ class Server:
     def stop(self):
         self.p.send_signal(signal.SIGTERM)
         code = self.p.wait(timeout=30)
-        check(code == 0, "msqld exits 0 at SIGTERM (was %s): %s" % (code, self.p.stderr.read()))
+        self.err = self.p.stderr.read()
+        check(code == 0, "msqld exits 0 at SIGTERM (was %s): %s" % (code, self.err))
 
 
 class PgError(Exception):
@@ -552,9 +557,15 @@ def locking(port):
     a.query("BEGIN")
     a.query("UPDATE acc SET v = 20 WHERE k = 1")
     b.query("SET lock_timeout = '200ms'")
+    # One writer at a time (P4, the OLTP store): a reader does not wait, it
+    # reads the last commit; a writer waits for the other's end.
     t0 = time.time()
     res, err = b.query("SELECT v FROM acc")
-    check(err is not None and err.code == "55P03", "another session's transaction holds the database: %s" % (err and err.fields))
+    check(err is None and rows_of(res) == [["10"]] and time.time() - t0 < 0.15,
+          "a reader beside another's write does not wait: %s %s" % (rows_of(res) if res else res, err and err.fields))
+    t0 = time.time()
+    res, err = b.query("UPDATE acc SET v = 15 WHERE k = 1")
+    check(err is not None and err.code == "55P03", "another session's transaction holds the writer: %s" % (err and err.fields))
     check(time.time() - t0 >= 0.18, "it waited for the lock_timeout")
     a.query("COMMIT")
     res, err = b.query("SELECT v FROM acc")
@@ -562,8 +573,9 @@ def locking(port):
 
     # A waiter canceled by CancelRequest.
     a.query("BEGIN")
+    a.query("UPDATE acc SET v = 20 WHERE k = 1")
     b.query("SET lock_timeout = '20s'")
-    b.send(b"Q", b"SELECT v FROM acc\0")
+    b.send(b"Q", b"UPDATE acc SET v = 16 WHERE k = 1\0")
     time.sleep(0.3)
     cancel = socket.create_connection(("127.0.0.1", port))
     cancel.sendall(struct.pack("!iiii", 16, 80877102, b.pid, b.key))
@@ -571,6 +583,8 @@ def locking(port):
     res, err = b.results()
     check(err is not None and err.code == "57014", "a waiter canceled: %s" % (err and err.fields))
 
+    res, err = b.query("SELECT 1")
+    check(err is None, "the canceled session runs its next statement: %s" % (err and err.fields))
     # A connection that ends in a transaction: rolled back, the lock free.
     a.query("UPDATE acc SET v = 30 WHERE k = 1")
     a.sock.close()
@@ -673,7 +687,7 @@ def review_q16(port):
     for text, lo, hi in [("0.3s", 0.25, 2.0), ("1500us", 0.0, 1.0)]:
         b.query("SET lock_timeout = '%s'" % text)
         t0 = time.time()
-        res, err = b.query("SELECT v FROM q16")
+        res, err = b.query("UPDATE q16 SET v = 3 WHERE k = 1")
         took = time.time() - t0
         check(err is not None and err.code == "55P03" and lo <= took < hi, "lock_timeout '%s': %.2fs %s" % (text, took, err and err.fields))
     a.query("ROLLBACK")
@@ -893,7 +907,7 @@ def review_q21(port):
         t, _ = a.recv()
         check(t == b"G", "CopyInResponse: %r" % t)
         b.query("SET lock_timeout = 300")
-        res, err = b.query("SELECT 1")
+        res, err = b.query("INSERT INTO q21w VALUES (2)")
         check(err is not None and err.fields.get("C") == "55P03", "a statement beside a waiting COPY waits (%d): %s" % (k, err and err.fields))
         a.send(b"d", b"1\n")
         a.send(b"c")
@@ -1017,20 +1031,22 @@ def review_q26(port):
     C.query("BEGIN")
     C.query("INSERT INTO q26w VALUES (1)")
     S.query("SET lock_timeout = '5s'")
-    S.send(b"Q", b"SELECT count(*) FROM q26w\0")
+    S.send(b"Q", b"INSERT INTO q26w VALUES (5)\0")
     time.sleep(0.3)
     res, err = C.query("SELECT state, query, wait_event_type FROM pg_stat_activity WHERE pid = %d" % S.pid)
-    check(rows_of(res) == [["active", "SELECT count(*) FROM q26w", "Lock"]], "a waiting session's activity: %s" % rows_of(res))
+    check(rows_of(res) == [["active", "INSERT INTO q26w VALUES (5)", "Lock"]], "a waiting session's activity: %s" % rows_of(res))
     C.query("COMMIT")
     res, err = S.results()
-    check(err is None and rows_of(res) == [["1"]], "the waiter runs after: %s" % (err and err.fields))
+    check(err is None, "the waiter runs after: %s" % (err and err.fields))
+    res, err = S.query("SELECT count(*) FROM q26w")
+    check(rows_of(res) == [["2"]], "both rows: %s" % rows_of(res))
     res, err = L.query("SELECT state, wait_event_type FROM pg_stat_activity WHERE pid = %d" % S.pid)
     check(rows_of(res) == [["idle", None]], "after the wait: %s" % rows_of(res))
     C.query("BEGIN")
     C.query("INSERT INTO q26w VALUES (2)")
     S.query("SET statement_timeout = 200")
     t0 = time.time()
-    res, err = S.query("SELECT count(*) FROM q26w")
+    res, err = S.query("INSERT INTO q26w VALUES (6)")
     check(err is not None and (err.code, err.fields.get("M")) == ("57014", "canceling statement due to statement timeout") and time.time() - t0 < 2,
           "statement_timeout while waiting: %s" % (err and err.fields))
     C.query("ROLLBACK")
@@ -1070,6 +1086,133 @@ def review_q26(port):
     check(err is None, "NOTIFY's long name: %s" % (err and err.fields))
     a.terminate()
     C.terminate()
+
+
+def review_q31(port):
+    """Q-R31 (docs/sql-ctr-review.md): statements that nested past the stack end in 54001, msqld lives."""
+    c = Client(port)
+    for n, kind in ((2100, ""), (5000, ""), (5000, "NOT MATERIALIZED ")):
+        q = "WITH " + ", ".join(["c0 AS (SELECT 1 AS x)"] + ["c%d AS %s(SELECT x FROM c%d)" % (i, kind, i - 1) for i in range(1, n)])
+        for prefix in ("", "EXPLAIN "):
+            res, err = c.query(prefix + q + " SELECT * FROM c%d" % (n - 1))
+            check(err is not None and err.code == "54001", "a chain of %d CTEs (%s%s): %s" % (n, prefix, kind, err and err.fields))
+    res, err = c.query("SELECT 1")
+    check(err is None and rows_of(res) == [["1"]], "msqld after the chains: %s" % (err and err.fields))
+
+
+def review_q32(port):
+    """Q-R32 (docs/sql-ctr-review.md): the protocol: version negotiation, portals
+    across aborts and ROLLBACK TO, CHECKPOINT in an implicit transaction, tags."""
+    # NegotiateProtocolVersion: the whole version (3.0), not the minor number.
+    sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+    body = struct.pack("!i", 0x30002) + b"user\0tester\0_pq_.x\0y\0\0"
+    sock.sendall(struct.pack("!i", len(body) + 4) + body)
+    first = b""
+    while len(first) < 5 or len(first) < 1 + struct.unpack("!i", first[1:5])[0]:
+        first += sock.recv(4096)
+    check(first[:1] == b"v" and struct.unpack("!ii", first[5:13]) == (0x30000, 1) and b"_pq_.x" in first,
+          "NegotiateProtocolVersion 3.0 and the option: %r" % first[:40])
+    sock.close()
+
+    c = Client(port)
+    c.query("CREATE TABLE q32 (a int)")
+    c.query("INSERT INTO q32 SELECT * FROM generate_series(1, 10)")
+    # A suspended portal in an aborted transaction: 25P02.
+    c.query("BEGIN")
+    c.parse("SELECT a FROM q32 ORDER BY a")
+    c.bind(portal="p")
+    c.execute("p", 2)
+    res, err = c.sync()
+    check(err is None and res[-1][2] == "SUSPENDED", "a suspended portal: %s" % (res, ))
+    res, err = c.query("SELECT 1/0")
+    c.execute("p", 1)
+    res, err = c.sync()
+    check(err is not None and err.code == "25P02", "a portal in an aborted transaction: %s %s" % (res, err and err.fields))
+    c.query("ROLLBACK")
+    # Its tag counts the last Execute's rows; a finished portal's SELECT 0.
+    c.query("BEGIN")
+    c.parse("SELECT a FROM q32 ORDER BY a")
+    c.bind(portal="p")
+    c.execute("p", 3)
+    c.execute("p", 0)
+    c.execute("p", 0)
+    res, err = c.sync()
+    tags = [r[2] for r in res if r[2] not in ("PARSE", "BIND")]
+    check(err is None and tags == ["SUSPENDED", "SELECT 7", "SELECT 0"], "portal tags: %s" % tags)
+    # ROLLBACK TO ends the portals: 34000 after.
+    c.query("SAVEPOINT s")
+    c.query("CREATE TABLE q32b AS SELECT * FROM generate_series(1, 100) a")
+    c.parse("SELECT a FROM q32b")
+    c.bind(portal="r")
+    c.execute("r", 2)
+    c.sync()
+    c.query("ROLLBACK TO s")
+    c.execute("r", 1)
+    res, err = c.sync()
+    check(err is not None and err.code == "34000", "a portal after ROLLBACK TO: %s" % (err and err.fields))
+    c.query("ROLLBACK")
+    # CHECKPOINT in a Query does not commit its implicit transaction.
+    res, err = c.query("INSERT INTO q32 VALUES (100); CHECKPOINT; SELECT 1/0")
+    check(err is not None and err.code == "22012", "the Query fails: %s" % (err and err.fields))
+    res, err = c.query("SELECT count(*) FROM q32 WHERE a = 100")
+    check(rows_of(res) == [["0"]], "CHECKPOINT kept the Query's transaction: %s" % rows_of(res))
+    # pg_stat_activity.query: 1023 bytes, at a character's start.
+    o = Client(port)
+    o.query("SELECT '" + "\u00e9" * 1000 + "' AS x")
+    res, err = c.query("SELECT length(query), octet_length(query) FROM pg_stat_activity WHERE pid = %d" % o.pid)
+    check(rows_of(res) == [["515", "1022"]], "pg_stat_activity's query cut: %s" % rows_of(res))
+    o.terminate()
+    c.terminate()
+
+
+def review_q35(port):
+    """Q-R35 (docs/sql-ctr-review.md): now() is the transaction's, to_char of a date not shifted by the zone."""
+    c = Client(port)
+    c.query("BEGIN")
+    a = rows_of(c.query("SELECT now()::text, current_date::text, localtimestamp::text")[0])
+    time.sleep(0.2)
+    b = rows_of(c.query("SELECT now()::text, current_date::text, localtimestamp::text")[0])
+    c.query("COMMIT")
+    check(a == b, "now() in a transaction: %s %s" % (a, b))
+    d = rows_of(c.query("SELECT now()::text")[0])
+    check(d != a, "now() of the next transaction: %s" % d)
+    c.query("SET TIME ZONE 'America/Los_Angeles'")
+    res, err = c.query("SELECT to_char(date '2020-03-08', 'YYYY-MM-DD'), to_char(to_date('2020-03-08', 'YYYY-MM-DD'), 'YYYY-MM-DD')")
+    check(rows_of(res) == [["2020-03-08", "2020-03-08"]], "to_char of a date under a zone: %s" % rows_of(res))
+    c.terminate()
+
+
+def review_q38(port):
+    """Q-R38 (docs/sql-ctr-review.md): a DML portal's tags count each Execute's rows; one of no rows run again is 55000."""
+    c = Client(port)
+    c.query("CREATE TABLE q38 (id int)")
+    c.query("BEGIN")
+    c.parse("INSERT INTO q38 SELECT g FROM generate_series(1, 5) g RETURNING id")
+    c.bind(portal="p")
+    c.execute("p", 2)
+    c.execute("p", 2)
+    c.execute("p", 2)
+    c.execute("p", 2)
+    res, err = c.sync()
+    tags = [r[2] for r in res if r[2] not in ("PARSE", "BIND")]
+    check(err is None and tags == ["SUSPENDED", "SUSPENDED", "INSERT 0 1", "INSERT 0 0"], "DML portal tags: %s %s" % (tags, err and err.fields))
+    c.query("COMMIT")
+    c.parse("DELETE FROM q38 WHERE id > 3")
+    c.bind(portal="")
+    c.execute("", 0)
+    c.execute("", 0)
+    res, err = c.sync()
+    tags = [r[2] for r in res if r[2] not in ("PARSE", "BIND")]
+    check(err is not None and err.code == "55000" and tags == ["DELETE 2"], "a finished portal of no rows: %s %s" % (tags, err and err.fields))
+    res, err = c.query("SELECT count(*) FROM q38")
+    check(rows_of(res) == [["5"]], "the failed batch undone: %s" % rows_of(res))
+    # A view's and a catalog's DML: not "does not exist".
+    c.query("CREATE VIEW q38v AS SELECT * FROM q38")
+    for q, code in [("INSERT INTO q38v VALUES (1)", "55000"), ("UPDATE q38v SET id = 1", "55000"), ("DELETE FROM q38v", "55000"),
+                    ("TRUNCATE q38v", "42809"), ("DELETE FROM pg_class WHERE false", "42501"), ("TRUNCATE pg_class", "42501")]:
+        res, err = c.query(q)
+        check(err is not None and err.code == code, "%s: %s" % (q, err and err.fields))
+    c.terminate()
 
 
 def review_q27(port):
@@ -1281,13 +1424,16 @@ def notify(port):
     c.query("NOTIFY ch, 'gone'")
     c.query("ROLLBACK")
     c.query("BEGIN")
-    c.query("SAVEPOINT s")
+    # An OLTP store has no savepoints (0A000, the block aborted: nothing kept).
+    res, err = c.query("SAVEPOINT s")
+    savepoints = err is None
+    check(savepoints or err.fields.get("C") == "0A000", "SAVEPOINT: done or 0A000: %s" % (err and err.fields))
     c.query("NOTIFY ch, 'undone'")
     c.query("ROLLBACK TO s")
     c.query("NOTIFY ch, 'kept'")
     c.query("COMMIT")
-    got = [(n[1], n[2]) for n in a.wait_notifications()]
-    check(got == [("ch", "kept")], "a rollback's and ROLLBACK TO's dropped: %s" % got)
+    got = [(n[1], n[2]) for n in a.wait_notifications(0.5 if not savepoints else 5)]
+    check(got == ([("ch", "kept")] if savepoints else []), "a rollback's and ROLLBACK TO's dropped: %s" % got)
     a.notifications.clear(); b.notifications.clear()
     # A listener in a transaction receives at its end, before its ReadyForQuery.
     a.query("BEGIN")
@@ -1345,6 +1491,11 @@ def temp_left_in_file(db):
     a = Client(s.port)
     a.query("CREATE TEMP TABLE tl(a int)")
     a.query("INSERT INTO tl VALUES (1)")
+    # S-R7: a temporary sequence and serial too, with values taken.
+    a.query("CREATE TEMP SEQUENCE tq")
+    a.query("SELECT nextval('tq')")
+    a.query("CREATE TEMP TABLE ts(id serial, v int)")
+    a.query("INSERT INTO ts(v) VALUES (1)")
     a.query("CHECKPOINT")
     s.stop()
     s = Server("--db", db)
@@ -1352,6 +1503,11 @@ def temp_left_in_file(db):
         c = Client(s.port)
         res, err = c.query("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'")
         check(rows_of(res) == [["0"]], "the temporary schemas a stopped server left dropped at the open: %s %s" % (rows_of(res), err and err.fields))
+        res, err = c.query("SELECT count(*) FROM pg_class WHERE relkind = 'S'")
+        check(rows_of(res) == [["0"]], "the temporary sequences dropped with them: %s %s" % (rows_of(res), err and err.fields))
+        c.query("CREATE TEMP SEQUENCE tq START 5")
+        res, err = c.query("SELECT nextval('tq')")
+        check(rows_of(res) == [["5"]], "a temporary sequence made again under the name: %s %s" % (rows_of(res), err and err.fields))
         c.terminate()
     finally:
         s.stop()
@@ -1399,7 +1555,7 @@ def checkpoint_interval(db):
     for f in (db, db + ".tmp"):
         if os.path.exists(f):
             os.remove(f)
-    s = Server("--db", db, "--checkpoint-interval", "1")
+    s = Server("--db", db, "--store", "memory", "--checkpoint-interval", "1")
     try:
         c = Client(s.port)
         c.query("CREATE TABLE ci(a int)")
@@ -1422,7 +1578,7 @@ def checkpoint_interval(db):
         c.terminate()
     finally:
         s.stop()
-    s = Server("--db", db, "--checkpoint-interval", "3600")
+    s = Server("--db", db, "--store", "memory", "--checkpoint-interval", "3600")
     try:
         c = Client(s.port)
         c.query("INSERT INTO ci VALUES (2)")
@@ -1433,6 +1589,31 @@ def checkpoint_interval(db):
     finally:
         s.stop()
     check(os.path.getmtime(db) != before, "the server writes the file when it stops")
+    # S-R14: a SELECT nextval commits (S2): the interval's write holds it.
+    s = Server("--db", db, "--store", "memory", "--checkpoint-interval", "1")
+    try:
+        c = Client(s.port)
+        c.query("CREATE SEQUENCE cs")
+        time.sleep(2.5)
+        before = os.path.getmtime(db)
+        res, err = c.query("SELECT nextval('cs'), nextval('cs')")
+        check(rows_of(res) == [["1", "2"]], "nextval: %s %s" % (rows_of(res), err and err.fields))
+        deadline = time.time() + 10
+        while os.path.getmtime(db) == before and time.time() < deadline:
+            time.sleep(0.1)
+        check(os.path.getmtime(db) != before, "a SELECT nextval's commit written by the interval")
+        c.terminate()
+    finally:
+        s.p.kill()
+        s.p.wait()
+    s = Server("--db", db, "--store", "memory")
+    try:
+        c = Client(s.port)
+        res, err = c.query("SELECT nextval('cs')")
+        check(rows_of(res) == [["3"]], "after kill -9, the values the interval wrote kept: %s %s" % (rows_of(res), err and err.fields))
+        c.terminate()
+    finally:
+        s.stop()
 
 
 def scram_and_tls(passwords, cert, key):
@@ -1463,6 +1644,1704 @@ def scram_and_tls(passwords, cert, key):
         res, err = c.query("SELECT 'over TLS' AS x")
         check(rows_of(res) == [["over TLS"]], "a query over TLS")
         c.terminate()
+        # Q-R32: a second SSLRequest inside TLS is an unknown protocol, not a
+        # second handshake (it took the TLS stream for TCP: a crash).
+        sock = socket.create_connection(("127.0.0.1", s.port), timeout=20)
+        sock.sendall(struct.pack("!ii", 8, 80877103))
+        check(sock.recv(1) == b"S", "TLS accepted")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        tsock = ctx.wrap_socket(sock)
+        tsock.sendall(struct.pack("!ii", 8, 80877103))
+        answer = tsock.recv(4096)
+        check(answer[:1] == b"E" and b"0A000" in answer and b"unsupported frontend protocol 1234.5679" in answer,
+              "a second SSLRequest: %r" % answer[:80])
+        tsock.close()
+        c = Client(s.port, user="alice", password="pencil", tls=True)
+        res, err = c.query("SELECT 'still here' AS x")
+        check(rows_of(res) == [["still here"]], "msqld after a second SSLRequest")
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def oltp_durable(db):
+    """P0 (docs/msqld-parallelism-design.md): a new file is an OLTP store by
+    default, each commit durable: a server killed (-9) loses none of them; a
+    savepoint is 0A000."""
+    if os.path.exists(db):
+        os.remove(db)
+    s = Server("--db", db)
+    try:
+        c = Client(s.port)
+        c.query("CREATE TABLE od(a int)")
+        c.query("INSERT INTO od VALUES (1), (2)")
+        c.query("BEGIN")
+        c.query("INSERT INTO od VALUES (3)")
+        c.query("COMMIT")
+        c.query("BEGIN")
+        c.query("INSERT INTO od VALUES (4)")
+        res, err = c.query("SAVEPOINT s")
+        check(err is not None and err.fields.get("C") == "0A000", "OLTP: SAVEPOINT is 0A000: %s" % (err and err.fields))
+        c.query("ROLLBACK")
+    finally:
+        s.p.kill()
+        s.p.wait()
+    s = Server("--db", db)
+    try:
+        c = Client(s.port)
+        res, err = c.query("SELECT count(*) FROM od")
+        check(rows_of(res) == [["3"]], "OLTP: the commits kept after kill -9: %s %s" % (rows_of(res), err and err.fields))
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def readers_beside_writers(db):
+    """P3.2 (docs/msqld-parallelism-design.md): with threads, the sessions
+    spread over them, readers of other threads read whole commits with the
+    catalog that goes with them while writers commit and change the catalog;
+    reads of a prepared statement and in a transaction block too."""
+    if os.path.exists(db):
+        os.remove(db)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    try:
+        c = Client(s.port)
+        c.query("CREATE TABLE rw(k int PRIMARY KEY, v int)")
+        c.query("INSERT INTO rw SELECT g, 0 FROM generate_series(1, 300) g")
+        done = threading.Event()
+        errors = []
+        reads = [0]
+        lock = threading.Lock()
+
+        def reader(i):
+            r = Client(s.port)
+            last = -1
+            prepared = i % 2 == 1
+            if prepared:
+                r.parse("SELECT count(*), min(v), max(v) FROM rw", name="q")
+            while not done.is_set():
+                if prepared:
+                    r.bind([], name="q", portal="")
+                    r.execute("", 0)
+                    res, err = r.sync()
+                    got = [x[1] for x in res if x[1]]
+                    row = got[0][0] if got and not err else None
+                    row = [v.decode() for v in row] if row else None
+                elif i % 3 == 0:
+                    # In a transaction block: the session's own (home) thread.
+                    r.query("BEGIN")
+                    res, err = r.query("SELECT count(*), min(v), max(v) FROM rw")
+                    r.query("COMMIT")
+                    row = rows_of(res)[0] if res and not err else None
+                else:
+                    res, err = r.query("SELECT count(*), min(v), max(v) FROM rw")
+                    row = rows_of(res)[0] if res and not err else None
+                if row is None:
+                    errors.append("reader %d: %s" % (i, err and err.fields))
+                    break
+                n, lo, hi = int(row[0]), int(row[1]), int(row[2])
+                if n != 300 or lo != hi or lo < last:
+                    errors.append("reader %d: not one commit's rows, or back: %s after %d" % (i, row, last))
+                    break
+                last = lo
+                res, err = r.query("SELECT * FROM rw WHERE k = 1")
+                if err is not None or len(rows_of(res)) != 1:
+                    errors.append("reader %d: row 1: %s" % (i, err and err.fields))
+                    break
+                with lock:
+                    reads[0] += 1
+            r.terminate()
+
+        threads = [threading.Thread(target=reader, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        w = Client(s.port)
+        for v in range(1, 61):
+            res, err = w.query("UPDATE rw SET v = %d" % v)
+            if err is not None:
+                errors.append("writer: %s" % err.fields)
+                break
+            if v % 20 == 0:
+                w.query("ALTER TABLE rw ADD COLUMN c%d int DEFAULT %d" % (v, v))
+        time.sleep(0.2)
+        done.set()
+        for t in threads:
+            t.join(60)
+        check(not errors, "readers beside writers (P3.2): %s" % errors[:3])
+        check(reads[0] >= 30, "readers beside writers: reads made: %d" % reads[0])
+        res, err = c.query("SELECT min(v), max(v), count(*), max(c60) FROM rw")
+        check(rows_of(res) == [["60", "60", "300", "60"]], "readers beside writers: the last commit: %s" % rows_of(res))
+        # A write after reads on another thread, by the same session.
+        res, err = c.query("SELECT count(*) FROM rw")
+        res, err = c.query("UPDATE rw SET v = 61 WHERE k = 1")
+        check(err is None and res[-1][2] == "UPDATE 1", "a write after reads: %s %s" % (res, err and err.fields))
+        w.terminate()
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def domains(db):
+    """P3.4 (docs/msqld-parallelism-design.md): the threads on the domains
+    given, msql_domains lists them with their caches, msql_set_domains
+    changes them; a wrong list is refused with the core it names."""
+    allowed = sorted(os.sched_getaffinity(0))
+    bad = subprocess.run([MSQLD, "--listen", "127.0.0.1:0", "--domains", "%d" % (max(allowed) + 1000)], capture_output=True, text=True, timeout=30)
+    check(bad.returncode == 2 and "is not one the process may run on" in bad.stderr, "--domains refused: %s %r" % (bad.returncode, bad.stderr))
+    if len(allowed) < 2:
+        return
+    if os.path.exists(db):
+        os.remove(db)
+    half = len(allowed) // 2
+    spec = "%s; %s" % (",".join(map(str, allowed[:half])), ",".join(map(str, allowed[half:])))
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    s = Server("--db", db, *threads, "--domains", spec)
+    try:
+        c = Client(s.port)
+        res, err = c.query("SELECT domain, node, threads FROM pg_catalog.msql_domains ORDER BY domain")
+        rows = rows_of(res)
+        check(err is None and len(rows) == 2 and sum(int(r[2]) for r in rows) == 4, "msql_domains: %s %s" % (rows, err and err.fields))
+        c.query("CREATE TABLE d(k int PRIMARY KEY, v text)")
+        c.query("INSERT INTO d SELECT g, repeat('x', 100) FROM generate_series(1, 2000) g")
+        # Readers spread over the threads: their domains' caches take blocks.
+        readers = [Client(s.port) for _ in range(8)]
+        for r in readers:
+            for k in range(1, 2000, 97):
+                r.query("SELECT v FROM d WHERE k = %d" % k)
+        res, err = c.query("SELECT domain, cache_bytes FROM msql_domains ORDER BY domain")
+        rows = rows_of(res)
+        check(err is None and len(rows) == 2 and all(r[1] is not None and int(r[1]) > 0 for r in rows),
+              "msql_domains' caches used: %s %s" % (rows, err and err.fields))
+        # Changed: one domain of every core; the sessions keep reading.
+        res, err = c.query("SELECT msql_set_domains('numa')")
+        check(err is None and rows_of(res)[0][0].endswith("@0"), "msql_set_domains: %s %s" % (res, err and err.fields))
+        res, err = c.query("SELECT count(*), sum(threads) FROM msql_domains")
+        check(rows_of(res) == [["1", "4"]], "msql_domains after a change: %s" % rows_of(res))
+        for r in readers:
+            res, err = r.query("SELECT count(*) FROM d")
+            check(err is None and rows_of(res) == [["2000"]], "a read after a change of the domains: %s %s" % (rows_of(res), err and err.fields))
+        res, err = c.query("SELECT domain, cache_bytes FROM msql_domains")
+        check(err is None and rows_of(res)[0][1] is not None and int(rows_of(res)[0][1]) > 0,
+              "the new domain's cache used: %s %s" % (rows_of(res), err and err.fields))
+        # Refused, nothing changed.
+        res, err = c.query("SELECT msql_set_domains('%d-%d; %d')" % (allowed[0], allowed[-1], allowed[0]))
+        check(err is not None and err.code == "22023" and "core %d is in domains 1 and 2" % allowed[0] in err.fields.get("M", ""),
+              "msql_set_domains refused: %s" % (err and err.fields))
+        res, err = c.query("SELECT count(*) FROM msql_domains")
+        check(rows_of(res) == [["1"]], "a refused change changes nothing: %s" % rows_of(res))
+        for r in readers:
+            r.terminate()
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def workers(db):
+    """P5 (docs/msqld-parallelism-design.md): msql_workers lists the threads,
+    new connections spread over them by load, and --max-active makes a
+    thread's statements beyond the cap wait for a place in arrival order."""
+    bad = subprocess.run([MSQLD, "--listen", "127.0.0.1:0", "--max-active", "-1"], capture_output=True, text=True, timeout=30)
+    check(bad.returncode == 2 and "--max-active -1" in bad.stderr, "--max-active refused: %s %r" % (bad.returncode, bad.stderr))
+    if os.path.exists(db):
+        os.remove(db)
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    try:
+        c = Client(s.port)
+        others = [Client(s.port) for _ in range(8)]
+        res, err = c.query("SELECT cpu, home, sessions, busy FROM msql_workers ORDER BY cpu")
+        rows = rows_of(res)
+        check(err is None and len(rows) == 4 and sum(r[1] == "t" for r in rows) == 1, "msql_workers: %s %s" % (rows, err and err.fields))
+        counts = [int(r[2]) for r in rows]
+        check(sum(counts) == 9 and max(counts) <= 4, "connections spread over the threads: %s" % counts)
+        check(all(0.0 <= float(r[3]) <= 1.0 for r in rows), "busy fractions: %s" % rows)
+        for o in others:
+            o.terminate()
+        c.terminate()
+    finally:
+        s.stop()
+
+    # Admission: one thread, one statement at a time. A holds the writer in
+    # its transaction (no place needed), B's INSERT has the place and waits
+    # for the writer, C's SELECT waits for the place. (Its own --threads: in
+    # msqld.protocol, not under MSQLD_ARGS'.)
+    if "--threads" in extra:
+        return
+    os.remove(db)
+    s = Server("--db", db, "--threads", "1", "--max-active", "1")
+    try:
+        a, b, c = Client(s.port), Client(s.port), Client(s.port)
+        a.query("CREATE TABLE adm(k int)")
+        a.query("BEGIN")
+        a.query("INSERT INTO adm VALUES (1)")
+        b.send(b"Q", b"INSERT INTO adm VALUES (2)\0")
+        time.sleep(0.3)
+        c.send(b"Q", b"SELECT count(*) FROM adm\0")
+        time.sleep(0.3)
+        res, err = a.query("SELECT running, queued FROM msql_workers")
+        check(err is None and rows_of(res) == [["1", "1"]], "a statement waiting for a place: %s %s" % (rows_of(res), err and err.fields))
+        a.query("COMMIT")
+        rb, eb = b.results()
+        rc, ec = c.results()
+        check(eb is None and rb[-1][2] == "INSERT 0 1", "the statement with the place ran: %s %s" % (rb, eb and eb.fields))
+        check(ec is None and rows_of(rc) == [["2"]], "the waiting statement ran after it, in order: %s %s" % (rows_of(rc), ec and ec.fields))
+        res, err = a.query("SELECT running, queued FROM msql_workers")
+        check(rows_of(res) == [["1", "0"]] or rows_of(res) == [["0", "0"]], "no statement waits after: %s" % rows_of(res))
+        # P-R1: a statement waiting for a place is cancelled by CancelRequest
+        # at once (it waited until the place came, up to the writer's holder's
+        # lock_timeout).
+        a.query("BEGIN")
+        a.query("INSERT INTO adm VALUES (3)")
+        b.send(b"Q", b"INSERT INTO adm VALUES (4)\0")
+        time.sleep(0.3)
+        c.send(b"Q", b"SELECT count(*) FROM adm\0")
+        time.sleep(0.3)
+        cancel = socket.create_connection(("127.0.0.1", s.port))
+        cancel.sendall(struct.pack("!iiii", 16, 80877102, c.pid, c.key))
+        cancel.close()
+        t0 = time.time()
+        c.sock.settimeout(5)
+        try:
+            rc, ec = c.results()
+        except (socket.timeout, TimeoutError):
+            rc, ec = None, None
+        c.sock.settimeout(20)
+        check(ec is not None and ec.code == "57014" and time.time() - t0 < 2,
+              "a statement waiting for a place cancelled: %s %s after %.1f s" % (rc, ec and ec.fields, time.time() - t0))
+        a.query("ROLLBACK")
+        rb, eb = b.results()
+        check(eb is None, "the statement with the place ran: %s" % (eb and eb.fields))
+        if ec is None:
+            c.results()
+        for x in (a, b, c):
+            x.terminate()
+    finally:
+        s.stop()
+
+
+def rebalancing(db):
+    """P5d (docs/msqld-parallelism-design.md): the reads of a busy thread's
+    sessions run on the idlest thread (their sockets stay), they come back when
+    it is no busier, and a session in a transaction is not moved (it runs on
+    the home thread, P3.2)."""
+    if os.path.exists(db):
+        os.remove(db)
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    rebalance = [] if "--rebalance" in extra else ["--rebalance", "true"]
+    s = Server("--db", db, *threads, *rebalance)
+    try:
+        clients = [Client(s.port) for _ in range(12)]
+        own = {}
+        for i, c in enumerate(clients):
+            res, err = c.query("SELECT msql_backend_thread()")
+            own[i] = int(rows_of(res)[0][0])
+        by_thread = {}
+        for i, t in own.items():
+            by_thread.setdefault(t, []).append(i)
+        hot = max(by_thread, key=lambda t: len(by_thread[t]))
+        heavy = by_thread[hot]
+        check(len(heavy) >= 2, "sessions a thread: %s" % by_thread)
+        done = threading.Event()
+        ran = {i: set() for i in heavy}
+        errors = []
+
+        def load(i):
+            c = clients[i]
+            while not done.is_set():
+                res, err = c.query("SELECT msql_backend_thread(), count(*) FROM generate_series(1, 300000)")
+                if err is not None:
+                    errors.append(err.fields)
+                    return
+                ran[i].add(int(rows_of(res)[0][0]))
+                # A moved statement that fails after its start took a head
+                # (P-R2: the head stayed, of the other thread).
+                res, err = c.query("SELECT * FROM no_such_table")
+                if err is None or err.code != "42P01":
+                    errors.append(err and err.fields)
+                    return
+
+        ts = [threading.Thread(target=load, args=(i,)) for i in heavy]
+        for t in ts:
+            t.start()
+        time.sleep(2.0)
+        done.set()
+        for t in ts:
+            t.join(60)
+        check(not errors, "rebalanced reads: %s" % errors[:2])
+        moved = [i for i in heavy if ran[i] - {hot}]
+        check(moved, "a busy thread's reads ran elsewhere: %s (thread %d)" % (ran, hot))
+        res, err = clients[0].query("SELECT sum(moves) FROM msql_workers")
+        check(err is None and int(rows_of(res)[0][0]) >= 1, "msql_workers.moves: %s" % rows_of(res))
+        c = clients[heavy[0]]
+        res, err = c.query("SELECT cpu FROM msql_workers WHERE home")
+        home = int(rows_of(res)[0][0])
+        c.query("BEGIN")
+        seen = set()
+        for _ in range(5):
+            res, err = c.query("SELECT msql_backend_thread()")
+            seen.add(int(rows_of(res)[0][0]))
+        c.query("COMMIT")
+        check(seen == {home}, "a transaction's statements on the home thread, never moved: %s, home %d" % (seen, home))
+        # The load gone, its reads come back to its own thread.
+        time.sleep(0.6)
+        back = set()
+        for _ in range(3):
+            res, err = c.query("SELECT msql_backend_thread()")
+            back.add(int(rows_of(res)[0][0]))
+            time.sleep(0.15)
+        check(hot in back, "reads back on the own thread when it is idle: %s, own %d" % (back, hot))
+        # P-R2: a moved statement that opened no head (no table read) left the
+        # head its start took on the other thread; the session's end let it go
+        # on its own thread: abort. The moved sessions end, the server serves.
+        for i in moved:
+            clients[i].terminate()
+        time.sleep(0.3)
+        res, err = clients[0].query("SELECT 1") if 0 not in moved else Client(s.port).query("SELECT 1")
+        check(err is None and rows_of(res) == [["1"]], "the server serves after moved sessions ended: %s" % (err and err.fields))
+        for i, c in enumerate(clients):
+            if i not in moved:
+                c.terminate()
+    finally:
+        s.stop()
+
+
+def client_gone(db):
+    """P-R2: a statement whose client went away while it waited for the writer
+    is cancelled (--client-check-interval, PostgreSQL's
+    client_connection_check_interval): its session ends, its UPDATE does not run
+    after the holder's transaction (thousands of such sessions queued)."""
+    if os.path.exists(db):
+        os.remove(db)
+    s = Server("--db", db, "--client-check-interval", "200")
+    try:
+        a = Client(s.port)
+        a.query("CREATE TABLE cg(k int PRIMARY KEY, v int)")
+        a.query("INSERT INTO cg VALUES (1, 0)")
+        a.query("BEGIN")
+        a.query("UPDATE cg SET v = 1 WHERE k = 1")
+        b = Client(s.port)
+        b.send(b"Q", b"UPDATE cg SET v = 100 WHERE k = 1\0")
+        time.sleep(0.3)
+        b.sock.close()
+        time.sleep(1.0)
+        res, err = a.query("SELECT count(*) FROM pg_stat_activity")
+        check(err is None and rows_of(res) == [["1"]], "the gone client's session ended: %s" % (rows_of(res) if res else err.fields))
+        a.query("COMMIT")
+        time.sleep(0.3)
+        res, err = a.query("SELECT v FROM cg")
+        check(rows_of(res) == [["1"]], "its UPDATE did not run: %s" % rows_of(res))
+        a.terminate()
+    finally:
+        s.stop()
+
+
+def ddl_beside_reads(db):
+    """P-R3: reads on other threads beside a writer's DDL see a catalog and the
+    rows of one commit: a dropped and created table (42P01 or its rows, never
+    "Container ... is not found": a statement's start took a later catalog than
+    its plan was bound to), columns added with a marker in one transaction."""
+    if os.path.exists(db):
+        os.remove(db)
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    try:
+        w = Client(s.port)
+        w.query("CREATE TABLE e AS SELECT g FROM generate_series(1, 3) g")
+        w.query("CREATE TABLE d(k int PRIMARY KEY, marker int)")
+        w.query("INSERT INTO d VALUES (7, 0)")
+        stop = threading.Event()
+        altering = threading.Event()
+        altering.set()
+        bad = []
+        reads = [0]
+
+        def reader():
+            x = Client(s.port)
+            while not stop.is_set() and not bad:
+                res, err = x.query("SELECT count(*) FROM e")
+                if err is not None and err.code != "42P01":
+                    bad.append(err.fields)
+                elif err is None and rows_of(res) != [["3"]]:
+                    bad.append(rows_of(res))
+                if not altering.is_set():
+                    reads[0] += 1
+                    continue
+                res, err = x.query("SELECT * FROM d WHERE k = 7")
+                if err is not None:
+                    bad.append(err.fields)
+                else:
+                    r = rows_of(res)[0]
+                    if len(r) != 2 + int(r[1]):
+                        bad.append(("columns", r))
+                reads[0] += 1
+            x.terminate()
+
+        ts = [threading.Thread(target=reader) for _ in range(8)]
+        for t in ts:
+            t.start()
+        i = 0
+        for i in range(1, 41):
+            w.query("DROP TABLE e")
+            w.query("CREATE TABLE e AS SELECT g FROM generate_series(1, 3) g")
+            w.query("BEGIN")
+            w.query("ALTER TABLE d ADD COLUMN c%d int DEFAULT %d" % (i, i))
+            w.query("UPDATE d SET marker = %d" % i)
+            w.query("COMMIT")
+        altering.clear()
+        end = time.time() + 3.0
+        while time.time() < end and not bad:
+            i += 1
+            w.query("DROP TABLE e")
+            w.query("CREATE TABLE e AS SELECT g FROM generate_series(1, 3) g")
+        stop.set()
+        for t in ts:
+            t.join(30)
+        check(not bad, "reads beside DDL: %s" % bad[:2])
+        check(reads[0] > 100 and i > 40, "reads %d, DDL rounds %d" % (reads[0], i))
+        w.terminate()
+    finally:
+        s.stop()
+
+
+def serial_equivalence(db):
+    """docs/msqld-parallelism-design.md, Laws: a randomized workload over many
+    threads (transfers, rollbacks, inserts, reads) equals its transactions run
+    in their commit order on one thread; every read sees a committed state."""
+    import random
+    if os.path.exists(db):
+        os.remove(db)
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    try:
+        c = Client(s.port)
+        c.query("CREATE TABLE acct(id int PRIMARY KEY, bal int)")
+        c.query("INSERT INTO acct SELECT g, 1000 FROM generate_series(1, 20) g")
+        c.query("CREATE TABLE xfer(seq int PRIMARY KEY, a int, b int, x int)")
+        done = threading.Event()
+        errors = []
+
+        def writer(w):
+            rnd = random.Random(w)
+            cl = Client(s.port)
+            for i in range(60):
+                a, b = rnd.sample(range(1, 21), 2)
+                x = rnd.randint(1, 50)
+                cl.query("BEGIN")
+                for q in ("UPDATE acct SET bal = bal - %d WHERE id = %d" % (x, a),
+                          "UPDATE acct SET bal = bal + %d WHERE id = %d" % (x, b),
+                          "INSERT INTO xfer SELECT coalesce(max(seq), 0) + 1, %d, %d, %d FROM xfer" % (a, b, x)):
+                    res, err = cl.query(q)
+                    if err is not None:
+                        errors.append("writer %d: %s" % (w, err.fields))
+                        return
+                res, err = cl.query("ROLLBACK" if rnd.random() < 0.2 else "COMMIT")
+                if err is not None:
+                    errors.append("writer %d commit: %s" % (w, err.fields))
+                    return
+            cl.terminate()
+
+        def reader(r):
+            cl = Client(s.port)
+            last = -1
+            while not done.is_set():
+                res, err = cl.query("SELECT sum(bal), count(*), (SELECT count(*) FROM xfer) FROM acct")
+                if err is not None:
+                    errors.append("reader %d: %s" % (r, err.fields))
+                    return
+                total, n, logged = map(int, rows_of(res)[0])
+                if total != 20000 or n != 20 or logged < last:
+                    errors.append("reader %d: not a committed state: %s after %d" % (r, rows_of(res)[0], last))
+                    return
+                last = logged
+            cl.terminate()
+
+        ws = [threading.Thread(target=writer, args=(w,)) for w in range(6)]
+        rs = [threading.Thread(target=reader, args=(r,)) for r in range(4)]
+        for t in rs + ws:
+            t.start()
+        for t in ws:
+            t.join(120)
+        done.set()
+        for t in rs:
+            t.join(60)
+        check(not errors, "serial equivalence: %s" % errors[:3])
+        # The committed transfers in commit order (seq: max + 1 in the
+        # transaction, one writer at a time)
+        # on the initial balances give the final ones.
+        res, err = c.query("SELECT a, b, x FROM xfer ORDER BY seq")
+        bal = {i: 1000 for i in range(1, 21)}
+        for a, b, x in rows_of(res):
+            bal[int(a)] -= int(x)
+            bal[int(b)] += int(x)
+        res, err = c.query("SELECT id, bal FROM acct ORDER BY id")
+        final = {int(i): int(v) for i, v in rows_of(res)}
+        check(final == bal, "the final state is the serial run's: %s vs %s" % (final, bal))
+        res, err = c.query("SELECT count(*) FROM xfer")
+        n = int(rows_of(res)[0][0])
+        check(150 <= n <= 360, "committed transfers: %d of 360 (a fifth rolled back)" % n)
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def backend_signals(db):
+    """P-R10: pg_sleep waits without holding its thread (a cancel and
+    statement_timeout end it); pg_cancel_backend cancels another session's
+    statement on any thread, its own with 57014; pg_terminate_backend ends a
+    session idle, in a transaction (rolled back), running or waiting for the
+    writer with PostgreSQL's FATAL 57P01, and waits for its end with a timeout."""
+    if os.path.exists(db):
+        os.remove(db)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    def frames(c):
+        c.sock.settimeout(5)
+        data = b""
+        while True:
+            try:
+                x = c.sock.recv(65536)
+            except OSError:
+                return data
+            if not x:
+                return data
+            data += x
+    fatal = b"C57P01\0Mterminating connection due to administrator command\0"
+    try:
+        a, b = Client(s.port), Client(s.port)
+        t0 = time.time()
+        a.send(b"Q", b"SELECT pg_sleep(0.5)\0")
+        res, err = b.query("SELECT 1")
+        check(err is None and time.time() - t0 < 0.4, "a session runs beside another's pg_sleep: %.2f s" % (time.time() - t0))
+        res, err = a.results()
+        check(err is None and rows_of(res) == [[""]] and time.time() - t0 >= 0.5, "pg_sleep's void after its time")
+        res, err = a.query("SELECT pg_sleep(NULL), pg_sleep(-1)")
+        check(err is None and rows_of(res) == [[None, ""]], "pg_sleep(NULL), pg_sleep(-1): %s" % rows_of(res))
+        a.query("SET statement_timeout = 100")
+        res, err = a.query("SELECT pg_sleep(10)")
+        check(err is not None and err.code == "57014", "statement_timeout ends pg_sleep: %s" % (err and err.fields))
+        a.query("SET statement_timeout = 0")
+
+        a.send(b"Q", b"SELECT pg_sleep(10)\0")
+        time.sleep(0.1)
+        res, err = b.query("SELECT pg_cancel_backend(%d)" % a.pid)
+        check(err is None and rows_of(res) == [["t"]], "pg_cancel_backend: %s" % (rows_of(res) if res else err.fields))
+        res, err = a.results()
+        check(err is not None and err.code == "57014" and err.fields.get("M") == "canceling statement due to user request",
+              "the cancelled statement's error: %s" % (err and err.fields))
+        res, err = a.query("SELECT pg_cancel_backend(pg_backend_pid())")
+        check(err is not None and err.code == "57014", "pg_cancel_backend of its own session: %s" % (err and err.fields))
+        res, err = a.query("SELECT 1")
+        check(err is None, "the session goes on after a cancel")
+        res, err = b.query("SELECT pg_cancel_backend(999999), pg_terminate_backend(999999)")
+        check(err is None and rows_of(res) == [["f", "f"]] and b.notices[-1].get("M") == "PID 999999 is not a PostgreSQL backend process",
+              "an unknown pid: false and a WARNING: %s %s" % (rows_of(res) if res else err.fields, b.notices[-1:]))
+        res, err = b.query("SELECT pg_terminate_backend(%d, -1)" % a.pid)
+        check(err is not None and err.code == "22023", "a negative timeout: %s" % (err and err.fields))
+
+        a.query("CREATE TABLE ts(x int)")
+        for kind in ("idle", "transaction", "running", "waiting", "self"):
+            c = Client(s.port)
+            h = None
+            if kind == "transaction":
+                c.query("BEGIN")
+                c.query("INSERT INTO ts VALUES (1)")
+            elif kind == "running":
+                c.send(b"Q", b"SELECT count(*) FROM generate_series(1, 300000000)\0")
+                time.sleep(0.1)
+            elif kind == "waiting":
+                h = Client(s.port)
+                h.query("BEGIN")
+                h.query("INSERT INTO ts VALUES (2)")
+                c.send(b"Q", b"INSERT INTO ts VALUES (3)\0")
+                time.sleep(0.2)
+            if kind == "self":
+                c.send(b"Q", b"SELECT pg_terminate_backend(pg_backend_pid())\0")
+            else:
+                t0 = time.time()
+                res, err = b.query("SELECT pg_terminate_backend(%d, 5000)" % c.pid)
+                check(err is None and rows_of(res) == [["t"]] and time.time() - t0 < 2,
+                      "pg_terminate_backend of a session %s: %s" % (kind, rows_of(res) if res else err.fields))
+            data = frames(c)
+            check(fatal in data and data.rstrip(b"\0").endswith(b"administrator command"),
+                  "a session %s terminated gets the FATAL: %r" % (kind, data[-80:]))
+            if h is not None:
+                h.query("COMMIT")
+                h.terminate()
+        res, err = b.query("SELECT array_agg(x ORDER BY x) FROM ts")
+        check(rows_of(res) == [["{2}"]], "a terminated session's transaction and waiting INSERT not kept: %s" % rows_of(res))
+        res, err = b.query("SELECT count(*) FROM pg_stat_activity")
+        check(rows_of(res) == [["2"]], "terminated sessions gone: %s" % rows_of(res))
+        a.terminate()
+        b.terminate()
+    finally:
+        s.stop()
+
+
+def sequences_across_threads(db):
+    """Series 6 S-R4 (docs/snapshot-state-review.md): a sequence's state is the
+    snapshot's, nextval writes: sessions of every thread take values by the
+    simple and the extended protocol, a view, PREPARE/EXECUTE; none twice, a
+    rollback gives them back, kill -9 loses no committed one."""
+    if os.path.exists(db):
+        os.remove(db)
+    extra = os.environ.get("MSQLD_ARGS", "")
+    threads = [] if "--threads" in extra else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    got = []
+    try:
+        c = Client(s.port)
+        c.query("CREATE SEQUENCE s")
+        c.query("CREATE TABLE k(id bigint PRIMARY KEY DEFAULT nextval('s'), v int)")
+        cs = [Client(s.port) for _ in range(8)]
+        for i, x in enumerate(cs):
+            res, err = x.query("SELECT nextval('s')")
+            check(err is None, "simple nextval on a session's thread: %s" % (err and err.fields))
+            got += [int(r[0]) for r in rows_of(res)]
+            x.parse("SELECT nextval('s'), $1::int", name="nx")
+            for k in range(3):
+                x.bind(params=(k,), name="nx")
+                x.execute()
+            res, err = x.sync()
+            check(err is None, "extended nextval on a session's thread: %s" % (err and err.fields))
+            for r in res:
+                if r[1]:
+                    got += [int(row[0].decode()) for row in r[1]]
+            x.parse("SELECT nextval('s')")
+            x.bind()
+            x.execute()
+            res, err = x.sync()
+            check(err is None, "extended nextval on a session's thread: %s" % (err and err.fields))
+            for r in res:
+                if r[1]:
+                    got += [int(row[0].decode()) for row in r[1]]
+            res, err = x.query("PREPARE p AS SELECT nextval('s'); EXECUTE p")
+            check(err is None, "EXECUTE of nextval: %s" % (err and err.fields))
+            got += [int(r[0]) for r in rows_of(res)]
+            res, err = x.query("INSERT INTO k(v) VALUES (%d) RETURNING id" % i)
+            check(err is None, "a serial-like default: %s" % (err and err.fields))
+            got += [int(r[0]) for r in rows_of(res)]
+        c.query("CREATE VIEW nv AS SELECT nextval('s') AS n")
+        for x in cs:
+            res, err = x.query("SELECT n FROM nv")
+            check(err is None, "a view's nextval on a session's thread: %s" % (err and err.fields))
+            got += [int(r[0]) for r in rows_of(res)]
+        check(len(got) == 8 * 8 and len(set(got)) == len(got), "values once each: %d of %d %s" % (len(set(got)), len(got), sorted(got)))
+        check(sorted(got) == list(range(1, len(got) + 1)), "no gaps: %s" % sorted(got))
+        x = cs[3]
+        x.query("BEGIN")
+        res, err = x.query("SELECT nextval('s')")
+        taken = int(rows_of(res)[0][0])
+        x.query("ROLLBACK")
+        res, err = cs[5].query("SELECT nextval('s')")
+        check(rows_of(res) == [[str(taken)]], "a rolled-back value given again: %s %s" % (rows_of(res), taken))
+        got.append(taken)
+        for x in cs:
+            x.terminate()
+    finally:
+        s.p.kill()
+        s.p.wait()
+    s = Server("--db", db, *threads)
+    try:
+        c = Client(s.port)
+        res, err = c.query("SELECT nextval('s')")
+        check(err is None and int(rows_of(res)[0][0]) == max(got) + 1, "after kill -9: %s, committed up to %d" % (rows_of(res), max(got)))
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def sequences_wait_writer(db):
+    """Series 6 S-R5: nextval waits for the writer another session's
+    transaction holds (W): lock_timeout (55P03), statement_timeout (57014),
+    pg_cancel_backend (57014) end the wait; the holder's commit lets it go on
+    with the value after the holder's."""
+    if os.path.exists(db):
+        os.remove(db)
+
+    def waiting(c, pid):
+        # b's nextval running (waiting for the writer), not a fixed sleep (a
+        # cancel before it began cancelled nothing).
+        for _ in range(500):
+            res, err = c.query("SELECT state, query FROM pg_stat_activity WHERE pid = %s" % pid)
+            r = rows_of(res)
+            if r and r[0][0] == "active" and "nextval" in r[0][1]:
+                return
+            time.sleep(0.01)
+        check(False, "b's nextval seen running: %s" % rows_of(res))
+    s = Server("--db", db)
+    try:
+        a, b, c = Client(s.port), Client(s.port), Client(s.port)
+        a.query("CREATE SEQUENCE w")
+        a.query("BEGIN")
+        res, err = a.query("SELECT nextval('w')")
+        check(rows_of(res) == [["1"]], "holder's value: %s" % rows_of(res))
+        b.query("SET lock_timeout = 100")
+        t0 = time.time()
+        res, err = b.query("SELECT nextval('w')")
+        check(err is not None and err.fields.get("C") == "55P03" and time.time() - t0 < 5, "lock_timeout: %s" % (err and err.fields))
+        b.query("SET lock_timeout = 0")
+        b.query("SET statement_timeout = 150")
+        res, err = b.query("SELECT nextval('w')")
+        check(err is not None and err.fields.get("C") == "57014", "statement_timeout: %s" % (err and err.fields))
+        b.query("SET statement_timeout = 0")
+        res, err = b.query("SELECT pg_backend_pid()")
+        pid = rows_of(res)[0][0]
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=b.query("SELECT nextval('w')")))
+        th.start()
+        waiting(c, pid)
+        res, err = c.query("SELECT pg_cancel_backend(%s)" % pid)
+        th.join(10)
+        check(not th.is_alive() and out["r"][1] is not None and out["r"][1].fields.get("C") == "57014", "cancelled wait: %s" % (out.get("r") and out["r"][1] and out["r"][1].fields))
+        th = threading.Thread(target=lambda: out.update(r=b.query("SELECT nextval('w')")))
+        th.start()
+        waiting(c, pid)
+        check(th.is_alive(), "nextval waits for the holder")
+        a.query("COMMIT")
+        th.join(10)
+        check(not th.is_alive() and rows_of(out["r"][0]) == [["2"]], "after the holder's commit: %s" % (out.get("r"),))
+        for x in (a, b, c):
+            x.terminate()
+    finally:
+        s.stop()
+
+
+def many_databases(data):
+    """docs/msqld-databases-design.md: msqld --data DIR serves the directory's
+    databases, a client naming one at its startup; CREATE, DROP (FORCE), ALTER
+    DATABASE RENAME, TEMPLATE; pg_database, pg_stat_activity of all of them,
+    NOTIFY within one, a cancel across; their OIDs distinct after a restart
+    and a file copied in."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads)
+    fatal = b"C57P01\0Mterminating connection due to administrator command\0"
+    try:
+        check(sorted(os.listdir(data)) == ["postgres.mdb"], "a new directory gets postgres: %s" % os.listdir(data))
+        try:
+            Client(s.port)
+            check(False, "an unknown database refused")
+        except PgError as e:
+            check(e.code == "3D000" and e.fields.get("M") == 'database "db" does not exist', "FATAL 3D000: %s" % e.fields)
+        # No database given: the user's name (PostgreSQL's).
+        p = Client(s.port, user="postgres", params={"database": ""})
+        res, err = p.query("SELECT current_database()")
+        check(rows_of(res) == [["postgres"]], "the user's name as the database: %s" % rows_of(res))
+        res, err = p.query("CREATE DATABASE a")
+        check(err is None and res[-1][2] == "CREATE DATABASE", "CREATE DATABASE: %s" % (err and err.fields))
+        res, err = p.query("CREATE DATABASE a")
+        check(err is not None and err.code == "42P04" and err.fields.get("M") == 'database "a" already exists', "42P04: %s" % (err and err.fields))
+        res, err = p.query("CREATE DATABASE b WITH OWNER = tester ENCODING 'UTF8' TEMPLATE template0 CONNECTION LIMIT -1")
+        check(err is None, "options taken: %s" % (err and err.fields))
+        for sql in ("BEGIN; CREATE DATABASE z", "SELECT 1; CREATE DATABASE z"):
+            res, err = p.query(sql)
+            check(err is not None and err.code == "25001" and err.fields.get("M") == "CREATE DATABASE cannot run inside a transaction block",
+                  "%s: 25001: %s" % (sql, err and err.fields))
+            p.query("ROLLBACK")
+        res, err = p.query("CREATE DATABASE z ENCODING 'LATIN1'")
+        check(err is not None and err.code == "0A000", "another encoding refused: %s" % (err and err.fields))
+        res, err = p.query('CREATE DATABASE "My DB"')
+        check(err is None and os.path.exists(os.path.join(data, "My%20DB.mdb")), "a name as a file's: %s" % os.listdir(data))
+
+        # L1: each its own tables; current_database() its own.
+        a, b = Client(s.port, params={"database": "a"}), Client(s.port, params={"database": "b"})
+        a.query("CREATE TABLE t(x int)")
+        a.query("INSERT INTO t VALUES (1), (2)")
+        b.query("CREATE TABLE t(x int)")
+        b.query("INSERT INTO t VALUES (10)")
+        res, err = a.query("SELECT current_database(), sum(x) FROM t")
+        check(rows_of(res) == [["a", "3"]], "database a's table: %s" % rows_of(res))
+        res, err = b.query("SELECT current_database(), sum(x) FROM t")
+        check(rows_of(res) == [["b", "10"]], "database b's table: %s" % rows_of(res))
+        # D5: pg_database lists them all, OIDs distinct; pg_stat_activity
+        # every database's sessions, datid its database's OID.
+        res, err = a.query("SELECT datname, oid FROM pg_database ORDER BY datname")
+        names = [r[0] for r in rows_of(res)]
+        oids = {r[0]: r[1] for r in rows_of(res)}
+        check(names == ["My DB", "a", "b", "postgres"] and len(set(oids.values())) == 4 and oids["postgres"] == "5",
+              "pg_database: %s" % rows_of(res))
+        res, err = b.query("SELECT a.datname, a.datid = d.oid FROM pg_stat_activity a JOIN pg_database d ON d.datname = a.datname "
+                           "WHERE a.pid IN (%d, %d, %d) ORDER BY 1" % (a.pid, b.pid, p.pid))
+        check(rows_of(res) == [["a", "t"], ["b", "t"], ["postgres", "t"]], "pg_stat_activity of every database: %s" % rows_of(res))
+        # The databases' homes on two threads: their writers apart.
+        res, err = a.query("SELECT count(*) FROM msql_workers WHERE home")
+        check(rows_of(res) == [["4"]], "four databases, four homes over four threads: %s" % rows_of(res))
+        # NOTIFY reaches its database's listeners only.
+        a2 = Client(s.port, params={"database": "a"})
+        a2.query("LISTEN ch")
+        b.query("LISTEN ch")
+        a.query("NOTIFY ch, 'in a'")
+        got = [(n[1], n[2]) for n in a2.wait_notifications()]
+        check(got == [("ch", "in a")], "a listener of a notified: %s" % got)
+        check(b.wait_notifications(0.3) == [], "b's listener not: %s" % b.notifications)
+        # A cancel and a terminate across databases.
+        b.send(b"Q", b"SELECT pg_sleep(10)\0")
+        time.sleep(0.1)
+        res, err = a.query("SELECT pg_cancel_backend(%d)" % b.pid)
+        check(rows_of(res) == [["t"]], "pg_cancel_backend of another database's session: %s" % (rows_of(res) if res else err.fields))
+        res, err = b.results()
+        check(err is not None and err.code == "57014", "its statement cancelled: %s" % (err and err.fields))
+
+        # DROP: not the session's own, not with sessions; FORCE ends them.
+        res, err = a.query("DROP DATABASE a")
+        check(err is not None and err.code == "55006" and err.fields.get("M") == "cannot drop the currently open database", "own: %s" % (err and err.fields))
+        res, err = a.query("DROP DATABASE b")
+        check(err is not None and err.code == "55006" and err.fields.get("M") == 'database "b" is being accessed by other users'
+              and err.fields.get("D") == "There is 1 other session using the database.", "with a session: %s" % (err and err.fields))
+        res, err = a.query("DROP DATABASE b WITH (FORCE)")
+        check(err is None, "FORCE: %s" % (err and err.fields))
+        b.sock.settimeout(5)
+        data_b = b""
+        try:
+            while True:
+                x = b.sock.recv(65536)
+                if not x:
+                    break
+                data_b += x
+        except OSError:
+            pass
+        check(fatal in data_b, "its session gets the FATAL: %r" % data_b[-80:])
+        check(not os.path.exists(os.path.join(data, "b.mdb")), "its file removed: %s" % os.listdir(data))
+        res, err = a.query("DROP DATABASE IF EXISTS b")
+        check(err is None and a.notices and a.notices[-1].get("M") == 'database "b" does not exist, skipping', "IF EXISTS: %s" % a.notices)
+        res, err = a.query("DROP DATABASE b")
+        check(err is not None and err.code == "3D000", "3D000: %s" % (err and err.fields))
+        try:
+            Client(s.port, params={"database": "b"})
+            check(False, "a dropped database refused")
+        except PgError as e:
+            check(e.code == "3D000", "a dropped database's connection: %s" % e.fields)
+
+        # RENAME: not the session's own, not with sessions.
+        res, err = a.query("ALTER DATABASE a RENAME TO c")
+        check(err is not None and err.code == "0A000" and err.fields.get("M") == "current database cannot be renamed", "own: %s" % (err and err.fields))
+        a2.terminate()
+        a.terminate()
+        res, err = p.query("ALTER DATABASE a RENAME TO \"My DB\"")
+        check(err is not None and err.code == "42P04", "onto another: %s" % (err and err.fields))
+        res, err = p.query("ALTER DATABASE a RENAME TO c")
+        check(err is None and os.path.exists(os.path.join(data, "c.mdb")) and not os.path.exists(os.path.join(data, "a.mdb")),
+              "renamed: %s %s" % (err and err.fields, os.listdir(data)))
+        # TEMPLATE: a copy of its last commit, its own OID; not while another session is on it.
+        c = Client(s.port, params={"database": "c"})
+        res, err = p.query("CREATE DATABASE d TEMPLATE c")
+        check(err is not None and err.code == "55006" and err.fields.get("M") == 'source database "c" is being accessed by other users',
+              "a template with a session: %s" % (err and err.fields))
+        c.terminate()
+        time.sleep(0.1)
+        res, err = p.query("CREATE DATABASE d TEMPLATE c")
+        check(err is None, "TEMPLATE c: %s" % (err and err.fields))
+        d = Client(s.port, params={"database": "d"})
+        res, err = d.query("SELECT current_database(), sum(x) FROM t")
+        check(rows_of(res) == [["d", "3"]], "the template's tables copied: %s" % rows_of(res))
+        d.query("INSERT INTO t VALUES (100)")
+        d.terminate()
+        res, err = p.query("SELECT count(DISTINCT oid), count(*) FROM pg_database")
+        check(rows_of(res) == [["4", "4"]], "distinct OIDs after a copy: %s" % rows_of(res))
+        res, err = p.query("CREATE DATABASE e TEMPLATE nope")
+        check(err is not None and err.code == "3D000" and err.fields.get("M") == 'template database "nope" does not exist', "%s" % (err and err.fields))
+        res, err = p.query("SELECT oid FROM pg_database WHERE datname = 'c'")
+        oid_c = rows_of(res)[0][0]
+        p.terminate()
+    finally:
+        s.stop()
+
+    # A restart: the same databases and OIDs; a file copied in gets an OID of its own.
+    shutil.copy(os.path.join(data, "c.mdb"), os.path.join(data, "zz.mdb"))
+    s = Server("--data", data, *threads)
+    try:
+        p = Client(s.port, params={"database": "c"})
+        res, err = p.query("SELECT oid FROM pg_database WHERE datname = 'c'")
+        check(rows_of(res) == [[oid_c]], "c's OID kept: %s %s" % (rows_of(res), oid_c))
+        res, err = p.query("SELECT count(DISTINCT oid), count(*) FROM pg_database")
+        check(rows_of(res) == [["5", "5"]], "a copied file's OID given anew: %s" % rows_of(res))
+        res, err = p.query("SELECT sum(x) FROM t")
+        check(rows_of(res) == [["3"]], "c's rows kept: %s" % rows_of(res))
+        z = Client(s.port, params={"database": "zz"})
+        res, err = z.query("SELECT current_database(), sum(x) FROM t")
+        check(rows_of(res) == [["zz", "3"]], "the copied file served: %s" % rows_of(res))
+        z.terminate()
+        p.terminate()
+    finally:
+        s.stop()
+    check("had the OID" in s.err, "a new OID said on stderr: %s" % s.err)
+
+
+def review_a1(data):
+    """Series 7 A-R1 (docs/recent-features-review.md): a startup's database and
+    user names cut to 63 bytes, as PostgreSQL's (the lexer cut the name at its
+    CREATE); CREATE, DROP (FORCE), RENAME, TEMPLATE from three sessions while
+    six connect, write and read the databases on four threads: no error but
+    the statements' own, the databases served are the files, msqld stops
+    clean (were: a reader's context of one store dangled when another's was
+    opened on its thread, 54001 from another fiber's stack top, a cross-thread
+    wake of a lock's waiters, stores closed before other threads' readers)."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads)
+    try:
+        p = Client(s.port, user="postgres", params={"database": "postgres"})
+        p.query("CREATE DATABASE " + "x" * 70)
+        c = Client(s.port, params={"database": "x" * 70})
+        res, err = c.query("SELECT current_database()")
+        check(rows_of(res) == [["x" * 63]], "a long startup name cut as the CREATE's: %s" % rows_of(res))
+        c.terminate()
+        p.terminate()
+        errors = []
+        names = ["d%d" % i for i in range(4)]
+        stop = time.time() + 6
+        def ddl(k):
+            rnd = random.Random(k)
+            c = Client(s.port, user="postgres", params={"database": "postgres"})
+            while time.time() < stop:
+                n, m = rnd.choice(names), rnd.choice(names)
+                sql = rnd.choice(["CREATE DATABASE %s" % n, "DROP DATABASE IF EXISTS %s WITH (FORCE)" % n, "DROP DATABASE %s" % n,
+                                  "ALTER DATABASE %s RENAME TO %s" % (n, m), "CREATE DATABASE %s TEMPLATE %s" % (n, m)])
+                res, err = c.query(sql)
+                if err and err.code not in ("42P04", "3D000", "55006"):
+                    errors.append((sql, err.fields))
+            c.terminate()
+        def user(k):
+            rnd = random.Random(100 + k)
+            while time.time() < stop:
+                try:
+                    c = Client(s.port, params={"database": rnd.choice(names)})
+                except PgError as e:
+                    if e.code != "3D000":
+                        errors.append(("connect", e.fields))
+                    continue
+                try:
+                    for i in range(rnd.randint(1, 20)):
+                        res, err = c.query(rnd.choice(["CREATE TABLE IF NOT EXISTS t(x int)", "INSERT INTO t VALUES (1)",
+                                                       "SELECT count(*) FROM t", "SELECT datname FROM pg_database",
+                                                       "SELECT count(*) FROM pg_stat_activity", "BEGIN", "COMMIT"]))
+                        if err and err.code not in ("42P01", "25P02", "40001", "55P03"):
+                            errors.append(("session", err.fields))
+                    c.terminate()
+                except (EOFError, OSError):
+                    pass   # ended by a FORCE
+        ts = [threading.Thread(target=ddl, args=(i,)) for i in range(3)] + [threading.Thread(target=user, args=(i,)) for i in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "no errors but the statements' own: %s" % errors[:5])
+        p = Client(s.port, user="postgres", params={"database": "postgres"})
+        res, err = p.query("SELECT datname FROM pg_database ORDER BY 1")
+        served = sorted(r[0] for r in rows_of(res))
+        p.terminate()
+        files = sorted(f[:-4] for f in os.listdir(data) if f.endswith(".mdb"))
+        check(served == files and all(f.endswith(".mdb") for f in os.listdir(data)), "served %s, files %s" % (served, os.listdir(data)))
+    finally:
+        s.stop()
+    check(s.err == "", "a clean stop: %s" % s.err[-500:])
+
+
+def review_a2(data):
+    """Series 7 A-R2: databases in memory stores under --data, on four threads:
+    sessions of any thread write two of them at once (were: a session placed
+    off its database's home ran its statement there and took the lock from
+    another scheduler: abort), a TEMPLATE copy, a checkpoint each on its
+    home, a RENAME and a DROP with changes not yet written, then kill -9."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, "--store", "memory", "--checkpoint-interval", "1000", *threads)
+    try:
+        p = Client(s.port, user="postgres", params={"database": "postgres"})
+        p.query("CREATE DATABASE m1")
+        p.query("CREATE DATABASE m2")
+        for db in ("m1", "m2"):
+            c = Client(s.port, params={"database": db})
+            c.query("CREATE TABLE t(x int)")
+            c.terminate()
+        errors = []
+        def writer(db, k):
+            try:
+                c = Client(s.port, params={"database": db})
+                for i in range(30):
+                    res, err = c.query("INSERT INTO t VALUES (%d)" % i)
+                    if err:
+                        errors.append(err.fields)
+                c.terminate()
+            except Exception as e:
+                errors.append(repr(e))
+        ts = [threading.Thread(target=writer, args=(db, k)) for db in ("m1", "m2") for k in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "writers of two memory databases on four threads: %s" % errors[:3])
+        res, err = p.query("CREATE DATABASE m3 TEMPLATE m1")
+        check(err is None, "a memory database's copy: %s" % (err and err.fields))
+        c = Client(s.port, params={"database": "m3"})
+        res, err = c.query("SELECT count(*) FROM t")
+        check(rows_of(res) == [["120"]], "the copy's rows: %s" % rows_of(res))
+        c.terminate()
+        res, err = p.query("ALTER DATABASE m1 RENAME TO r1")
+        check(err is None, "RENAME: %s" % (err and err.fields))
+        res, err = p.query("DROP DATABASE m2")
+        check(err is None and not os.path.exists(os.path.join(data, "m2.mdb")), "DROP: %s" % (err and err.fields))
+        p.terminate()
+    finally:
+        s.p.kill()
+        s.p.wait()
+    # The renamed database's commits were written at its close.
+    s = Server("--data", data)
+    try:
+        c = Client(s.port, params={"database": "r1"})
+        res, err = c.query("SELECT count(*) FROM t")
+        check(rows_of(res) == [["120"]], "a renamed memory database's rows after kill -9: %s" % (rows_of(res) if res else err.fields))
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def review_a3(data):
+    """Series 7 A-R3: an identity column and a serial written by sessions of
+    four threads, with rolled back transactions between; then kill -9 and the
+    next values after the restart: every value once, none given again."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads)
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        c.query("CREATE TABLE t(a bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, w int)")
+        c.query("CREATE TABLE u(a serial PRIMARY KEY, w int)")
+        c.terminate()
+        errors = []
+        def writer(k):
+            try:
+                c = Client(s.port, params={"database": "postgres"})
+                for i in range(40):
+                    for q in ("BEGIN", "INSERT INTO t(w) VALUES (%d), (%d)" % (k, k), "INSERT INTO u(w) VALUES (%d)" % k, "COMMIT",
+                              "BEGIN", "INSERT INTO t(w) VALUES (-1)", "ROLLBACK"):
+                        res, err = c.query(q)
+                        if err:
+                            errors.append(err.fields)
+                c.terminate()
+            except Exception as e:
+                errors.append(repr(e))
+        ts = [threading.Thread(target=writer, args=(k,)) for k in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "identity writers: %s" % errors[:3])
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("SELECT count(*), count(DISTINCT a), max(a) FROM t")
+        check(rows_of(res) == [["640", "640", "640"]], "identity values: %s" % rows_of(res))
+        res, err = c.query("SELECT count(*), count(DISTINCT a), max(a) FROM u")
+        check(rows_of(res) == [["320", "320", "320"]], "serial values: %s" % rows_of(res))
+        c.terminate()
+    finally:
+        s.p.kill()
+        s.p.wait()
+    s = Server("--data", data)
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("INSERT INTO t(w) VALUES (0) RETURNING a")
+        check(rows_of(res) == [["641"]], "the identity's next value after kill -9: %s" % (rows_of(res) if res else err.fields))
+        res, err = c.query("INSERT INTO u(w) VALUES (0) RETURNING a")
+        check(rows_of(res) == [["321"]], "the serial's next value after kill -9: %s" % (rows_of(res) if res else err.fields))
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def review_a4(data):
+    """Series 7 A-R4: sessions of several databases on four threads: a
+    channel's notifications stay in their database (in each sender's order,
+    a transaction's duplicates folded, a rolled back one's dropped);
+    pg_stat_activity shows every database's sessions; a session of one
+    database cancels and terminates another database's."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads)
+    try:
+        p = Client(s.port, params={"database": "postgres"})
+        dbs = ["d%d" % i for i in range(3)]
+        for d in dbs:
+            p.query("CREATE DATABASE " + d)
+        ls = {d: Client(s.port, params={"database": d}) for d in dbs}
+        for c in ls.values():
+            c.query("LISTEN ch")
+        errors = []
+        def sender(d, k):
+            try:
+                c = Client(s.port, params={"database": d})
+                for i in range(30):
+                    q = "NOTIFY ch, '%s:%d:%d'" % (d, k, i)
+                    if i % 3 == 0:
+                        q = "BEGIN; NOTIFY ch, '%s:%d:%d'; NOTIFY ch, '%s:%d:%d'; COMMIT" % (d, k, i, d, k, i)
+                    if i % 7 == 0:
+                        q = "BEGIN; NOTIFY ch, 'rolled back'; ROLLBACK"
+                    res, err = c.query(q)
+                    if err:
+                        errors.append(err.fields)
+                c.terminate()
+            except Exception as e:
+                errors.append(repr(e))
+        ts = [threading.Thread(target=sender, args=(d, k)) for d in dbs for k in range(3)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "notifiers: %s" % errors[:3])
+        time.sleep(0.3)
+        for d, c in ls.items():
+            got = [n[2] for n in c.wait_notifications(1.0)]
+            per = {}
+            for g in got:
+                db, k, i = g.split(":") if g.count(":") == 2 else ("?", "?", "-1")
+                check(db == d, "a notification of %s heard in %s: %s" % (db, d, g))
+                per.setdefault(k, []).append(int(i))
+            check(all(v == sorted(v) and len(v) == 25 for v in per.values()) and len(per) == 3,
+                  "%s's notifications, per sender: %s" % (d, {k: len(v) for k, v in per.items()}))
+        res, err = p.query("SELECT datname, count(*) FROM pg_stat_activity WHERE datname <> 'postgres' GROUP BY 1 ORDER BY 1")
+        check(rows_of(res) == [[d, "1"] for d in dbs], "pg_stat_activity's databases: %s" % rows_of(res))
+        # A-R15: pg_stat_database's sessions of each database.
+        res, err = p.query("SELECT datid, datname, numbackends, xact_commit FROM pg_stat_database ORDER BY datid")
+        check(rows_of(res) == [["0", None, "0", None], ["5", "postgres", "1", None]] + [[str(16384 + i), d, "1", None] for i, d in enumerate(dbs)],
+              "pg_stat_database: %s" % rows_of(res))
+        a = Client(s.port, params={"database": "d0"})
+        res, err = ls["d1"].query("SELECT pg_backend_pid()")
+        pid = rows_of(res)[0][0]
+        out = {}
+        def slow():
+            out["r"] = ls["d1"].query("SELECT pg_sleep(5)")
+        t = threading.Thread(target=slow)
+        t.start()
+        time.sleep(0.5)
+        res, err = a.query("SELECT pg_cancel_backend(%s)" % pid)
+        t.join()
+        check(rows_of(res) == [["t"]] and out["r"][1] and out["r"][1].fields.get("C") == "57014",
+              "another database's statement cancelled: %s" % (out["r"][1] and out["r"][1].fields))
+        res, err = a.query("SELECT pg_terminate_backend(%s)" % pid)
+        check(rows_of(res) == [["t"]], "another database's session terminated: %s" % (err and err.fields))
+        try:
+            ls["d1"].query("SELECT 1")
+            check(False, "a terminated session still answers")
+        except (EOFError, PgError, OSError):
+            pass
+        a.terminate()
+        p.terminate()
+    finally:
+        s.stop()
+    check(s.err == "", "msqld's stderr: %r" % s.err)
+
+
+def review_a5(data):
+    """Series 7 A-R5: startup packets: a name of invalid UTF-8 is refused
+    (was taken, and reached the catalog as a table's owner); a parameter
+    given twice is its last value (PostgreSQL's); 300 mutated and cut
+    startups leave the server serving."""
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data)
+    def startup(params):
+        body = struct.pack("!I", 196608) + b"".join(k + b"\0" + v + b"\0" for k, v in params) + b"\0"
+        return struct.pack("!I", len(body) + 4) + body
+    def send(raw, wait=0.3):
+        sock = socket.create_connection(("127.0.0.1", s.port))
+        sock.settimeout(wait)
+        out = b""
+        try:
+            sock.sendall(raw)
+            while True:
+                b = sock.recv(65536)
+                if not b:
+                    break
+                out += b
+        except (socket.timeout, ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            sock.close()
+        return out
+    try:
+        for params in ([(b"user", b"\xc3"), (b"database", b"postgres")], [(b"user", b"postgres"), (b"database", b"\xff\xfe")],
+                       [(b"user", b"postgres"), (b"database", b"postgres"), (b"search_path", b"\xe2\x82")]):
+            out = send(startup(params))
+            check(b"C22021\0" in out, "a startup's invalid UTF-8 %r: %r" % (params, out[:80]))
+        out = send(startup([(b"user", b"postgres"), (b"database", b"postgres"), (b"application_name", b"\xff")]))
+        check(b"application_name\0\\xff\0" in out, "application_name's bytes kept as \\xNN: %r" % out[:80])
+        out = send(startup([(b"user", b"postgres"), (b"database", b"nope"), (b"database", b"postgres")]))
+        check(out.startswith(b"R"), "a database given twice: the last: %r" % out[:80])
+        rnd = random.Random(7)
+        base = startup([(b"user", b"postgres"), (b"database", b"postgres"), (b"application_name", b"x")])
+        for i in range(200):
+            b = bytearray(base)
+            for _ in range(rnd.randint(1, 4)):
+                b[rnd.randrange(len(b))] = rnd.randrange(256)
+            send(bytes(b), 0.05)
+        for i in range(100):
+            send(base[:rnd.randrange(len(base))], 0.02)
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("SELECT count(*) FROM pg_stat_activity")
+        check(rows_of(res) == [["1"]], "serving after the fuzz: %s" % rows_of(res))
+        # A DROP waits up to 5 s for the database's sessions to end
+        # (PostgreSQL's CountOtherDBBackends; were refused at once).
+        c.query("CREATE DATABASE w")
+        u = Client(s.port, params={"database": "w"})
+        threading.Timer(1.0, u.terminate).start()
+        t0 = time.time()
+        res, err = c.query("DROP DATABASE w")
+        check(err is None and 0.5 < time.time() - t0 < 4.5, "DROP waited for a session's end: %s" % (err and err.fields))
+        c.terminate()
+    finally:
+        s.stop()
+    check(s.err == "", "msqld's stderr: %r" % s.err)
+
+
+def review_a8(data, store):
+    """Series 7 A-R8: CREATE DATABASE ... TEMPLATE while sessions that joined
+    the template after its check write it: each copy is one committed state
+    (a transfer's two updates both or neither, an identity's rows equal to
+    its last value), and goes on apart from the source."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads, *store)
+    try:
+        p = Client(s.port, params={"database": "postgres"})
+        p.query("CREATE DATABASE src")
+        c = Client(s.port, params={"database": "src"})
+        c.query("CREATE TABLE t(a int PRIMARY KEY, s text, n int)")
+        c.query("INSERT INTO t SELECT g, repeat('x', 200), 0 FROM generate_series(1, 100000) g")
+        c.query("CREATE TABLE log(i bigint GENERATED ALWAYS AS IDENTITY)")
+        c.terminate()
+        errors = []
+        def writer(k, until):
+            try:
+                time.sleep(0.01 * k)
+                w = Client(s.port, params={"database": "src"})
+                rnd = random.Random(k)
+                while time.time() < until:
+                    x, y = rnd.randint(1, 100000), rnd.randint(1, 100000)
+                    for q in ("BEGIN", "UPDATE t SET n = n + 1 WHERE a = %d" % x, "UPDATE t SET n = n - 1 WHERE a = %d" % y,
+                              "INSERT INTO log DEFAULT VALUES", "COMMIT"):
+                        res, err = w.query(q)
+                        if err:
+                            errors.append(err.fields)
+                w.terminate()
+            except Exception as e:
+                errors.append(repr(e))
+        for k in range(3):
+            ts = [threading.Thread(target=writer, args=(j + 1, time.time() + 1.0)) for j in range(4)]
+            for t in ts:
+                t.start()
+            res, err = p.query("CREATE DATABASE c%d TEMPLATE src" % k)
+            check(err is None, "a copy while writers join: %s" % (err and err.fields))
+            for t in ts:
+                t.join()
+        check(errors == [], "writers: %s" % errors[:3])
+        for k in range(3):
+            c = Client(s.port, params={"database": "c%d" % k})
+            res, err = c.query("SELECT count(*), sum(n), (SELECT count(*) FROM log), coalesce((SELECT max(i) FROM log), 0) FROM t")
+            r = rows_of(res)[0]
+            check(r[0] == "100000" and r[1] == "0" and r[2] == r[3], "copy c%d is one committed state: %s" % (k, r))
+            res, err = c.query("INSERT INTO log DEFAULT VALUES RETURNING i")
+            check(rows_of(res) == [[str(int(r[3]) + 1)]], "the copy's identity goes on: %s" % rows_of(res))
+            c.terminate()
+        p.terminate()
+    finally:
+        s.stop()
+    check(s.err == "", "msqld's stderr: %r" % s.err)
+
+
+def review_a10(data, store, seed):
+    """Series 7 A-R10: a random life of a server's databases against a model:
+    CREATE, DROP, RENAME, TEMPLATE, transactions committed and rolled back,
+    restarts (SIGTERM; kill -9 of an OLTP server); at the end the databases,
+    their rows and the directory's files are the model's. Then a CREATE's
+    file left by a crash (NAME.mdb.new) is removed at the start (was kept)."""
+    shutil.rmtree(data, ignore_errors=True)
+    rnd = random.Random(seed)
+    model = {"postgres": {}}
+    names = ["a", "b", "d.e", "F G"]
+    qn = lambda n: '"%s"' % n
+    def start():
+        threads = rnd.choice([1, 2, 4])
+        if "--threads" in os.environ.get("MSQLD_ARGS", ""):
+            return Server("--data", data, *store)
+        return Server("--data", data, "--threads", str(threads), *store)
+    s = start()
+    sessions = {}
+    def sess(db):
+        if db not in sessions:
+            c = Client(s.port, params={"database": db})
+            c.query("CREATE TABLE IF NOT EXISTS kv(k int PRIMARY KEY, v int)")
+            sessions[db] = c
+        return sessions[db]
+    def close_all():
+        for c in sessions.values():
+            c.terminate()
+        sessions.clear()
+    def admin(q):
+        close_all()
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query(q)
+        c.terminate()
+        return err
+    try:
+        for step in range(80):
+            op = rnd.choice(["create", "drop", "rename", "template", "write", "write", "write", "check", "restart"])
+            dbs = sorted(model)
+            if op == "create":
+                n = rnd.choice(names)
+                err = admin("CREATE DATABASE %s" % qn(n))
+                check((err is None) == (n not in model), "step %d CREATE %s: %s" % (step, n, err and err.fields))
+                model.setdefault(n, {})
+            elif op == "drop":
+                n = rnd.choice(names)
+                err = admin("DROP DATABASE IF EXISTS %s" % qn(n))
+                check(err is None, "step %d DROP %s: %s" % (step, n, err and err.fields))
+                model.pop(n, None)
+            elif op == "rename":
+                a, b = rnd.choice(names), rnd.choice(names)
+                err = admin("ALTER DATABASE %s RENAME TO %s" % (qn(a), qn(b)))
+                ok = a in model and b not in model
+                check((err is None) == ok, "step %d RENAME %s %s: %s" % (step, a, b, err and err.fields))
+                if ok:
+                    model[b] = model.pop(a)
+            elif op == "template":
+                a, b = rnd.choice(dbs), rnd.choice(names)
+                err = admin("CREATE DATABASE %s TEMPLATE %s" % (qn(b), qn(a)))
+                check((err is None) == (b not in model), "step %d TEMPLATE %s %s: %s" % (step, a, b, err and err.fields))
+                if err is None:
+                    model[b] = dict(model[a])
+            elif op == "write":
+                db = rnd.choice(dbs)
+                c = sess(db)
+                local = dict(model[db])
+                c.query("BEGIN")
+                for i in range(rnd.randint(1, 4)):
+                    k = rnd.randint(1, 15)
+                    if rnd.random() < 0.3:
+                        c.query("DELETE FROM kv WHERE k = %d" % k)
+                        local.pop(k, None)
+                    else:
+                        v = rnd.randint(1, 1000)
+                        c.query("INSERT INTO kv VALUES (%d, %d) ON CONFLICT (k) DO UPDATE SET v = excluded.v" % (k, v))
+                        local[k] = v
+                if rnd.random() < 0.25:
+                    c.query("ROLLBACK")
+                else:
+                    res, err = c.query("COMMIT")
+                    check(err is None, "step %d COMMIT: %s" % (step, err and err.fields))
+                    model[db] = local
+            elif op == "check":
+                db = rnd.choice(dbs)
+                res, err = sess(db).query("SELECT k, v FROM kv ORDER BY k")
+                got = {int(k): int(v) for k, v in rows_of(res)}
+                check(got == model[db], "step %d %s's rows: %s, the model's %s" % (step, db, got, model[db]))
+            else:
+                close_all()
+                if store or rnd.random() < 0.5:
+                    s.stop()
+                else:
+                    s.p.kill()
+                    s.p.wait()
+                s = start()
+        close_all()
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("SELECT datname FROM pg_database ORDER BY 1")
+        c.terminate()
+        check(sorted(r[0] for r in rows_of(res)) == sorted(model), "the databases: %s, the model's %s" % (rows_of(res), sorted(model)))
+        for db in model:
+            res, err = sess(db).query("SELECT k, v FROM kv ORDER BY k")
+            check({int(k): int(v) for k, v in rows_of(res)} == model[db], "%s's rows at the end" % db)
+        close_all()
+        check(len(os.listdir(data)) == len(model), "the files: %s, the model's %s" % (sorted(os.listdir(data)), sorted(model)))
+    finally:
+        if s.p.poll() is None:
+            s.stop()
+    with open(os.path.join(data, "left.mdb.new"), "wb") as f:
+        f.write(b"x" * 4096)
+    s = Server("--data", data)
+    try:
+        check(not os.path.exists(os.path.join(data, "left.mdb.new")), "a CREATE's file left by a crash is removed")
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("SELECT count(*) FROM pg_database WHERE datname = 'left'")
+        check(rows_of(res) == [["0"]], "a CREATE's file left by a crash is not served")
+        c.terminate()
+    finally:
+        s.stop()
+    check("left by a crash, removed" in s.err, "the removal noted: %r" % s.err)
+
+
+def review_a12(data):
+    """Series 7 A-R12: sequences of one name in two databases, nextval by
+    sessions of four threads in both at once: each database's values once
+    each, without gaps (a sequence is transactional here), independent of the
+    other's; CACHE and CYCLE; the values after a restart."""
+    shutil.rmtree(data, ignore_errors=True)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *threads)
+    try:
+        p = Client(s.port, params={"database": "postgres"})
+        for d in ("a", "b"):
+            p.query("CREATE DATABASE " + d)
+            c = Client(s.port, params={"database": d})
+            c.query("CREATE SEQUENCE s")
+            c.query("CREATE SEQUENCE cy MAXVALUE 3 CYCLE CACHE 2")
+            c.query("CREATE TABLE got(v bigint)")
+            c.terminate()
+        p.terminate()
+        errors = []
+        def worker(d, k):
+            try:
+                c = Client(s.port, params={"database": d})
+                for i in range(50):
+                    res, err = c.query("INSERT INTO got VALUES (nextval('s'))" if i % 2 else "SELECT nextval('s')")
+                    if err:
+                        errors.append(err.fields)
+                c.terminate()
+            except Exception as e:
+                errors.append(repr(e))
+        ts = [threading.Thread(target=worker, args=(d, k)) for d in ("a", "b") for k in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "nextval in two databases: %s" % errors[:3])
+        for d in ("a", "b"):
+            c = Client(s.port, params={"database": d})
+            res, err = c.query("SELECT count(*), count(DISTINCT v) FROM got")
+            check(rows_of(res) == [["150", "150"]], "%s's inserted values: %s" % (d, rows_of(res)))
+            res, err = c.query("SELECT last_value FROM s")
+            check(rows_of(res) == [["300"]], "%s's sequence: every value once, no gap: %s" % (d, rows_of(res)))
+            res, err = c.query("SELECT nextval('cy'), nextval('cy'), nextval('cy'), nextval('cy')")
+            check(rows_of(res) == [["1", "2", "3", "1"]], "%s's CYCLE: %s" % (d, rows_of(res)))
+            c.terminate()
+    finally:
+        s.stop()
+    s = Server("--data", data)
+    try:
+        for d, want in (("a", "301"), ("b", "301")):
+            c = Client(s.port, params={"database": d})
+            res, err = c.query("SELECT nextval('s'), nextval('cy')")
+            check(rows_of(res) == [[want, "2"]], "%s's sequences after a restart: %s" % (d, rows_of(res)))
+            c.terminate()
+    finally:
+        s.stop()
+    check(s.err == "", "msqld's stderr: %r" % s.err)
+
+
+def review_a13(data, store):
+    """Series 7 A-R13: many databases' statements on four threads while their
+    statements are cancelled and their sessions terminated at random (during
+    a statement's yields), the domains change (msql_set_domains) and a
+    database is copied and dropped with FORCE: only the errors these give,
+    the server serves on, stderr empty."""
+    shutil.rmtree(data, ignore_errors=True)
+    extra = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--data", data, *extra, "--rebalance", "1", "--statement-slice", "200", *store)
+    errors = []
+    allowed = {"57014", "57P01", "3D000", "55006", "42P04", "42P01"}
+    def note(err):
+        if err.fields.get("C") not in allowed:
+            errors.append(err.fields)
+    try:
+        p = Client(s.port, params={"database": "postgres"})
+        dbs = ["x0", "x1"]
+        for d in dbs:
+            p.query("CREATE DATABASE " + d)
+            c = Client(s.port, params={"database": d})
+            c.query("CREATE TABLE t(a int PRIMARY KEY, b text)")
+            c.query("INSERT INTO t SELECT g, repeat('y', 50) FROM generate_series(1, 30000) g")
+            c.terminate()
+        until = time.time() + 5
+        def heavy(k):
+            rnd = random.Random(k)
+            while time.time() < until:
+                try:
+                    c = Client(s.port, params={"database": rnd.choice(dbs)})
+                    for i in range(10):
+                        res, err = c.query(rnd.choice(["SELECT count(*), sum(length(b)) FROM t", "SELECT pg_sleep(0.05)",
+                                                       "UPDATE t SET b = 'z' WHERE a = %d" % rnd.randint(1, 30000),
+                                                       "SELECT count(*) FROM t t1 JOIN t t2 USING (a) WHERE t1.a < 10000"]))
+                        if err:
+                            note(err)
+                    c.terminate()
+                except PgError as e:
+                    note(e)
+                except (EOFError, ConnectionError, OSError):
+                    pass
+        def killer():
+            c = Client(s.port, params={"database": "postgres"})
+            rnd = random.Random(99)
+            while time.time() < until:
+                res, err = c.query("SELECT pid FROM pg_stat_activity WHERE state = 'active' AND datname <> 'postgres'")
+                pids = rows_of(res) if res else []
+                if pids:
+                    res, err = c.query(rnd.choice(["SELECT pg_cancel_backend(%s)", "SELECT pg_terminate_backend(%s)"]) % rnd.choice(pids)[0])
+                    if err:
+                        note(err)
+                time.sleep(0.01)
+        def admin():
+            c = Client(s.port, params={"database": "postgres"})
+            rnd = random.Random(7)
+            while time.time() < until:
+                for q in ("SELECT msql_set_domains('%s')" % rnd.choice(["numa", "l3", "0-1@0; 2-3@0"]),
+                          rnd.choice(["CREATE DATABASE tmpdb TEMPLATE x0", "DROP DATABASE IF EXISTS tmpdb WITH (FORCE)"])):
+                    res, err = c.query(q)
+                    if err:
+                        note(err)
+        ts = [threading.Thread(target=heavy, args=(k,)) for k in range(8)] + [threading.Thread(target=killer), threading.Thread(target=admin)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(errors == [], "errors beside cancels, terminations and DDL: %s" % errors[:3])
+        check(s.p.poll() is None, "msqld serves on")
+        res, err = p.query("SELECT count(*) FROM pg_database")
+        check(err is None, "msqld answers after it: %s" % (err and err.fields))
+        p.terminate()
+    finally:
+        s.stop()
+    check(s.err == "", "msqld's stderr: %r" % s.err)
+
+
+def review_a14(data):
+    """Series 7 A-R14: a database's state is its snapshot's. A memory store's
+    file copied in keeps its source's OID; the start gives it another and
+    writes it at once (was at the first checkpoint: after a kill -9 every
+    start gave it again)."""
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data, "--store", "memory")
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        c.query("CREATE DATABASE a")
+        c.terminate()
+    finally:
+        s.stop()
+    shutil.copy(os.path.join(data, "a.mdb"), os.path.join(data, "c.mdb"))
+    s = Server("--data", data, "--store", "memory")
+    s.p.kill()
+    s.p.wait()
+    s = Server("--data", data, "--store", "memory")
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        res, err = c.query("SELECT datname, oid FROM pg_database ORDER BY 1")
+        check(rows_of(res) == [["a", "16384"], ["c", "16385"], ["postgres", "5"]], "the OIDs: %s" % rows_of(res))
+        c.terminate()
+    finally:
+        s.stop()
+    check("had the OID" not in s.err, "a new OID given again after a kill -9: %r" % s.err)
+
+
+def cache_budget(data):
+    """docs/msqld-cache-budget-design.md (B1): --cache-budget divided among the
+    OLTP stores. Laws: C5 the shares' sum within the budget (or the floors'),
+    each share at least the floor; C1 a store's bounds in proportion to its
+    share; C4 a store that reads from the device gains, the idle ones keep
+    their floors; a memory store has no part; one store gets the budget."""
+    MiB = 1 << 20
+    Q = "SELECT datname, share, writer_bound, domain_bound, reader_bound, device_reads, resident FROM msql_caches ORDER BY 1"
+
+    def caches(c):
+        res, err = c.query(Q)
+        check(err is None, "msql_caches: %s" % err)
+        return {r[0]: [int(x) for x in r[1:]] for r in rows_of(res)}
+
+    def laws(rows, budget, what, c=None):
+        shares = [r[0] for r in rows.values()]
+        if c is not None:
+            # C5 on the bounds (B-R1): a store's bounds, its threads' and
+            # domains' counted, within its share.
+            res, err = c.query("SELECT count(*), count(DISTINCT domain) FROM msql_workers")
+            t, d = [int(x) for x in rows_of(res)[0]]
+            for n, r in rows.items():
+                total = r[1] + r[2] * max(d, 1) + r[3] * max(t, 1)
+                check(total <= r[0] + 4096, "%s: %s's bounds %d above its share %d (%d threads, %d domains)" % (what, n, total, r[0], t, d))
+        check(sum(shares) <= max(budget, 4 * MiB * len(shares)) + len(shares), "%s: the shares' sum %d above the budget %d" % (what, sum(shares), budget))
+        check(all(x >= 4 * MiB - 1 for x in shares), "%s: a share below the floor: %s" % (what, shares))
+        for n, r in rows.items():
+            # writer : domain = 256 : 512 (the defaults), each at least its least.
+            if r[1] > 2 * MiB and r[2] > 1 * MiB:
+                check(abs(r[2] - 2 * r[1]) <= 2 * MiB, "%s: %s's bounds not in proportion: %s" % (what, n, r))
+
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data, "--cache-budget", "64")
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        rows = caches(c)
+        check(list(rows) == ["postgres"], "one store: %s" % rows)
+        check(rows["postgres"][0] == 64 * MiB, "one store has the budget: %s" % rows)
+        for n in ("a", "b", "c"):
+            c.query("CREATE DATABASE " + n)
+        rows = caches(c)
+        check(sorted(rows) == ["a", "b", "c", "postgres"], "every store has a part: %s" % rows)
+        laws(rows, 64 * MiB, "after CREATE", c)
+        # Reads from the device in a: its part grows.
+        a = Client(s.port, params={"database": "a"})
+        a.query("CREATE TABLE t(k int PRIMARY KEY, s text)")
+        a.query("INSERT INTO t SELECT g, repeat('x', 600) FROM generate_series(1, 60000) g")
+        deadline = time.time() + 20
+        grown = False
+        while time.time() < deadline and not grown:
+            for _ in range(5):
+                a.query("SELECT sum(length(s)) FROM t")
+            time.sleep(0.3)
+            rows = caches(c)
+            laws(rows, 64 * MiB, "under reads", c)
+            grown = rows["a"][0] > max(rows[n][0] for n in ("b", "c", "postgres"))
+        check(grown, "the store read from the device has the larger part: %s" % rows)
+        check(rows["a"][4] > 0, "a's device reads counted: %s" % rows)
+        # B-R3: what its caches hold, counted; within its share but for the
+        # blocks pinned and the contexts' reports between their calls.
+        check(0 < rows["a"][5] <= rows["a"][0] * 5 // 4 + 4 * MiB, "a's caches' bytes: %s" % rows)
+        a.terminate()
+        c.query("DROP DATABASE b")
+        rows = caches(c)
+        check("b" not in rows, "a dropped store has no part: %s" % rows)
+        laws(rows, 64 * MiB, "after DROP")
+        c.terminate()
+    finally:
+        s.stop()
+    # Below the floors: each the floor; 8 threads' least bounds within it (B-R1).
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data, "--cache-budget", "1", *([] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "8"]))
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        c.query("CREATE DATABASE a")
+        rows = caches(c)
+        laws(rows, 1 * MiB, "a budget below the floors", c)
+        c.terminate()
+    finally:
+        s.stop()
+    # One database, no budget given: today's bounds (C6).
+    shutil.rmtree(data, ignore_errors=True)
+    os.makedirs(data)
+    s = Server("--db", os.path.join(data, "one.mdb"))
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        rows = caches(c)
+        r = list(rows.values())
+        check(len(r) == 1, "one store: %s" % rows)
+        check(list(rows) == ["one"], "--db's database by its name (B-R5): %s" % rows)
+        if r and "MEMORIA_SWMR_CACHE_BOUND" not in os.environ and "MEMORIA_SQL_DOMAIN_CACHE" not in os.environ:
+            check(r[0][1:4] == [256 * MiB, 512 * MiB, 32 * MiB], "one store's bounds are the defaults: %s" % r)
+        c.terminate()
+    finally:
+        s.stop()
+    # B-R1: a budget out of range refused, in the user's terms.
+    for bad in ("-5", "1073741825"):
+        p = subprocess.run([MSQLD, "--data", data, "--cache-budget", bad, "--listen", "127.0.0.1:0"], capture_output=True, text=True, timeout=30)
+        check(p.returncode == 2 and "--cache-budget is MiB from 0" in p.stderr, "--cache-budget %s refused: %s %r" % (bad, p.returncode, p.stderr))
+    # A memory store: no part.
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data, "--store", "memory", "--cache-budget", "64")
+    try:
+        c = Client(s.port, params={"database": "postgres"})
+        check(caches(c) == {}, "a memory store has no caches")
+        c.terminate()
     finally:
         s.stop()
 
@@ -1488,6 +3367,10 @@ def main():
         review_q21(s.port)
         review_q26(s.port)
         review_q27(s.port)
+        review_q31(s.port)
+        review_q32(s.port)
+        review_q35(s.port)
+        review_q38(s.port)
         startup_and_session(s.port)
         # Q-R23: jsonb with numbers, read again by the next server (a fresh
         # process: its Writ numeric registered before any jsonb is parsed).
@@ -1500,7 +3383,7 @@ def main():
         body = struct.pack("!i", 196610) + b"user\0x\0_pq_.foo\0bar\0\0"
         sock.sendall(struct.pack("!i", len(body) + 4) + body)
         data = sock.recv(4096)
-        check(data[:1] == b"v" and struct.unpack("!ii", data[5:13]) == (0, 1) and b"_pq_.foo" in data, "NegotiateProtocolVersion: %r" % data[:40])
+        check(data[:1] == b"v" and struct.unpack("!ii", data[5:13]) == (0x30000, 1) and b"_pq_.foo" in data, "NegotiateProtocolVersion: %r" % data[:40])
         sock.close()
     finally:
         s.stop()
@@ -1526,6 +3409,32 @@ def main():
     review_q16_shutdown(os.path.join(WORK, "q16.mdb"))
     temp_left_in_file(os.path.join(WORK, "tl.mdb"))
     checkpoint_interval(os.path.join(WORK, "ci.mdb"))
+    oltp_durable(os.path.join(WORK, "oltp.db"))
+    readers_beside_writers(os.path.join(WORK, "rw.db"))
+    domains(os.path.join(WORK, "dom.db"))
+    workers(os.path.join(WORK, "wk.db"))
+    rebalancing(os.path.join(WORK, "rb.db"))
+    serial_equivalence(os.path.join(WORK, "se.db"))
+    client_gone(os.path.join(WORK, "cg.db"))
+    backend_signals(os.path.join(WORK, "bs.db"))
+    ddl_beside_reads(os.path.join(WORK, "dr.db"))
+    sequences_across_threads(os.path.join(WORK, "sq.db"))
+    sequences_wait_writer(os.path.join(WORK, "sw.db"))
+    many_databases(os.path.join(WORK, "data"))
+    review_a1(os.path.join(WORK, "data-a1"))
+    review_a2(os.path.join(WORK, "data-a2"))
+    review_a3(os.path.join(WORK, "data-a3"))
+    review_a4(os.path.join(WORK, "data-a4"))
+    review_a5(os.path.join(WORK, "data-a5"))
+    review_a8(os.path.join(WORK, "data-a8"), [])
+    review_a8(os.path.join(WORK, "data-a8m"), ["--store", "memory"])
+    review_a10(os.path.join(WORK, "data-a10"), [], 11)
+    review_a10(os.path.join(WORK, "data-a10m"), ["--store", "memory"], 12)
+    review_a12(os.path.join(WORK, "data-a12"))
+    review_a13(os.path.join(WORK, "data-a13"), [])
+    review_a13(os.path.join(WORK, "data-a13m"), ["--store", "memory"])
+    review_a14(os.path.join(WORK, "data-a14"))
+    cache_budget(os.path.join(WORK, "data-cb"))
 
     # SCRAM and TLS: a password file and a self-signed certificate.
     verifier = subprocess.run([MSQLD, "--make-verifier"], input="pencil\n", capture_output=True, text=True).stdout.strip()

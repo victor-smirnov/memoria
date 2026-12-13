@@ -46,7 +46,7 @@ using CRows = std::vector<CRow>;
 
 // The columns' types: PostgreSQL's ("char" is text here; int2vector and
 // oidvector are int2[] and oid[], of the same text and elements).
-enum class CT: uint8_t { i8, i4, i2, f4, text, boolean, oid, name, chr, regproc, i2v, oidv, textv, tstz, regtypev };
+enum class CT: uint8_t { i8, i4, i2, f4, text, boolean, oid, name, chr, regproc, i2v, oidv, textv, tstz, regtypev, regtype };
 
 struct Col {
     const char* name;
@@ -78,6 +78,7 @@ SqlType sql_type(CT t)
         case CT::oid: return SqlType{TypeId::oid};
         case CT::name: return SqlType{TypeId::name};
         case CT::regproc: return SqlType{TypeId::regproc};
+        case CT::regtype: return SqlType{TypeId::regtype};
         case CT::i2v: return SqlType::array_of(SqlType{TypeId::int2});
         case CT::oidv: return SqlType::array_of(SqlType{TypeId::oid});
         case CT::textv: return SqlType::array_of(SqlType{TypeId::text});
@@ -299,7 +300,7 @@ bool byval_of(SqlType t)
 // its dropped columns', PostgreSQL's rows of attisdropped (Q-R19).
 void attribute_rows(CRows& r, int64_t rel, const std::vector<std::string>& names, const std::vector<SqlType>& types,
                     const std::vector<bool>& not_null, const std::vector<bool>& has_def,
-                    const std::vector<int64_t>& attnums = {}, int64_t natts = 0)
+                    const std::vector<int64_t>& attnums = {}, int64_t natts = 0, const std::vector<char>& identity = {})
 {
     for (int64_t n = 1; n <= natts; n++) {
         if (std::ranges::find(attnums, n) != attnums.end()) continue;
@@ -317,7 +318,8 @@ void attribute_rows(CRows& r, int64_t rel, const std::vector<std::string>& names
         r.push_back({rel, names[i], int64_t(pg_type_oid(t)), int64_t(t.id == TypeId::array ? -1 : pg_type_len(t.id)),
                      i < attnums.size() ? attnums[i] : int64_t(i + 1), int64_t(-1), typmod(t), int64_t(t.id == TypeId::array ? 1 : 0), byval_of(t),
                      std::string(1, align), std::string(1, storage), std::string(), bool(i < not_null.size() && not_null[i]),
-                     bool(i < has_def.size() && has_def[i]), false, std::string(), std::string(), false, true, int64_t(0),
+                     bool(i < has_def.size() && has_def[i]), false,
+                     i < identity.size() && identity[i] ? std::string(1, identity[i]) : std::string(), std::string(), false, true, int64_t(0),
                      collation_of(t.id == TypeId::array ? t.elem : t.id), Cell{}, Cell{}, Cell{}});
     }
 }
@@ -643,24 +645,40 @@ int64_t row_type(Storage& st, uint64_t rid)
 // The session a statement reading the catalog runs in (pg_settings): set by
 // run_external around a relation's open().
 thread_local const Session* tls_session = nullptr;
+thread_local Storage* tls_storage = nullptr;
 
 }
 
 std::string database_name(const Storage& st)
 {
-    // The file's name without its extension; "memory" in memory.
+    // The server's name for it; else the file's name without its extension;
+    // "memory" in memory.
+    if (!st.name().empty()) return st.name();
     if (st.path().empty()) return "memory";
     return std::filesystem::path(st.path()).stem().string();
 }
 
-SessionScope::SessionScope(const Session* s) noexcept: saved_(tls_session)
+std::pair<const Session*, Storage*> session_scope_state() noexcept
+{
+    return {tls_session, tls_storage};
+}
+
+void set_session_scope_state(const Session* s, Storage* st) noexcept
 {
     tls_session = s;
+    tls_storage = st;
+}
+
+SessionScope::SessionScope(const Session* s, Storage* st) noexcept: saved_(tls_session), saved_st_(tls_storage)
+{
+    tls_session = s;
+    if (st) tls_storage = st;
 }
 
 SessionScope::~SessionScope()
 {
     tls_session = saved_;
+    tls_storage = saved_st_;
 }
 
 // The grammar's keywords (grammars/sql.peg's KW_ tokens), 'U' the ones that are
@@ -856,10 +874,10 @@ uint64_t external_oid(std::string_view name, size_t place)
 {
     static constexpr std::pair<std::string_view, uint64_t> System[] = {
         {"pg_type", 1247},       {"pg_attribute", 1249}, {"pg_proc", 1255},       {"pg_class", 1259},
-        {"pg_database", 1262},   {"pg_am", 2601},        {"pg_attrdef", 2604},    {"pg_constraint", 2606},
+        {"pg_database", 1262},   {"pg_tablespace", 1213}, {"pg_am", 2601},        {"pg_attrdef", 2604},    {"pg_constraint", 2606},
         {"pg_description", 2609}, {"pg_index", 2610},    {"pg_namespace", 2615},  {"pg_settings", 12030},
         {"pg_roles", 12001},     {"pg_tables", 12056},   {"pg_views", 12052},     {"pg_indexes", 12073},
-        {"pg_range", 3541},      {"pg_user", 12005},     {"pg_cursors", 12082},   {"pg_stat_activity", 12136},   {"pg_prepared_statements", 12086},
+        {"pg_sequence", 2224},   {"pg_depend", 2608},    {"pg_range", 3541},      {"pg_user", 12005},     {"pg_cursors", 12082},   {"pg_stat_activity", 12136}, {"pg_stat_database", 12142},   {"pg_prepared_statements", 12086},
         {"pg_collation", 3456},  {"pg_extension", 3079}, {"pg_conversion", 2607}, {"pg_cast", 2605},
         {"pg_operator", 2617},   {"pg_event_trigger", 3466}, {"pg_foreign_data_wrapper", 2328},
         {"pg_foreign_server", 1417}, {"pg_policy", 3256}, {"pg_opclass", 2616}, {"pg_opfamily", 2753},
@@ -910,6 +928,7 @@ CatalogCache& catalog_cache(Storage& st)
     auto& r = fresh->refs;
     for (const auto& t: contents.tables) r.push_back({st.pg_oid(t->oid), t->schema, t->name, 'r'});
     for (const auto* v: contents.views) r.push_back({st.pg_oid(v->oid), v->schema, v->name, 'v'});
+    for (const auto& q: contents.sequences) r.push_back({st.pg_oid(q->oid), q->schema, q->name, 'S'});
     for (const auto& ix: index_rows(st, contents)) r.push_back({ix.oid, ix.schema, ix.name, 'i'});
     for (size_t i = 0; i < contents.externals.size(); i++) {
         r.push_back({external_oid(contents.externals[i].second->name, i), contents.externals[i].first,
@@ -975,14 +994,33 @@ const RelationRef* relation_ref_by_key(Storage& st, std::string_view key)
     return it == c.by_key.end() ? nullptr : &c.refs[it->second];
 }
 
+Expected<std::shared_ptr<External>> sequence_relation(std::shared_ptr<const Sequence> q)
+{
+    // The reading statement's storage: its session's state of the sequence.
+    auto rel = std::make_shared<CatalogRelation>(q->name,
+        std::initializer_list<Col>{{"last_value", CT::i8}, {"log_cnt", CT::i8}, {"is_called", CT::boolean}},
+        [q] {
+            CRows r;
+            if (!tls_storage) return r;
+            if (auto v = tls_storage->sequence_value(*q)) r.push_back({v->last, int64_t(0), v->called});
+            return r;
+        });
+    LOGOS_TRY(auto e, make_external(q->name, std::move(rel)));
+    e->types = {SqlType{TypeId::int8}, SqlType{TypeId::int8}, SqlType{TypeId::boolean}};
+    return e;
+}
+
 Expected<void> attach_catalog_relations(Storage& st)
 {
     Storage* sp = &st;
     auto add = [&](uint64_t schema, std::string name, std::initializer_list<Col> cols,
                    std::function<CRows(Storage&, const Storage::Contents&)> fn) -> Expected<void> {
+        // The reading statement's session's storage (another session's
+        // catalog is not this one's); the one attached to outside a statement.
         auto rel = std::make_shared<CatalogRelation>(name, cols, [sp, fn = std::move(fn)] {
-            const auto c = sp->contents();
-            return fn(*sp, c);
+            Storage& cur = tls_storage ? *tls_storage : *sp;
+            const auto c = cur.contents();
+            return fn(cur, c);
         });
         LOGOS_TRY(auto e, make_external(std::move(name), std::move(rel)));
         // PostgreSQL's types, not the table model's.
@@ -1034,6 +1072,7 @@ Expected<void> attach_catalog_relations(Storage& st)
             row(pg(st, v->oid), v->name, v->schema, 0, 'v', cols ? cols->names.size() : 0, 0, false, row_type(st, v->oid));
         }
         for (const auto& ix: index_rows(st, c)) row(int64_t(ix.oid), ix.name, ix.schema, ix.gin ? 2742 : 403, 'i', ix.cols.size(), 0, false, 0);
+        for (const auto& q: c.sequences) row(pg(st, q->oid), q->name, q->schema, 0, 'S', 3, 0, false, 0);
         for (size_t i = 0; i < c.externals.size(); i++) {
             const auto& [schema, e] = c.externals[i];
             row(int64_t(external_oid(e->name, i)), e->name, schema, 0, 'v', e->cols.size(), 0, false, 0);
@@ -1056,15 +1095,17 @@ Expected<void> attach_catalog_relations(Storage& st)
             std::vector<SqlType> types;
             std::vector<bool> nn, def;
             std::vector<int64_t> nums;
+            std::vector<char> ident;
             for (size_t i = 0; i < t->cols.size(); i++) {
                 const auto& col = t->cols[i];
                 names.push_back(col.name);
                 types.push_back(col.type);
                 nn.push_back(col.not_null);
-                def.push_back(bool(col.default_));
+                def.push_back(bool(col.default_) && !col.identity);   // an identity's is internal (SQ3)
                 nums.push_back(attnum_of(*t, i));
+                ident.push_back(col.identity);
             }
-            attribute_rows(r, pg(st, t->oid), names, types, nn, def, nums, std::max<int64_t>(t->natts, int64_t(t->cols.size())));
+            attribute_rows(r, pg(st, t->oid), names, types, nn, def, nums, std::max<int64_t>(t->natts, int64_t(t->cols.size())), ident);
         }
         for (const auto* v: c.views) {
             if (auto cols = view_cols(st, *v)) attribute_rows(r, pg(st, v->oid), cols->names, cols->types, {}, {});
@@ -1079,6 +1120,10 @@ Expected<void> attach_catalog_relations(Storage& st)
         for (size_t i = 0; i < c.externals.size(); i++) {
             const auto& e = c.externals[i].second;
             attribute_rows(r, int64_t(external_oid(e->name, i)), e->cols, e->types, {}, {});
+        }
+        for (const auto& q: c.sequences) {
+            attribute_rows(r, pg(st, q->oid), {"last_value", "log_cnt", "is_called"},
+                           {SqlType{TypeId::int8}, SqlType{TypeId::int8}, SqlType{TypeId::boolean}}, {true, true, true}, {});
         }
         return r;
     }));
@@ -1192,7 +1237,7 @@ Expected<void> attach_catalog_relations(Storage& st)
         for (const auto& t: c.tables) {
             for (size_t i = 0; i < t->cols.size(); i++) {
                 const auto& col = t->cols[i];
-                if (!col.default_) continue;
+                if (!col.default_ || col.identity) continue;
                 r.push_back({int64_t(st.key_pg_oid(t->oid, 'd', col.name)), pg(st, t->oid), int64_t(attnum_of(*t, i)), default_sql(*col.default_, col.type)});
             }
         }
@@ -1323,8 +1368,25 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"datctype", CT::text}, {"datlocale", CT::text}, {"daticurules", CT::text},
                         {"datcollversion", CT::text}, {"datacl", CT::textv}},
                        [](Storage& st, const Storage::Contents&) {
-        return CRows{{int64_t(st.pg_oid(1)), database_name(st), RoleOid, int64_t(6), std::string("c"), false, true,
-                      int64_t(-1), int64_t(1663), std::string("C"), std::string("C"), Cell{}, Cell{}, Cell{}, Cell{}}};
+        // A server's databases (docs/msqld-databases-design.md, D5); else this one.
+        auto row = [](uint32_t oid, std::string name) {
+            return CRow{int64_t(oid), std::move(name), RoleOid, int64_t(6), std::string("c"), false, true,
+                        int64_t(-1), int64_t(1663), std::string("C"), std::string("C"), Cell{}, Cell{}, Cell{}, Cell{}};
+        };
+        CRows r;
+        if (tls_session) {
+            for (auto& d: tls_session->databases(false)) r.push_back(row(d.oid, std::move(d.name)));
+        }
+        if (r.empty()) r.push_back(row(st.database_oid(), database_name(st)));
+        return r;
+    }));
+
+    // PostgreSQL's two tablespaces (A-R9: psql's \l+ joins pg_database to it).
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_tablespace",
+                       {{"oid", CT::oid}, {"spcname", CT::name}, {"spcowner", CT::oid}, {"spcacl", CT::textv}, {"spcoptions", CT::textv}},
+                       [](Storage&, const Storage::Contents&) {
+        return CRows{{int64_t(1663), std::string("pg_default"), RoleOid, Cell{}, Cell{}},
+                     {int64_t(1664), std::string("pg_global"), RoleOid, Cell{}, Cell{}}};
     }));
 
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_settings",
@@ -1355,6 +1417,72 @@ Expected<void> attach_catalog_relations(Storage& st)
     // The session's SQL cursors (docs/sql-session-messages-design.md, S3).
     // The engine's live sessions (docs/sql-system-catalog-design.md, SC3).
     // client_addr, backend_xid and backend_xmin: NULL (text; no inet or xid type).
+    // A server's domains (docs/msqld-parallelism-design.md, P3.4): their
+    // cores, memory node, threads and cache (the read contexts' second level).
+    LOGOS_TRY_VOID(add(PgCatalogOid, "msql_domains",
+                       {{"domain", CT::i4}, {"cores", CT::text}, {"node", CT::i4}, {"threads", CT::i4},
+                        {"cache_bound", CT::i8}, {"cache_bytes", CT::i8}, {"cache_blocks", CT::i8},
+                        {"cache_hits", CT::i8}, {"cache_misses", CT::i8}},
+                       [](Storage&, const Storage::Contents&) {
+        CRows r;
+        if (!tls_session) return r;
+        for (const auto& d: tls_session->domains()) {
+            const auto st = tls_session->domain_cache_stats(d.cache_key);
+            auto n = [&](auto v) -> Cell { return st ? Cell{int64_t(v)} : Cell{}; };
+            r.push_back({int64_t(d.domain), d.cores, int64_t(d.node), int64_t(d.threads),
+                         n(st ? st->bound : 0), n(st ? st->resident_bytes : 0), n(st ? st->blocks : 0),
+                         n(st ? st->hits : 0), n(st ? st->misses : 0)});
+        }
+        return r;
+    }));
+    // A server's cache budget divided among its databases (docs/msqld-cache-budget-design.md).
+    LOGOS_TRY_VOID(add(PgCatalogOid, "msql_caches",
+                       {{"datname", CT::name}, {"share", CT::i8}, {"writer_bound", CT::i8}, {"domain_bound", CT::i8},
+                        {"reader_bound", CT::i8}, {"device_reads", CT::i8}, {"resident", CT::i8}},
+                       [](Storage&, const Storage::Contents&) {
+        CRows r;
+        if (!tls_session) return r;
+        for (const auto& c: tls_session->caches()) {
+            r.push_back({c.name, int64_t(c.share), int64_t(c.writer), int64_t(c.domain), int64_t(c.reader), int64_t(c.device_reads), int64_t(c.resident)});
+        }
+        return r;
+    }));
+    // A server's threads (P5): sessions, busy fraction, admission.
+    LOGOS_TRY_VOID(add(PgCatalogOid, "msql_workers",
+                       {{"cpu", CT::i4}, {"domain", CT::i4}, {"home", CT::boolean}, {"sessions", CT::i4},
+                        {"busy", CT::f4}, {"running", CT::i4}, {"queued", CT::i4}, {"moves", CT::i8}},
+                       [](Storage&, const Storage::Contents&) {
+        CRows r;
+        if (!tls_session) return r;
+        for (const auto& w: tls_session->workers()) {
+            r.push_back({int64_t(w.cpu), int64_t(w.domain), w.home, int64_t(w.sessions), w.busy,
+                         int64_t(w.running), int64_t(w.queued), w.moves});
+        }
+        return r;
+    }));
+    // Its databases' statistics (A-R15): each database's sessions; the
+    // counters PostgreSQL's cumulative statistics keep are not kept here: NULL.
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_stat_database",
+                       {{"datid", CT::oid}, {"datname", CT::name}, {"numbackends", CT::i4}, {"xact_commit", CT::i8},
+                        {"xact_rollback", CT::i8}, {"blks_read", CT::i8}, {"blks_hit", CT::i8}, {"tup_returned", CT::i8},
+                        {"tup_fetched", CT::i8}, {"tup_inserted", CT::i8}, {"tup_updated", CT::i8}, {"tup_deleted", CT::i8},
+                        {"conflicts", CT::i8}, {"temp_files", CT::i8}, {"temp_bytes", CT::i8}, {"deadlocks", CT::i8},
+                        {"sessions", CT::i8}, {"stats_reset", CT::tstz}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        auto row = [](Cell oid, Cell name, int64_t n) {
+            return CRow{std::move(oid), std::move(name), n, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{},
+                        Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}};
+        };
+        // PostgreSQL's row of the shared objects (datid 0).
+        r.push_back(row(int64_t(0), Cell{}, 0));
+        std::vector<Session::DatabaseActivity> dbs;
+        if (tls_session) dbs = tls_session->databases(true);
+        if (dbs.empty()) dbs.push_back({database_name(st), st.database_oid(), tls_session ? tls_session->activity() : decltype(dbs[0].sessions){}});
+        for (const auto& d: dbs) r.push_back(row(int64_t(d.oid), d.name, int64_t(d.sessions.size())));
+        return r;
+    }));
+
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_stat_activity",
                        {{"datid", CT::oid}, {"datname", CT::name}, {"pid", CT::i4}, {"leader_pid", CT::i4},
                         {"usesysid", CT::oid}, {"usename", CT::name}, {"application_name", CT::text},
@@ -1367,12 +1495,17 @@ Expected<void> attach_catalog_relations(Storage& st)
         CRows r;
         if (!tls_session) return r;
         auto time = [](int64_t t) -> Cell { return t ? Cell{t} : Cell{}; };
-        for (const auto& s: tls_session->activity()) {
+        // Every database's sessions (a server's, D5), else this one's.
+        auto dbs = tls_session->databases(true);
+        if (dbs.empty()) dbs.push_back({database_name(st), st.database_oid(), tls_session->activity()});
+        for (const auto& d: dbs)
+        for (const auto& s: d.sessions) {
+            std::lock_guard lk(s->mutex);   // its session may be another thread's (P3.2)
             const char* state = s->state == SessionEntry::State::active ? "active"
                               : s->state == SessionEntry::State::idle_in_transaction ? "idle in transaction"
                               : s->state == SessionEntry::State::idle_in_transaction_aborted ? "idle in transaction (aborted)"
                               : "idle";
-            r.push_back({int64_t(st.pg_oid(1)), database_name(st), int64_t(s->pid), Cell{}, RoleOid, s->user, s->application,
+            r.push_back({int64_t(d.oid), d.name, int64_t(s->pid), Cell{}, RoleOid, s->user, s->application,
                          Cell{}, Cell{}, Cell{}, time(s->backend_start), time(s->xact_start), time(s->query_start),
                          time(s->state_change), s->wait_event_type.empty() ? Cell{} : Cell{s->wait_event_type},
                          s->wait_event.empty() ? Cell{} : Cell{s->wait_event}, std::string(state), Cell{}, Cell{}, Cell{}, s->query,
@@ -1515,7 +1648,7 @@ Expected<void> attach_catalog_relations(Storage& st)
         CRows r;
         const auto db = database_name(st);
         auto add_col = [&](const std::string& schema, const std::string& rel, const std::string& name, int64_t pos, SqlType type,
-                           bool not_null, Cell def, bool updatable) {
+                           bool not_null, Cell def, bool updatable, char identity = 0, const Sequence* q = nullptr) {
             auto [prec, scale] = precision(type);
             const auto* f = facts_of(type.id == TypeId::array ? type.elem : type.id);
             std::string udt = f ? std::string(f->name) : type_name(type);
@@ -1535,16 +1668,26 @@ Expected<void> attach_catalog_relations(Storage& st)
             r.push_back({db, schema, rel, name, pos, std::move(def), std::string(not_null ? "NO" : "YES"),
                          data_type(type), char_length(type), octets, prec, radix, scale, dt_prec, Cell{}, Cell{},
                          Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, Cell{}, db, std::string("pg_catalog"), udt,
-                         Cell{}, Cell{}, Cell{}, Cell{}, std::to_string(pos), std::string("NO"), std::string("NO"), Cell{},
-                         Cell{}, Cell{}, Cell{}, Cell{}, std::string("NO"), std::string("NEVER"), Cell{},
+                         Cell{}, Cell{}, Cell{}, Cell{}, std::to_string(pos), std::string("NO"), std::string(identity ? "YES" : "NO"),
+                         identity ? Cell{std::string(identity == 'a' ? "ALWAYS" : "BY DEFAULT")} : Cell{},
+                         q ? Cell{std::to_string(q->start)} : Cell{}, q ? Cell{std::to_string(q->increment)} : Cell{},
+                         q ? Cell{std::to_string(q->max)} : Cell{}, q ? Cell{std::to_string(q->min)} : Cell{},
+                         std::string(q && q->cycle ? "YES" : "NO"), std::string("NEVER"), Cell{},
                          std::string(updatable ? "YES" : "NO")});
         };
         for (const auto& t: c.tables) {
             const auto schema = schema_text(c, t->schema);
             for (size_t i = 0; i < t->cols.size(); i++) {
                 const auto& col = t->cols[i];
+                // An identity column (SQ3): no default shown, its sequence's options.
+                const Sequence* q = nullptr;
+                if (col.identity) {
+                    for (const auto& s: c.sequences) {
+                        if (s->identity && s->owner == t->oid && s->owner_col == attnum_of(*t, i)) q = s.get();
+                    }
+                }
                 add_col(schema, t->name, col.name, attnum_of(*t, i), col.type, col.not_null,
-                        col.default_ ? Cell{default_sql(*col.default_, col.type)} : Cell{}, true);
+                        col.default_ && !col.identity ? Cell{default_sql(*col.default_, col.type)} : Cell{}, true, col.identity, q);
             }
         }
         for (const auto* v: c.views) {
@@ -1595,13 +1738,75 @@ Expected<void> attach_catalog_relations(Storage& st)
         return r;
     }));
 
-    // No sequences: the view, empty.
+    // Sequences (docs/sql-sequences-design.md, SQ1).
     LOGOS_TRY_VOID(add(InformationSchemaOid, "sequences",
                        {{"sequence_catalog", CT::name}, {"sequence_schema", CT::name}, {"sequence_name", CT::name},
                         {"data_type", CT::text}, {"numeric_precision", CT::i4}, {"numeric_precision_radix", CT::i4},
                         {"numeric_scale", CT::i4}, {"start_value", CT::text}, {"minimum_value", CT::text},
                         {"maximum_value", CT::text}, {"increment", CT::text}, {"cycle_option", CT::text}},
-                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
+                       [](Storage& st, const Storage::Contents& c) {
+        CRows r;
+        const auto db = database_name(st);
+        for (const auto& q: c.sequences) {
+            const int64_t bits = q->type == TypeId::int2 ? 16 : q->type == TypeId::int4 ? 32 : 64;
+            r.push_back({db, schema_text(c, q->schema), q->name, std::string(sequence_type_name(q->type)), bits, int64_t(2),
+                         int64_t(0), std::to_string(q->start), std::to_string(q->min), std::to_string(q->max),
+                         std::to_string(q->increment), std::string(q->cycle ? "YES" : "NO")});
+        }
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_sequence",
+                       {{"seqrelid", CT::oid}, {"seqtypid", CT::oid}, {"seqstart", CT::i8}, {"seqincrement", CT::i8},
+                        {"seqmax", CT::i8}, {"seqmin", CT::i8}, {"seqcache", CT::i8}, {"seqcycle", CT::boolean}},
+                       [pg](Storage& st, const Storage::Contents& c) {
+        CRows r;
+        for (const auto& q: c.sequences) {
+            r.push_back({pg(st, q->oid), int64_t(pg_type_oid(SqlType{q->type})), q->start, q->increment, q->max, q->min,
+                         q->cache, q->cycle});
+        }
+        return r;
+    }));
+    // The dependencies psql and ORMs read (SQ2): a sequence's OWNED BY (its
+    // column, 'a'; an identity column's 'i'), a default's on the sequence it is nextval of ('n').
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_depend",
+                       {{"classid", CT::oid}, {"objid", CT::oid}, {"objsubid", CT::i4}, {"refclassid", CT::oid},
+                        {"refobjid", CT::oid}, {"refobjsubid", CT::i4}, {"deptype", CT::chr}},
+                       [pg](Storage& st, const Storage::Contents& c) {
+        CRows r;
+        for (const auto& q: c.sequences) {
+            if (q->owner) {
+                r.push_back({int64_t(1259), pg(st, q->oid), int64_t(0), int64_t(1259), pg(st, q->owner),
+                             int64_t(q->owner_col), std::string(q->identity ? "i" : "a")});   // an identity's internal (SQ3)
+            }
+            for (const auto& [toid, attnum]: q->defaults) {
+                auto t = st.table_of_rid(toid);
+                if (!t) continue;
+                for (size_t i = 0; i < t->cols.size(); i++) {
+                    if (attnum_of(*t, i) != attnum) continue;
+                    r.push_back({int64_t(2604), int64_t(st.key_pg_oid(t->oid, 'd', t->cols[i].name)), int64_t(0),
+                                 int64_t(1259), pg(st, q->oid), int64_t(0), std::string("n")});
+                }
+            }
+        }
+        return r;
+    }));
+    // The view: last_value NULL before the first nextval (or when another
+    // session's temporary sequence), PostgreSQL's.
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_sequences",
+                       {{"schemaname", CT::name}, {"sequencename", CT::name}, {"sequenceowner", CT::name},
+                        {"data_type", CT::regtype}, {"start_value", CT::i8}, {"min_value", CT::i8}, {"max_value", CT::i8},
+                        {"increment_by", CT::i8}, {"cycle", CT::boolean}, {"cache_size", CT::i8}, {"last_value", CT::i8}},
+                       [](Storage& st, const Storage::Contents& c) {
+        CRows r;
+        for (const auto& q: c.sequences) {
+            Cell last{};
+            if (auto v = st.sequence_value(*q); v && v->called) last = v->last;
+            const SqlType t{q->type};
+            r.push_back({schema_text(c, q->schema), q->name, std::string("memoria"), make_reg(pg_type_oid(t), type_name(t)),
+                         q->start, q->min, q->max, q->increment, q->cycle, q->cache, last});
+        }
+        return r;
+    }));
 
     LOGOS_TRY_VOID(add(InformationSchemaOid, "table_constraints",
                        {{"constraint_catalog", CT::name}, {"constraint_schema", CT::name}, {"constraint_name", CT::name},

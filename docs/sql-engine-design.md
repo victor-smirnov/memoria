@@ -541,6 +541,11 @@ Progress:
   parallel evaluation to come both change. Soufflé sums in its order, so its result can
   differ in the last bit: dldiff compares floats to 1e-12 relative. ctest's `dldiff` runs 200
   seeds (with `souffle` on the path).
+- 2026-12-12, review Q-R28: the partials are long doubles (15 bits of exponent: no partial
+  overflows where only the doubles' running sum would, `1e308 + 9e307 - 1e308` is 9e307, not
+  inf), split into doubles for the correctly rounded result; non-finite inputs are summed apart
+  (Python's special_sum); a mean whose sum is beyond the doubles' range divides in long double.
+  The same instructions as before (1.02 G for 200,000 sums and means in 100 groups).
 
 ### 5.3 The executor's memory model: batches as Writ documents
 

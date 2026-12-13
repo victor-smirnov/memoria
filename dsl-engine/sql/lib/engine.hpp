@@ -21,12 +21,15 @@
 #include "rows.hpp"
 #include "json_ops.hpp"
 
+#include <atomic>
+#include <mutex>
 #include <memoria/sql/ast.hpp>
 #include <memoria/sql/database.hpp>
 #include <memoria/sql/timezone.hpp>
 #include <memoria/sql/value.hpp>
 
 #include <memoria/core/error.hpp>
+#include <memoria/store/device/domain_cache.hpp>
 
 #include <deque>
 #include <functional>
@@ -61,6 +64,8 @@ Expected<SqlType> type_named(const ast::TypeName& t);
 // recursion (the binder's, eval's) past MaxStackDepth below it is 54001. An
 // anchor inside another keeps the outer one's top.
 constexpr size_t MaxStackDepth = size_t(2) << 20;
+class Session;
+class Storage;
 class StackAnchor {
 public:
     StackAnchor() noexcept;
@@ -68,12 +73,32 @@ public:
     StackAnchor(const StackAnchor&) = delete;
     StackAnchor& operator=(const StackAnchor&) = delete;
 private:
-    const char* prev_;
+    const char* prev_{};
+    bool locked_{};
 };
 // Around a call out of the statement that may switch fibers (COPY's streams
 // in msqld wait on the socket): another session's statement runs on this
 // thread meanwhile, and measures from its own anchor (Q-R21: it measured
 // from this one's, a fiber stack apart: 54001, or no check).
+//
+// The thread's statements run one at a time (P4): the outermost anchor takes
+// the thread's statement lock (a fiber mutex), its end releases it. A
+// statement's state is the thread's (the anchor, the catalog's session, the
+// float digits): another session's statement may run only where a statement
+// suspends on purpose, here (a wait for the writer, for durability, for a
+// COPY's client), which releases the lock and keeps that state aside. A
+// suspension inside the store (a block read) keeps the lock.
+struct Ctx;
+namespace pgre_raw {
+struct RegexThreadState {
+    Ctx* ctx{};
+    std::optional<Error> interrupt;
+    uint32_t ticks{};
+};
+RegexThreadState suspend_regex_state() noexcept;
+void resume_regex_state(RegexThreadState&& s) noexcept;
+}
+
 class StackSuspend {
 public:
     StackSuspend() noexcept;
@@ -82,7 +107,14 @@ public:
     StackSuspend& operator=(const StackSuspend&) = delete;
 private:
     const char* saved_;
+    const Session* session_;
+    Storage* storage_;
+    int float_digits_;
+    bool locked_;
+    pgre_raw::RegexThreadState regex_;
 };
+std::pair<const Session*, Storage*> session_scope_state() noexcept;
+void set_session_scope_state(const Session* s, Storage* st) noexcept;
 bool stack_too_deep() noexcept;
 Unexpected stack_depth_error();
 // The text nests deeper than the parser's stack takes (parentheses,
@@ -111,6 +143,9 @@ struct Column {
     // caching columns by (table, attnum) wrote to another column). 0: its
     // position + 1 (a table not numbered: number_columns()).
     int16_t attnum{};
+    // SQ3: an identity column, GENERATED ALWAYS ('a') | BY DEFAULT ('d'); its
+    // default (nextval of its sequence) is internal, never shown.
+    char identity{};
 };
 
 struct UniqueKey {
@@ -129,6 +164,26 @@ inline constexpr uint64_t InformationSchemaOid = 5;
 std::string rel_key(uint64_t schema, std::string_view name);
 uint64_t key_schema(std::string_view key) noexcept;
 
+// A table's row estimate (P2): a published table is shared by the sessions
+// and the workers, its estimate is changed through it by any (an estimate:
+// an update lost to a race costs nothing; relaxed, no locked instruction).
+class RowEstimate {
+public:
+    RowEstimate(int64_t v = 1) noexcept: v_(v) {}
+    RowEstimate(const RowEstimate& o) noexcept: v_(o.get()) {}
+    RowEstimate& operator=(const RowEstimate& o) noexcept { set(o.get()); return *this; }
+    const RowEstimate& operator=(int64_t v) const noexcept { set(v); return *this; }
+    operator int64_t() const noexcept { return get(); }
+    int64_t get() const noexcept { return v_.load(std::memory_order_relaxed); }
+    void set(int64_t v) const noexcept { v_.store(v, std::memory_order_relaxed); }
+    const RowEstimate& operator+=(int64_t d) const noexcept { set(get() + d); return *this; }
+    const RowEstimate& operator-=(int64_t d) const noexcept { set(get() - d); return *this; }
+    void operator++(int) const noexcept { set(get() + 1); }
+    void operator--(int) const noexcept { set(get() - 1); }
+private:
+    mutable std::atomic<int64_t> v_;
+};
+
 struct Table {
     std::string name;
     uint64_t schema{};                 // its schema's OID
@@ -141,7 +196,7 @@ struct Table {
     std::vector<Check> checks;        // CHECK constraints (docs 6.6)
     uint64_t ctr{};                    // the heap's container number
     uint64_t oid{};                    // its object in the catalog (T7)
-    int64_t next_rowid{1};             // the heap's next_rid(): the next row's RID (T2); clustered: rows + 1
+    RowEstimate size_hint{1};          // the planner's estimate of the rows, plus 1 (a heap's next RID at the load, counted since; the sessions' together, P2); never a RID (P1)
     int cluster{-1};                   // clustered (T1, T-f): the key's column, a row's RID its value
     uint64_t large{};                  // the large-value table's container (T6, T-g); 0: none yet
     std::string sql;
@@ -202,6 +257,60 @@ struct View {
     uint64_t oid{};                  // its object in the catalog (T7)
 };
 
+// A sequence's definition (docs/sql-sequences-design.md, SQ1): the catalog's,
+// transactional as a table's. Its state (last_value, is_called) is not: the
+// store's sessions share it (Storage::nextval).
+struct Sequence {
+    std::string name;
+    uint64_t schema{};               // its schema's OID
+    uint64_t oid{};                  // its object in the catalog
+    uint64_t ctr{};                  // its state's heap: one row
+    TypeId type{TypeId::int8};       // int2, int4 or int8
+    int64_t increment{1};
+    int64_t min{1};
+    int64_t max{INT64_MAX};
+    int64_t start{1};
+    int64_t cache{1};
+    bool cycle{};
+    std::string sql;                 // its CREATE SEQUENCE, every option written
+    // SQ2 (docs/sql-sequences-design.md, section 5): OWNED BY, the table's
+    // object RID and the column's attnum (0: none); the columns whose
+    // default is nextval of it (a load makes their defaults again with its
+    // name now: a rename of it changes them, PostgreSQL's by OID).
+    uint64_t owner{};
+    int16_t owner_col{};
+    std::vector<std::pair<uint64_t, int16_t>> defaults;
+    // SQ3: the owner column's identity sequence (PostgreSQL's internal
+    // dependency): dropped with it only; its object's `owner` has a third
+    // element 1.
+    bool identity{};
+};
+
+// A column's default nextval('<name>'::regclass) of a sequence (`shown`: its
+// name, qualified when not in public).
+ast::ExprP nextval_default(std::string_view shown);
+// smallserial, serial, bigserial (serial2, serial4, serial8): the column's
+// integer type; none for another name.
+std::optional<TypeId> serial_type(std::string_view name) noexcept;
+
+// CREATE SEQUENCE's or ALTER SEQUENCE's options applied to `base` (CREATE's:
+// the defaults), PostgreSQL's init_params: their checks (22023, 42601) and its
+// defaults by the type and the increment's sign. ALTER's RESTART: `restart`
+// set to its value (the start's when none is given), checked against the new
+// bounds; `current`: the state's last_value, checked when the bounds change
+// (PostgreSQL's "RESTART value (n) cannot be less than MINVALUE (m)").
+Expected<Sequence> sequence_of(std::span<const ast::SeqOpt> opts, const Sequence* base,
+                               std::optional<int64_t> current, std::optional<int64_t>* restart);
+// The definition's CREATE SEQUENCE in `schema`, every option written: the
+// catalog object's SQL.
+std::string sequence_sql(const Sequence& s, std::string_view schema);
+// Its options after AS, every one written (an identity's LIKE copy, SQ3).
+std::string sequence_options(const Sequence& s);
+// An option as written again (an identity column's in an expanded LIKE, SQ3).
+std::string seq_opt_text(const ast::SeqOpt& o);
+// A sequence's type's name as PostgreSQL's pg_sequences shows it (smallint, ...).
+std::string_view sequence_type_name(TypeId t) noexcept;
+
 class Storage;
 
 // ---- bound expressions
@@ -224,6 +333,7 @@ enum class Fn: uint8_t {
     bytea_concat, octet_length, encode, decode, get_byte, bytea_substr,
     // T-d: a relation's bytes in the store (args: its name, the part: RelPart)
     relation_size,
+    database_size,
     // docs/sql-pg-compat-design.md, P1: arrays
     array_ctor, subscript, array_slice, array_cat, array_append, array_prepend, array_contains, array_overlap,
     array_length, cardinality, array_lower, array_upper, array_ndims, array_position, array_to_string,
@@ -251,6 +361,13 @@ enum class Fn: uint8_t {
     // pg_notify(channel, payload); pg_listening_channels()'s array (unnested)
     notify, listening_channels,
     backend_pid,   // pg_backend_pid()
+    sleep,         // pg_sleep(float8) (P-R10)
+    cancel_backend, terminate_backend,   // pg_cancel_backend(pid), pg_terminate_backend(pid[, timeout]) (P-R10)
+    // Sequences (docs/sql-sequences-design.md, SQ1): args[0] the sequence's
+    // OID; setval's value and is_called after.
+    nextval, currval, lastval, setval, seq_last_value, serial_sequence,
+    set_domains,   // msql_set_domains(text) (P3.4)
+    backend_thread,   // msql_backend_thread(): the server's thread running the statement (P5d)
     // PostgreSQL's regexp.c (docs/sql-regex-design.md, R2): evaluated by pg_regex.cpp
     regexp_match, regexp_replace, regexp_split, regexp_split_table, regexp_like, regexp_count, regexp_instr, regexp_substr,
     regex_substring,     // substring(text, text): textregexsubstr (R3)
@@ -673,7 +790,28 @@ public:
     virtual std::vector<std::string> listening_channels() const { return {}; }
     // pg_stat_activity's sessions (the engine's registry) and pg_backend_pid().
     virtual std::vector<std::shared_ptr<SessionEntry>> activity() const { return {}; }
+    // A server's databases (docs/msqld-databases-design.md, D5): each one's
+    // name and OID (pg_database), and its sessions (pg_stat_activity: every
+    // database's). Empty: the session's database is the only one.
+    struct DatabaseActivity {
+        std::string name;
+        uint32_t oid{};
+        std::vector<std::shared_ptr<SessionEntry>> sessions;
+        int64_t bytes{};   // pg_database_size: its file's
+    };
+    virtual std::vector<DatabaseActivity> databases(bool with_sessions) const { (void)with_sessions; return {}; }
     virtual int32_t backend_pid() const { return 0; }
+    // pg_cancel_backend, pg_terminate_backend (P-R10): the session `pid`'s
+    // statement cancelled, or the session ended; false: no session has it.
+    // The calling session's own: its statement's error (57014, 57P01).
+    virtual Expected<bool> signal_backend(int32_t, bool) { return sql_error("0A000", "no session here"); }
+    // A server's domains (msql_domains, msql_set_domains; P3.4).
+    virtual std::vector<Database::DomainRow> domains() const { return {}; }
+    virtual std::vector<Database::WorkerRow> workers() const { return {}; }
+    virtual std::vector<Database::CacheRow> caches() const { return {}; }
+    virtual int32_t thread() const { return -1; }
+    virtual Expected<std::string> set_domains(std::string_view) { return sql_error("0A000", "no session here"); }
+    virtual std::optional<store::DomainCacheStats> domain_cache_stats(int) const { return std::nullopt; }
 };
 
 struct Ctx {
@@ -693,6 +831,9 @@ struct Ctx {
     int64_t now{INT64_MIN};           // now(): the statement's first call's clock (a timestamptz)
     Session* session{};               // none for Datalog
     std::vector<Notice>* notices{};   // the statement's warnings (S2); none: dropped
+    // transaction_read_only, read at the statement's first nextval/setval (S-R8:
+    // read at each, 60% of a nextval's cost).
+    std::optional<bool> read_only;
     // The session's TimeZone (UTC without a session), parsed when first asked for.
     const TimeZone& zone();
     std::optional<TimeZone> zone_;
@@ -701,14 +842,30 @@ struct Ctx {
     // TICKS rows a source gives. None: never interrupted.
     Interrupt* interrupt{};
     std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::time_point::max()};
+    // P6: when the statement next lets the thread's other fibers run (at a
+    // poll); the epoch: not yet started.
+    std::chrono::steady_clock::time_point next_yield{};
     uint32_t ticks{};
     static constexpr uint32_t TICKS = 1024;
 
     // A row given: true every TICKS rows, when the interrupt is to be polled
     // (`if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }`).
     bool due() noexcept { return (++ticks & (TICKS - 1)) == 0; }
+    // A row written (P-R4): a write costs some microseconds a row, a read
+    // some nanoseconds; polled every WRITE_TICKS so a slice of a few hundred
+    // microseconds is seen (at TICKS a long UPDATE kept its thread 13 ms).
+    static constexpr uint32_t WRITE_TICKS = 32;
+    bool due_write() noexcept { return (++ticks & (WRITE_TICKS - 1)) == 0; }
     Expected<void> poll_interrupt();
 };
+
+// A qualified name's parts (regclass input): split at dots outside quotes,
+// unquoted parts in lower case.
+std::vector<std::string> name_parts(std::string_view text);
+
+// A value to a reg type (CAST, a reg type's input): an OID gets its name, a
+// name is looked up in the statement's catalog.
+Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx);
 
 using Sink = std::function<Expected<bool> (RowRef)>;
 
@@ -770,7 +927,13 @@ public:
     using Checks = std::vector<std::pair<std::string, BExprP>>;
     Expected<Checks> bind_checks(const Table& t);
     // The expression converted to a column's type, PostgreSQL's assignment.
-    Expected<BExprP> coerce_assign(BExprP e, SqlType to, const std::string& col);
+    // `is_default`: a column's DEFAULT checked where it is declared: "default
+    // expression" in the message, and a typed constant not converted (its value
+    // is the insert's business, PostgreSQL's: `smallint default 100000`).
+    Expected<BExprP> coerce_assign(BExprP e, SqlType to, const std::string& col, bool is_default = false);
+    // nextval or setval bound: the statement writes (a sequence's state is
+    // the snapshot's; docs/sql-sequences-design.md, W).
+    bool writes_sequences{};
 
     struct Scope;
     struct CteDef;
@@ -801,6 +964,8 @@ private:
     Expected<BExprP> window(const ast::Expr& e, Scope& s);
     Expected<void> agg_type(AggSpec& spec, const std::string& name);
     Expected<BExprP> subquery(const ast::Expr& e, Scope& s);
+    // `(a, b) op (SELECT x, y ...)`: e a binary comparison, the row on the left or not.
+    Expected<BExprP> row_subquery(const ast::Expr& e, bool row_left, Scope& s);
     Expected<BExprP> binop(std::string_view op, BExprP a, BExprP b);
     // Arrays' operators, constructor, subscripts, quantified comparisons, functions.
     Expected<BExprP> array_binop(std::string_view op, BExprP a, BExprP b);
@@ -885,11 +1050,19 @@ struct TempSchema {
 // The engine's live sessions (docs/sql-notify-design.md; the registry of
 // docs/sql-system-catalog-design.md 3): in the process's memory.
 struct SessionEntry {
+    // P3.2: the sessions are of several threads; the entry is written by
+    // its session and read by the others (pg_stat_activity, a NOTIFY's
+    // delivery) under it. pid and backend_start are set before the entry is
+    // registered and do not change.
+    mutable std::mutex mutex;
     int32_t pid{};
     std::set<std::string, std::less<>> channels;   // LISTEN's, committed
     std::deque<Notification> inbox;
+    // The inbox not empty: read without the lock (a session becoming idle
+    // checks it: a wake that came while it was busy found it busy).
+    std::atomic<bool> pending{false};
     std::function<void()> wake;
-    bool ended{};
+    std::atomic<bool> ended{};
     // pg_stat_activity (docs/sql-system-catalog-design.md, SC3): kept as each
     // statement starts and ends. Times are timestamptz's (0: none).
     enum class State: uint8_t { idle, active, idle_in_transaction, idle_in_transaction_aborted };
@@ -908,11 +1081,17 @@ struct SessionEntry {
 };
 
 struct SessionRegistry {
+    std::mutex mutex;   // P3.2: sessions of several threads
     std::vector<std::weak_ptr<SessionEntry>> sessions;
-    void add(const std::shared_ptr<SessionEntry>& s) { sessions.push_back(s); }
+    void add(const std::shared_ptr<SessionEntry>& s)
+    {
+        std::lock_guard lk(mutex);
+        sessions.push_back(s);
+    }
     // The live ones (the gone pruned).
     std::vector<std::shared_ptr<SessionEntry>> live()
     {
+        std::lock_guard lk(mutex);
         std::vector<std::shared_ptr<SessionEntry>> r;
         std::erase_if(sessions, [&](const auto& w) {
             auto s = w.lock();
@@ -926,22 +1105,85 @@ struct SessionRegistry {
 
 class Storage {
 public:
-    static Expected<std::unique_ptr<Storage>> create();
+    // A new database: in a memory store, or with `oltp_path` an OLTP store
+    // made at it (`oltp_temp`: its file removed at the end; P0).
+    static Expected<std::unique_ptr<Storage>> create(std::string oltp_path = {}, bool oltp_temp = false);
     // The database of the file (a memory store's image), or a new one written
     // there by save() (T-i).
-    static Expected<std::unique_ptr<Storage>> open(std::string path);
+    // `oltp`: a new file is made an OLTP store (an existing one is opened as
+    // the kind it is).
+    static Expected<std::unique_ptr<Storage>> open(std::string path, bool oltp = false);
     ~Storage();
 
     // The store to its file (written aside, then renamed over it); outside a
     // transaction. Nothing to do for a database without a file.
     Expected<void> save();
-    const std::string& path() const noexcept { return path_; }
-    bool dirty() const noexcept { return dirty_; }
+    const std::string& path() const noexcept;
+    // A server's database (docs/msqld-databases-design.md, D2): its name as
+    // the server gave it (empty: the file's), its OID among the server's
+    // databases (5 until one is written; the database object's datoid,
+    // written by a statement of its own, outside a transaction).
+    const std::string& name() const noexcept;
+    void set_name(std::string name);
+    uint32_t database_oid() const noexcept;
+    Expected<void> set_database_oid(uint32_t oid);
+    bool dirty() const noexcept;
+    // Outside a transaction, the committed catalog taken when another
+    // session's commit changed it (the version bumped: plans bound again);
+    // whether it was.
+    bool refresh();
+    // P3.2: the calling thread's read contexts (a thread other than the
+    // store's reads the published heads through its own). release: the
+    // heads no session reads let go (the writer reuses their blocks);
+    // close: the contexts closed (before the thread's runtime ends).
+    static void release_thread_reads() noexcept;
+    // Database::release_view: the committed snapshot of a session with no
+    // transaction let go.
+    void release_view() noexcept;
+    static void close_thread_reads() noexcept;
+    // The calling thread's read context of this store closed (a server's
+    // database dropped: its store let go everywhere).
+    void close_thread_reads_of() const noexcept;
+    // The last commit copied to a new file at `path` (CREATE DATABASE ...
+    // TEMPLATE, docs/msqld-databases-design.md, D3); on the store's thread,
+    // outside a transaction.
+    Expected<void> copy_to(const std::string& path);
+    // docs/msqld-cache-budget-design.md: an OLTP store's caches' bounds and
+    // device reads (Database's); false / none: a memory store.
+    Expected<bool> set_cache_bounds(uint64_t writer, uint64_t domain, uint64_t reader);
+    std::optional<uint64_t> device_reads();
+    std::optional<uint64_t> cache_resident_bytes();
+    static void default_cache_bounds(uint64_t& writer, uint64_t& domain, uint64_t& reader) noexcept;
+    // P3.4: a domain's cache of the store's read contexts (msql_domains).
+    std::optional<store::DomainCacheStats> domain_cache_stats(int key) const;
+    // A new session over this storage's store: the committed catalog, its own
+    // transactions, search path and temporary schema (P1 step 2c).
+    std::unique_ptr<Storage> session() const;
 
     // A statement's bounds: outside a transaction a statement is one (its
     // branch committed at the end, dropped on an error).
-    Expected<void> begin_statement();
+    // A statement's start: the committed snapshot read; `write`: a statement
+    // that may write, the writer begun (P0.1).
+    Expected<void> begin_statement(bool write = false);
+    // The writer begun when it is not yet (a write outside a statement that
+    // was known to write: ON COMMIT's actions).
+    Expected<void> writing();
+    // nextval's and setval's: the writer, the transaction marked as writing.
+    Expected<void> seq_writing();
+    // How long a write waits for the branch's writer (lock_timeout, bounded
+    // by statement_timeout; 0: no limit).
+    void set_lock_timeout(std::chrono::milliseconds lock, std::chrono::milliseconds statement) noexcept;
+    // Called with true when a statement starts waiting for the writer, false
+    // when it stops (the session's pg_stat_activity entry).
+    void set_wait_hook(std::function<void (bool)> fn);
+    // The session's interrupt: a wait for the writer ends at its request (57014).
+    void set_interrupt(Interrupt* i) noexcept;
+    // The database is in an OLTP store (P0).
+    bool oltp() const noexcept;
     Expected<void> end_statement(bool ok, bool wrote = true);
+    // A statement of the transaction block may have changed the store: its
+    // COMMIT commits the branch (a block that only read drops it).
+    void mark_written() noexcept;
 
     Expected<void> begin();
     Expected<void> commit();
@@ -984,6 +1226,7 @@ public:
         std::vector<const View*> views;
         std::vector<const Index*> indexes;
         std::vector<std::pair<uint64_t, std::shared_ptr<const External>>> externals;   // schema, relation
+        std::vector<std::shared_ptr<const Sequence>> sequences;
     };
     Contents contents() const;
     const Index* index(std::string_view key) const;
@@ -1031,7 +1274,10 @@ public:
     // outlives the storage.
     void set_settings_source(const std::map<std::string, std::string>* settings) noexcept;
     // session_authorization changed: the names resolve anew.
-    void user_changed() noexcept { version_++; }
+    void user_changed() noexcept { rebind(); }
+    // The session's statements bound again, the catalog not changed (a
+    // commit after it publishes no version): a user, a search path.
+    void rebind() noexcept;
     // The session's temporary schema (null: none yet). Its schema is searched
     // first for relations, unless the path names pg_temp; `pg_temp` names it.
     const std::shared_ptr<TempSchema>& temp() const noexcept;
@@ -1063,6 +1309,44 @@ public:
     // the views that read it) kept.
     Expected<void> replace_view(std::string_view key, View v);
     Expected<void> drop_view(std::string_view key);
+
+    // Sequences (docs/sql-sequences-design.md). The definition is the
+    // catalog's; the state is a row of the sequence's heap: both the
+    // snapshot's, committed and rolled back with the transaction (S2).
+    std::shared_ptr<const Sequence> sequence(std::string_view key) const;
+    // The sequence of a PostgreSQL OID (regclass); null when it is none.
+    std::shared_ptr<const Sequence> sequence_of_pg_oid(uint32_t oid) const;
+    // A new sequence: its object, its heap, its state at its start.
+    Expected<void> create_sequence(std::shared_ptr<Sequence> s);
+    // ALTER SEQUENCE: the definition replaced (its object's SQL), the state kept.
+    Expected<void> redefine_sequence(std::string_view key, std::shared_ptr<Sequence> s);
+    Expected<void> drop_sequence(std::string_view key);
+    // OWNED BY and the defaults' columns of a sequence written (SQ2).
+    // `identity`: the owner column's identity sequence (SQ3).
+    Expected<void> relink_sequence(std::string_view key, uint64_t owner, int16_t owner_col,
+                                   std::vector<std::pair<uint64_t, int16_t>> defaults, bool identity = false);
+    // The table of an object RID (an owner's); null when none.
+    std::shared_ptr<const Table> table_of_rid(uint64_t oid) const;
+    struct SeqValue {
+        int64_t last{};
+        bool called{};
+    };
+    // nextval: the next value under the definition (2200H past a bound
+    // without CYCLE); the session's currval and lastval. It and setval write:
+    // the writer taken (waited for), the transaction's cache of the state
+    // written to its row before the commit.
+    Expected<int64_t> nextval(const Sequence& s);
+    // setval and ALTER ... RESTART: the state set (22003 outside the bounds);
+    // `remember`: the session's currval too (setval with is_called).
+    Expected<void> setval(const Sequence& s, int64_t v, bool called, bool remember);
+    Expected<SeqValue> sequence_value(const Sequence& s);
+    // A view calls nextval or setval (its text says): a read of it may write.
+    bool views_write_sequences() const;
+    // The session's: the value its last nextval(s) gave; the last of any.
+    std::optional<int64_t> currval(uint64_t oid) const;
+    std::optional<std::pair<uint64_t, int64_t>> lastval() const;
+    // DISCARD SEQUENCES | ALL: the session's memory of them.
+    void forget_sequences() noexcept;
 
     // The rows of a table as they are read: fn(rowid, row), the row's strings
     // views into its document, valid during the call; fn must not write to the
@@ -1122,9 +1406,7 @@ private:
 
     Storage() = default;
     friend class Inspection;
-    std::string path_;
-    bool dirty_{};
-    uint64_t next_tmp_{};   // a save's own file's number
+    struct Shared;
     struct Impl;
     Expected<int64_t> put(Table& t, std::optional<int64_t> rid, const Row& row, const Row* old);
     std::unique_ptr<Impl> impl_;
@@ -1133,6 +1415,13 @@ private:
     uint64_t version_{1};
     mutable std::shared_ptr<void> catalog_cache_;
 };
+
+// lock_timeout's and statement_timeout's text: milliseconds (0: none).
+std::chrono::milliseconds timeout_of(std::string_view t);
+
+// A sequence read as a relation (SELECT * FROM s, docs/sql-sequences-design.md):
+// one row, last_value, log_cnt (0), is_called, its state when it is read.
+Expected<std::shared_ptr<External>> sequence_relation(std::shared_ptr<const Sequence> q);
 
 // pg_catalog's and information_schema's relations over the catalog (T-c4),
 // attached when a store is made.
@@ -1145,7 +1434,7 @@ struct RelationRef {
     uint64_t oid{};
     uint64_t schema{};
     std::string name;
-    char kind{};        // r, v, i
+    char kind{};        // r, v, i, S
 };
 // The catalog's relations (cached for the catalog's version).
 const std::vector<RelationRef>& relation_refs(Storage& st);
@@ -1205,16 +1494,19 @@ std::optional<std::string> view_definition_of(Storage& st, uint64_t oid);
 std::string database_name(const Storage& st);
 
 // The session of the statement that opens the catalog's relations (pg_settings,
-// pg_roles: its settings), for the scope's life (run_external's).
+// pg_roles: its settings) and its storage (pg_class and the others: its
+// catalog, P1 step 3: the storage they were attached to was the first
+// session's), for the scope's life (run_external's).
 class SessionScope {
 public:
-    explicit SessionScope(const class Session* s) noexcept;
+    SessionScope(const class Session* s, Storage* st) noexcept;
     ~SessionScope();
     SessionScope(const SessionScope&) = delete;
     SessionScope& operator=(const SessionScope&) = delete;
 
 private:
     const class Session* saved_;
+    Storage* saved_st_;
 };
 
 

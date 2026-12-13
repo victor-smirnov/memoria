@@ -78,6 +78,10 @@ public:
     virtual Expected<void> write(uint64_t pos, std::span<const uint8_t> in) = 0;
     virtual Expected<void> barrier() = 0;
     virtual Expected<void> grow(uint64_t new_size) = 0;
+    // A read-only device of a file another opening grows (a read context's,
+    // docs/msqld-parallelism-design.md P3.1): reads reach `new_size` now.
+    // Nothing is written; a device that is not read-only ignores it.
+    virtual void follow_size(uint64_t new_size) noexcept { (void)new_size; }
     // The size grow() can reach at most: a partition's capacity, a caller's
     // region; no bound otherwise (a file system may still run out).
     virtual uint64_t max_size() const noexcept { return ~uint64_t{0}; }
@@ -211,6 +215,11 @@ public:
     Expected<void> write(uint64_t pos, std::span<const uint8_t> in) override;
     Expected<void> barrier() override;
     Expected<void> grow(uint64_t new_size) override;
+    void follow_size(uint64_t new_size) noexcept override {
+        if (read_only_ && new_size > size_ && (!block_ || new_size <= capacity_)) {
+            size_ = new_size;
+        }
+    }
     Expected<void> discard(uint64_t pos, uint64_t length) override;
     std::string describe() const override { return (block_ ? "partition:" : "file:") + path_.string(); }
 

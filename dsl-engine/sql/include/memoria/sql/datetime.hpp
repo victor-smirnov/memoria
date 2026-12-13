@@ -97,9 +97,9 @@ Expected<Interval> interval_mul(Interval a, double f);
 Expected<Interval> interval_div(Interval a, double f);
 int64_t time_plus(int64_t t, Interval v) noexcept;            // modulo a day
 Expected<Interval> age(int64_t a, int64_t b);                 // symbolic: years, months, days
-Interval justify_days(Interval v) noexcept;
-Interval justify_hours(Interval v) noexcept;
-Interval justify_interval(Interval v) noexcept;
+Expected<Interval> justify_days(Interval v);
+Expected<Interval> justify_hours(Interval v);
+Expected<Interval> justify_interval(Interval v);
 
 // extract(field FROM x): numeric. kind: 'd' date, 't' time, 's' timestamp, 'z'
 // timestamptz, 'i' interval; x the value's integer (or the interval).

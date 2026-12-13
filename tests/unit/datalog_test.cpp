@@ -474,6 +474,76 @@ TEST_CASE("datalog: float sums do not depend on the order", "[datalog]")
     // Naively, in this order: 1.8000000000000003, 0.45000000000000007.
     CHECK(in.lines("s") == Lines{"1.8"});
     CHECK(in.lines("m") == Lines{"0.45000000000000001"});
-    // An overflow on the way: the naive sum's, inf (as Soufflé's in this order).
-    CHECK(in.lines("gs") == Lines{"inf"});
+    // An overflow on the way is no overflow of the sum (Q-R28: it was inf, the
+    // naive sum's); the mean of a sum beyond the doubles' range is a double.
+    CHECK(in.lines("gs") == Lines{"9.0000000000000005e+307"});
+    auto big = run(".decl g(x: float)\ng(1.0e308). g(1.7e308).\n"
+                   ".decl s(x: float)\ns(x) :- x = sum y : { g(y) }.\n"
+                   ".decl m(x: float)\nm(x) :- x = mean y : { g(y) }.\n"
+                   ".decl z(x: float)\nz(1.0e308). z(1.7e308). z(-1.7e308). z(-1.0e308).\n"
+                   ".decl zs(x: float)\nzs(x) :- x = sum y : { z(y) }.\n");
+    CHECK(big.lines("s") == Lines{"inf"});
+    CHECK(big.lines("m") == Lines{"1.35e+308"});
+    CHECK(big.lines("zs") == Lines{"0"});
+}
+
+// Q-R28 (docs/sql-ctr-review.md): records' corners.
+TEST_CASE("datalog: records, review Q-R28", "[datalog][records]")
+{
+    // `_` in a pattern for a bound variable reads it (it was "'_' in a record
+    // that is made").
+    auto in = run(".type P = [a: number, b: number]\n.decl p(x: P)\np([1, 2]). p([3, 1]).\n"
+                  ".decl w(x: P)\nw(x) :- p(x), x = [_, 1].\n"
+                  ".decl v(x: P)\nv(x) :- p(x), [_, 2] = x.\n");
+    CHECK(in.lines("w") == Lines{"[3, 1]"});
+    CHECK(in.lines("v") == Lines{"[1, 2]"});
+
+    // Symbols in records: written as Soufflé writes them, read back quoted
+    // with backslash escapes; field_text quotes them, so parse_tuple reads
+    // them back (the DBSP check's `$S(x,y)` was "not a T").
+    auto sy = run(R"(.type P = [a: symbol, b: number]
+.type T = S {s: symbol} | N {n: number}
+.decl p(x: P)
+p(["a,b", 1]).
+.decl t(x: T)
+t($S("x)y")).
+)");
+    CHECK(sy.lines("p") == Lines{"[a,b, 1]"});
+    CHECK(sy.lines("t") == Lines{"$S(x)y)"});
+    for (auto [rel, text]: {std::pair{"p", R"x(["q\"r\\", 5])x"}, std::pair{"p", R"x(["a,b]", 6])x"}, std::pair{"t", R"x($S("x,y)"))x"}}) {
+        std::vector<std::string_view> f{text};
+        auto t = sy.parse_tuple(rel, f);
+        REQUIRE(t);
+        const std::string again_text = sy.field_text(rel, 0, (*t)[0]);
+        std::vector<std::string_view> again{again_text};
+        auto t2 = sy.parse_tuple(rel, again);
+        REQUIRE(t2);
+        CHECK((*t2)[0].i == (*t)[0].i);   // the same interned record
+    }
+    std::vector<std::string_view> f{R"(["q\"r", 5])"};
+    auto q = sy.parse_tuple("p", f);
+    REQUIRE(q);
+    CHECK(sy.field_text("p", 0, (*q)[0]) == R"(["q\"r", 5])");
+
+    // A list 20000 long, written and read: format_field and parse_record
+    // recursed once a level and overflowed the stack.
+    auto deep = run(".type L = [h: number, t: L]\n.decl l(x: L, n: number)\nl(nil, 0).\n"
+                    "l([n, x], n + 1) :- l(x, n), n < 20000.\n.decl last(x: L)\nlast(x) :- l(x, 20000).\n");
+    const auto lines = deep.lines("last");
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].starts_with("[19999, [19998, "));
+    CHECK(lines[0].ends_with(", nil" + std::string(20000, ']')));
+    std::vector<std::string_view> back{lines[0]};
+    auto t = deep.parse_tuple("last", back);
+    REQUIRE(t);
+    CHECK(deep.field_text("last", 0, (*t)[0]) == lines[0]);
+    std::string adt;
+    for (int i = 0; i < 20000; i++) adt += "$Node(";
+    adt += "$Leaf";
+    adt += std::string(20000, ')');
+    auto tree = run(".type T = Leaf {} | Node {l: T}\n.decl t(x: T)\n");
+    std::vector<std::string_view> at{adt};
+    auto ta = tree.parse_tuple("t", at);
+    REQUIRE(ta);
+    CHECK(tree.field_text("t", 0, (*ta)[0]) == adt);
 }

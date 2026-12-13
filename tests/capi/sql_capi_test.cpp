@@ -565,7 +565,12 @@ TEST_CASE("capi: COPY FROM STDIN and TO STDOUT through callbacks", "[capi]")
                 r.seen.emplace_back(msql_step(r.self), msql_stmt_sqlstate(r.self));
                 r.seen.emplace_back(msql_finalize(r.self), "");
                 r.seen.emplace_back(msql_checkpoint(r.db), "");
-                r.seen.emplace_back(msql_close(r.db), "");
+                const int closed = msql_close(r.db);
+                r.seen.emplace_back(closed, msql_sqlstate(r.db));
+                // Q-R29: the running statement's streams replaced from its own
+                // callback (std::bad_function_call, an abort).
+                const int streams = msql_copy_streams(r.self, nullptr, nullptr, nullptr);
+                r.seen.emplace_back(streams, msql_stmt_sqlstate(r.self));
                 *data = "7\tq\n";
                 *len = 4;
                 return MSQL_ROW;
@@ -576,11 +581,16 @@ TEST_CASE("capi: COPY FROM STDIN and TO STDOUT through callbacks", "[capi]")
         REQUIRE(msql_copy_streams(s.st, &Reenter::read, nullptr, &r) == MSQL_OK);
         REQUIRE(msql_step(s.st) == MSQL_DONE);
         CHECK(std::string(msql_tag(s.st)) == "COPY 1");
-        REQUIRE(r.seen.size() == 6);
-        for (const auto& [rc, state]: r.seen) CHECK(rc == MSQL_ERROR);
+        // The step's success is the statement's last word, not a refusal in it.
+        CHECK(std::string(msql_stmt_sqlstate(s.st)).empty());
+        REQUIRE(r.seen.size() == 7);
+        // finalize and close: MSQL_MISUSE, the handle kept (Q-R29); the others MSQL_ERROR.
+        for (size_t k = 0; k < r.seen.size(); k++) CHECK(r.seen[k].first == (k == 3 || k == 5 ? MSQL_MISUSE : MSQL_ERROR));
         CHECK(r.seen[0].second == "55000");
         CHECK(r.seen[1].second == "55000");
         CHECK(r.seen[2].second == "55000");
+        CHECK(r.seen[5].second == "55000");
+        CHECK(r.seen[6].second == "55000");
         CHECK(std::string(msql_errmsg(d.db)) == "another command is already in progress");
         Stmt n(d.db, "SELECT count(*) FROM t");
         REQUIRE(msql_step(n.st) == MSQL_ROW);

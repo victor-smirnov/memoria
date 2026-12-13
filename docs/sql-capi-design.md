@@ -63,8 +63,12 @@ const char* msql_notice(const msql_stmt*, int i, char field);   // 'S' 'C' 'M' '
 // in, 2 out) and format; its source and sink, set before the first step and called
 // in it. in: a chunk in *data, *len, MSQL_ROW, or MSQL_DONE; out: a chunk (a row),
 // MSQL_OK; MSQL_ERROR with *error ends the COPY with 57014. Inside them the
-// connection's exec, prepare, step, reset, finalize, checkpoint and close are
-// MSQL_ERROR, 55000 "another command is already in progress" (Q-R21).
+// connection's exec, prepare, step, reset, checkpoint and the running statement's
+// copy_streams are MSQL_ERROR, 55000 "another command is already in progress"
+// (Q-R21; copy_streams Q-R29: it replaced the callback running, a crash).
+// finalize and close there are MSQL_MISUSE with the same 55000 on the handle, which
+// stays (Q-R29: a binding told a refused close from a released handle whose write
+// failed by nothing, and dropped the handle, or freed the callback's state).
 int msql_copy_direction(const msql_stmt*);
 int msql_copy_binary(const msql_stmt*);
 int msql_copy_streams(msql_stmt*, msql_copy_in_fn in, msql_copy_out_fn out, void* ctx);
@@ -92,7 +96,13 @@ const char* msql_version(void);
   when the last statement goes too. Garbage-collected languages finalize in any order.
   A column's text and blob live until the statement's next `step`, `reset` or `finalize`.
 - **Threads**: a database and its statements are used by one thread at a time (the
-  engine's session is one); different databases are independent.
+  engine's session is one); different databases are independent. The bindings keep it for
+  their users (Q-R29, 2026-12-12): Python's connection takes an `RLock` around its native
+  calls (the module lets go of the GIL in a step), Java's `Db` a monitor its statements
+  share (JDBC's objects are used from threads); Node's objects are one isolate's. Both
+  locks are reentrant, so a COPY stream's call on its own thread meets the engine's 55000,
+  not a deadlock. A write transaction stays its thread's: a transaction begun on one
+  thread and continued on another is refused by the store (its writer is that thread's).
 - **`msql_prepare`** takes the first statement of `sql` and sets `*tail` past it (SQLite's
   loop over a script); an empty rest gives `*st == NULL` and `MSQL_OK`. Positions of its
   errors are in `sql`.

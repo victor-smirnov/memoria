@@ -153,14 +153,14 @@ TEST_CASE("claims: errors from outside the engine, detached statements", "[sql][
     exec(db, "ROLLBACK");
     CHECK(rows(db, "SELECT count(*) FROM t") == Lines{"0"});
 
-    // "statements marked set_detached(true) neither see nor abort" the open transaction.
+    // Another session's failed SET does not abort the open transaction
+    // (it was set_detached's claim; a server's connections are sessions now).
     exec(db, "BEGIN; INSERT INTO t VALUES (1)");
-    db.set_detached(true);
-    auto bad = db.set("no_such_parameter", "1");
+    auto other = db.session();
+    auto bad = other.set("no_such_parameter", "1");
     REQUIRE(!bad);
-    auto shown = db.show("work_mem");
+    auto shown = other.show("work_mem");
     REQUIRE(shown);
-    db.set_detached(false);
     CHECK(db.transaction_status() == 'T');
     exec(db, "COMMIT");
     CHECK(rows(db, "SELECT count(*) FROM t") == Lines{"1"});
@@ -257,7 +257,7 @@ TEST_CASE("claims: renames, ALTER VIEW and the views' texts", "[sql][claims]")
 
 // V8, docs/sql-tables-design.md T-c3: 3F000 with no schema to create in, 2BP01
 // for a schema with relations, the search path restored by ROLLBACK TO.
-TEST_CASE("claims: schemas' errors and the search path's rollback", "[sql][claims]")
+TEST_CASE("claims: schemas' errors and the search path's rollback", "[sql][claims][savepoints]")
 {
     auto db = open_db();
     exec(db, "SET search_path TO nosuch");
@@ -280,7 +280,7 @@ TEST_CASE("claims: schemas' errors and the search path's rollback", "[sql][claim
 
 // V8, docs/sql-session-messages-design.md S-c: ROLLBACK TO SAVEPOINT closes the
 // cursors declared after the savepoint and keeps the earlier ones (PostgreSQL's).
-TEST_CASE("claims: cursors and ROLLBACK TO", "[sql][claims]")
+TEST_CASE("claims: cursors and ROLLBACK TO", "[sql][claims][savepoints]")
 {
     auto db = open_db();
     exec(db, "BEGIN");

@@ -46,6 +46,9 @@ type OIDs above 16384 (PostgreSQL's user types' range), as extensions do.
 <!-- kb-anchor: docs.msql.transaction_lock -->
 ### M3. The server: `msqld`, one database, a transaction lock
 
+(2026-12-13: `msqld --data DIR` serves a directory's databases, a client naming one at its
+connection: docs/msqld-databases-design.md. What follows is each database's.)
+
 `msqld --db app.mdb --listen 127.0.0.1:5433` serves one database (T-i's file, or memory).
 It runs on the reactor (runtimes/reactor, docs/fibers-design.md): one thread, a fiber per
 connection, the engine called synchronously between socket reads (the engine is
@@ -59,8 +62,11 @@ single-threaded, sql-engine-design D6). Connections share the database as SQLite
 
 Each connection keeps its own session settings (`search_path`, `DateStyle`, ...) and prepared
 statements. Many transactions at once need a branch per session in the engine's storage: not
-now (open question 1). `CHECKPOINT` writes the file; `msqld` writes it at shutdown (SIGINT,
-SIGTERM) and every `--checkpoint-interval` (default 60 s) when there were commits.
+now (open question 1). A new `--db` file is an OLTP store (`--store oltp`, the default,
+docs/msqld-parallelism-design.md P0): each commit durable, no savepoints. A memory store's
+file (`--store memory`, or an existing image): `CHECKPOINT` writes the file; `msqld` writes
+it at shutdown (SIGINT, SIGTERM) and every `--checkpoint-interval` (default 60 s) when there
+were commits.
 
 ### M4. The protocol's subset
 
@@ -96,7 +102,11 @@ OIDs, which drivers read for metadata.
   `\conninfo`, `\d [name]`, `\dt`, `\di`, `\dv`, `\dn`, `\i file`, `\o file`, `\echo`, `\set`,
   `\timing`, `\x`, `\pset`, `\e` (later), `\checkpoint` (the embedded connection's
   `CHECKPOINT`). `\d` reads `information_schema` and `pg_catalog` over the connection, so it
-  is one code for local and remote.
+  is one code for local and remote. `\c`'s words are psql's (`'...'` and `"..."` parts, the
+  quotes dropped); connected to a server, `\c DBNAME [USER [HOST [PORT]]]` is another of its
+  databases unless the word is a connection string or has a `/` (a file then: `./name`);
+  `-` and no word: the current one again; `''`: memory (A-R6, 2026-12-13). Short options
+  go together as getopt's (`-Atq`).
 - **Errors**: `ERROR:  message` and the SQLSTATE as psql prints them (`\set VERBOSITY`),
   the position of a parse error under the line.
 

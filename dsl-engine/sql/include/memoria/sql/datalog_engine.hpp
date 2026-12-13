@@ -110,7 +110,8 @@ public:
 
     // The rows of a relation as text, in the values' order.
     std::vector<std::string> lines(std::string_view rel, std::string_view delimiter = "\t") const;
-    // A value of the relation's attribute as text (as lines and the outputs write it).
+    // A value of the relation's attribute as text, as parse_tuple reads it back:
+    // the outputs' text, but a record's symbols quoted (`["a,b", 1]`; Q-R28).
     std::string field_text(std::string_view rel, size_t attr, const Value& v) const;
 
 private:

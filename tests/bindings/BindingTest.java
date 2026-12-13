@@ -23,6 +23,7 @@ import java.sql.Array;
 import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.Date;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -349,7 +350,88 @@ public class BindingTest {
         rs = s.executeQuery("SELECT count(*) FROM cp");
         rs.next();
         log("copy rows", rs.getLong(1));
+        if (c.isWrapperFor(Class.forName("org.memoria.sql.JdbcConnection"))) embeddedCopies(c, api);
         s.execute("DROP TABLE cp, cp2");
+    }
+
+    // Review Q-R29, the package's own: a COPY inside another connection's COPY
+    // stream on the thread (the outer stream's state was dropped, the JVM
+    // exited); close() inside a stream (55000, the connection stays; it was
+    // closed with 58030); one connection's threads (the engine ran at once, a
+    // crash).
+    static void embeddedCopies(Connection c, Object api) throws Exception {
+        try (Connection c2 = DriverManager.getConnection("jdbc:memoria:")) {
+            Statement s2 = c2.createStatement();
+            s2.execute("CREATE TABLE u(a int, b text)");
+            s2.execute("INSERT INTO u VALUES (31, 'n'), (32, 'n')");
+            Object api2 = c2.unwrap(Class.forName("org.memoria.sql.JdbcConnection")).getClass().getMethod("getCopyAPI").invoke(c2.unwrap(Class.forName("org.memoria.sql.JdbcConnection")));
+            java.io.OutputStream sink = new java.io.OutputStream() {
+                @Override
+                public void write(int b) {
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws java.io.IOException {
+                    try {
+                        copy(api, "copyIn", "COPY cp (a, b) FROM STDIN", new java.io.ByteArrayInputStream(b, off, len));
+                    } catch (Exception e) {
+                        throw new java.io.IOException(e);
+                    }
+                }
+            };
+            System.out.println("# nested copy " + copy(api2, "copyOut", "COPY u TO STDOUT", sink));
+        }
+        String[] closeErr = {null};
+        copy(api, "copyIn", "COPY cp (a) FROM STDIN", new java.io.InputStream() {
+            int n;
+
+            @Override
+            public int read() {
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (n++ > 0) return -1;
+                try {
+                    c.close();
+                } catch (SQLException e) {
+                    closeErr[0] = e.getSQLState();
+                }
+                b[off] = '3';
+                b[off + 1] = '3';
+                b[off + 2] = '\n';
+                return 3;
+            }
+        });
+        if (!"55000".equals(closeErr[0]) || c.isClosed()) throw new AssertionError("close in a stream: " + closeErr[0] + " " + c.isClosed());
+        ResultSet rs = c.createStatement().executeQuery("SELECT count(*) FROM cp WHERE a IN (31, 32, 33)");
+        rs.next();
+        System.out.println("# copies in streams " + rs.getLong(1) + " close " + closeErr[0]);
+        try (Connection tc = DriverManager.getConnection("jdbc:memoria:")) {
+            tc.createStatement().execute("CREATE TABLE th(a int)");
+            Thread[] ts = new Thread[4];
+            java.util.List<Throwable> errs = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            for (int k = 0; k < ts.length; k++) {
+                ts[k] = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 100; i++) {
+                            try (PreparedStatement p = tc.prepareStatement("INSERT INTO th VALUES (?)")) {
+                                p.setInt(1, i);
+                                p.executeUpdate();
+                            }
+                        }
+                    } catch (Throwable e) {
+                        errs.add(e);
+                    }
+                });
+                ts[k].start();
+            }
+            for (Thread t : ts) t.join();
+            rs = tc.createStatement().executeQuery("SELECT count(*) FROM th");
+            rs.next();
+            System.out.println("# threads " + rs.getLong(1) + " " + errs);
+        }
     }
 
     static Object copy(Object api, String name, String sql, Object stream) throws Exception {

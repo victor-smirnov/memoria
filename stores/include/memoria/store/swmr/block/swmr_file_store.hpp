@@ -94,6 +94,8 @@ protected:
     std::unique_ptr<detail::FileLockHandler> lock_;
 
 public:
+    const U8String& file_name() const noexcept { return file_name_; }
+
     using Base::init_store;
 
     FileSWMRStore(U8String file_name, const SWMRParams& params, CreateFileStore):
@@ -128,6 +130,7 @@ public:
         file_name_(file_name)
     {
         read_only_ = params.is_inspection();
+        this->read_context_ = params.is_read_context();
 
         if (!read_only_) {
             acquire_lock(file_name.data(), false);

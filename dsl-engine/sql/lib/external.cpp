@@ -170,7 +170,7 @@ Expected<bool> run_external(const Plan& p, RowRef row, Ctx& ctx, const std::func
         LOGOS_TRY(auto a, cell_of(v, e.types[c], doc.arena()));
         b.eq(c, a);
     }
-    SessionScope scope(ctx.session);
+    SessionScope scope(ctx.session, ctx.st);
     LOGOS_TRY(auto cursor, catch_as_error([&]{ return e.rel->open(uint32_t(p.pattern), b); }));
     const uint32_t arity = uint32_t(e.types.size());
     tables::RowBatch batch(arity, 256);

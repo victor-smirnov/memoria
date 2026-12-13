@@ -52,6 +52,9 @@ NOTIFY работает"): the registry of live sessions is the process's, not t
 - What reads the registry:
   - LISTEN/NOTIFY (docs/sql-notify-design.md), where it is the delivery's list;
   - `pg_stat_activity` and `pg_backend_pid()` (done 2026-12-11, section 3.1);
+  - `pg_cancel_backend` and `pg_terminate_backend` (done 2026-12-13,
+    docs/parallelism-review.md P-R10): a pid not registered is no session (false, a
+    WARNING); a terminate's timeout waits for the pid to leave the registry;
   - later: the garbage collector of temporary schemas. A temporary schema of no registered
     session is garbage. After a restart none is registered, so every `pg_temp_*` is
     garbage.

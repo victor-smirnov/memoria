@@ -107,6 +107,11 @@ public:
     using Stream::write;
 
     bool is_aborted() const noexcept {return aborted_;}
+
+    // The peer closed its side or the connection is gone (POLLRDHUP, POLLHUP,
+    // POLLERR; PostgreSQL's pq_check_connection), the bytes it sent before
+    // still readable. Accepted connections only (a client's socket: false).
+    bool peer_gone() const noexcept;
 };
 
 }

@@ -87,6 +87,13 @@ public:
     // A comparison of a comparison without parentheses: PostgreSQL's comparisons do
     // not associate (`a < b < c` is a syntax error at the second); the first such.
     std::optional<std::pair<Pos, std::string>> nonassoc;
+    // An E'' string's escape that makes no valid text (Q-R35/Q-R36): its
+    // place and message (with its SQLSTATE), the first such.
+    struct LiteralError {
+        std::string state, message, hint;
+        std::optional<size_t> at;   // in the source; none: the message has no place (an encoding's)
+    };
+    mutable std::optional<LiteralError> literal_error;
 
     std::vector<StmtP> script(AnyVal root)
     {
@@ -111,6 +118,15 @@ private:
     Pos pos(AnyVal n) const noexcept
     {
         return Pos(tom::span_start(tom::span(n, T::SRC_SPAN)));
+    }
+
+    // A token's position in node `n` (tokens keep none): its text found
+    // after the node's first `skip` bytes; the node's when not found.
+    Pos token_pos(AnyVal n, AnyVal t, size_t skip) const noexcept
+    {
+        const auto nt = text(n);
+        const size_t off = nt.find(text_of(t), std::min(skip, nt.size()));
+        return off == std::string_view::npos ? pos(n) : Pos(size_t(pos(n)) + off);
     }
 
     // A binary operator's position: after its left operand's text, past
@@ -281,15 +297,30 @@ private:
                 return std::string(o.substr(tag, o.size() - 2 * tag));
             }
         }
-        return string_value(t);
+        StringError err;
+        auto v = string_value(t, &err);
+        if (!err.message.empty() && !literal_error) {
+            std::optional<size_t> at;
+            if (err.at) at = size_t(pos(lit)) + *err.at;
+            literal_error = LiteralError{std::move(err.state), std::move(err.message), std::move(err.hint), at};
+        }
+        return v;
     }
 
     // A string constant's value: '...' with '' for a quote, or E'...' with
     // PostgreSQL's backslash escapes (\b \f \n \r \t, \o \oo \ooo octal,
     // \xh \xhh hexadecimal, \uXXXX \UXXXXXXXX code points; another
     // character escaped is itself).
-    static std::string string_value(std::string_view t)
+    // `err`: an escape's error, PostgreSQL's scan.l's (a surrogate pair
+    // combined; NUL, a lone surrogate, a code point past U+10FFFF, a short
+    // \u, bytes that are not UTF-8 refused; Q-R36: they were taken as bytes).
+    struct StringError {
+        std::string state, message, hint;
+        std::optional<size_t> at;   // in the literal's text
+    };
+    static std::string string_value(std::string_view t, StringError* err = nullptr)
     {
+        const std::string_view whole = t;
         if (t.starts_with("$$")) return std::string(t.substr(2, t.size() - 4));   // dollar-quoted: as written
         const bool esc = !t.empty() && (t[0] == 'e' || t[0] == 'E');
         if (esc) t.remove_prefix(1);
@@ -304,6 +335,15 @@ private:
                 s.push_back(char(0xF0 | (c >> 18))); s.push_back(char(0x80 | ((c >> 12) & 0x3F)));
                 s.push_back(char(0x80 | ((c >> 6) & 0x3F))); s.push_back(char(0x80 | (c & 0x3F)));
             }
+        };
+        // scan.l's: the message names the text at `at` (to `len`) unless `len` is 0.
+        auto fail = [&](const char* state, const char* m, size_t at, size_t len, const char* hint = "") {
+            if (!err || !err->message.empty()) return;
+            at += size_t(t.data() - whole.data());
+            err->state = state;
+            err->message = len ? std::format("{} at or near \"{}\"", m, whole.substr(at, len)) : std::string(m);
+            err->hint = hint;
+            err->at = at;
         };
         auto digits = [&](size_t& i, size_t max, int base) {
             uint32_t v = 0;
@@ -344,9 +384,48 @@ private:
                 }
                 case 'u':
                 case 'U': {
-                    auto [v, k] = digits(i, e == 'u' ? 4 : 8, 16);
-                    if (k == 0) s.push_back(e);
-                    else utf8(v);
+                    const size_t want = e == 'u' ? 4 : 8;
+                    const size_t from = i - 1;   // the backslash
+                    auto [v, k] = digits(i, want, 16);
+                    if (k < want) {
+                        fail("22025", "invalid Unicode escape", from, 0, "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.");
+                        break;
+                    }
+                    if (v >= 0xD800 && v <= 0xDBFF) {
+                        // A high surrogate: its low one must follow, \u or \U.
+                        uint32_t lo = 0;
+                        if (i + 2 < t.size() - 1 && t[i + 1] == '\\' && (t[i + 2] == 'u' || t[i + 2] == 'U')) {
+                            size_t j = i + 2;
+                            auto [w, kk] = digits(j, t[i + 2] == 'u' ? 4 : 8, 16);
+                            if (kk == (t[i + 2] == 'u' ? 4u : 8u) && w >= 0xDC00 && w <= 0xDFFF) {
+                                lo = w;
+                                i = j;
+                            }
+                        }
+                        if (!lo) {
+                            // At what follows the high half.
+                            size_t len = 1;
+                            if (i + 2 < t.size() - 1 && t[i + 1] == '\\' && (t[i + 2] == 'u' || t[i + 2] == 'U')) {
+                                len = std::min<size_t>(t[i + 2] == 'u' ? 6 : 10, t.size() - 1 - (i + 1));
+                            }
+                            else if (i + 1 < t.size()) {
+                                const auto b = uint8_t(t[i + 1]);
+                                len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : 4;
+                            }
+                            fail("42601", "invalid Unicode surrogate pair", i + 1, len);
+                            break;
+                        }
+                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    else if (v >= 0xDC00 && v <= 0xDFFF) {
+                        fail("42601", "invalid Unicode surrogate pair", from, want + 2);
+                        break;
+                    }
+                    if (v == 0 || v > 0x10FFFF) {
+                        fail("42601", "invalid Unicode escape value", from, want + 2);
+                        break;
+                    }
+                    utf8(v);
                     break;
                 }
                 default:
@@ -358,6 +437,33 @@ private:
                     else {
                         s.push_back(e);
                     }
+            }
+        }
+        if (esc && err && err->message.empty()) {
+            // The bytes made: UTF-8 without NUL (pg_verify_mbstr's message).
+            for (size_t k = 0; k < s.size();) {
+                const auto b = uint8_t(s[k]);
+                const size_t n = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
+                bool ok = b != 0 && n != 0 && k + n <= s.size() && !(n == 2 && b < 0xC2);
+                for (size_t m = 1; ok && m < n; m++) ok = (uint8_t(s[k + m]) & 0xC0) == 0x80;
+                if (ok && n == 3) {
+                    const uint32_t c = ((b & 0x0F) << 12) | ((uint8_t(s[k + 1]) & 0x3F) << 6);
+                    ok = c >= 0x800 && !(c >= 0xD800 && c <= 0xDFFF);
+                }
+                if (ok && n == 4) {
+                    const uint32_t c = ((b & 0x07) << 18) | ((uint8_t(s[k + 1]) & 0x3F) << 12);
+                    ok = c >= 0x10000 && c <= 0x10FFFF;
+                }
+                if (!ok) {
+                    std::string bytes;
+                    for (size_t m = 0; m < std::max<size_t>(n, 1) && k + m < s.size(); m++) {
+                        bytes += std::format("{}0x{:02x}", m ? " " : "", uint8_t(s[k + m]));
+                    }
+                    err->state = "22021";
+                    err->message = std::format("invalid byte sequence for encoding \"UTF8\": {}", bytes);
+                    break;
+                }
+                k += n;
             }
         }
         return s;
@@ -406,6 +512,16 @@ private:
 
     // ---- types
 
+    // An interval's fields (Q-R35): the type's name gains them ("interval day
+    // to second"), SECOND's precision is its modifier.
+    void interval_fields(TypeName& t, AnyVal f)
+    {
+        if (f.is_null()) return;
+        t.name += " " + lower(text_of(get(f, T::OP)));
+        AnyVal mods = get(f, T::MODS);
+        if (!mods.is_null()) t.m1 = int32_t(std::stol(std::string(text_of(get(mods, T::LHS)))));
+    }
+
     TypeName type(AnyVal n)
     {
         if (code_of(n) == T::ARRAY_TYPE) {
@@ -434,6 +550,7 @@ private:
                 if (!get(m2, T::NEG).is_null()) t.m2 = -t.m2;
             }
         }
+        interval_fields(t, get(n, T::RHS));
         return t;
     }
 
@@ -713,6 +830,7 @@ private:
             // x::type at the operand's place, CAST(...) and type 'text' at their first token.
             auto e = node(EK::cast, std::min(p, x->pos));
             e->type = type(get(n, T::TYPE));
+            interval_fields(e->type, get(n, T::RHS));
             e->args.push_back(std::move(x));
             return e;
         }
@@ -1056,7 +1174,7 @@ private:
             const auto kw = lower(text_of(get(tail, T::OP)));
             auto a = expr(get(tail, T::LHS));
             if (kw == "in" && name == "position" && args.size() == 1) {
-                return func("strpos", p, {std::move(a), std::move(args[0])});
+                return func("position", p, {std::move(a), std::move(args[0])});   // PostgreSQL's position(text, text): strpos
             }
             if (kw != "in" && name == "substring" && args.size() == 1) {
                 if (kw == "from" || kw == "similar") {
@@ -1505,9 +1623,21 @@ private:
             s->query = query(get(n, T::QUERY));
             return s;
         }
+        case T::CREATE_SEQUENCE:
+        case T::ALTER_SEQUENCE: {
+            const bool create = code_of(n) == T::CREATE_SEQUENCE;
+            auto s = make(create ? SK::create_sequence : SK::alter_sequence, n);
+            s->temp = has(n, T::KIND);
+            if (create) s->if_not_exists = has(n, T::IF_EXISTS);
+            else s->if_exists = has(n, T::IF_EXISTS);
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            for (AnyVal o: items_of(get(n, T::ITEMS))) s->seq.push_back(seq_opt(o));
+            return s;
+        }
         case T::DROP: {
             const auto k = lower(text_of(get(n, T::KIND)));
-            auto s = make(k == "table" ? SK::drop_table : k == "index" ? SK::drop_index
+            auto s = make(k == "table" ? SK::drop_table : k == "index" ? SK::drop_index : k == "sequence" ? SK::drop_sequence
                           : k == "schema" ? SK::drop_schema : SK::drop_view, n);
             s->if_exists = has(n, T::IF_EXISTS);
             qnames(get(n, T::COLS), *s);
@@ -1532,7 +1662,7 @@ private:
                     s->alter_op = "add";
                     s->column_if = has(a, T::IF_EXISTS);
                     Constraints cs;
-                    s->columns.push_back(column(cs, get(a, T::VALUE)));
+                    s->columns.push_back(column(cs, get(a, T::VALUE), s->name));
                     s->unique_keys = std::move(cs.keys);
                     s->key_names = std::move(cs.key_names);
                     s->checks = std::move(cs.checks);
@@ -1546,6 +1676,35 @@ private:
                     s->column = ident(get(a, T::NAME));
                     s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
                     break;
+                case T::ALTER_DEFAULT:
+                    s->alter_op = "default";
+                    s->column = ident(get(a, T::NAME));
+                    if (has(a, T::VALUE)) s->default_ = expr(get(a, T::VALUE));
+                    break;
+                case T::ALTER_IDENTITY: {
+                    // SQ3: ADD GENERATED ... AS IDENTITY [(options)], DROP IDENTITY
+                    // [IF EXISTS], SET GENERATED | SET option | RESTART together.
+                    s->column = ident(get(a, T::NAME));
+                    const auto op = has(a, T::OP) ? lower(text_of(get(a, T::OP))) : std::string();
+                    if (op == "add") {
+                        s->alter_op = "identity_add";
+                        const AnyVal c = get(a, T::VALUE);
+                        s->identity = identity_kind(c);
+                        for (AnyVal o: items_of(get(c, T::ITEMS))) s->seq.push_back(seq_opt(o));
+                    }
+                    else if (op == "drop") {
+                        s->alter_op = "identity_drop";
+                        s->column_if = has(a, T::IF_EXISTS);
+                    }
+                    else {
+                        s->alter_op = "identity_set";
+                        for (AnyVal o: items_of(get(a, T::ITEMS))) {
+                            if (code_of(o) == T::IDENTITY_COL) s->identity = identity_kind(o);
+                            else s->seq.push_back(seq_opt(o));
+                        }
+                    }
+                    break;
+                }
                 default:
                     s->alter_op = "rename";
                     s->column = ident(get(a, T::NAME));
@@ -1589,6 +1748,46 @@ private:
             return s;
         }
         case T::CHECKPOINT: return make(SK::checkpoint, n);
+        case T::CREATE_DATABASE: {
+            auto s = make(SK::create_database, n);
+            s->name = ident(get(n, T::NAME));
+            for (AnyVal o: items_of(get(n, T::ITEMS))) {
+                DbOpt x;
+                x.pos = pos(o);
+                x.name = lower(text_of(get(o, T::NAME)));
+                if (has(o, T::OP)) x.name += "_limit";   // CONNECTION LIMIT
+                if (has(o, T::VALUE)) {
+                    const AnyVal v = get(o, T::VALUE);
+                    switch (code_of(v)) {
+                        case T::LIT_STR: x.kind = 's'; x.value = str_value(v); break;
+                        case T::IDENTIFIER: x.kind = 'w'; x.value = ident(v); break;
+                        case T::WORD: {
+                            x.value = lower(text_of(get(v, T::OP)));
+                            x.kind = x.value == "default" ? 'd' : 'b';
+                            break;
+                        }
+                        default: x.kind = 'n'; x.value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE)));
+                    }
+                }
+                s->db_opts.push_back(std::move(x));
+            }
+            return s;
+        }
+        case T::DROP_DATABASE: {
+            auto s = make(SK::drop_database, n);
+            s->if_exists = has(n, T::IF_EXISTS);
+            s->name = ident(get(n, T::NAME));
+            if (has(n, T::ITEMS)) {
+                for (AnyVal w: items_of(get(get(n, T::ITEMS), T::VALUE))) s->values.push_back(lower(ident(w)));
+            }
+            return s;
+        }
+        case T::ALTER_DATABASE: {
+            auto s = make(SK::alter_database, n);
+            s->name = ident(get(n, T::NAME));
+            s->target = ident(get(n, T::TARGET));
+            return s;
+        }
         case T::NOTIFY: {
             const auto w = lower(text_of(get(n, T::OP)));
             auto s = make(w == "listen" ? SK::listen : w == "unlisten" ? SK::unlisten : SK::notify, n);
@@ -1678,6 +1877,16 @@ private:
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
             s->cols = names(get(n, T::COLS));
+            if (has(n, T::KIND)) {
+                // OVERRIDING SYSTEM | USER VALUE (SQ3): gram.y's own words.
+                const AnyVal w = get(n, T::KIND);
+                // OVERRIDING VALUE: no word (gram.y's error at VALUE).
+                const AnyVal at = has(w, T::VALUE) ? get(w, T::VALUE) : get(w, T::OP);
+                const auto word = has(w, T::VALUE) ? lower(ident(at)) : std::string();
+                if (word == "system") s->overriding = 's';
+                else if (word == "user") s->overriding = 'u';
+                else lowering_error("42601", std::format("syntax error at or near \"{}\"", text_of(at)), token_pos(w, at, std::string_view("overriding").size()));
+            }
             if (code_of(get(n, T::QUERY)) == T::DEFAULT_VALUES) {
                 // One row of no values: every column its default.
                 s->query = std::make_shared<Query>();
@@ -1728,6 +1937,10 @@ private:
         case T::TRUNCATE: {
             auto s = make(SK::truncate, n);
             qnames(get(n, T::COLS), *s);
+            // RESTART IDENTITY: the tables' owned sequences restarted (SQ2).
+            if (has(n, T::OP)) {
+                s->restart_identity = lower(text_of(get(get(n, T::OP), T::OP))) == "restart";
+            }
             return s;
         }
         default: {
@@ -1801,6 +2014,17 @@ private:
 
     void table_constraint(Constraints& cs, AnyVal c)
     {
+        // A key's column twice (Q-R37; transformIndexConstraint's 42701).
+        if (code_of(c) == T::PRIMARY_KEY || code_of(c) == T::UNIQUE_KEY) {
+            const auto cols = names(get(c, T::COLS));
+            for (size_t i = 0; i < cols.size(); i++) {
+                if (std::find(cols.begin(), cols.begin() + ptrdiff_t(i), cols[i]) != cols.begin() + ptrdiff_t(i)) {
+                    lowering_error("42701", std::format("column \"{}\" appears twice in {} constraint", cols[i],
+                                                        code_of(c) == T::PRIMARY_KEY ? "primary key" : "unique"), pos(c));
+                    break;
+                }
+            }
+        }
         switch (code_of(c)) {
         case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}); break;
         case T::UNIQUE_KEY: cs.key(false, names(get(c, T::COLS)), {}); break;
@@ -1810,14 +2034,76 @@ private:
         }
     }
 
-    ColumnDef column(Constraints& cs, AnyVal n)
+    // A statement's error found while it is lowered (PostgreSQL's parse
+    // analysis: Q-R37), the first.
+    void lowering_error(std::string state, std::string message, Pos at) const
+    {
+        if (!literal_error) literal_error = LiteralError{std::move(state), std::move(message), {}, size_t(at)};
+    }
+
+    // A sequence's option (SEQ_OPT): CREATE | ALTER SEQUENCE's, an identity's.
+    SeqOpt seq_opt(AnyVal o)
+    {
+        SeqOpt x;
+        x.pos = pos(o);
+        x.name = lower(text_of(get(o, T::OP)));
+        if (x.name == "owned") x.name = "owned_by";
+        x.no = has(o, T::NEG);
+        if (x.name == "as") {
+            x.type = type(get(o, T::TYPE));
+        }
+        else if (x.name == "owned_by") {
+            for (AnyVal i: items_of(get(o, T::VALUE))) x.names.push_back(ident(i));
+        }
+        else if (x.name == "sequence") {
+            // SEQUENCE NAME qname (an identity's; gram.y's word NAME).
+            const auto word = lower(text_of(get(o, T::NAME)));
+            if (word != "name") lowering_error("42601", std::format("syntax error at or near \"{}\"", text_of(get(o, T::NAME))), pos(o));
+            x.name = "sequence_name";
+            auto [schema, name] = qname(get(o, T::VALUE));
+            if (!schema.empty()) x.names.push_back(std::move(schema));
+            x.names.push_back(std::move(name));
+        }
+        else if (has(o, T::VALUE)) {
+            const AnyVal v = get(o, T::VALUE);
+            x.has_value = true;
+            x.value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE)));
+        }
+        return x;
+    }
+
+    // IDENTITY_COL's kind: ALWAYS 'a', BY DEFAULT 'd'.
+    char identity_kind(AnyVal n)
+    {
+        return lower(text_of(get(n, T::OP))) == "always" ? 'a' : 'd';
+    }
+
+    ColumnDef column(Constraints& cs, AnyVal n, std::string_view table)
     {
         ColumnDef c;
         c.name = ident(get(n, T::NAME));
         c.type = type(get(n, T::TYPE));
         std::string cname;
+        // NULL / NOT NULL (PRIMARY KEY's too) declared: 1 null, 2 not null.
+        int nullness = 0;
+        bool has_default = false;
         for (AnyVal k: items_of(get(n, T::ITEMS))) {
             const int32_t code = code_of(k);
+            const int nn = code == T::NULLABLE ? 1 : code == T::NOT_NULL || code == T::PRIMARY_KEY ? 2 : 0;
+            if (nn) {
+                if (nullness && nullness != nn) {
+                    lowering_error("42601", std::format("conflicting NULL/NOT NULL declarations for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                nullness = nn;
+            }
+            if (code == T::DEFAULT_VALUE) {
+                if (has_default) {
+                    lowering_error("42601", std::format("multiple default values specified for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                has_default = true;
+            }
             if (code == T::NOT_NULL) c.not_null = true;
             if (code == T::PRIMARY_KEY) {
                 c.primary = true;
@@ -1830,6 +2116,18 @@ private:
             if (code == T::DEFAULT_VALUE) c.default_ = expr(get(k, T::VALUE));
             if (code == T::CHECK) cs.check(expr(get(k, T::VALUE)), std::move(cname));
             if (code == T::REFERENCES) cs.references = true;
+            if ((code == T::IDENTITY_COL && has_default) || (code == T::DEFAULT_VALUE && c.identity)) {
+                lowering_error("42601", std::format("both default and identity specified for column \"{}\" of table \"{}\"",
+                                                    c.name, table), pos(k));
+            }
+            if (code == T::IDENTITY_COL) {
+                if (c.identity) {
+                    lowering_error("42601", std::format("multiple identity specifications for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                c.identity = identity_kind(k);
+                for (AnyVal o: items_of(get(k, T::ITEMS))) c.identity_opts.push_back(seq_opt(o));
+            }
             if (code == T::CONSTRAINT_NAME) cname = ident(get(k, T::NAME));
             else cname.clear();
         }
@@ -1859,7 +2157,7 @@ private:
         Constraints cs;
         for (AnyVal e: items_of(get(body, T::ITEMS))) {
             switch (code_of(e)) {
-            case T::COLUMN_DEF: s->columns.push_back(column(cs, e)); break;
+            case T::COLUMN_DEF: s->columns.push_back(column(cs, e, s->name)); break;
             case T::TABLE_LIKE: {
                 TableLike l;
                 std::tie(l.schema, l.name) = qname(get(e, T::NAME));
@@ -1872,11 +2170,19 @@ private:
                     const std::string what = lower(code_of(w) == T::WORD ? std::string(text_of(get(w, T::VALUE))) : ident(w));
                     static const std::pair<std::string_view, uint32_t> words[] = {
                         {"defaults", LikeDefaults}, {"constraints", LikeConstraints}, {"indexes", LikeIndexes},
-                        {"all", LikeDefaults | LikeConstraints | LikeIndexes}, {"comments", 0}, {"compression", 0},
-                        {"generated", 0}, {"identity", 0}, {"statistics", 0}, {"storage", 0}};
+                        {"all", LikeDefaults | LikeConstraints | LikeIndexes | LikeIdentity}, {"comments", 0}, {"compression", 0},
+                        {"generated", 0}, {"identity", LikeIdentity}, {"statistics", 0}, {"storage", 0}};
                     const auto* f = std::ranges::find_if(words, [&](const auto& x) { return x.first == what; });
                     if ((!inc && !exc) || f == std::end(words)) {
-                        if (l.bad_option.empty()) l.bad_option = inc || exc ? what : lower(ident(get(o, T::VALUE)));
+                        if (l.bad_option.empty()) {
+                            l.bad_option = inc || exc ? what : lower(ident(get(o, T::VALUE)));
+                            // The option's last word (its node has no span of its own).
+                            if (const auto t = text(o); t.data()) {
+                                size_t k = inc || exc ? t.find_last_of(" \t\r\n") : std::string_view::npos;
+                                k = k == std::string_view::npos ? 0 : k + 1;
+                                l.bad_pos = Pos(size_t(t.data() - src_.data()) + k);
+                            }
+                        }
                         continue;
                     }
                     l.including = inc ? l.including | f->second : l.including & ~f->second;
@@ -1889,6 +2195,24 @@ private:
                 cs.name_last(ident(get(e, T::NAME)));
                 break;
             default: table_constraint(cs, e); break;
+            }
+        }
+        // A key of the same columns as one before it is one key (Q-R37;
+        // transformIndexConstraints': PRIMARY KEY (a), UNIQUE (a) made two).
+        if (!cs.multiple_pk) {
+            for (size_t i = 1; i < cs.keys.size();) {
+                bool dup = false;
+                size_t j = 0;
+                for (; j < i && !dup; j++) dup = cs.keys[j] == cs.keys[i];
+                if (dup) {
+                    // An unnamed one takes the later one's name.
+                    if (cs.key_names[j - 1].empty()) cs.key_names[j - 1] = std::move(cs.key_names[i]);
+                    cs.keys.erase(cs.keys.begin() + ptrdiff_t(i));
+                    cs.key_names.erase(cs.key_names.begin() + ptrdiff_t(i));
+                }
+                else {
+                    i++;
+                }
             }
         }
         s->unique_keys = std::move(cs.keys);
@@ -2171,6 +2495,12 @@ Expected<std::vector<StmtP>> parse_sql(std::string_view source)
     Lower lower(source, original);
     auto r = lower.script(doc.root());
     if (lower.too_deep) return stack_depth_error();
+    if (lower.literal_error) {
+        const auto& le = *lower.literal_error;
+        auto e = sql_error_detail_hint(le.state, le.message, {}, le.hint);
+        if (!le.at) return e;
+        return std::unexpected(with_position(std::move(e.error()), uint32_t(*le.at)));
+    }
     if (lower.nonassoc) {
         return make_error(ErrorCode::PARSE_ERROR, "syntax error at or near \"{}\" (SQLSTATE 42601 at {})", lower.nonassoc->second,
                           lower.nonassoc->first);

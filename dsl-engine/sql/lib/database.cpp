@@ -30,6 +30,7 @@
 #include <memoria/sql/parser.hpp>
 
 #include <cctype>
+#include <filesystem>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -46,9 +47,42 @@ namespace memoria::sql {
 
 using namespace ast;
 
+// The database's core, shared by its sessions (docs/msqld-parallelism-design.md,
+// P1): the store and catalog, the registry of the live sessions, the
+// server-wide switches. Written to its file when the last session lets it go.
+struct Core {
+    std::unique_ptr<Storage> st;
+    // The engine's live sessions (docs/sql-notify-design.md N-1): every session's.
+    std::shared_ptr<SessionRegistry> registry = std::make_shared<SessionRegistry>();
+    // COPY ... 'file' allowed (Database::allow_server_files).
+    bool server_files{};
+    // A server's domains (Database::set_server_hooks), set before the sessions.
+    std::shared_ptr<const Database::ServerHooks> domains;
+    // A database in a file is written when it closes (its transaction, if
+    // one is open, rolled back): an error then cannot be reported.
+    bool closed{};   // Database::close() wrote it (or reported why not)
+
+    ~Core()
+    {
+        if (closed || !st || st->path().empty() || !st->dirty()) return;
+        if (st->in_transaction()) (void)st->rollback();
+        if (auto r = st->save(); !r) {
+            std::fprintf(stderr, "memoria sql: %s not written: %s\n", st->path().c_str(), to_string(r.error()).c_str());
+        }
+    }
+};
+
+// A session of the database: its own state over the shared core (P1).
 class Engine {
 public:
-    std::unique_ptr<Storage> st;
+    explicit Engine(std::shared_ptr<Core> c, std::unique_ptr<Storage> own = {})
+        : core(std::move(c)), own_st(std::move(own)), st(own_st ? own_st : core->st) {}
+
+    std::shared_ptr<Core> core;
+    // The session's storage: the core's for the database's first session,
+    // its own (Storage::session(), over the same store) for the others.
+    std::unique_ptr<Storage> own_st;
+    std::unique_ptr<Storage>& st;
     std::map<std::string, std::string> settings;   // SET's, by lower-case name (settings.hpp)
     // `settings` changed since the session's entry took its user and
     // application_name from them (pg_stat_activity; kept off each statement's cost).
@@ -56,8 +90,7 @@ public:
     std::shared_ptr<Cursors> cursors;              // the session's (S3): null until a DECLARE
     std::shared_ptr<NamedStatements> prepared;     // the session's: null until a PREPARE
     std::shared_ptr<SessionEntry> session;         // the session's entry in `registry` (null: none yet)
-    // The engine's live sessions (docs/sql-notify-design.md N-1): every session's.
-    std::shared_ptr<SessionRegistry> registry = std::make_shared<SessionRegistry>();
+    std::shared_ptr<SessionRegistry>& registry{core->registry};
     // The transaction's NOTIFYs (deduplicated) and LISTEN ('l') / UNLISTEN ('u';
     // channel empty: *) operations, and their counts at each savepoint (N-2).
     std::vector<std::pair<std::string, std::string>> notes;
@@ -97,8 +130,8 @@ public:
     // the statement's or the implicit block's end outside a transaction.
     std::map<std::string, std::optional<std::string>> local_saved;
     std::optional<std::vector<std::string>> local_search_path;
-    // Database::set_implicit_block: a server's block of detached statements
-    // (warn: SET LOCAL's WARNING given there too).
+    // Database::set_implicit_block: a server's implicit block of statements
+    // run without its transaction lock (warn: SET LOCAL's WARNING given there too).
     bool implicit_block{}, implicit_warn{};
     // A query has run in the transaction (PostgreSQL's first snapshot): its
     // modes are fixed (SET TRANSACTION after it is 25001).
@@ -106,29 +139,21 @@ public:
     // CHECKPOINT in a transaction block: the file written at its end, with
     // what it committed (PostgreSQL's CHECKPOINT runs in a block; Q-R5).
     bool checkpoint_pending{};
-    // Database::set_detached: another session's transaction is open.
-    bool detached{};
+    // now() in a transaction: its clock, the same for its statements
+    // (PostgreSQL's transaction start; Q-R35: each statement read its own).
+    int64_t txn_now{INT64_MIN};
     // Stops a running statement (docs/sql-interrupt.md).
     std::shared_ptr<Interrupt> interrupt = std::make_shared<Interrupt>();
-    // COPY ... 'file' allowed (Database::allow_server_files).
-    bool server_files{};
-
-    // A database in a file is written when it closes (its transaction, if
-    // one is open, rolled back): an error then cannot be reported.
-    bool closed{};   // Database::close() wrote it (or reported why not)
-
-    ~Engine()
-    {
-        if (closed || !st || st->path().empty() || !st->dirty()) return;
-        if (st->in_transaction()) (void)st->rollback();
-        if (auto r = st->save(); !r) {
-            std::fprintf(stderr, "memoria sql: %s not written: %s\n", st->path().c_str(), to_string(r.error()).c_str());
-        }
-    }
+    bool& server_files{core->server_files};
+    bool& closed{core->closed};
+    std::shared_ptr<const Database::ServerHooks>& domains{core->domains};
 };
 
 struct Prepared {
-    std::shared_ptr<Engine> engine;
+    bool writes_sequences{};   // a SELECT that calls nextval or setval (it writes)
+    // Not owned (a statement's session is kept by its Statement, a named
+    // one's or a cursor's by the session itself).
+    Engine* engine{};
     int float_digits{1};   // the session's extra_float_digits when it ran (F66)
     StmtP stmt;
     std::string text;
@@ -141,6 +166,7 @@ struct Prepared {
     // them is 0A000 (Q-R16).
     bool fixed_shape{};
     std::vector<SqlType> shape;
+    std::vector<std::string> shape_names;   // the columns' names too (equalTupleDescs': Q-R38)
     uint64_t version{};
     TextPool plan_pool;
     std::vector<SqlType> param_types;
@@ -193,13 +219,59 @@ struct NamedStatements {
 
 std::string expr_text(const ast::Expr& e);   // catalog_relations.cpp
 
+// Another Database's insides (a server's databases' sessions, D5).
+struct DatabaseAccess {
+    static SessionRegistry& registry(const Database& d) { return *d.e_->registry; }
+    // pg_database_size's: its file's bytes; 0 in memory (A-R9).
+    static int64_t disk_size(const Database& d)
+    {
+        std::error_code ec;
+        const auto& path = d.e_->st->path();
+        const auto n = path.empty() ? 0 : std::filesystem::file_size(path, ec);
+        return ec ? 0 : int64_t(n);
+    }
+};
+
 namespace {
+
+// PostgreSQL's makeObjectName: name1_name2_label within NAMEDATALEN - 1
+// bytes, the longer of the names cut first, at a character's start (Q-R37:
+// generated names past 63 bytes could not be typed: identifiers are cut).
+std::string object_name(std::string_view name1, std::string_view name2, std::string_view label)
+{
+    size_t overhead = (name2.empty() ? 0 : 1) + (label.empty() ? 0 : label.size() + 1);
+    const size_t avail = overhead < 63 ? 63 - overhead : 0;
+    size_t n1 = name1.size(), n2 = name2.size();
+    while (n1 + n2 > avail) {
+        if (n1 > n2) n1--;
+        else n2--;
+    }
+    auto clip = [](std::string_view s, size_t n) {
+        while (n > 0 && n < s.size() && (uint8_t(s[n]) & 0xC0) == 0x80) n--;
+        return s.substr(0, n);
+    };
+    std::string r(clip(name1, n1));
+    if (!name2.empty()) r += "_" + std::string(clip(name2, n2));
+    if (!label.empty()) r += "_" + std::string(label);
+    return r;
+}
+
+// ChooseRelationName/ChooseConstraintName's: the label numbered (key1, key2,
+// ...) until `taken` refuses no more.
+template <typename Taken>
+std::string choose_name(std::string_view name1, std::string_view name2, std::string_view label, Taken&& taken)
+{
+    std::string r = object_name(name1, name2, label);
+    for (int n = 1; taken(r); n++) r = object_name(name1, name2, std::string(label) + std::to_string(n));
+    return r;
+}
+
 
 // The rows of the tables a plan scans, as their row ids estimate them (a
 // read by an index few: none counted).
 int64_t scanned(const Plan& p)
 {
-    int64_t n = p.kind == PK::scan && p.table && !p.index ? p.table->next_rowid - 1 : 0;
+    int64_t n = p.kind == PK::scan && p.table && !p.index ? p.table->size_hint - 1 : 0;
     if (p.in) n += scanned(*p.in);
     if (p.in2) n += scanned(*p.in2);
     return n;
@@ -212,10 +284,16 @@ const JitMode the_jit_mode = jit_mode_from_env();
 // ---- the declared table
 
 // A table's column of the type: any but a record or a reg type (arrays are
-// stored as their bytes; docs/sql-testing-plan.md, F10).
+// stored as their bytes; docs/sql-testing-plan.md, F10). An anonymous record
+// is PostgreSQL's pseudo-type, its array too (Q-R28: a record[] column made by
+// CREATE TABLE AS was stored, and the store did not open again: its type's
+// name, "record[]", is no type).
 Expected<void> storable(const std::string& col, SqlType type)
 {
-    if (type.id == TypeId::record || is_reg(type.id)) {
+    if (type.id == TypeId::record || (type.id == TypeId::array && type.elem == TypeId::record)) {
+        return sql_error("42P16", std::format("column \"{}\" has pseudo-type {}", col, type.id == TypeId::record ? "record" : "record[]"));
+    }
+    if (is_reg(type.id)) {
         return sql_error("0A000", std::format("column \"{}\": a table's column of type {} is not supported yet", col, type_name(type)));
     }
     return {};
@@ -274,15 +352,22 @@ ast::ExprP default_of(const ast::ExprP& e)
 Expected<StmtP> expand_like(Storage& st, const Stmt& s)
 {
     std::vector<std::string> elems;
+    // An identity column's clause (SQ3): its options written again.
+    auto identity_text = [](char kind, const std::string& opts) {
+        return std::format(" GENERATED {} AS IDENTITY{}", kind == 'a' ? "ALWAYS" : "BY DEFAULT", opts.empty() ? "" : " (" + opts + ")");
+    };
     auto own = [&](const ast::ColumnDef& c) -> Expected<void> {
         LOGOS_TRY(auto type, type_named(c.type));
-        elems.push_back(std::format("{} {}{}{}", sql_ident(c.name), type_name(type), c.not_null ? " NOT NULL" : "",
-                                    c.default_ ? " DEFAULT " + expr_text(*c.default_) : ""));
+        std::string opts;
+        for (const auto& o: c.identity_opts) opts += (opts.empty() ? "" : " ") + seq_opt_text(o);
+        elems.push_back(std::format("{} {}{}{}{}", sql_ident(c.name), type_name(type), c.not_null ? " NOT NULL" : "",
+                                    c.default_ ? " DEFAULT " + expr_text(*c.default_) : "",
+                                    c.identity ? identity_text(c.identity, opts) : ""));
         return {};
     };
     auto like = [&](const ast::TableLike& l) -> Expected<void> {
         if (!l.bad_option.empty()) {
-            return sql_error("42601", std::format("syntax error at or near \"{}\"", l.bad_option));
+            return sql_error_at("42601", std::format("syntax error at or near \"{}\"", l.bad_option), l.bad_pos);
         }
         const auto key = st.resolve(l.schema, l.name);
         auto t = st.table(key);
@@ -290,15 +375,28 @@ Expected<StmtP> expand_like(Storage& st, const Stmt& s)
             if (st.view(key)) return sql_error("0A000", std::format("LIKE of a view (\"{}\") is not supported", l.name));
             return sql_error_at("42P01", std::format("relation \"{}\" does not exist", Storage::shown(l.schema, l.name)), l.pos);
         }
-        for (const auto& c: t->cols) {
-            elems.push_back(std::format("{} {}{}{}", sql_ident(c.name), type_name(c.type), c.not_null ? " NOT NULL" : "",
-                                        (l.including & ast::LikeDefaults) && c.default_ ? " DEFAULT " + expr_text(*c.default_) : ""));
+        for (size_t i = 0; i < t->cols.size(); i++) {
+            const auto& c = t->cols[i];
+            // An identity column: its kind and its sequence's options with
+            // INCLUDING IDENTITY (a new sequence), its default never (SQ3).
+            std::string identity;
+            if (c.identity && (l.including & ast::LikeIdentity)) {
+                for (const auto& q: st.contents().sequences) {
+                    if (q->identity && q->owner == t->oid && q->owner_col == attnum_of(*t, i)) identity = identity_text(c.identity, sequence_options(*q));
+                }
+            }
+            elems.push_back(std::format("{} {}{}{}{}", sql_ident(c.name), type_name(c.type), c.not_null ? " NOT NULL" : "",
+                                        (l.including & ast::LikeDefaults) && c.default_ && !c.identity ? " DEFAULT " + expr_text(*c.default_) : "",
+                                        identity));
         }
         if (l.including & ast::LikeConstraints) {
             for (const auto& c: t->checks) elems.push_back(std::format("CONSTRAINT {} CHECK ({})", sql_ident(c.name), expr_text(*c.expr)));
         }
         if (l.including & ast::LikeIndexes) {
             for (const auto& u: t->uniques) {
+                // A CREATE UNIQUE INDEX's is copied as an index, named as
+                // CREATE INDEX names it (Q-R30: a UNIQUE constraint, t_b_key).
+                if (std::ranges::any_of(st.contents().indexes, [&](const Index* ix) { return ix->table == key && ix->name == u.name; })) continue;
                 std::string cols;
                 for (int i: u.cols) cols += (cols.empty() ? "" : ", ") + sql_ident(t->cols[size_t(i)].name);
                 elems.push_back(std::format("{} ({})", u.primary ? "PRIMARY KEY" : "UNIQUE", cols));
@@ -343,6 +441,26 @@ Expected<StmtP> expand_like(Storage& st, const Stmt& s)
     return r;
 }
 
+// An identity column's int2, int4 or int8 (SQ3).
+static bool is_identity_type(TypeId id) noexcept
+{
+    return id == TypeId::int2 || id == TypeId::int4 || id == TypeId::int8;
+}
+
+// A column's GENERATED ... AS IDENTITY (SQ3): its kind, NOT NULL; its default
+// is its sequence's (made by the statement's run, a load's link).
+static Expected<void> identity_column(Column& col, const ast::ColumnDef& c, std::string_view table, bool serial)
+{
+    if (!c.identity) return {};
+    if (serial || c.default_) {
+        return sql_error("42601", std::format("both default and identity specified for column \"{}\" of table \"{}\"", c.name, table));
+    }
+    if (!is_identity_type(col.type.id)) return sql_error("22023", "identity column type must be smallint, integer, or bigint");
+    col.identity = c.identity;
+    col.not_null = true;
+    return {};
+}
+
 Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
 {
     if (s.columns.size() > MaxColumns) {
@@ -355,13 +473,20 @@ Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
         if (t->find(c.name) >= 0) {
             return sql_error("42701", std::format("column \"{}\" specified more than once", c.name));
         }
-        LOGOS_TRY(auto type, type_named(c.type));
+        // serial: its integer, NOT NULL; its default nextval of the sequence
+        // the CREATE makes (a load: the sequence's link, SQ2).
+        const auto serial = serial_type(c.type.name);
+        if (serial && c.default_) {
+            return sql_error("42601", std::format("multiple default values specified for column \"{}\" of table \"{}\"", c.name, s.name));
+        }
+        LOGOS_TRY(auto type, serial ? Expected<SqlType>(SqlType{*serial}) : type_named(c.type));
         LOGOS_TRY_VOID(storable(c.name, type));
         Column col;
         col.name = c.name;
         col.type = type;
-        col.not_null = c.not_null || c.primary;
+        col.not_null = c.not_null || c.primary || serial;
         col.default_ = default_of(c.default_);
+        LOGOS_TRY_VOID(identity_column(col, c, s.name, bool(serial)));
         t->cols.push_back(std::move(col));
     }
     if (s.multiple_pk) {
@@ -370,7 +495,7 @@ Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
     for (size_t k = 0; k < s.unique_keys.size(); k++) {
         UniqueKey u;
         const bool pk = s.has_pk && k == 0;
-        std::string name = s.name;
+        std::string name;   // the columns' names, joined by _
         for (const auto& c: s.unique_keys[k]) {
             const int i = t->find(c);
             if (i < 0) {
@@ -378,7 +503,7 @@ Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
             }
             u.cols.push_back(i);
             if (pk) t->cols[size_t(i)].not_null = true;
-            name += "_" + c;
+            name += (name.empty() ? "" : "_") + c;
         }
         if (u.cols.size() > MaxIndexColumns) {
             return sql_error("54011", std::format("cannot use more than {} columns in an index", MaxIndexColumns));
@@ -397,9 +522,8 @@ Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
         else {
             // Numbered past the table's own keys' names (from its SQL alone:
             // the same at each load).
-            const std::string base = pk ? s.name + "_pkey" : name + "_key";
-            u.name = base;
-            for (int n = 1; in_table(u.name) || u.name == s.name; n++) u.name = base + std::to_string(n);
+            u.name = choose_name(s.name, pk ? std::string_view{} : std::string_view(name), pk ? "pkey" : "key",
+                                 [&](const std::string& n) { return in_table(n) || n == s.name; });
         }
         t->uniques.push_back(std::move(u));
     }
@@ -433,9 +557,7 @@ Expected<std::shared_ptr<Table>> table_of(const Stmt& s)
                 if (e.else_) self(*e.else_);
             };
             walk(*c.expr);
-            const std::string base = s.name + (cols.size() == 1 ? "_" + cols[0] : "") + "_check";
-            name = base;
-            for (int n = 1; taken(name); n++) name = base + std::to_string(n);
+            name = choose_name(s.name, cols.size() == 1 ? std::string_view(cols[0]) : std::string_view{}, "check", taken);
         }
         t->checks.push_back(Table::Check{name, c.expr});
     }
@@ -474,6 +596,26 @@ void rename_column(ast::Expr& e, std::string_view from, const std::string& to)
 
 }
 
+// statement_timeout's text: a number with an optional unit (ms by default),
+// PostgreSQL's (us, ms, s, min, h, d); 0 or not a duration: none.
+std::chrono::milliseconds timeout_of(std::string_view t)
+{
+    double n = 0;
+    auto [q, ec] = std::from_chars(t.data(), t.data() + t.size(), n);
+    if (ec != std::errc{} || !(n > 0)) return std::chrono::milliseconds(0);
+    std::string_view unit(q, size_t(t.data() + t.size() - q));
+    while (!unit.empty() && unit[0] == ' ') unit.remove_prefix(1);
+    double ms = n;
+    if (unit == "us") ms = n / 1000;
+    else if (unit == "ms" || unit.empty()) ms = n;
+    else if (unit == "s") ms = n * 1000;
+    else if (unit == "min") ms = n * 60000;
+    else if (unit == "h") ms = n * 3600000;
+    else if (unit == "d") ms = n * 86400000;
+    else return std::chrono::milliseconds(0);
+    return std::chrono::milliseconds(int64_t(std::min(std::ceil(ms), 2147483647.0)));
+}
+
 Expected<void> apply_alter(Table& t, const Stmt& s)
 {
     // The checks copied: the table this one replaces keeps its own.
@@ -486,7 +628,11 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
         if (!s.unique_keys.empty()) {
             return sql_error("0A000", "ADD COLUMN with PRIMARY KEY or UNIQUE is not supported: add the column, then CREATE UNIQUE INDEX");
         }
-        LOGOS_TRY(auto type, type_named(c.type));
+        const auto serial = serial_type(c.type.name);
+        if (serial && c.default_) {
+            return sql_error("42601", std::format("multiple default values specified for column \"{}\" of table \"{}\"", c.name, t.name));
+        }
+        LOGOS_TRY(auto type, serial ? Expected<SqlType>(SqlType{*serial}) : type_named(c.type));
         LOGOS_TRY_VOID(storable(c.name, type));
         if (t.cols.size() >= MaxColumns) {
             return sql_error("54011", std::format("tables can have at most {} columns", MaxColumns));
@@ -494,8 +640,9 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
         Column col;
         col.name = c.name;
         col.type = type;
-        col.not_null = c.not_null;
+        col.not_null = c.not_null || serial;
         col.default_ = default_of(c.default_);
+        LOGOS_TRY_VOID(identity_column(col, c, t.name, bool(serial)));
         number_columns(t);
         if (size_t(t.natts) >= MaxColumns) {
             // PostgreSQL's: the dropped columns count (their attnums are not reused).
@@ -514,9 +661,7 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
                 return sql_error("42710", std::format("constraint \"{}\" for relation \"{}\" already exists", name, t.name));
             }
             if (name.empty()) {
-                const std::string base = t.name + "_" + c.name + "_check";
-                name = base;
-                for (int i = 1; taken(name); i++) name = base + std::to_string(i);
+                name = choose_name(t.name, c.name, "check", taken);
             }
             t.checks.push_back(Table::Check{name, k.expr});
         }
@@ -535,6 +680,46 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
             }
         }
         std::erase_if(t.checks, [&](const Table::Check& c) { return reads_column(*c.expr, s.column); });
+    }
+    else if (s.alter_op == "default") {
+        const int i = t.find(s.column);
+        if (i < 0) {
+            return sql_error("42703", std::format("column \"{}\" of relation \"{}\" does not exist", s.column, t.name));
+        }
+        if (t.cols[size_t(i)].identity) {
+            return sql_error_detail_hint("42601", std::format("column \"{}\" of relation \"{}\" is an identity column", s.column, t.name), "",
+                                         s.default_ ? "" : "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.");
+        }
+        t.cols[size_t(i)].default_ = default_of(s.default_);
+    }
+    else if (s.alter_op.starts_with("identity_")) {
+        // SQ3: the column's kind; its sequence is the caller's (the
+        // statement's run), its default the sequence's.
+        const int i = t.find(s.column);
+        if (i < 0) {
+            return sql_error("42703", std::format("column \"{}\" of relation \"{}\" does not exist", s.column, t.name));
+        }
+        auto& col = t.cols[size_t(i)];
+        if (s.alter_op == "identity_add") {
+            if (!is_identity_type(col.type.id)) return sql_error("22023", "identity column type must be smallint, integer, or bigint");
+            if (!col.not_null) {
+                return sql_error("55000", std::format("column \"{}\" of relation \"{}\" must be declared NOT NULL before identity can be added",
+                                                      col.name, t.name));
+            }
+            if (col.identity) return sql_error("55000", std::format("column \"{}\" of relation \"{}\" is already an identity column", col.name, t.name));
+            if (col.default_) return sql_error("55000", std::format("column \"{}\" of relation \"{}\" already has a default value", col.name, t.name));
+            col.identity = s.identity;
+        }
+        else {
+            if (!col.identity) return sql_error("55000", std::format("column \"{}\" of relation \"{}\" is not an identity column", col.name, t.name));
+            if (s.alter_op == "identity_drop") {
+                col.identity = 0;
+                col.default_ = nullptr;
+            }
+            else if (s.identity) {
+                col.identity = s.identity;
+            }
+        }
     }
     else {
         const int i = t.find(s.column);
@@ -562,19 +747,14 @@ Unexpected no_foreign_keys()
 bool name_taken(const Storage& st, uint64_t schema, std::string_view name)
 {
     const auto key = rel_key(schema, name);
-    return st.table(key) || st.view(key) || st.index(key) || st.external(key) || st.key_named(schema, name);
+    return st.table(key) || st.view(key) || st.index(key) || st.sequence(key) || st.external(key) || st.key_named(schema, name);
 }
 
 std::string index_name(const Table& t, const std::vector<std::string>& cols, const Storage& st)
 {
-    std::string base = t.name;
-    for (const auto& c: cols) base += "_" + c;
-    base += "_idx";
-    std::string name = base;
-    for (int n = 1; name_taken(st, t.schema, name); n++) {
-        name = base + std::to_string(n);
-    }
-    return name;
+    std::string joined;
+    for (const auto& c: cols) joined += (joined.empty() ? "" : "_") + c;
+    return choose_name(t.name, joined, "idx", [&](const std::string& n) { return name_taken(st, t.schema, n); });
 }
 
 // Unique keys: the key's values of a row, or none when a value is NULL.
@@ -695,7 +875,7 @@ Expected<std::string> show_setting(const Engine& e, std::string_view name)
 // read_only, _isolation, _deferrable; review Q-R5). `value`: the new one.
 Expected<void> check_transaction_mode(Engine& e, std::string_view key, std::string_view value)
 {
-    if (!e.st->in_transaction() || e.detached) return {};
+    if (!e.st->in_transaction()) return {};
     auto current = [&](std::string_view k, std::string_view def) {
         auto it = e.settings.find(std::string(k));
         return it != e.settings.end() ? it->second : std::string(def);
@@ -766,7 +946,7 @@ Expected<void> set_setting(Engine& e, std::string_view name, const std::vector<s
     // A transaction's mode outside one: no effect (PostgreSQL's: the
     // statement's own transaction has it; Q-R9: it stuck to the session).
     if ((key == "transaction_read_only" || key == "transaction_isolation" || key == "transaction_deferrable")
-        && (!e.st->in_transaction() || e.detached)) {
+        && (!e.st->in_transaction())) {
         return {};
     }
     LOGOS_TRY_VOID(check_transaction_mode(e, key, v));
@@ -882,6 +1062,7 @@ void note_identity(Engine& e, SessionEntry& me)
         const ParamDef* d = find_param(key);
         return d ? d->value : std::string_view{};
     };
+    std::lock_guard lk(me.mutex);
     if (auto u = value("session_authorization"); me.user != u) me.user = u;
     if (auto a = value("application_name"); me.application != a) me.application = a;
 }
@@ -926,25 +1107,29 @@ void deliver(Engine& e, const std::vector<std::pair<char, std::string>>& listens
              const std::vector<std::pair<std::string, std::string>>& notes)
 {
     auto& me = session_of(e);
-    for (auto& [op, ch]: listens) {
-        if (op == 'l') me.channels.insert(ch);
-        else if (ch.empty()) me.channels.clear();
-        else if (auto it = me.channels.find(ch); it != me.channels.end()) me.channels.erase(it);
+    {
+        std::lock_guard lk(me.mutex);
+        for (auto& [op, ch]: listens) {
+            if (op == 'l') me.channels.insert(ch);
+            else if (ch.empty()) me.channels.clear();
+            else if (auto it = me.channels.find(ch); it != me.channels.end()) me.channels.erase(it);
+        }
     }
     if (notes.empty()) return;
-    std::vector<std::shared_ptr<SessionEntry>> woken;
+    std::vector<std::function<void()>> woken;
     for (auto& t: e.registry->live()) {
+        std::lock_guard lk(t->mutex);
         bool got = false;
         for (const auto& [ch, pl]: notes) {
             if (!t->channels.contains(ch)) continue;
             t->inbox.push_back(Notification{me.pid, ch, pl});
+            t->pending.store(true, std::memory_order_release);
             got = true;
         }
-        if (got) woken.push_back(std::move(t));
+        if (got && t->wake) woken.push_back(t->wake);
     }
-    for (auto& t: woken) {
-        if (t->wake) t->wake();
-    }
+    // Outside the entries' locks: a wake may post to another thread.
+    for (auto& w: woken) w();
 }
 
 // ROLLBACK TO: the work after savepoint `i` dropped.
@@ -1002,10 +1187,77 @@ public:
         session_of(e_);
         return e_.registry->live();
     }
+    std::vector<DatabaseActivity> databases(bool with_sessions) const override
+    {
+        if (!e_.domains || !e_.domains->databases) return {};
+        std::vector<DatabaseActivity> r;
+        for (auto& d: e_.domains->databases()) {
+            DatabaseActivity a{d.name, d.oid, {}, d.db ? DatabaseAccess::disk_size(*d.db) : 0};
+            if (with_sessions && d.db) a.sessions = DatabaseAccess::registry(*d.db).live();
+            r.push_back(std::move(a));
+        }
+        return r;
+    }
     int32_t backend_pid() const override { return session_of(e_).pid; }
+    Expected<bool> signal_backend(int32_t pid, bool terminate) override
+    {
+        if (pid == session_of(e_).pid) {
+            if (terminate) return sql_error("57P01", "terminating connection due to administrator command");
+            return sql_error("57014", "canceling statement due to user request");
+        }
+        bool live = false;
+        for (const auto& s: e_.registry->live()) live |= s->pid == pid;
+        // A session of another of the server's databases (D5).
+        if (!live && (!e_.domains || !e_.domains->databases)) return false;
+        if (!e_.domains || !e_.domains->signal) {
+            return sql_error("0A000", "another session's statement is cancelled by a server (msqld): this database's sessions are its program's");
+        }
+        // The server's sessions are of several threads: the call may wait
+        // for another (the thread's other fibers run statements meanwhile).
+        StackSuspend suspend;
+        return e_.domains->signal(pid, terminate);
+    }
+    std::vector<Database::DomainRow> domains() const override
+    {
+        if (!e_.domains || !e_.domains->list) return {};
+        return e_.domains->list();
+    }
+    int32_t thread() const override
+    {
+        if (!e_.domains || !e_.domains->thread) return -1;
+        return e_.domains->thread();
+    }
+    std::vector<Database::CacheRow> caches() const override
+    {
+        if (!e_.domains || !e_.domains->caches) return {};
+        return e_.domains->caches();
+    }
+    std::vector<Database::WorkerRow> workers() const override
+    {
+        if (!e_.domains || !e_.domains->workers) return {};
+        return e_.domains->workers();
+    }
+    Expected<std::string> set_domains(std::string_view spec) override
+    {
+        if (!e_.domains || !e_.domains->set) {
+            return sql_error("0A000", "domains are a server's (msqld): this database has none to change");
+        }
+        Expected<std::string> r = std::string{};
+        {
+            StackSuspend suspend;   // P-R10: it waits for the home thread
+            r = e_.domains->set(spec);
+        }
+        if (!r) return sql_error("22023", sql_message(r.error()));
+        return std::move(*r);
+    }
+    std::optional<store::DomainCacheStats> domain_cache_stats(int key) const override
+    {
+        return e_.st->domain_cache_stats(key);
+    }
     std::vector<std::string> listening_channels() const override
     {
         if (!e_.session) return {};
+        std::lock_guard lk(e_.session->mutex);
         return {e_.session->channels.begin(), e_.session->channels.end()};
     }
     std::vector<PreparedInfo> prepared() const override
@@ -1053,6 +1305,7 @@ Expected<void> settle_params(Prepared& p)
 }
 
 Expected<void> rebind(Prepared& p);
+Expected<void> check_shape(Prepared& p);
 
 // COPY's checks in DoCopy's and BeginCopyTo's order (docs/sql-copy-design.md):
 // the server's files, the relation, the options, the columns; COPY TO's
@@ -1202,17 +1455,20 @@ Expected<void> bind(Prepared& p)
     p.types.clear();
     p.param_types = p.declared;
     p.version = st.version();
+    p.writes_sequences = false;
     const Stmt& s = *p.stmt;
     if (s.kind == SK::select) {
         Binder b(st, p.plan_pool, p.param_types);
         LOGOS_TRY(p.plan, b.bind_query(*s.query));
         p.names = p.plan->names;
         p.types = p.plan->types;
+        p.writes_sequences = b.writes_sequences;
     }
     else if (s.kind == SK::declare_cursor) {
         // Its query, run when it runs; it returns no rows itself.
         Binder b(st, p.plan_pool, p.param_types);
         LOGOS_TRY(p.plan, b.bind_query(*s.query));
+        p.writes_sequences = b.writes_sequences;
     }
     else if (s.kind == SK::execute) {
         // Its statement's columns; its arguments bound as the statement's
@@ -1309,6 +1565,11 @@ Expected<void> bind(Prepared& p)
 void describe_dml(Prepared& p)
 {
     if (p.described) return;
+    // A Bind's (param_count()) outside a step: the recursions' depth measured
+    // from here, the thread's statement lock taken (P4: without it the binder
+    // measured from another fiber's statement suspended in the store, and a
+    // DML statement's parameters were lost to a 54001; P3.2's load found it).
+    StackAnchor anchor;
     p.described = true;
     Ctx ctx{p.engine->st.get(), p.run_pool, p.params, {}, {}, {}};
     EngineSession session(*p.engine);
@@ -1333,6 +1594,7 @@ struct Returner {
         on = true;
         p.names = r.names;
         p.types = r.types;
+        LOGOS_TRY_VOID(check_shape(p));
         p.rows = Rows(r.types);
         return {};
     }
@@ -1350,6 +1612,24 @@ struct Returner {
     }
 };
 
+// SQ3: a value given for a GENERATED ALWAYS identity column (PostgreSQL's
+// rewriteTargetListIU).
+Unexpected insert_into_always(const Column& col)
+{
+    return sql_error_detail_hint("428C9", std::format("cannot insert a non-DEFAULT value into column \"{}\"", col.name),
+                                 std::format("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name),
+                                 "Use OVERRIDING SYSTEM VALUE to override.");
+}
+
+// An UPDATE's (ON CONFLICT DO UPDATE's) value for it other than DEFAULT.
+Unexpected update_always(const Column& col)
+{
+    return sql_error_detail("428C9", std::format("column \"{}\" can only be updated to DEFAULT", col.name),
+                            std::format("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name));
+}
+
+Expected<BExprP> column_default(Binder& b, const Column& col);
+
 // INSERT ... ON CONFLICT (docs 6.6): the proposed rows one at a time against
 // the table's state, the statement's writes included.
 Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, const Rows& rows, Returner& ret,
@@ -1364,8 +1644,13 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
     std::vector<bool> arbiter(nk, false);
     if (!oc.constraint.empty()) {
         bool found = false;
+        // A constraint's name: not a CREATE UNIQUE INDEX's (Q-R38: taken),
+        // a CHECK's has no index (42809).
         for (size_t u = 0; u < nk; u++) {
-            if (t.uniques[u].name == oc.constraint) arbiter[u] = found = true;
+            if (t.uniques[u].name == oc.constraint && !st.index(rel_key(t.schema, oc.constraint))) arbiter[u] = found = true;
+        }
+        if (!found && std::ranges::any_of(t.checks, [&](const auto& c) { return c.name == oc.constraint; })) {
+            return sql_error("42809", "constraint in ON CONFLICT clause has no associated index");
         }
         if (!found) {
             return sql_error("42704", std::format("constraint \"{}\" for table \"{}\" does not exist", oc.constraint, t.name));
@@ -1408,6 +1693,12 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
             for (const auto& x: sets) {
                 if (x.first == i) return sql_error("42601", std::format("multiple assignments to same column \"{}\"", name));
             }
+            if (e->kind == ast::EK::default_) {
+                LOGOS_TRY(auto be, column_default(b, t.cols[size_t(i)]));
+                sets.emplace_back(i, be);
+                continue;
+            }
+            if (t.cols[size_t(i)].identity == 'a') return update_always(t.cols[size_t(i)]);
             LOGOS_TRY(auto be, b.bind_over_tables(*e, t, s.alias, "excluded"));
             LOGOS_TRY(be, b.coerce_assign(be, t.cols[size_t(i)].type, name));
             sets.emplace_back(i, be);
@@ -1471,6 +1762,7 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
     std::unordered_set<int64_t> touched;
     Row row(w), old(w), nr(w), both(2 * w);
     for (size_t i = 0; i < rows.size(); i++) {
+        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         rows.decode(i, row);
         MaybeId found_way;
         for (size_t u = 0; u < nk && !found_way; u++) {
@@ -1542,7 +1834,7 @@ Expected<BExprP> column_default(Binder& b, const Column& col)
 // the unique keys against each other and the table, RETURNING, the writes. An
 // error of a row goes through `at_row` (COPY's CONTEXT of its line).
 Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner& ret,
-                           const std::function<Error(Error&&, size_t)>& at_row)
+                           const std::function<Error(Error&&, size_t)>& at_row, Error* failed = nullptr)
 {
     auto& st = *p.engine->st;
     Row row(t.cols.size());
@@ -1559,6 +1851,7 @@ Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner
         for (const auto& u: t.uniques) scan_needed |= !u.ctr;
         if (scan_needed) {
             LOGOS_TRY_VOID(st.stream(t, [&](int64_t, RowRef r) -> Expected<bool> {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
                 for (size_t u = 0; u < t.uniques.size(); u++) {
                     if (t.uniques[u].ctr) continue;
                     if (auto k = key_of(t.uniques[u], r)) {
@@ -1570,6 +1863,7 @@ Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner
             }));
         }
         for (size_t i = 0; i < rows.size(); i++) {
+            if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
             rows.decode(i, row);
             for (size_t u = 0; u < t.uniques.size(); u++) {
                 const auto& uk = t.uniques[u];
@@ -1584,6 +1878,8 @@ Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner
             }
         }
     }
+    // A later row's CHECK failed: these rows' keys were checked first.
+    if (failed) return std::unexpected(std::move(*failed));
     // RETURNING before the writes (Q-R4): its subqueries read the table as
     // the statement found it.
     if (ret.on) {
@@ -1594,11 +1890,21 @@ Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner
     }
     // Many rows: as batches (C15); a few: a row at a time (a batch's runs cost
     // a find each, docs/ctr-api-design.md 7.4).
+    // P-R4: between rows and batches (never inside the store's operation)
+    // the statement polls its interrupt and yields at its slice: a long
+    // write ignored statement_timeout and a cancel, its thread's other
+    // sessions waited for it.
     if (rows.size() >= 64) {
-        LOGOS_TRY_VOID(st.append_rows(t, rows.size(), [&](size_t i, Row& r) { rows.decode(i, r); }));
+        constexpr size_t Batch = 1024;
+        for (size_t from = 0; from < rows.size(); from += Batch) {
+            LOGOS_TRY_VOID(ctx.poll_interrupt());
+            const size_t n = std::min(Batch, rows.size() - from);
+            LOGOS_TRY_VOID(st.append_rows(t, n, [&](size_t i, Row& r) { rows.decode(from + i, r); }));
+        }
     }
     else {
         for (size_t i = 0; i < rows.size(); i++) {
+            if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
             rows.decode(i, row);
             LOGOS_TRY(const int64_t id, st.insert(t, row));
             (void)id;
@@ -1720,6 +2026,15 @@ Expected<void> run_copy_from(Prepared& p, Ctx& ctx)
     // into a table created or truncated in the current subtransaction. The
     // rows are written as any others: what it promises holds.
     if (o.freeze) {
+        // An open cursor could see the rows (copyfrom.c's ThereAreNoReadyPortals;
+        // Q-R30: taken).
+        if (p.engine->cursors && !p.engine->cursors->by_name.empty()) {
+            for (;;) {
+                auto c = in();
+                if (!c || !*c) break;
+            }
+            return sql_error("25000", "cannot perform COPY FREEZE because of prior transaction activity");
+        }
         auto in_current = [&](const std::map<uint64_t, uint64_t>& m) {
             const auto f = m.find(t->oid);
             return f != m.end() && f->second == p.engine->current_sub();
@@ -2037,14 +2352,32 @@ Expected<void> run_copy_from(Prepared& p, Ctx& ctx)
     return {};
 }
 
+// A data-changing statement's target that is no table (Q-R38: all were 42P01
+// "does not exist"): a view's 55000 (no view is updatable here), a system
+// catalog's 42501, another relation's 42809.
+Unexpected no_dml_target(const Storage& st, const Stmt& s)
+{
+    const auto key = st.resolve(s.schema, s.name);
+    const char* verb = s.kind == SK::insert ? "insert into" : s.kind == SK::update ? "update" : s.kind == SK::delete_ ? "delete from" : "truncate";
+    if (!key.empty() && st.view(key)) {
+        return sql_error_detail_hint("55000", std::format("cannot {} view \"{}\"", verb, s.name), "Views are not automatically updatable here.", "");
+    }
+    if (!key.empty() && st.external(key)) {
+        return sql_error("42501", std::format("permission denied: \"{}\" is a system catalog", s.name));
+    }
+    if (!key.empty() && st.sequence(key) && s.kind != SK::truncate) {
+        return sql_error("42809", std::format("cannot change sequence \"{}\"", s.name));
+    }
+    if (!key.empty()) return sql_error("42809", std::format("\"{}\" is not a table", s.name));
+    return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schema, s.name)));
+}
+
 Expected<void> run_insert(Prepared& p, Ctx& ctx)
 {
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
     auto t = st.table(st.resolve(s.schema, s.name));
-    if (!t) {
-        return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schema, s.name)));
-    }
+    if (!t) return no_dml_target(st, s);
     std::vector<int> target;
     if (s.cols.empty()) {
         for (size_t i = 0; i < t->cols.size(); i++) target.push_back(int(i));
@@ -2106,6 +2439,13 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
                     r.push_back(e);
                     continue;
                 }
+                if (col.identity == 'a' && !s.overriding) return insert_into_always(col);
+                if (col.identity && s.overriding == 'u') {
+                    // OVERRIDING USER VALUE: the sequence's (the value bound, not used).
+                    LOGOS_TRY(auto e, column_default(b, col));
+                    r.push_back(e);
+                    continue;
+                }
                 LOGOS_TRY(auto e, b.bind_scalar(*row[i]));
                 LOGOS_TRY(e, b.coerce_assign(e, col.type, col.name));
                 r.push_back(e);
@@ -2119,6 +2459,12 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
         }
         if (plan->types.size() > target.size()) {
             return sql_error("42601", "INSERT has more expressions than target columns");
+        }
+        // SQ3: a query's rows into an ALWAYS identity column; OVERRIDING
+        // USER VALUE's columns their sequences' (below, as not given).
+        for (size_t i = 0; i < std::min(target.size(), plan->types.size()); i++) {
+            const auto& col = t->cols[size_t(target[i])];
+            if (col.identity == 'a' && !s.overriding) return insert_into_always(col);
         }
         if (plan->types.size() < target.size()) {
             return sql_error("42601", "INSERT has more target columns than expressions");
@@ -2141,11 +2487,14 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
         plan = pr;
     }
 
-    // Defaults of the columns not given.
+    // Defaults of the columns not given; OVERRIDING USER VALUE's identity
+    // columns of a query's rows (SQ3: the given value dropped).
     std::vector<BExprP> defaults(t->cols.size());
+    std::vector<uint8_t> overridden(t->cols.size());
     for (size_t i = 0; i < t->cols.size(); i++) {
-        if (std::find(target.begin(), target.end(), int(i)) != target.end()) continue;
         const auto& col = t->cols[i];
+        if (!plain_values && s.overriding == 'u' && col.identity) overridden[i] = 1;
+        if (!overridden[i] && std::find(target.begin(), target.end(), int(i)) != target.end()) continue;
         if (col.default_) {
             LOGOS_TRY(auto e, b.bind_scalar(*col.default_));
             LOGOS_TRY(defaults[i], b.coerce_assign(e, col.type, col.name));
@@ -2155,6 +2504,7 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
     LOGOS_TRY_VOID(settle_params(p));
 
     // The new rows, then the checks, then the writes.
+    std::optional<Error> failed;
     Rows rows(types_of(*t));
     Row row(t->cols.size());
     auto make_row = [&](RowRef given) -> Expected<bool> {
@@ -2166,8 +2516,16 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
                 row[i] = Value::null_of(t->cols[i].type.id);
             }
         }
-        for (size_t i = 0; i < target.size(); i++) row[size_t(target[i])] = given[i];
-        LOGOS_TRY_VOID(check_row(*t, row, checks, ctx));
+        for (size_t i = 0; i < target.size(); i++) {
+            if (!overridden[size_t(target[i])]) row[size_t(target[i])] = given[i];
+        }
+        // A row's CHECK or NOT NULL failing: the rows before it go on to their
+        // keys first, PostgreSQL's row at a time (Q-R38: this error came
+        // before an earlier row's 23505).
+        if (auto c = check_row(*t, row, checks, ctx); !c) {
+            failed = std::move(c.error());
+            return false;
+        }
         LOGOS_TRY(uint32_t n, rows.append(row));
         (void)n;
         return true;
@@ -2181,7 +2539,7 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
                 given.push_back(v);
             }
             LOGOS_TRY(bool ok, make_row(given));
-            (void)ok;
+            if (!ok) break;
         }
     }
     else {
@@ -2189,10 +2547,12 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
         (void)ok;
     }
     if (s.on_conflict) {
-        return insert_on_conflict(p, ctx, b, *t, rows, ret, checks);
+        LOGOS_TRY_VOID(insert_on_conflict(p, ctx, b, *t, rows, ret, checks));
+        if (failed) return std::unexpected(std::move(*failed));
+        return {};
     }
 
-    LOGOS_TRY_VOID(insert_rows(p, ctx, *t, rows, ret, {}));
+    LOGOS_TRY_VOID(insert_rows(p, ctx, *t, rows, ret, {}, failed ? &*failed : nullptr));
     p.changes = int64_t(rows.size());
     return {};
 }
@@ -2202,9 +2562,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
     auto t = st.table(st.resolve(s.schema, s.name));
-    if (!t) {
-        return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schema, s.name)));
-    }
+    if (!t) return no_dml_target(st, s);
     Binder b(st, p.plan_pool, p.param_types);
     BExprP where;
     // The columns WHERE reads (a prefilter's, below).
@@ -2229,6 +2587,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
             sets.emplace_back(i, be);
             continue;
         }
+        if (t->cols[size_t(i)].identity == 'a') return update_always(t->cols[size_t(i)]);
         LOGOS_TRY(auto be, b.bind_over_table(*e, *t, s.alias));
         LOGOS_TRY(be, b.coerce_assign(be, t->cols[size_t(i)].type, name));
         sets.emplace_back(i, be);
@@ -2260,6 +2619,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
         // every large value of the table into memory).
         std::vector<int64_t> hits;
         LOGOS_TRY_VOID(st.stream(*t, [&](int64_t id, RowRef r) -> Expected<bool> {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
             LOGOS_TRY(bool hit, eval_pred(*where, r, ctx));
             if (hit) hits.push_back(id);
             return true;
@@ -2267,7 +2627,14 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
         LOGOS_TRY(table, st.read(*t, hits));
     }
     else {
-        LOGOS_TRY(table, st.read(*t));
+        // The table whole, polling (P-R4: as a scan's).
+        LOGOS_TRY_VOID(st.stream(*t, [&](int64_t id, RowRef row) -> Expected<bool> {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+            LOGOS_TRY(uint32_t n, table.first.append(row));
+            (void)n;
+            table.second.push_back(id);
+            return true;
+        }));
     }
     const auto& [all, all_ids] = table;
     const auto types = types_of(*t);
@@ -2277,6 +2644,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
     for (const auto& u: t->uniques) keep_needed |= !u.ctr;
     Row r(t->cols.size()), nr(t->cols.size());
     for (size_t i = 0; i < all.size(); i++) {
+        if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         all.decode(i, r);
         bool hit = true;
         if (where) {
@@ -2311,6 +2679,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
             LOGOS_TRY_VOID(ret.add(p, r, ctx));
         }
         for (size_t i = 0; i < ids.size(); i++) {
+            if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
             olds.decode(i, r);
             LOGOS_TRY_VOID(st.remove(*t, ids[i], r));
         }
@@ -2356,6 +2725,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
     // inserted: one moving onto another's old key finds it gone (T-f).
     std::vector<uint8_t> moved(ids.size());
     for (size_t i = 0; i < ids.size(); i++) {
+        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         olds.decode(i, r);
         news.decode(i, nr);
         if (st.moves(*t, r, nr)) {
@@ -2364,6 +2734,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
         }
     }
     for (size_t i = 0; i < ids.size(); i++) {
+        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         olds.decode(i, r);
         news.decode(i, nr);
         if (moved[i]) {
@@ -2464,6 +2835,8 @@ Expected<void> create_table_as(Prepared& p, Ctx& ctx)
     LOGOS_TRY_VOID(st.create_table(t));
     keep_on_commit(st, s, *t);
     auto tab = st.table(rel_key(t->schema, t->name));
+    // COPY FREEZE's rule: created here (Q-R30: CREATE TABLE AS's was not).
+    p.engine->created_in[tab->oid] = p.engine->current_sub();
     if (rows.size() > 0) {
         LOGOS_TRY_VOID(st.append_rows(*tab, rows.size(), [&](size_t i, Row& r) { rows.decode(i, r); }));
     }
@@ -2481,9 +2854,10 @@ std::string described(Storage& st, const std::string& key)
 {
     const auto* v = st.view(key);
     auto t = st.table(key);
-    const std::string name = v ? v->name : t ? t->name : key;
+    auto q = st.sequence(key);
+    const std::string name = v ? v->name : t ? t->name : q ? q->name : key;
     const std::string shown = st.resolve("", name) == key ? sql_ident(name) : sql_ident(st.schema_name(key_schema(key))) + "." + sql_ident(name);
-    return std::string(v ? "view " : "table ") + shown;
+    return std::string(v ? "view " : q ? "sequence " : "table ") + shown;
 }
 
 // A view's columns as its query binds now: names (its own list's first),
@@ -2509,10 +2883,167 @@ std::optional<ViewShape> view_shape(Storage& st, const View& v)
 
 // `dropped`: the relations dropped besides `keys` (CASCADE's), in the order
 // they were made; with `all`, `keys`' tables and views too (DROP SCHEMA's).
+// ---- sequences' links (docs/sql-sequences-design.md, SQ2)
+
+// A serial column's sequence: <table>_<column>_seq (PostgreSQL's
+// ChooseRelationName), of the column's type; its key. `also`: names the
+// statement takes besides the catalog's.
+// `opts`: an identity column's options (SQ3; its SEQUENCE NAME the name).
+Expected<std::string> make_serial_sequence(Storage& st, uint64_t schema, const std::string& table, const std::string& column,
+                                           TypeId type, const std::function<bool (const std::string&)>& also,
+                                           std::span<const ast::SeqOpt> opts = {})
+{
+    std::vector<ast::SeqOpt> all(1);
+    all[0].name = "as";
+    all[0].type = ast::TypeName{std::string(sequence_type_name(type))};
+    std::string name;
+    for (const auto& o: opts) {
+        if (o.name == "owned_by") {
+            return sql_error_detail("0A000", "cannot change ownership of identity sequence",
+                                    std::format("Sequence for column \"{}\" of table \"{}\" is owned by it.", column, table));
+        }
+        if (o.name != "sequence_name") {
+            all.push_back(o);
+            continue;
+        }
+        if (!name.empty()) return sql_error_at("42601", "conflicting or redundant options", o.pos);
+        name = o.names.back();
+        if (o.names.size() == 2) {
+            const auto named = st.schema_oid(o.names[0]);
+            if (!named) return sql_error("3F000", std::format("schema \"{}\" does not exist", o.names[0]));
+            schema = *named;
+        }
+        if (name_taken(st, schema, name) || (also && also(name))) {
+            return sql_error("42P07", std::format("relation \"{}\" already exists", name));
+        }
+    }
+    if (name.empty()) {
+        name = choose_name(table, column, "seq", [&](const std::string& n) {
+            return name_taken(st, schema, n) || (also && also(n));
+        });
+    }
+    LOGOS_TRY(auto def, sequence_of(all, nullptr, std::nullopt, nullptr));
+    def.name = name;
+    def.schema = schema;
+    def.sql = sequence_sql(def, st.schema_name(schema));
+    LOGOS_TRY_VOID(st.create_sequence(std::make_shared<Sequence>(std::move(def))));
+    return rel_key(schema, name);
+}
+
+// A column's default of the sequence: its name as PostgreSQL shows a
+// regclass (bare in public and the temporary schema).
+ast::ExprP serial_default(const Storage& st, const Sequence& q)
+{
+    const auto schema = st.schema_name(q.schema);
+    const bool bare = schema.empty() || schema == "public" || Storage::is_temp_schema(schema);
+    return nextval_default(bare ? sql_ident(q.name) : sql_ident(schema) + "." + sql_ident(q.name));
+}
+
+// The sequence a column default is nextval of: nextval('name') or
+// nextval('name'::regclass), a literal name; null for another default.
+std::shared_ptr<const Sequence> default_sequence(const Storage& st, const ast::Expr* e)
+{
+    if (!e || e->kind != ast::EK::func || e->op != "nextval" || e->args.size() != 1 || !e->qual.empty()) return nullptr;
+    const ast::Expr* a = e->args[0].get();
+    // 'name' or 'name'::regclass: bound when the default is made. A text
+    // ('name'::text) is looked up at each call: no dependency (PostgreSQL's;
+    // S-R12: DROP SEQUENCE of it was refused).
+    if (a && a->kind == ast::EK::cast) {
+        if (a->type.name != "regclass" || a->args.empty()) return nullptr;
+        a = a->args[0].get();
+    }
+    if (!a || a->kind != ast::EK::literal || a->lit != ast::Lit::string) return nullptr;
+    const auto parts = name_parts(a->text);
+    if (parts.empty() || parts.size() > 2) return nullptr;
+    const auto key = parts.size() == 2 ? st.resolve(parts[0], parts[1]) : st.resolve({}, parts[0]);
+    return key.empty() ? nullptr : st.sequence(key);
+}
+
+std::string seq_key(const Sequence& q) { return rel_key(q.schema, q.name); }
+
+std::string column_named(const Table& t, int16_t attnum)
+{
+    for (size_t i = 0; i < t.cols.size(); i++) {
+        if (attnum_of(t, i) == attnum) return t.cols[i].name;
+    }
+    return {};
+}
+
+// The table's columns (one, or all) no longer defaults of any sequence.
+Expected<void> unlink_defaults(Storage& st, uint64_t toid, std::optional<int16_t> attnum)
+{
+    for (const auto& q: st.contents().sequences) {
+        auto d = q->defaults;
+        std::erase_if(d, [&](const auto& x) { return x.first == toid && (!attnum || x.second == *attnum); });
+        if (d.size() != q->defaults.size()) {
+            LOGOS_TRY_VOID(st.relink_sequence(seq_key(*q), q->owner, q->owner_col, std::move(d), q->identity));
+        }
+    }
+    return {};
+}
+
+// A column whose default is nextval of a sequence: its link.
+Expected<void> link_default(Storage& st, uint64_t toid, int16_t attnum, const ast::Expr* def)
+{
+    auto q = default_sequence(st, def);
+    if (!q) return {};
+    auto d = q->defaults;
+    if (std::ranges::find(d, std::pair{toid, attnum}) != d.end()) return {};
+    d.emplace_back(toid, attnum);
+    return st.relink_sequence(seq_key(*q), q->owner, q->owner_col, std::move(d), q->identity);
+}
+
+// A column's identity sequence (SQ3); null when none.
+std::shared_ptr<const Sequence> identity_sequence(const Storage& st, uint64_t toid, int16_t attnum)
+{
+    for (const auto& q: st.contents().sequences) {
+        if (q->identity && q->owner == toid && q->owner_col == attnum) return q;
+    }
+    return nullptr;
+}
+
+// The sequences the table (its column) owns: dropped with it, PostgreSQL's
+// automatic dependency (no notice).
+Expected<void> drop_owned(Storage& st, uint64_t toid, std::optional<int16_t> attnum)
+{
+    std::vector<std::string> keys;
+    for (const auto& q: st.contents().sequences) {
+        if (q->owner == toid && (!attnum || q->owner_col == *attnum)) keys.push_back(seq_key(*q));
+    }
+    for (const auto& k: keys) {
+        LOGOS_TRY_VOID(st.drop_sequence(k));
+    }
+    return {};
+}
+
+// A table changed by an ALTER TABLE of its own (its SQL's next statement).
+Expected<void> alter_by_text(Storage& st, const Table& t, const std::string& text)
+{
+    LOGOS_TRY(auto stmts, parse_sql(text));
+    auto nt = std::make_shared<Table>(t);
+    LOGOS_TRY_VOID(apply_alter(*nt, *stmts.at(0)));
+    return st.redefine(rel_key(t.schema, t.name), nt);
+}
+
 Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys, bool cascade, const char* kind,
                               std::vector<std::string>* dropped = nullptr, bool all = false)
 {
+    // An identity column's sequence goes with its column only (SQ3: PostgreSQL's
+    // internal dependency, CASCADE too).
+    for (const auto& key: keys) {
+        auto q = st.sequence(key);
+        if (!q || !q->identity) continue;
+        auto t = st.table_of_rid(q->owner);
+        if (!t || std::find(keys.begin(), keys.end(), rel_key(t->schema, t->name)) != keys.end()) continue;
+        const auto col = column_named(*t, q->owner_col);
+        return sql_error_detail_hint("2BP01", std::format("cannot drop sequence {} because column {} of table {} requires it", q->name, col, t->name),
+                                     "", std::format("You can drop column {} of table {} instead.", col, t->name));
+    }
     std::vector<std::pair<std::string, uint64_t>> readers;
+    // Without CASCADE: what depends on what, for the error's DETAIL (Q-R37;
+    // reportDependentObjects'): (the dependent's oid, its line).
+    std::vector<std::pair<uint64_t, std::string>> why;
+    std::optional<std::string> refused;
     for (const auto& key: keys) {
         if (st.index(key)) continue;
         std::vector<std::string> todo{key};
@@ -2522,18 +3053,49 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
             LOGOS_TRY(auto deps, st.dependents(at));
             for (auto& d: deps) {
                 if (std::find(keys.begin(), keys.end(), d.first) != keys.end()) continue;
-                if (!cascade) {
+                if (!cascade && !refused) {
                     const auto* v = st.view(key);
                     auto t = st.table(key);
-                    return sql_error("2BP01", std::format("cannot drop {} {} because other objects depend on it", kind,
-                                                          v ? v->name : t ? t->name : key));
+                    refused = std::format("cannot drop {} {} because other objects depend on it", kind,
+                                          v ? v->name : t ? t->name : key);
                 }
                 if (std::find(readers.begin(), readers.end(), d) == readers.end()) {
+                    if (!cascade) why.emplace_back(d.second, described(st, d.first) + " depends on " + described(st, at));
                     todo.push_back(d.first);
                     readers.push_back(std::move(d));
                 }
             }
         }
+    }
+    // A sequence's defaults (SQ2): a column's default of a table not dropped
+    // with it depends on it; CASCADE drops the default.
+    std::vector<std::pair<std::shared_ptr<const Table>, int16_t>> lost_defaults;
+    // The sequences dropped: those named, and those a table dropped owns
+    // (their dependents are the table's: the error names the table).
+    std::vector<std::pair<std::shared_ptr<const Sequence>, std::string>> seqs_gone;
+    for (const auto& key: keys) {
+        if (auto q = st.sequence(key)) seqs_gone.emplace_back(q, std::format("sequence {}", q->name));
+        else if (auto t = st.table(key)) {
+            for (const auto& q: st.contents().sequences) {
+                if (q->owner == t->oid) seqs_gone.emplace_back(q, std::format("{} {}", kind, t->name));
+            }
+        }
+    }
+    for (const auto& [q, whose]: seqs_gone) {
+        for (const auto& [toid, attnum]: q->defaults) {
+            auto t = st.table_of_rid(toid);
+            if (!t || std::find(keys.begin(), keys.end(), rel_key(t->schema, t->name)) != keys.end()) continue;
+            if (!cascade && !refused) refused = std::format("cannot drop {} because other objects depend on it", whose);
+            if (!cascade) why.emplace_back(q->oid, std::format("default value for column {} of table {} depends on sequence {}",
+                                                              column_named(*t, attnum), t->name, q->name));
+            lost_defaults.emplace_back(t, attnum);
+        }
+    }
+    if (refused) {
+        std::ranges::sort(why);
+        std::string detail;
+        for (const auto& [oid, line]: why) detail += (detail.empty() ? "" : "\n") + line;
+        return sql_error_detail_hint("2BP01", std::move(*refused), detail, "Use DROP ... CASCADE to drop the dependent objects too.");
     }
     if (dropped) {
         std::vector<std::pair<uint64_t, std::string>> named;
@@ -2542,10 +3104,26 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
             for (const auto& key: keys) {
                 if (const auto* v = st.view(key)) named.emplace_back(v->oid, described(st, key));
                 else if (auto t = st.table(key)) named.emplace_back(t->oid, described(st, key));
+                else if (auto q = st.sequence(key)) {
+                    // One its table owns goes with the table, unnamed (PostgreSQL's automatic dependency).
+                    auto owner = q->owner ? st.table_of_rid(q->owner) : nullptr;
+                    if (owner && std::find(keys.begin(), keys.end(), rel_key(owner->schema, owner->name)) != keys.end()) continue;
+                    named.emplace_back(q->oid, described(st, key));
+                }
             }
         }
         std::ranges::sort(named);
         for (auto& [oid, d]: named) dropped->push_back(std::move(d));
+        for (const auto& [t, attnum]: lost_defaults) {
+            dropped->push_back(std::format("default value for column {} of table {}", column_named(*t, attnum), t->name));
+        }
+    }
+    for (const auto& [t, attnum]: lost_defaults) {
+        auto now = st.table_of_rid(t->oid);
+        if (!now) continue;
+        LOGOS_TRY_VOID(alter_by_text(st, *now, std::format("ALTER TABLE {}.{} ALTER COLUMN {} DROP DEFAULT",
+                                                           sql_ident(st.schema_name(now->schema)), sql_ident(now->name),
+                                                           sql_ident(column_named(*now, attnum)))));
     }
     std::ranges::sort(readers, std::greater<>{}, [](const auto& d) { return d.second; });
     for (const auto& d: readers) {
@@ -2563,11 +3141,18 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
         LOGOS_TRY_VOID(st.drop_view(key));
     }
     for (const auto& key: keys) {
-        if (st.table(key)) {
+        if (auto t = st.table(key)) {
+            const uint64_t toid = t->oid;
             LOGOS_TRY_VOID(st.drop_table(key));
+            // Its sequences go with it; its defaults' links too.
+            LOGOS_TRY_VOID(drop_owned(st, toid, std::nullopt));
+            LOGOS_TRY_VOID(unlink_defaults(st, toid, std::nullopt));
         }
         else if (st.index(key)) {
             LOGOS_TRY_VOID(st.drop_index(key));
+        }
+        else if (st.sequence(key)) {
+            LOGOS_TRY_VOID(st.drop_sequence(key));   // (dropped with its table above: not there)
         }
     }
     return {};
@@ -2578,7 +3163,7 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
 {
     auto kind_word = [&]() -> std::string {
         const std::string& k = s.object_kind;
-        return k == "view" ? "VIEW" : k == "index" ? "INDEX" : "TABLE";
+        return k == "view" ? "VIEW" : k == "index" ? "INDEX" : k == "sequence" ? "SEQUENCE" : "TABLE";
     };
     switch (s.kind) {
         case SK::select: return std::format("SELECT {}", rows);
@@ -2593,7 +3178,17 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
         case SK::drop_index: return "DROP INDEX";
         case SK::create_view: return "CREATE VIEW";
         case SK::drop_view: return "DROP VIEW";
-        case SK::begin: return "BEGIN";
+        case SK::create_sequence: return "CREATE SEQUENCE";
+        case SK::alter_sequence: return "ALTER SEQUENCE";
+        case SK::drop_sequence: return "DROP SEQUENCE";
+        case SK::begin: {
+            // START TRANSACTION's own tag (PostgreSQL's; S-R12).
+            const auto w = s.text.find_first_not_of(" \t\r\n");
+            const bool start = w != std::string::npos && s.text.size() >= w + 5
+                && std::ranges::equal(std::string_view(s.text).substr(w, 5), std::string_view("start"),
+                                      [](char a, char b) { return (a | 0x20) == b; });
+            return start ? "START TRANSACTION" : "BEGIN";
+        }
         case SK::commit: return was_aborted ? "ROLLBACK" : "COMMIT";
         case SK::rollback: return "ROLLBACK";
         case SK::savepoint: return "SAVEPOINT";
@@ -2606,6 +3201,9 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
         case SK::drop_schema: return "DROP SCHEMA";
         case SK::set: return s.values.empty() && s.text.size() >= 5 && (s.text[0] == 'r' || s.text[0] == 'R') ? "RESET" : "SET";
         case SK::checkpoint: return "CHECKPOINT";
+        case SK::create_database: return "CREATE DATABASE";
+        case SK::drop_database: return "DROP DATABASE";
+        case SK::alter_database: return "ALTER DATABASE";
         case SK::listen: return "LISTEN";
         case SK::unlisten: return "UNLISTEN";
         case SK::notify: return "NOTIFY";
@@ -2723,6 +3321,120 @@ void forget_rolled_back(Storage& st)
 
 Expected<void> reset_all(Engine& e, bool user);
 
+// DROP of another kind's relation: PostgreSQL's hint of the right DROP.
+std::string drop_hint(const Storage& st, const std::string& key)
+{
+    if (st.table(key)) return "Use DROP TABLE to remove a table.";
+    if (st.view(key)) return "Use DROP VIEW to remove a view.";
+    if (st.index(key)) return "Use DROP INDEX to remove an index.";
+    if (st.sequence(key)) return "Use DROP SEQUENCE to remove a sequence.";
+    return {};
+}
+
+// CREATE SEQUENCE (docs/sql-sequences-design.md, SQ1).
+// OWNED BY table.column | NONE: the column's table RID and attnum (0: NONE),
+// PostgreSQL's process_owned_by checks.
+Expected<std::pair<uint64_t, int16_t>> owned_by_of(const Storage& st, const ast::SeqOpt& o, uint64_t seq_schema)
+{
+    if (o.names.size() == 1 && o.names[0] == "none") return std::pair<uint64_t, int16_t>{0, 0};
+    if (o.names.size() < 2 || o.names.size() > 3) {
+        return sql_error_detail_hint("42601", "invalid OWNED BY option", "", "Specify OWNED BY table.column or OWNED BY NONE.");
+    }
+    const std::string column = o.names.back();
+    const std::string schema = o.names.size() == 3 ? o.names[0] : std::string();
+    const std::string table = o.names[o.names.size() - 2];
+    const auto key = st.resolve(schema, table);
+    if (key.empty()) return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(schema, table)));
+    auto t = st.table(key);
+    if (!t) {
+        // PostgreSQL's DETAIL names the kind (S-R12).
+        const char* kind = st.index(key) ? "indexes" : st.view(key) ? "views" : st.sequence(key) ? "sequences" : nullptr;
+        if (kind) {
+            return sql_error_detail("42809", std::format("sequence cannot be owned by relation \"{}\"", table),
+                                    std::format("This operation is not supported for {}.", kind));
+        }
+        return sql_error("42809", std::format("sequence cannot be owned by relation \"{}\"", table));
+    }
+    if (t->schema != seq_schema) return sql_error("55000", "sequence must be in same schema as table it is linked to");
+    const int i = t->find(column);
+    if (i < 0) return sql_error("42703", std::format("column \"{}\" of relation \"{}\" does not exist", column, table));
+    return std::pair<uint64_t, int16_t>{t->oid, attnum_of(*t, size_t(i))};
+}
+
+Expected<void> create_sequence(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    LOGOS_TRY(uint64_t schema, creation_schema(st, s, s.temp));
+    if (name_taken(st, schema, s.name)) {
+        if (s.if_not_exists) {
+            notice(p, "42P07", std::format("relation \"{}\" already exists, skipping", s.name));
+            return {};
+        }
+        return sql_error("42P07", std::format("relation \"{}\" already exists", s.name));
+    }
+    LOGOS_TRY(auto def, sequence_of(s.seq, nullptr, std::nullopt, nullptr));
+    auto q = std::make_shared<Sequence>(std::move(def));
+    q->name = s.name;
+    q->schema = schema;
+    q->sql = sequence_sql(*q, st.schema_name(schema));
+    for (const auto& o: s.seq) {
+        if (o.name != "owned_by") continue;
+        LOGOS_TRY(auto owner, owned_by_of(st, o, schema));
+        q->owner = owner.first;
+        q->owner_col = owner.second;
+    }
+    return st.create_sequence(std::move(q));
+}
+
+// ALTER SEQUENCE: the definition (transactional), RESTART the state (not).
+// ALTER SEQUENCE's options (OWNED BY aside) and RESTART applied to a
+// sequence; an identity column's ALTER COLUMN SET option | RESTART (SQ3).
+Expected<void> change_sequence(Storage& st, const std::string& key, const Sequence& old, std::span<const ast::SeqOpt> opts)
+{
+    LOGOS_TRY(auto now, st.sequence_value(old));
+    std::optional<int64_t> restart;
+    LOGOS_TRY(auto def, sequence_of(opts, &old, now.last, &restart));
+    def.sql = sequence_sql(def, st.schema_name(def.schema));
+    if (def.sql != old.sql) {
+        LOGOS_TRY_VOID(st.redefine_sequence(key, std::make_shared<Sequence>(def)));
+    }
+    if (restart) {
+        LOGOS_TRY_VOID(st.setval(def, *restart, false, false));
+    }
+    return {};
+}
+
+Expected<void> alter_sequence(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    const auto key = st.resolve(s.schema, s.name);
+    const auto shown = Storage::shown(s.schema, s.name);
+    if (key.empty()) {
+        if (s.if_exists) {
+            notice(p, "00000", std::format("relation \"{}\" does not exist, skipping", shown));
+            return {};
+        }
+        return sql_error("42P01", std::format("relation \"{}\" does not exist", shown));
+    }
+    auto old = st.sequence(key);
+    if (!old) return sql_error("42809", std::format("\"{}\" is not a sequence", shown));
+    for (const auto& o: s.seq) {
+        if (o.name != "owned_by") continue;
+        if (old->identity) {
+            // SQ3: PostgreSQL's process_owned_by.
+            auto t = st.table_of_rid(old->owner);
+            return sql_error_detail("0A000", "cannot change ownership of identity sequence",
+                                    std::format("Sequence \"{}\" is linked to table \"{}\".", old->name, t ? t->name : std::string()));
+        }
+        LOGOS_TRY(auto owner, owned_by_of(st, o, old->schema));
+        LOGOS_TRY_VOID(st.relink_sequence(key, owner.first, owner.second, old->defaults));
+        old = st.sequence(key);
+    }
+    return change_sequence(st, key, *old, s.seq);
+}
+
 Expected<void> run_ddl(Prepared& p, Ctx& ctx)
 {
     auto& st = *p.engine->st;
@@ -2739,6 +3451,8 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 // SET SESSION AUTHORIZATION DEFAULT; RESET ALL (Q-R26: kept).
                 LOGOS_TRY_VOID(reset_all(*p.engine, true));
             }
+            // ALL and SEQUENCES: the session's currval and lastval (SQ1).
+            if (s.object_kind == "all" || s.object_kind == "sequences") st.forget_sequences();
             if (s.object_kind == "all" || s.object_kind == "temp") return discard_temp(st);
             return {};
         }
@@ -2758,6 +3472,20 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             if (!s.likes.empty()) {
                 LOGOS_TRY(expanded, expand_like(st, s));
             }
+            {
+                // A NULL default is dropped (default_of), PostgreSQL's after its
+                // type's check (Q-R30: `int default null::text` was taken).
+                TextPool pool;
+                std::vector<SqlType> pts;
+                Binder b(st, pool, pts);
+                for (const auto& c: (expanded ? *expanded : s).columns) {
+                    if (!c.default_ || default_of(c.default_)) continue;
+                    LOGOS_TRY(SqlType type, type_named(c.type));
+                    type.mod = -1;
+                    LOGOS_TRY(auto e, b.bind_scalar(*c.default_));
+                    LOGOS_TRY_VOID(b.coerce_assign(e, type, c.name, true));
+                }
+            }
             LOGOS_TRY(auto t, table_of(expanded ? *expanded : s));
             t->schema = schema;
             // Its keys' names are relations' (their indexes'): one taken is
@@ -2769,6 +3497,23 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     return sql_error("42P07", std::format("relation \"{}\" already exists", u.name));
                 }
             }
+            // serial columns: their sequences first (PostgreSQL's order), owned
+            // by the columns once the table is made (SQ2).
+            std::vector<std::pair<size_t, std::string>> serials;
+            {
+                const auto& src = expanded ? *expanded : s;
+                for (size_t i = 0; i < src.columns.size(); i++) {
+                    // An identity column's (SQ3): of its type, its options.
+                    const bool identity = t->cols[i].identity;
+                    const auto type = identity ? std::optional<TypeId>(t->cols[i].type.id) : serial_type(src.columns[i].type.name);
+                    if (!type) continue;
+                    LOGOS_TRY(auto key, make_serial_sequence(st, schema, t->name, t->cols[i].name, *type, [&](const std::string& n) {
+                        return n == t->name || std::ranges::any_of(t->uniques, [&](const UniqueKey& u) { return u.name == n; });
+                    }, src.columns[i].identity_opts));
+                    t->cols[i].default_ = serial_default(st, *st.sequence(key));
+                    serials.emplace_back(i, std::move(key));
+                }
+            }
             // The CHECKs and DEFAULTs bind now, so a bad one fails the CREATE.
             TextPool pool;
             std::vector<SqlType> pts;
@@ -2777,6 +3522,19 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             (void)checks;
             unqualify_checks(*t);
             LOGOS_TRY_VOID(st.create_table(t));
+            for (size_t i = 0; i < t->cols.size(); i++) {
+                const int16_t attnum = attnum_of(*t, i);
+                auto it = std::ranges::find(serials, i, &std::pair<size_t, std::string>::first);
+                if (it != serials.end() && t->cols[i].identity) {
+                    LOGOS_TRY_VOID(st.relink_sequence(it->second, t->oid, attnum, {}, true));
+                }
+                else if (it != serials.end()) {
+                    LOGOS_TRY_VOID(st.relink_sequence(it->second, t->oid, attnum, {{t->oid, attnum}}));
+                }
+                else {
+                    LOGOS_TRY_VOID(link_default(st, t->oid, attnum, t->cols[i].default_.get()));
+                }
+            }
             p.engine->created_in[t->oid] = p.engine->current_sub();
             keep_on_commit(st, s, *t);
             for (const auto& c: t->cols) {
@@ -2787,7 +3545,7 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 // used, as PostgreSQL's (a length coercion is not folded).
                 SqlType bare = c.type;
                 bare.mod = -1;
-                LOGOS_TRY(e, b.coerce_assign(e, bare, c.name));
+                LOGOS_TRY(e, b.coerce_assign(e, bare, c.name, true));
             }
             // LIKE ... INCLUDING INDEXES: the tables' other indexes too, named as
             // CREATE INDEX names them (Q-R25: only the keys were copied).
@@ -2799,7 +3557,6 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 std::vector<std::string> sqls;
                 for (const Index* ix: st.contents().indexes) {
                     if (ix->table != src_key) continue;
-                    if (std::ranges::any_of(src->uniques, [&](const UniqueKey& u) { return u.name == ix->name; })) continue;
                     std::string sql = std::format("CREATE {}INDEX ON {}.{} {}(", ix->unique ? "UNIQUE " : "", sql_ident(st.schema_name(t->schema)),
                                                   sql_ident(t->name), ix->gin ? "USING gin " : "");
                     for (size_t i = 0; i < ix->cols.size(); i++) sql += (i ? ", " : "") + sql_ident(src->cols[size_t(ix->cols[i])].name);
@@ -2838,8 +3595,74 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 notice(p, "00000", std::format("column \"{}\" of relation \"{}\" does not exist, skipping", s.column, t->name));
                 return {};
             }
+            if (s.alter_op == "identity_drop" && s.column_if && t->find(s.column) >= 0 && !t->cols[size_t(t->find(s.column))].identity) {
+                notice(p, "00000", std::format("column \"{}\" of relation \"{}\" is not an identity column, skipping", s.column, t->name));
+                return {};
+            }
             auto nt = std::make_shared<Table>(*t);
             LOGOS_TRY_VOID(apply_alter(*nt, s));
+            // SQ2: a serial column's sequence, a default's link; a dropped
+            // column's sequences and links.
+            if (s.alter_op == "add" && nt->cols.back().identity) {
+                auto& col = nt->cols.back();
+                LOGOS_TRY(auto key, make_serial_sequence(st, t->schema, t->name, col.name, col.type.id, nullptr, s.columns.at(0).identity_opts));
+                col.default_ = serial_default(st, *st.sequence(key));
+                LOGOS_TRY_VOID(st.relink_sequence(key, t->oid, col.attnum, {}, true));
+            }
+            else if (s.alter_op == "add") {
+                auto& col = nt->cols.back();
+                if (const auto type = serial_type(s.columns.at(0).type.name)) {
+                    LOGOS_TRY(auto key, make_serial_sequence(st, t->schema, t->name, col.name, *type, nullptr));
+                    col.default_ = serial_default(st, *st.sequence(key));
+                    LOGOS_TRY_VOID(st.relink_sequence(key, t->oid, col.attnum, {{t->oid, col.attnum}}));
+                }
+                else {
+                    LOGOS_TRY_VOID(link_default(st, t->oid, col.attnum, col.default_.get()));
+                }
+            }
+            else if (s.alter_op == "drop") {
+                const int16_t attnum = attnum_of(*t, size_t(t->find(s.column)));
+                LOGOS_TRY_VOID(drop_owned(st, t->oid, attnum));
+                LOGOS_TRY_VOID(unlink_defaults(st, t->oid, attnum));
+            }
+            else if (s.alter_op == "default") {
+                const int i = t->find(s.column);
+                const int16_t attnum = attnum_of(*t, size_t(i));
+                const auto& col = nt->cols[size_t(i)];
+                if (col.default_) {
+                    if (expr_has_subquery(*col.default_)) return sql_error("0A000", "cannot use subquery in DEFAULT expression");
+                    TextPool dpool;
+                    std::vector<SqlType> dpts;
+                    Binder db(st, dpool, dpts);
+                    LOGOS_TRY(auto e, db.bind_scalar(*col.default_));
+                    SqlType bare = col.type;
+                    bare.mod = -1;
+                    LOGOS_TRY_VOID(db.coerce_assign(e, bare, col.name, true));
+                }
+                LOGOS_TRY_VOID(unlink_defaults(st, t->oid, attnum));
+                LOGOS_TRY_VOID(link_default(st, t->oid, attnum, col.default_.get()));
+                return st.redefine(key, nt);
+            }
+            else if (s.alter_op.starts_with("identity_")) {
+                // SQ3: the column's sequence made, changed or dropped.
+                const int i = t->find(s.column);
+                const int16_t attnum = attnum_of(*t, size_t(i));
+                auto& col = nt->cols[size_t(i)];
+                if (s.alter_op == "identity_add") {
+                    LOGOS_TRY(auto qk, make_serial_sequence(st, t->schema, t->name, col.name, col.type.id, nullptr, s.seq));
+                    col.default_ = serial_default(st, *st.sequence(qk));
+                    LOGOS_TRY_VOID(st.relink_sequence(qk, t->oid, attnum, {}, true));
+                }
+                else if (auto q = identity_sequence(st, t->oid, attnum)) {
+                    if (s.alter_op == "identity_drop") {
+                        LOGOS_TRY_VOID(st.drop_sequence(seq_key(*q)));
+                    }
+                    else if (!s.seq.empty()) {
+                        LOGOS_TRY_VOID(change_sequence(st, seq_key(*q), *q, s.seq));
+                    }
+                }
+                return st.redefine(key, nt);
+            }
 
             // The views reading the table: their columns (names, types) now;
             // a view the change breaks or changes is the column's reader
@@ -2894,6 +3717,9 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 if (col.default_) {
                     if (expr_has_subquery(*col.default_)) return sql_error("0A000", "cannot use subquery in DEFAULT expression");
                     LOGOS_TRY(auto e, b.bind_scalar(*col.default_));
+                    // A default's words; its value now (PostgreSQL's missing
+                    // value: `smallint default 100000` fails on an empty table too).
+                    LOGOS_TRY_VOID(b.coerce_assign(e, col.type, col.name, true));
                     LOGOS_TRY(def, b.coerce_assign(e, col.type, col.name));
                 }
                 if (!def && (rows.size() == 0 || !col.not_null) && checks.empty()) {
@@ -2932,8 +3758,14 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
         case SK::truncate: {
             std::vector<std::shared_ptr<Table>> ts;
             for (size_t i = 0; i < s.names.size(); i++) {
-                auto t = st.table(st.resolve(s.schemas[i], s.names[i]));
+                const auto key = st.resolve(s.schemas[i], s.names[i]);
+                auto t = st.table(key);
                 if (!t) {
+                    // A view's or a catalog's (Q-R38: "does not exist").
+                    if (!key.empty() && st.external(key)) {
+                        return sql_error("42501", std::format("permission denied: \"{}\" is a system catalog", s.names[i]));
+                    }
+                    if (!key.empty()) return sql_error("42809", std::format("\"{}\" is not a table", s.names[i]));
                     return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schemas[i], s.names[i])));
                 }
                 ts.push_back(t);
@@ -2941,6 +3773,14 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             for (auto& t: ts) {
                 LOGOS_TRY_VOID(st.truncate(*t));
                 p.engine->truncated_in[t->oid] = p.engine->current_sub();
+            }
+            // RESTART IDENTITY: the tables' sequences at their start, rolled
+            // back with the transaction (PostgreSQL's new relfilenode, T1).
+            if (s.restart_identity) {
+                for (const auto& q: st.contents().sequences) {
+                    if (std::ranges::none_of(ts, [&](const auto& t) { return t->oid == q->owner; })) continue;
+                    LOGOS_TRY_VOID(st.setval(*q, q->start, false, false));
+                }
             }
             return {};
         }
@@ -2965,12 +3805,37 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                                      std::format("{} \"{}\" does not exist", kind, shown));
                 }
                 if (!of_kind) {
-                    return sql_error("42809", std::format("\"{}\" is not a{} {}", shown, s.kind == SK::drop_index ? "n" : "", kind));
+                    return sql_error_detail_hint("42809", std::format("\"{}\" is not a{} {}", shown, s.kind == SK::drop_index ? "n" : "", kind),
+                                                 "", drop_hint(st, key));
                 }
                 if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
             }
             std::vector<std::string> dropped;
             LOGOS_TRY_VOID(drop_relations(st, keys, s.cascade, kind, &dropped));
+            cascade_notice(p, dropped);
+            return {};
+        }
+        case SK::create_sequence: return create_sequence(p);
+        case SK::alter_sequence: return alter_sequence(p);
+        case SK::drop_sequence: {
+            std::vector<std::string> keys;
+            for (size_t i = 0; i < s.names.size(); i++) {
+                const auto key = st.resolve(s.schemas[i], s.names[i]);
+                const auto shown = Storage::shown(s.schemas[i], s.names[i]);
+                if (key.empty()) {
+                    if (s.if_exists) {
+                        notice(p, "00000", std::format("sequence \"{}\" does not exist, skipping", shown));
+                        continue;
+                    }
+                    return sql_error("42P01", std::format("sequence \"{}\" does not exist", shown));
+                }
+                if (!st.sequence(key)) {
+                    return sql_error_detail_hint("42809", std::format("\"{}\" is not a sequence", shown), "", drop_hint(st, key));
+                }
+                if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+            }
+            std::vector<std::string> dropped;
+            LOGOS_TRY_VOID(drop_relations(st, keys, s.cascade, "sequence", &dropped));
             cascade_notice(p, dropped);
             return {};
         }
@@ -3025,6 +3890,9 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             }
             if (s.object_kind == "view" && !st.view(key)) {
                 return sql_error("42809", std::format("\"{}\" is not a view", shown));
+            }
+            if (s.object_kind == "sequence" && !st.sequence(key)) {
+                return sql_error("42809", std::format("\"{}\" is not a sequence", shown));
             }
             if (st.external(key)) {
                 return sql_error("42809", std::format("\"{}\" is not a table", shown));
@@ -3148,6 +4016,23 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             if (s.cols.size() > plan->names.size()) {
                 return sql_error("42601", "CREATE VIEW specifies more column names than columns");
             }
+            // A view's columns are a relation's: their names distinct (Q-R37;
+            // CheckAttributeNamesTypes').
+            for (size_t i = 0; i < plan->names.size(); i++) {
+                const std::string& ni = i < s.cols.size() ? s.cols[i] : plan->names[i];
+                for (size_t j = 0; j < i; j++) {
+                    if ((j < s.cols.size() ? s.cols[j] : plan->names[j]) == ni) {
+                        return sql_error("42701", std::format("column \"{}\" specified more than once", ni));
+                    }
+                }
+            }
+            // A view's columns are a relation's: no pseudo-type (Q-R28; CheckAttributeType's).
+            for (size_t i = 0; i < plan->types.size(); i++) {
+                const SqlType t = plan->types[i];
+                if (t.id == TypeId::record || (t.id == TypeId::array && t.elem == TypeId::record)) {
+                    LOGOS_TRY_VOID(storable(i < s.cols.size() ? s.cols[i] : plan->names[i], t));
+                }
+            }
             View v;
             v.name = s.name;
             v.schema = schema;
@@ -3186,27 +4071,110 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
     return {};
 }
 
+// CREATE, DROP, ALTER DATABASE (docs/msqld-databases-design.md, D3): the
+// options checked here, the rest the server's (ServerHooks).
+Expected<void> database_statement(Prepared& p)
+{
+    const Stmt& s = *p.stmt;
+    Storage& st = *p.engine->st;
+    const char* what = s.kind == SK::create_database ? "CREATE DATABASE" : s.kind == SK::drop_database ? "DROP DATABASE" : "ALTER DATABASE";
+    if (st.in_transaction() || p.engine->implicit_block) {
+        return sql_error("25001", std::format("{} cannot run inside a transaction block", what));
+    }
+    std::string templ;
+    if (s.kind == SK::create_database) {
+        std::set<std::string> seen;
+        for (const auto& o: s.db_opts) {
+            auto bad = [&] { return sql_error_at("22023", std::format("invalid value for option \"{}\"", o.name), o.pos); };
+            if (!seen.insert(o.name).second) {
+                return sql_error_at("42601", "conflicting or redundant options", o.pos);
+            }
+            const bool dflt = o.kind == 'd' || o.kind == 0;
+            auto text = [&] { std::string v = o.value; for (char& c: v) c = char(std::tolower(uint8_t(c))); return v; };
+            if (o.name == "template") {
+                if (!dflt) templ = o.value;
+            }
+            else if (o.name == "owner" || o.name == "strategy" || o.name == "oid" || o.name == "icu_locale" || o.name == "icu_rules" ||
+                     o.name == "collation_version" || o.name == "builtin_locale") {
+                // Taken: one owner (roles are the server's), one strategy.
+            }
+            else if (o.name == "encoding") {
+                const auto v = text();
+                if (!dflt && v != "utf8" && v != "utf-8" && v != "unicode" && v != "6") {
+                    return sql_error_detail_hint("0A000", std::format("encoding \"{}\" is not supported", o.value), "",
+                                                 "A Memoria database is in UTF8.");
+                }
+            }
+            else if (o.name == "locale" || o.name == "lc_collate" || o.name == "lc_ctype") {
+                const auto v = text();
+                if (!dflt && v != "c" && v != "posix" && v != "c.utf8" && v != "c.utf-8") {
+                    return sql_error_detail_hint("0A000", std::format("{} \"{}\" is not supported", o.name, o.value),
+                                                 "", "A Memoria database is in the C locale.");
+                }
+            }
+            else if (o.name == "locale_provider") {
+                if (!dflt && text() != "libc" && text() != "builtin") {
+                    return sql_error_at("0A000", std::format("locale provider \"{}\" is not supported", o.value), o.pos);
+                }
+            }
+            else if (o.name == "tablespace") {
+                if (!dflt && o.value != "pg_default") {
+                    return sql_error_at("42704", std::format("tablespace \"{}\" does not exist", o.value), o.pos);
+                }
+            }
+            else if (o.name == "is_template" || o.name == "allow_connections") {
+                const auto v = text();
+                const bool t = v == "true" || v == "on" || v == "1" || v == "yes", f = v == "false" || v == "off" || v == "0" || v == "no";
+                if (!dflt && !t && !f) return bad();
+                if (!dflt && t != (o.name == "allow_connections")) {
+                    return sql_error_at("0A000", std::format("{} {} is not supported: a database has no settings of its own yet", o.name, o.value), o.pos);
+                }
+            }
+            else if (o.name == "connection_limit") {
+                if (!dflt && o.value != "-1") {
+                    if (o.kind != 'n') return bad();
+                    return sql_error_at("0A000", "CONNECTION LIMIT is not supported: a database has no settings of its own yet", o.pos);
+                }
+            }
+            else {
+                return sql_error_at("42601", std::format("option \"{}\" not recognized", o.name), o.pos);
+            }
+        }
+    }
+    else if (s.kind == SK::drop_database) {
+        for (const auto& w: s.values) {
+            if (w != "force") return sql_error("42601", std::format("unrecognized DROP DATABASE option \"{}\"", w));
+        }
+    }
+    const auto* hooks = p.engine->domains.get();
+    const int32_t pid = p.engine->session ? p.engine->session->pid : 0;
+    auto none = [&] {
+        return sql_error_detail_hint("0A000", std::format("{} needs a server of many databases", what),
+                                     "This database is its program's, or its server's only one.",
+                                     "Start msqld with --data DIR.");
+    };
+    StackSuspend suspend;   // the server's work may wait for other threads
+    switch (s.kind) {
+        case SK::create_database:
+            if (!hooks || !hooks->create_database) return none();
+            return hooks->create_database(pid, s.name, templ);
+        case SK::drop_database: {
+            if (!hooks || !hooks->drop_database) return none();
+            LOGOS_TRY(bool was, hooks->drop_database(pid, s.name, !s.values.empty()));
+            if (!was) {
+                if (!s.if_exists) return sql_error("3D000", std::format("database \"{}\" does not exist", s.name));
+                notice(p, "00000", std::format("database \"{}\" does not exist, skipping", s.name));
+            }
+            return {};
+        }
+        default:
+            if (!hooks || !hooks->rename_database) return none();
+            return hooks->rename_database(pid, s.name, s.target);
+    }
+}
+
 Expected<void> execute_statement(Prepared& p);
 
-// statement_timeout's text: a number with an optional unit (ms by default),
-// PostgreSQL's (us, ms, s, min, h, d); 0 or not a duration: none.
-std::chrono::milliseconds timeout_of(std::string_view t)
-{
-    double n = 0;
-    auto [q, ec] = std::from_chars(t.data(), t.data() + t.size(), n);
-    if (ec != std::errc{} || !(n > 0)) return std::chrono::milliseconds(0);
-    std::string_view unit(q, size_t(t.data() + t.size() - q));
-    while (!unit.empty() && unit[0] == ' ') unit.remove_prefix(1);
-    double ms = n;
-    if (unit == "us") ms = n / 1000;
-    else if (unit == "ms" || unit.empty()) ms = n;
-    else if (unit == "s") ms = n * 1000;
-    else if (unit == "min") ms = n * 60000;
-    else if (unit == "h") ms = n * 3600000;
-    else if (unit == "d") ms = n * 86400000;
-    else return std::chrono::milliseconds(0);
-    return std::chrono::milliseconds(int64_t(std::min(std::ceil(ms), 2147483647.0)));
-}
 
 // A statement starts: its deadline is the earlier of the budget and
 // statement_timeout; a request made before it fails it (docs/sql-interrupt.md, I3).
@@ -3241,12 +4209,13 @@ void restore_locals(Engine& e)
 // SET LOCAL can last: in the session's transaction, or a server's implicit block.
 bool in_local_scope(const Engine& e)
 {
-    return (e.st->in_transaction() && !e.detached) || e.implicit_block;
+    return e.st->in_transaction() || e.implicit_block;
 }
 
 void end_transaction_modes(Engine& e, bool rolled_back = false)
 {
     e.identity_stale = true;
+    e.txn_now = INT64_MIN;
     if (rolled_back && e.st->in_transaction()) {
         e.settings = e.txn_settings;
         e.local_saved.clear();
@@ -3303,18 +4272,21 @@ Expected<void> execute(Prepared& p)
     auto& e = *p.engine;
     auto& me = session_of(e);
     const int64_t start = wall_clock_tstz();
-    if (!e.st->in_transaction()) me.xact_start = start;
-    me.state = SessionEntry::State::active;
-    me.query = me.client_query.empty() ? p.text : me.client_query;
-    me.query_start = start;
-    me.state_change = start;
+    {
+        std::lock_guard lk(me.mutex);
+        if (!e.st->in_transaction()) me.xact_start = start;
+        me.state = SessionEntry::State::active;
+        me.query = me.client_query.empty() ? p.text : me.client_query;
+        me.query_start = start;
+        me.state_change = start;
+    }
     auto r = execute_run(p);
     // A statement's own transaction: its SET LOCALs end with it.
     if (!in_local_scope(e)) restore_locals(e);
     // A transaction aborted: its settings as at its BEGIN or its innermost
     // savepoint now, not at its ROLLBACK (PostgreSQL's Abort(Sub)Transaction;
     // Q-R27: the client was told at the ROLLBACK).
-    if (!r && e.st->in_transaction() && e.st->aborted() && !e.detached) {
+    if (!r && e.st->in_transaction() && e.st->aborted()) {
         const auto& at = e.sp_settings.empty() ? e.txn_settings : e.sp_settings.back().settings;
         if (e.settings != at) {
             e.settings = at;
@@ -3323,11 +4295,14 @@ Expected<void> execute(Prepared& p)
     }
     if (e.session) {   // the run may end the session's entry's use (it stays the engine's)
         auto& m = *e.session;
-        m.state = !e.st->in_transaction() || e.detached ? SessionEntry::State::idle
-                : e.st->aborted() ? SessionEntry::State::idle_in_transaction_aborted
-                : SessionEntry::State::idle_in_transaction;
-        if (m.state == SessionEntry::State::idle) m.xact_start = 0;
-        m.state_change = wall_clock_tstz();
+        {
+            std::lock_guard lk(m.mutex);
+            m.state = !e.st->in_transaction() ? SessionEntry::State::idle
+                    : e.st->aborted() ? SessionEntry::State::idle_in_transaction_aborted
+                    : SessionEntry::State::idle_in_transaction;
+            if (m.state == SessionEntry::State::idle) m.xact_start = 0;
+            m.state_change = wall_clock_tstz();
+        }
         if (e.identity_stale) note_identity(e, m);
     }
     return r;
@@ -3338,7 +4313,7 @@ Expected<void> execute_run(Prepared& p)
     auto& st = *p.engine->st;
     const SK kind = p.stmt->kind;
     p.tag.clear();
-    if (st.aborted() && !p.engine->detached) {
+    if (st.aborted()) {
         if (kind == SK::commit) {
             // PostgreSQL's: COMMIT of an aborted transaction rolls back
             end_transaction_modes(*p.engine, true);
@@ -3356,18 +4331,19 @@ Expected<void> execute_run(Prepared& p)
     }
     // A query fixes the transaction's modes (PostgreSQL's first snapshot);
     // the statements of the transaction itself and the settings do not.
-    if (st.in_transaction() && !p.engine->detached) {
+    if (st.in_transaction()) {
         switch (kind) {
             case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint: case SK::rollback_to:
             case SK::release: case SK::set: case SK::show: case SK::set_transaction: case SK::deallocate:
             case SK::prepare: case SK::checkpoint: case SK::close_cursor:
+            case SK::create_database: case SK::drop_database: case SK::alter_database:
                 break;
             default:
                 p.engine->txn_queried = true;
         }
     }
     auto r = execute_statement(p);
-    if (!r && kind != SK::rollback && kind != SK::commit && !p.engine->detached) {
+    if (!r && kind != SK::rollback && kind != SK::commit) {
         st.abort();
     }
     if (r) p.tag = p.tag_override.empty() ? command_tag(*p.stmt, p.changes, int64_t(p.rows.size()), false) : p.tag_override;
@@ -3442,15 +4418,28 @@ Expected<void> fetch_cursor(Prepared& p)
 // fixed result whose columns' types change is PostgreSQL's "cached plan must
 // not change result type", at each run until it is prepared again (Q-R16:
 // rows of the new shape under the client's old description).
+// A statement prepared with its result's description: a re-plan that
+// changes its columns' types or names is 0A000 (Q-R16; Q-R38: names, and a
+// DML statement's RETURNING, which ran with the new columns).
+Expected<void> check_shape(Prepared& p)
+{
+    if (!p.fixed_shape) return {};
+    if (p.shape.empty() && p.shape_names.empty()) {
+        p.shape = p.types;
+        p.shape_names = p.names;
+    }
+    else if (p.types != p.shape || p.names != p.shape_names) {
+        p.version = 0;
+        return sql_error("0A000", "cached plan must not change result type");
+    }
+    return {};
+}
+
 Expected<void> rebind(Prepared& p)
 {
     LOGOS_TRY_VOID(bind(p));
-    if (p.fixed_shape && p.stmt->kind == SK::select) {
-        if (p.shape.empty()) p.shape = p.types;
-        else if (p.types != p.shape) {
-            p.version = 0;
-            return sql_error("0A000", "cached plan must not change result type");
-        }
+    if (p.stmt->kind == SK::select) {
+        LOGOS_TRY_VOID(check_shape(p));
     }
     return {};
 }
@@ -3472,6 +4461,7 @@ Expected<void> prepare_named(Prepared& p)
     }
     t->fixed_shape = true;
     LOGOS_TRY_VOID(rebind(*t));
+    describe_dml(*t);   // a DML statement's RETURNING fixed now, as PostgreSQL's resultDesc (Q-R38)
     if (!e.prepared) e.prepared = std::make_shared<NamedStatements>();
     e.prepared->by_name.emplace(s.name, NamedStatement{std::move(t), true});
     return {};
@@ -3659,12 +4649,30 @@ Expected<void> execute_named(Prepared& p)
 }
 
 // A statement that writes: refused in a READ ONLY transaction.
+// The statements that may change the store: a writer for them (P0.1), their
+// branch committed; the others read the committed snapshot.
+bool may_write(SK k)
+{
+    switch (k) {
+        case SK::select: case SK::explain: case SK::show: case SK::declare_cursor: case SK::fetch:
+        case SK::maintenance: case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint:
+        case SK::rollback_to: case SK::release: case SK::set: case SK::checkpoint: case SK::deallocate:
+        case SK::prepare: case SK::close_cursor: case SK::set_transaction: case SK::listen:
+        case SK::unlisten: case SK::notify:
+        case SK::create_database: case SK::drop_database: case SK::alter_database:   // the server's
+            return false;
+        default:
+            return true;
+    }
+}
+
 bool writes(SK k)
 {
     switch (k) {
         case SK::insert: case SK::update: case SK::delete_: case SK::create_table: case SK::drop_table:
         case SK::create_index: case SK::drop_index: case SK::create_view: case SK::drop_view: case SK::truncate:
         case SK::rename: case SK::alter_table: case SK::create_schema: case SK::drop_schema:
+        case SK::create_sequence: case SK::alter_sequence: case SK::drop_sequence:
             return true;
         default:
             return false;
@@ -3687,6 +4695,9 @@ std::string write_word(const Stmt& s)
         case SK::truncate: return "TRUNCATE TABLE";
         case SK::create_schema: return "CREATE SCHEMA";
         case SK::drop_schema: return "DROP SCHEMA";
+        case SK::create_sequence: return "CREATE SEQUENCE";
+        case SK::alter_sequence: return "ALTER SEQUENCE";
+        case SK::drop_sequence: return "DROP SEQUENCE";
         default: return "ALTER TABLE";
     }
 }
@@ -3707,6 +4718,7 @@ Expected<void> set_transaction_modes(Engine& e, const std::vector<std::string>& 
 Expected<void> execute_statement(Prepared& p)
 {
     auto& st = *p.engine->st;
+    st.refresh();   // another session's committed DDL: its plan bound again below
     const Stmt& s = *p.stmt;
     p.rows.clear();
     p.next = 0;
@@ -3761,6 +4773,8 @@ Expected<void> execute_statement(Prepared& p)
                 return {};
             }
             return st.save();
+        case SK::create_database: case SK::drop_database: case SK::alter_database:
+            return database_statement(p);
         case SK::commit:
         case SK::rollback:
             if (!st.in_transaction()) {
@@ -3861,22 +4875,6 @@ Expected<void> execute_statement(Prepared& p)
         case SK::listen:
         case SK::unlisten:
         case SK::notify: {
-            if (p.engine->detached) {
-                // Beside another session's transaction (a server's, outside a
-                // transaction block): its own transaction, delivered now; the
-                // other's pending work untouched.
-                if (s.kind == SK::notify) {
-                    const std::string_view pl = s.values.empty() ? std::string_view{} : std::string_view(s.values[0]);
-                    if (s.name.empty()) return sql_error("22023", "channel name cannot be empty");
-                    if (s.name.size() >= 64) return sql_error("22023", "channel name too long");
-                    if (pl.size() >= 8000) return sql_error("22023", "payload string too long");
-                    deliver(*p.engine, {}, {{s.name, std::string(pl)}});
-                }
-                else {
-                    deliver(*p.engine, {{s.kind == SK::listen ? 'l' : 'u', s.name}}, {});
-                }
-                return {};
-            }
             if (s.kind == SK::notify) {
                 LOGOS_TRY_VOID(queue_notify(*p.engine, s.name, s.values.empty() ? std::string_view{} : std::string_view(s.values[0])));
                 if (!st.in_transaction()) notify_at_end(*p.engine, true);
@@ -3959,11 +4957,23 @@ Expected<void> execute_statement(Prepared& p)
         }
     }
 
-    LOGOS_TRY_VOID(st.begin_statement());
+    const bool writes = may_write(s.kind) || p.writes_sequences;
+    if (writes) {
+        // The branch's writer waited for (P0: one writer per branch).
+        auto lt = std::chrono::milliseconds(0), stt = std::chrono::milliseconds(0);
+        if (auto it = p.engine->settings.find("lock_timeout"); it != p.engine->settings.end()) lt = timeout_of(it->second);
+        if (auto it = p.engine->settings.find("statement_timeout"); it != p.engine->settings.end()) stt = timeout_of(it->second);
+        st.set_lock_timeout(lt, stt);
+    }
+    LOGOS_TRY_VOID(st.begin_statement(writes));
     Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
     EngineSession session(*p.engine);
     ctx.session = &session;
     ctx.notices = &p.notices;
+    if (st.in_transaction()) {
+        if (p.engine->txn_now == INT64_MIN) p.engine->txn_now = wall_clock_tstz();
+        ctx.now = p.engine->txn_now;
+    }
     // The session's extra_float_digits, for the run and its rows' reading (F66).
     {
         int efd = 1;
@@ -3974,6 +4984,14 @@ Expected<void> execute_statement(Prepared& p)
         set_extra_float_digits(efd);
     }
     Expected<void> r = [&]() -> Expected<void> {
+        // The statement's start took the catalog committed since the bind
+        // above (another session's DDL: a write waited for the writer it
+        // held; P-R3: a read of another thread took a later head and catalog
+        // pair, the plan's containers gone from it): bound again to it.
+        if (p.version != st.version()) {
+            LOGOS_TRY_VOID(rebind(p));
+            LOGOS_TRY_VOID(settle_params(p));
+        }
         LOGOS_TRY_VOID(arm_interrupt(*p.engine, ctx));
         switch (s.kind) {
             case SK::select:
@@ -4001,8 +5019,15 @@ Expected<void> execute_statement(Prepared& p)
             default: return run_ddl(p, ctx);
         }
     }();
-    const bool wrote = s.kind != SK::select && s.kind != SK::explain && s.kind != SK::show && s.kind != SK::declare_cursor &&
-                       s.kind != SK::fetch && s.kind != SK::maintenance;
+    // The statements that may change the store: their branch is committed,
+    // the others' dropped (P1 step 3: a SET, a LISTEN committed an unchanged
+    // branch, the master moved under another session's open transaction,
+    // whose COMMIT then failed).
+    const bool wrote = writes;
+    // A transaction block that wrote commits its branch; one that only read
+    // drops it (P1 step 2c: committing it put back a master another
+    // session's commit had replaced).
+    if (wrote && st.in_transaction()) st.mark_written();
     // A statement outside a transaction block commits at its end: its ON COMMIT actions.
     if (r && wrote && !st.in_transaction()) r = on_commit_actions(st);
     auto e = st.end_statement(bool(r), wrote);
@@ -4016,23 +5041,64 @@ Expected<void> execute_statement(Prepared& p)
 
 // ---- the API
 
+// A wait for the writer in the session's pg_stat_activity entry: wait_event
+// Lock (P4: the store's writer, PostgreSQL's transactionid lock).
+static std::function<void (bool)> wait_hook(Engine& e)
+{
+    return [&e](bool on) {
+        if (!e.session) return;
+        std::lock_guard lk(e.session->mutex);
+        if (on) {
+            e.session->wait_event_type = "Lock";
+            e.session->wait_event = "transactionid";
+        }
+        else {
+            e.session->wait_event_type.clear();
+            e.session->wait_event.clear();
+        }
+    };
+}
+
 Expected<Database> Database::open()
 {
-    auto e = std::make_shared<Engine>();
+    if (const char* k = std::getenv("MEMORIA_SQL_STORE"); k && std::string_view(k) == "oltp") {
+        static std::atomic<uint64_t> n{0};
+        const char* dir = std::getenv("TMPDIR");
+        const std::string path = std::format("{}/memoria-sql-{}-{}.oltp", dir && *dir ? dir : "/tmp", ::getpid(), n++);
+        if (jsonb_supported()) {
+            LOGOS_TRY_VOID(register_writ_numeric());
+        }
+        auto e = std::make_shared<Engine>(std::make_shared<Core>());
+        LOGOS_TRY(e->st, Storage::create(path, true));
+        e->st->set_settings_source(&e->settings);
+        e->st->set_interrupt(e->interrupt.get());
+        e->st->set_wait_hook(wait_hook(*e));
+        return Database(std::move(e));
+    }
+    auto e = std::make_shared<Engine>(std::make_shared<Core>());
     LOGOS_TRY(e->st, Storage::create());
     e->st->set_settings_source(&e->settings);
+    e->st->set_interrupt(e->interrupt.get());
+    e->st->set_wait_hook(wait_hook(*e));
     return Database(std::move(e));
 }
 
 Expected<Database> Database::open(std::string_view path)
 {
+    return open(path, StoreKind::memory);
+}
+
+Expected<Database> Database::open(std::string_view path, StoreKind kind)
+{
     // jsonb's numbers in the file's values and keys (Q-R23).
     if (jsonb_supported()) {
         LOGOS_TRY_VOID(register_writ_numeric());
     }
-    auto e = std::make_shared<Engine>();
-    LOGOS_TRY(e->st, Storage::open(std::string(path)));
+    auto e = std::make_shared<Engine>(std::make_shared<Core>());
+    LOGOS_TRY(e->st, Storage::open(std::string(path), kind == StoreKind::oltp));
     e->st->set_settings_source(&e->settings);
+    e->st->set_interrupt(e->interrupt.get());
+    e->st->set_wait_hook(wait_hook(*e));
     Database db(std::move(e));
     // The temporary schemas a process left (it ended before its sessions did).
     for (const auto& [name, oid]: db.e_->st->contents().schemas) {
@@ -4043,13 +5109,32 @@ Expected<Database> Database::open(std::string_view path)
     return db;
 }
 
+StoreKind Database::store_kind() const
+{
+    return e_->st->oltp() ? StoreKind::oltp : StoreKind::memory;
+}
+
+Database Database::session() const
+{
+    auto e = std::make_shared<Engine>(e_->core, e_->st->session());
+    e->st->set_settings_source(&e->settings);
+    e->st->set_interrupt(e->interrupt.get());
+    e->st->set_wait_hook(wait_hook(*e));
+    return Database(std::move(e));
+}
+
 Expected<void> Database::checkpoint()
 {
+    // A server's call outside a statement: one of the thread's (A-R1: a
+    // StackSuspend inside, unanchored, put back another session's stack top).
+    StackAnchor anchor;
     return e_->st->save();
 }
 
+
 Expected<void> Database::close()
 {
+    StackAnchor anchor;
     auto& st = *e_->st;
     e_->closed = true;
     if (st.path().empty()) return {};
@@ -4067,14 +5152,75 @@ bool Database::in_transaction() const
     return e_->st->in_transaction();
 }
 
-void Database::fail_transaction()
+bool Database::portable() const
 {
-    if (e_->st->in_transaction() && !e_->detached) e_->st->abort();
+    const auto& t = e_->st->temp();
+    return !e_->st->in_transaction() && !(t && !t->name.empty());
 }
 
-void Database::set_detached(bool on)
+bool Database::dirty() const
 {
-    e_->detached = on;
+    return e_->st->dirty();
+}
+
+bool Database::views_write_sequences() const
+{
+    return e_->st->views_write_sequences();
+}
+
+void Database::release_view() noexcept
+{
+    if (in_transaction() || !e_->st) return;
+    e_->st->release_view();
+}
+
+void Database::release_thread_reads() noexcept
+{
+    Storage::release_thread_reads();
+}
+
+void Database::close_thread_reads_of() const noexcept
+{
+    e_->st->close_thread_reads_of();
+}
+
+Expected<void> Database::copy_to(const std::string& path)
+{
+    StackAnchor anchor;
+    return e_->st->copy_to(path);
+}
+
+Database::CacheBounds Database::default_cache_bounds() noexcept
+{
+    CacheBounds b;
+    Storage::default_cache_bounds(b.writer, b.domain, b.reader);
+    return b;
+}
+
+Expected<bool> Database::set_cache_bounds(const CacheBounds& bounds)
+{
+    StackAnchor anchor;
+    return e_->st->set_cache_bounds(bounds.writer, bounds.domain, bounds.reader);
+}
+
+std::optional<uint64_t> Database::device_reads() const
+{
+    return e_->st->device_reads();
+}
+
+std::optional<uint64_t> Database::cache_resident_bytes() const
+{
+    return e_->st->cache_resident_bytes();
+}
+
+void Database::close_thread_reads() noexcept
+{
+    Storage::close_thread_reads();
+}
+
+void Database::fail_transaction()
+{
+    if (e_->st->in_transaction()) e_->st->abort();
 }
 
 void Database::set_implicit_block(bool on, bool warn)
@@ -4135,18 +5281,34 @@ void Database::set_session(int32_t pid, std::function<void()> wake)
 std::vector<Notification> Database::take_notifications()
 {
     if (!e_->session) return {};
+    std::lock_guard lk(e_->session->mutex);
     auto& in = e_->session->inbox;
     std::vector<Notification> r(std::make_move_iterator(in.begin()), std::make_move_iterator(in.end()));
     in.clear();
+    e_->session->pending.store(false, std::memory_order_relaxed);
     return r;
 }
 
 std::vector<Notification> Database::Settings::take_notifications() const
 {
     if (!session) return {};
+    std::lock_guard lk(session->mutex);
     std::vector<Notification> r(std::make_move_iterator(session->inbox.begin()), std::make_move_iterator(session->inbox.end()));
     session->inbox.clear();
+    session->pending.store(false, std::memory_order_relaxed);
     return r;
+}
+
+bool Database::Settings::has_notifications() const noexcept
+{
+    return session && session->pending.load(std::memory_order_acquire);
+}
+
+bool Database::Settings::waiting() const
+{
+    if (!session) return false;
+    std::lock_guard lk(session->mutex);
+    return session->wait_event_type == "Lock";
 }
 
 void Database::Settings::set_waiting(bool on, bool acquired) const
@@ -4154,6 +5316,7 @@ void Database::Settings::set_waiting(bool on, bool acquired) const
     if (!session) return;
     auto& s = *session;
     const int64_t now = wall_clock_tstz();
+    std::lock_guard lk(s.mutex);
     if (on) {
         s.state = SessionEntry::State::active;
         if (!s.xact_start) s.xact_start = now;
@@ -4174,16 +5337,33 @@ void Database::Settings::set_waiting(bool on, bool acquired) const
 
 void Database::Settings::set_client_query(std::string text) const
 {
-    if (session) session->client_query = std::move(text);
+    if (!session) return;
+    // pg_stat_activity.query: track_activity_query_size's 1024 less the NUL,
+    // cut at a character's start (Q-R32: a 4 MB text kept whole).
+    constexpr size_t Max = 1023;
+    if (text.size() > Max) {
+        size_t n = Max;
+        while (n > 0 && (uint8_t(text[n]) & 0xC0) == 0x80) n--;
+        text.resize(n);
+        text.shrink_to_fit();
+    }
+    std::lock_guard lk(session->mutex);
+    session->client_query = std::move(text);
 }
 
 void Database::Settings::end_session() const
 {
     if (!session) return;
-    session->ended = true;
-    session->wake = {};
-    session->channels.clear();
-    session->inbox.clear();
+    std::function<void()> wake;
+    {
+        std::lock_guard lk(session->mutex);
+        session->ended = true;
+        wake = std::move(session->wake);   // destroyed outside the lock
+        session->wake = {};
+        session->channels.clear();
+        session->inbox.clear();
+        session->pending.store(false, std::memory_order_relaxed);
+    }
 }
 
 Expected<void> Database::add_prepared(std::string_view name, const Statement& st)
@@ -4201,7 +5381,7 @@ std::optional<Statement> Database::find_prepared(std::string_view name) const
     if (!e_->prepared) return std::nullopt;
     auto it = e_->prepared->by_name.find(name);
     if (it == e_->prepared->by_name.end()) return std::nullopt;
-    return Statement(it->second.p);
+    return Statement(it->second.p, e_);
 }
 
 bool Database::drop_prepared(std::string_view name)
@@ -4314,17 +5494,18 @@ Expected<Statement> Database::prepare(std::string_view sql, std::span<const SqlT
         if (stmts.size() != 1) {
             return sql_error("42601", stmts.empty() ? "an empty statement" : "cannot prepare more than one statement");
         }
+        e_->st->refresh();   // bound against the catalog committed now
         auto p = std::make_shared<Prepared>();
-        p->engine = e_;
+        p->engine = e_.get();
         p->stmt = stmts[0];
         p->text = std::string(sql);
         p->declared.assign(declared.begin(), declared.end());
         LOGOS_TRY_VOID(bind(*p));
-        return Statement(std::move(p));
+        return Statement(std::move(p), e_);
     }();
     // PostgreSQL's: an error in a transaction, a statement's parse or bind's
     // too, aborts it.
-    if (!r && e_->st->in_transaction() && !e_->detached) e_->st->abort();
+    if (!r && e_->st->in_transaction()) e_->st->abort();
     return r;
 }
 
@@ -4338,16 +5519,20 @@ Expected<void> Database::exec(std::string_view sql)
     }
     auto stmts = std::move(*parsed);
     for (auto& s: stmts) {
+        // Bound against the catalog committed now, as prepare()'s (a session
+        // made before another's DDL bound against the catalog it began with:
+        // 42P01 for a table made since).
+        e_->st->refresh();
         auto p = std::make_shared<Prepared>();
-        p->engine = e_;
+        p->engine = e_.get();
         p->stmt = s;
         p->text = s->text;
         if (auto b = bind(*p); !b) {
             // As prepare(): an error in a transaction aborts it.
-            if (e_->st->in_transaction() && !e_->detached) e_->st->abort();
+            if (e_->st->in_transaction()) e_->st->abort();
             return b;
         }
-        Statement st(std::move(p));
+        Statement st(std::move(p), e_);
         if (auto r = st.require_no_params(); !r) {
             fail_transaction();
             return r;
@@ -4430,7 +5615,10 @@ int64_t Statement::changes() const { return p_->changes; }
 void Statement::fix_result_shape()
 {
     p_->fixed_shape = true;
-    if (p_->stmt->kind == SK::select && p_->shape.empty()) p_->shape = p_->types;
+    if (p_->stmt->kind == SK::select && p_->shape.empty()) {
+        p_->shape = p_->types;
+        p_->shape_names = p_->names;
+    }
 }
 
 Expected<void> Statement::require_no_params() const
@@ -4452,6 +5640,11 @@ SqlType Statement::param_type(size_t i) const
     return p_->param_types[i];
 }
 const std::string& Statement::tag() const { return p_->tag; }
+bool Statement::writes_sequences() const
+{
+    return p_->writes_sequences;
+}
+
 const std::string& Statement::text() const { return p_->text; }
 
 void Statement::copy_streams(CopyStreams s) { p_->copy_io = std::move(s); }
@@ -4469,10 +5662,37 @@ size_t Statement::copy_column_count() const
 {
     // A client's CopyInResponse or CopyOutResponse goes before the run: the
     // columns of the catalog now (Q-R21). A rebind's error is the run's.
+    p_->engine->st->refresh();
     if (p_->version != p_->engine->st->version()) (void)rebind(*p_);
     return p_->copy_opts.format == CopyFormat::json ? 1 : p_->copy_names.size();
 }
 
 void Database::allow_server_files(bool on) { e_->server_files = on; }
+
+void Database::set_server_hooks(ServerHooks hooks)
+{
+    e_->domains = std::make_shared<const ServerHooks>(std::move(hooks));
+}
+
+void Database::set_name(std::string name)
+{
+    e_->st->set_name(std::move(name));
+}
+
+std::string Database::name() const
+{
+    return database_name(*e_->st);
+}
+
+uint32_t Database::database_oid() const
+{
+    return e_->st->database_oid();
+}
+
+Expected<void> Database::set_database_oid(uint32_t oid)
+{
+    StackAnchor anchor;
+    return e_->st->set_database_oid(oid);
+}
 
 }

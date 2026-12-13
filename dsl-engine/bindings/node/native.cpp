@@ -151,7 +151,8 @@ napi_value stmt_bind(napi_env env, napi_callback_info info)
         return nullptr;
     }
     CHECK(napi_get_array_length(env, argv[0], &n));
-    msql_reset(st);
+    // Inside its COPY's stream: 55000 (review Q-R29: ignored, the run went on).
+    if (msql_reset(st) != MSQL_OK) return throw_sql(env, msql_stmt_errmsg(st), msql_stmt_sqlstate(st), 0, msql_stmt_errdetail(st));
     msql_clear_bindings(st);
     if (int(n) != msql_param_count(st)) {
         const std::string m = "bind message supplies " + std::to_string(n) + " parameters, but prepared statement requires " +
@@ -306,36 +307,40 @@ struct CopyCtx {
 int copy_read(void* ctx, const char** data, size_t* len, const char** error)
 {
     auto& c = *static_cast<CopyCtx*>(ctx);
-    napi_value undefined, r;
-    napi_get_undefined(c.env, &undefined);
-    if (napi_call_function(c.env, undefined, c.reader, 0, nullptr, &r) != napi_ok) {
-        *error = c.keep_raised();
-        return MSQL_ERROR;
+    // Empty chunks are skipped in a loop (review Q-R29: a recursion, a stack
+    // overflow after some ten thousand of them).
+    for (;;) {
+        napi_value undefined, r;
+        napi_get_undefined(c.env, &undefined);
+        if (napi_call_function(c.env, undefined, c.reader, 0, nullptr, &r) != napi_ok) {
+            *error = c.keep_raised();
+            return MSQL_ERROR;
+        }
+        napi_valuetype t;
+        napi_typeof(c.env, r, &t);
+        if (t == napi_null || t == napi_undefined) return MSQL_DONE;
+        bool is_buffer = false;
+        napi_is_buffer(c.env, r, &is_buffer);
+        if (is_buffer) {
+            void* p;
+            size_t n;
+            napi_get_buffer_info(c.env, r, &p, &n);
+            c.chunk.assign(static_cast<const char*>(p), n);
+        }
+        else if (t == napi_string) {
+            bool ok = false;
+            c.chunk = utf8_of(c.env, r, ok);
+        }
+        else {
+            napi_throw_type_error(c.env, nullptr, "a COPY source gives strings or Buffers");
+            *error = c.keep_raised();
+            return MSQL_ERROR;
+        }
+        if (c.chunk.empty()) continue;
+        *data = c.chunk.data();
+        *len = c.chunk.size();
+        return MSQL_ROW;
     }
-    napi_valuetype t;
-    napi_typeof(c.env, r, &t);
-    if (t == napi_null || t == napi_undefined) return MSQL_DONE;
-    bool is_buffer = false;
-    napi_is_buffer(c.env, r, &is_buffer);
-    if (is_buffer) {
-        void* p;
-        size_t n;
-        napi_get_buffer_info(c.env, r, &p, &n);
-        c.chunk.assign(static_cast<const char*>(p), n);
-    }
-    else if (t == napi_string) {
-        bool ok = false;
-        c.chunk = utf8_of(c.env, r, ok);
-    }
-    else {
-        napi_throw_type_error(c.env, nullptr, "a COPY source gives strings or Buffers");
-        *error = c.keep_raised();
-        return MSQL_ERROR;
-    }
-    if (c.chunk.empty()) return copy_read(ctx, data, len, error);
-    *data = c.chunk.data();
-    *len = c.chunk.size();
-    return MSQL_ROW;
 }
 
 int copy_write(void* ctx, const char* data, size_t len, const char** error)
@@ -378,7 +383,10 @@ napi_value stmt_copy_run(napi_env env, napi_callback_info info)
     };
     c.reader = argc > 0 ? fn(argv[0]) : nullptr;
     c.writer = argc > 1 ? fn(argv[1]) : nullptr;
-    msql_copy_streams(st, c.reader ? &copy_read : nullptr, c.writer ? &copy_write : nullptr, &c);
+    // Refused inside the statement's own stream (review Q-R29: it replaced the
+    // callback running).
+    if (msql_copy_streams(st, c.reader ? &copy_read : nullptr, c.writer ? &copy_write : nullptr, &c) != MSQL_OK)
+        return throw_sql(env, msql_stmt_errmsg(st), msql_stmt_sqlstate(st), 0, msql_stmt_errdetail(st));
     napi_value r = stmt_run(env, info);
     msql_copy_streams(st, nullptr, nullptr, nullptr);
     if (!r && c.raised) {
@@ -409,7 +417,10 @@ napi_value stmt_close(napi_env env, napi_callback_info info)
     size_t argc = 0;
     Stmt* s = self_of<Stmt>(env, info, &argc, nullptr);
     if (s && s->st) {
-        msql_finalize(s->st);
+        // Refused inside its COPY's stream: the statement stays (review Q-R29:
+        // it was dropped, never finalized).
+        if (msql_finalize(s->st) != MSQL_OK)
+            return throw_sql(env, msql_stmt_errmsg(s->st), msql_stmt_sqlstate(s->st), 0, msql_stmt_errdetail(s->st));
         s->st = nullptr;
     }
     return nullptr;
@@ -501,8 +512,12 @@ napi_value db_close(napi_env env, napi_callback_info info)
     Db* d = self_of<Db>(env, info, &argc, nullptr);
     if (d && d->db) {
         msql_db* db = d->db;
+        const int rc = msql_close(db);
+        // Refused inside a COPY stream's call: the handle stays (review Q-R29:
+        // it was dropped, never closed, the error 58030).
+        if (rc == MSQL_MISUSE) return throw_sql(env, msql_errmsg(db), msql_sqlstate(db), 0, msql_errdetail(db));
         d->db = nullptr;
-        if (msql_close(db) != MSQL_OK) return throw_sql(env, "the database could not be written to its file", "58030", 0);
+        if (rc != MSQL_OK) return throw_sql(env, "the database could not be written to its file", "58030", 0);
     }
     return nullptr;
 }

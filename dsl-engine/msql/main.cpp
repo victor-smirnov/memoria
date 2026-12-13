@@ -123,6 +123,33 @@ int main(int argc, char** argv)
     bool ask_password = false;
     bool have_target = false, quiet = false, align = true, tuples = false, expanded = false, csv = false;
     bool single = false, parse = false;
+    // Short options together as getopt reads them (psql's): "-At" is "-A -t",
+    // "-tc SQL" and "-tcSQL" give -c its value (A-R6: "-At" was unknown).
+    std::vector<std::string> split{argv[0]};
+    for (int i = 1; i < argc; i++) {
+        const std::string_view a = argv[i];
+        const std::string_view flags = "qXAtx1wW", valued = "cfvPohpUdF";
+        bool together = a.size() > 2 && a[0] == '-' && a[1] != '-';
+        for (size_t k = 1; together && k < a.size() && valued.find(a[k - 1]) == std::string_view::npos; k++) {
+            if (flags.find(a[k]) == std::string_view::npos && valued.find(a[k]) == std::string_view::npos) together = false;
+        }
+        if (!together) {
+            split.emplace_back(a);
+            continue;
+        }
+        for (size_t k = 1; k < a.size(); k++) {
+            split.push_back(std::string("-") + a[k]);
+            if (valued.find(a[k]) != std::string_view::npos) {
+                if (k + 1 < a.size()) split.emplace_back(a.substr(k + 1));
+                break;
+            }
+        }
+    }
+    std::vector<char*> split_argv;
+    for (auto& x: split) split_argv.push_back(x.data());
+    split_argv.push_back(nullptr);
+    argc = int(split.size());
+    argv = split_argv.data();
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         std::string v;
@@ -221,15 +248,15 @@ int main(int argc, char** argv)
         for (const auto& [k, v]: remote) {
             if (k == "user") user = v;
         }
-        std::cerr << (user.empty() ? std::string("Password: ") : "Password for user " + user + ": ") << std::flush;
-        if (tty) {
+        if (tty) {   // echo off before the prompt (ask_password's reason)
             termios t = old;
             t.c_lflag &= ~tcflag_t(ECHO);
             tcsetattr(0, TCSAFLUSH, &t);
         }
+        std::cerr << (user.empty() ? std::string("Password: ") : "Password for user " + user + ": ") << std::flush;
         std::string pw;
         std::getline(std::cin, pw);
-        if (tty) tcsetattr(0, TCSAFLUSH, &old);
+        if (tty) tcsetattr(0, TCSANOW, &old);
         std::cerr << "\n";
         setenv("PGPASSWORD", pw.c_str(), 1);
     }

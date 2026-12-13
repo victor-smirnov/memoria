@@ -88,8 +88,21 @@ stays larger: the next growth reuses that space (G1).
   prepare() of that consistency point frees the old run in its map (`setup_bits(run,
   false)`, budgeted as the deallocations are) and clears the field.
 - A crash before that leaves a header whose superblock still holds the field, and the run
-  is freed later. A growth while a run is retired grows the run again only after the
-  retired one is freed. Until then the step is bounded by what the current run holds.
+  is freed later.
+- **Two retired runs (format 10, 2026-12-13).** A run retired before consistency point c
+  waits until the prepare of c + 1. So at most two runs wait at once: one retired before the
+  last consistency point (its cp = last + 1) and one retired since (its cp = last + 2). A
+  growth that needs a new run:
+  - frees the current run at once if it was carved since the last consistency point (no
+    header read it; a retired run with cp = last + 2 shows a replacement since);
+  - otherwise retires it into the free slot with cp = last + 2. A slot is free, because the
+    other one, if set, has cp = last + 1.
+
+  Formats 5 to 9 had one slot, and a growth while a run was retired was bounded by the current
+  run's capacity. Two large transactions in a row, with a consistency point between them,
+  then failed with OUT_OF_SPACE: in msqld, the second INSERT of 500,000 rows into an OLTP
+  database at 132 MiB, the capacity of its first new run (2026-12-13). If both slots are ever
+  set, the old bound stays as the fallback (it does not happen by the argument above).
 
 ### G5. check()
 
@@ -124,6 +137,12 @@ stays larger: the next growth reuses that space (G1).
 - Shrinking a file: not planned.
 
 ## Progress
+
+- 2026-12-13: format 10 (`SWMRSuperblock::VERSION`), two retired slots (G4). The first slot reuses format 5's fields; the
+  second (`retired_counters2_pos/blocks/cp`) takes 24 bytes of `magic_buffer_` (376 → 352).
+  Files of format 9 are refused (no migration: recreate the store), as format 5's were. Test:
+  `model.store.growth.retired_twice`: two bulk transactions with a consistency point between
+  them, crash copies after each, both retired runs freed by the consistency points after.
 
 - F1, 2026-12-07: format 5 (`retired_counters_pos/blocks/cp`, `magic_buffer_` 480 bytes),
   `file_size` documented as the store's size. check() reports a head map that does not cover

@@ -24,6 +24,7 @@
 #include <memoria/sql/datalog_engine.hpp>
 
 #include <algorithm>
+#include <deque>
 #include <bit>
 #include <cctype>
 #include <unordered_set>
@@ -1182,121 +1183,200 @@ struct DatalogEngine::Impl {
         return {};
     }
 
-    // A record's text as Soufflé writes it: `[f, ...]`, nil (V7.2).
-    std::string format_field(const std::string& rtype, const Value& v) const
+    // A record's text as Soufflé writes it: `[f, ...]`, nil (V7.2); an ADT's,
+    // `$B`, `$B(f, ...)` (V7.3). `quote`: its symbols quoted, `"` and `\`
+    // escaped, so that parse_record reads the text back whatever the symbols
+    // hold (Q-R28: `$S(x,y)` was not a T). A loop over a stack of the records
+    // open: a list of 20000 overflowed the stack, recursing (Q-R28).
+    std::string format_field(const std::string& rtype, const Value& v, bool quote = false) const
     {
-        if (rtype.empty() || v.null) return dl_format(v);
-        // An ADT's value (V7.3): `$B`, `$B(f, ...)`.
-        if (auto a = p().adts.find(rtype); a != p().adts.end()) {
-            const auto& names = a->second;
-            if (p().is_enum(rtype)) {
-                return v.i >= 0 && size_t(v.i) < names.size() ? "$" + names[size_t(v.i)] : dl_format(v);
+        struct Open {
+            const std::vector<Attr>* fs;
+            int64_t ref;
+            size_t i;      // the next field
+            size_t first;  // the first field written (an ADT's tag is not)
+            char close;
+        };
+        std::vector<Open> open;
+        std::string r;
+        bool ok = true;
+        auto value = [&](const std::string& rt, const Value& x, bool nested) {
+            if (rt.empty() || x.null) {
+                if (!quote || !nested || x.null || !is_string(x.type)) {
+                    r += dl_format(x);
+                    return;
+                }
+                r += '"';
+                for (char c: dl_format(x)) {
+                    if (c == '"' || c == '\\') r += '\\';
+                    r += c;
+                }
+                r += '"';
+                return;
             }
-            auto tag = dl.field(v.i, 0);
-            if (!tag || tag->i < 0 || size_t(tag->i) >= names.size()) return dl_format(v);
-            const std::string b = "$" + names[size_t(tag->i)];
-            const auto& fs = p().records.at(b);
-            if (fs.size() == 1) return b;
-            std::string r = b + "(";
-            for (size_t i = 1; i < fs.size(); i++) {
-                auto f = dl.field(v.i, i);
-                if (!f) return dl_format(v);
-                if (i > 1) r += ", ";
-                r += format_field(fs[i].record, *f);
+            if (auto a = p().adts.find(rt); a != p().adts.end()) {
+                const auto& names = a->second;
+                if (p().is_enum(rt)) {
+                    if (x.i >= 0 && size_t(x.i) < names.size()) r += "$" + names[size_t(x.i)];
+                    else ok = false;
+                    return;
+                }
+                auto tag = dl.field(x.i, 0);
+                if (!tag || tag->i < 0 || size_t(tag->i) >= names.size()) {
+                    ok = false;
+                    return;
+                }
+                const std::string b = "$" + names[size_t(tag->i)];
+                const auto& fs = p().records.at(b);
+                r += b;
+                if (fs.size() == 1) return;
+                r += '(';
+                open.push_back({&fs, x.i, 1, 1, ')'});
+                return;
             }
-            return r + ")";
+            auto it = p().records.find(rt);
+            if (it == p().records.end()) {
+                r += dl_format(x);
+                return;
+            }
+            if (x.i == 0) {
+                r += "nil";
+                return;
+            }
+            r += '[';
+            open.push_back({&it->second, x.i, 0, 0, ']'});
+        };
+        value(rtype, v, false);
+        while (ok && !open.empty()) {
+            auto& o = open.back();
+            if (o.i == o.fs->size()) {
+                r += o.close;
+                open.pop_back();
+                continue;
+            }
+            auto f = dl.field(o.ref, o.i);
+            if (!f) {
+                ok = false;
+                break;
+            }
+            if (o.i > o.first) r += ", ";
+            const std::string& rt = (*o.fs)[o.i].record;
+            o.i++;
+            value(rt, *f, true);   // may push: `o` is not used after it
         }
-        auto it = p().records.find(rtype);
-        if (it == p().records.end()) return dl_format(v);
-        if (v.i == 0) return "nil";
-        std::string r = "[";
-        for (size_t i = 0; i < it->second.size(); i++) {
-            auto f = dl.field(v.i, i);
-            if (!f) return dl_format(v);
-            if (i) r += ", ";
-            r += format_field(it->second[i].record, *f);
-        }
-        return r + "]";
+        return ok ? r : dl_format(v);
     }
 
-    // A record read from its text (the facts'): its reference; the text after it in `s`.
+    // A record or an ADT's value read from its text (the facts'): its
+    // reference; the text after it in `s`. A loop over a stack of the records
+    // open, as format_field (Q-R28: 20000 nested `[1, ` overflowed the stack).
     std::optional<Value> parse_record(const std::string& rtype, std::string_view& s)
     {
         auto skip = [&] { while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1); };
-        skip();
-        std::vector<Value> vals;
-        if (auto a = p().adts.find(rtype); a != p().adts.end()) {
-            // `$B`, `$B(f, ...)` (V7.3).
-            if (s.empty() || s[0] != '$') return std::nullopt;
-            size_t e = 1;
-            while (e < s.size() && (std::isalnum(uint8_t(s[e])) || s[e] == '_' || s[e] == '?')) e++;
-            const auto b = s.substr(1, e - 1);
-            s.remove_prefix(e);
-            auto tag = std::ranges::find(a->second, b);
-            if (tag == a->second.end()) return std::nullopt;
-            const auto t = Value::of_int(TypeId::int8, int64_t(tag - a->second.begin()));
-            if (p().is_enum(rtype)) return t;
-            const auto& fs = p().records.at("$" + std::string(b));
-            vals.push_back(t);
-            if (fs.size() == 1) return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
+        struct Open {
+            const std::vector<Attr>* fs;
+            size_t i;   // the next field
+            char close;
+            std::vector<Value> vals;
+        };
+        std::vector<Open> open;
+        // Unescaped symbols: a value views its text until pack() copies it.
+        std::deque<std::string> texts;
+        auto pack = [&](const std::vector<Value>& vals) { return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size())); };
+        // A value's head: the whole value (nil, an enumeration's, a branch of no
+        // fields), or {} with its fields' record pushed; nullopt: not a value.
+        auto head = [&](const std::string& rt) -> std::optional<std::optional<Value>> {
             skip();
-            if (s.empty() || s[0] != '(') return std::nullopt;
-            s.remove_prefix(1);
-            if (!parse_fields(fs, 1, ')', s, vals)) return std::nullopt;
-            return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
-        }
-        if (s.starts_with("nil")) {
-            s.remove_prefix(3);
-            return Value::of_int(TypeId::int8, 0);
-        }
-        auto it = p().records.find(rtype);
-        if (it == p().records.end() || s.empty() || s[0] != '[') return std::nullopt;
-        s.remove_prefix(1);
-        if (!parse_fields(it->second, 0, ']', s, vals)) return std::nullopt;
-        return Value::of_int(TypeId::int8, dl.pack(vals.data(), vals.size()));
-    }
-
-    // A record's fields from `from` on, separated by commas, up to `close`.
-    bool parse_fields(const std::vector<Attr>& fs, size_t from, char close, std::string_view& s, std::vector<Value>& vals)
-    {
-        auto skip = [&] { while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1); };
-        for (size_t i = from; i < fs.size(); i++) {
-            skip();
-            if (!fs[i].record.empty()) {
-                auto v = parse_record(fs[i].record, s);
-                if (!v) return false;
-                vals.push_back(*v);
+            if (auto a = p().adts.find(rt); a != p().adts.end()) {
+                if (s.empty() || s[0] != '$') return std::nullopt;
+                size_t e = 1;
+                while (e < s.size() && (std::isalnum(uint8_t(s[e])) || s[e] == '_' || s[e] == '?')) e++;
+                const auto b = s.substr(1, e - 1);
+                s.remove_prefix(e);
+                auto tag = std::ranges::find(a->second, b);
+                if (tag == a->second.end()) return std::nullopt;
+                const auto t = Value::of_int(TypeId::int8, int64_t(tag - a->second.begin()));
+                if (p().is_enum(rt)) return std::optional<Value>(t);
+                const auto& fs = p().records.at("$" + std::string(b));
+                if (fs.size() == 1) return std::optional<Value>(pack({t}));
+                skip();
+                if (s.empty() || s[0] != '(') return std::nullopt;
+                s.remove_prefix(1);
+                open.push_back({&fs, 1, ')', {t}});
+                return std::optional<Value>();
             }
-            else {
-                std::string_view tok;
-                if (!s.empty() && s[0] == '"') {
-                    const size_t e = s.find('"', 1);
-                    if (e == std::string_view::npos) return false;
-                    tok = s.substr(1, e - 1);
-                    s.remove_prefix(e + 1);
+            if (s.starts_with("nil")) {
+                s.remove_prefix(3);
+                return std::optional<Value>(Value::of_int(TypeId::int8, 0));
+            }
+            auto it = p().records.find(rt);
+            if (it == p().records.end() || s.empty() || s[0] != '[') return std::nullopt;
+            s.remove_prefix(1);
+            open.push_back({&it->second, 0, ']', {}});
+            return std::optional<Value>();
+        };
+        auto h = head(rtype);
+        if (!h) return std::nullopt;
+        if (*h) return **h;
+        std::optional<Value> got;   // the value of the top record's next field
+        while (!open.empty()) {
+            if (!got && open.back().i < open.back().fs->size()) {
+                skip();
+                const Attr& a = (*open.back().fs)[open.back().i];
+                if (!a.record.empty()) {
+                    auto c = head(a.record);
+                    if (!c) return std::nullopt;
+                    if (!*c) continue;   // its own fields first
+                    got = **c;
                 }
                 else {
-                    size_t e = 0;
-                    while (e < s.size() && s[e] != ',' && s[e] != close) e++;
-                    tok = s.substr(0, e);
-                    s.remove_prefix(e);
-                    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                    const char close = open.back().close;
+                    std::string_view tok;
+                    if (!s.empty() && s[0] == '"') {
+                        auto& unescaped = texts.emplace_back();
+                        // Soufflé's: a backslash takes the next character as it is
+                        // (Q-R28: `["q\"r", 5]` ended at the escaped quote).
+                        size_t e = 1;
+                        for (; e < s.size() && s[e] != '"'; e++) {
+                            if (s[e] == '\\' && e + 1 < s.size()) e++;
+                            unescaped += s[e];
+                        }
+                        if (e >= s.size()) return std::nullopt;
+                        tok = unescaped;
+                        s.remove_prefix(e + 1);
+                    }
+                    else {
+                        size_t e = 0;
+                        while (e < s.size() && s[e] != ',' && s[e] != close) e++;
+                        tok = s.substr(0, e);
+                        s.remove_prefix(e);
+                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                    }
+                    got = dl_parse(type_of(a.kind).id, tok);
+                    if (!got) return std::nullopt;
                 }
-                auto v = dl_parse(type_of(fs[i].kind).id, tok);
-                if (!v) return false;
-                vals.push_back(*v);
             }
+            auto& o = open.back();
             skip();
-            const char want = i + 1 < fs.size() ? ',' : close;
-            if (s.empty() || s[0] != want) return false;
-            s.remove_prefix(1);
+            if (got) {
+                o.vals.push_back(*got);
+                got.reset();
+                const char want = o.i + 1 < o.fs->size() ? ',' : o.close;
+                if (s.empty() || s[0] != want) return std::nullopt;
+                s.remove_prefix(1);
+                if (++o.i < o.fs->size()) continue;
+            }
+            else {
+                // A record of no fields (or a branch of only its tag): its close.
+                if (s.empty() || s[0] != o.close) return std::nullopt;
+                s.remove_prefix(1);
+            }
+            const Value done = pack(o.vals);
+            open.pop_back();
+            if (open.empty()) return done;
+            got = done;
         }
-        if (fs.size() <= from) {
-            skip();
-            if (s.empty() || s[0] != close) return false;
-            s.remove_prefix(1);
-        }
-        return true;
+        return std::nullopt;
     }
 
     std::optional<Value> parse_field(const Attr& a, TypeId t, std::string_view text)
@@ -1370,7 +1450,7 @@ std::string DatalogEngine::field_text(std::string_view rel, size_t attr, const V
 {
     const int id = impl_->p().find_rel(rel);
     if (id < 0 || attr >= impl_->p().rels[size_t(id)].attrs.size()) return dl_format(v);
-    return impl_->format_field(impl_->p().rels[size_t(id)].attrs[attr].record, v);
+    return impl_->format_field(impl_->p().rels[size_t(id)].attrs[attr].record, v, true);
 }
 
 Expected<std::vector<Value>> DatalogEngine::parse_tuple(std::string_view rel, std::span<const std::string_view> fields)

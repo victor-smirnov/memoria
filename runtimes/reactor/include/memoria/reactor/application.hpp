@@ -241,6 +241,9 @@ public:
         smp_->submit_to(cpu, message);
     }
 
+    // `cpu`'s busy fraction in permille (Reactor::busy()); any thread.
+    uint32_t busy(int cpu) const;
+
     // True while `cpu`'s event loop runs and takes messages.
     bool accepting(int cpu) const {
         return reactors_[cpu]->accepting_.load(std::memory_order_acquire);

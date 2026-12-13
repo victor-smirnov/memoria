@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
 #include <optional>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/application.hpp>
@@ -134,6 +135,9 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
     (void)iopoll_timeout;
 
     uint64_t io_poll_batch = 32;
+    uint64_t iteration_start = busy_ticks();
+    busy_window_ticks_ = iteration_start;
+    busy_window_ns_ = steady_ns();
     while(running_)
     {
         // Something ran this iteration: a message, an I/O event, a task, a
@@ -200,7 +204,13 @@ void Reactor::event_loop (uint64_t iopoll_timeout)
         shared_out_.flush();
         outgoing_.flush();
 
+        // One tick read an iteration: its end is the next one's start.
+        const uint64_t now = busy_ticks();
+        account_busy(iteration_start, now, worked);
+        const uint64_t sleeps = idle_sleeps_.load(std::memory_order_relaxed);
         idle_iteration(worked);
+        // An idle sleep is not the next iteration's.
+        iteration_start = sleeps == idle_sleeps_.load(std::memory_order_relaxed) ? now : busy_ticks();
     }
     smp_->wake_word(cpu_).set_fd(-1);
 
@@ -332,6 +342,38 @@ size_t Reactor::take_shared_tasks()
         }
     }
     return ran;
+}
+
+void Reactor::account_busy(uint64_t iteration_start, uint64_t now, bool worked) noexcept
+{
+    if (worked) busy_ticks_ += now - iteration_start;
+    const uint64_t window = now - busy_window_ticks_;
+    if (window < ticks_per_window_) return;
+    const int64_t ns_now = steady_ns();
+    const int64_t window_ns = ns_now - busy_window_ns_;
+    if (window_ns <= 0) return;
+    // The ticks a window, measured again (the counter's rate is constant on
+    // the CPUs this runs on; an estimate off at the start converges).
+    ticks_per_window_ = std::max<uint64_t>(1000, uint64_t(double(window) * double(BUSY_WINDOW_NS) / double(window_ns)));
+    if (window_ns < BUSY_WINDOW_NS / 2) return;
+    const double share = std::min(1.0, double(busy_ticks_) / double(window));
+    const double keep = std::exp(-double(window_ns) / BUSY_TAU_NS);
+    busy_ewma_ = busy_ewma_ * keep + share * (1.0 - keep);
+    busy_permille_.store(uint32_t(busy_ewma_ * 1000.0 + 0.5), std::memory_order_relaxed);
+    busy_published_ns_.store(ns_now, std::memory_order_relaxed);
+    busy_ticks_ = 0;
+    busy_window_ticks_ = now;
+    busy_window_ns_ = ns_now;
+}
+
+uint32_t Reactor::busy() const noexcept
+{
+    const uint32_t v = busy_permille_.load(std::memory_order_relaxed);
+    const int64_t at = busy_published_ns_.load(std::memory_order_relaxed);
+    const int64_t now = steady_ns();
+    const int64_t stale = now - at - BUSY_WINDOW_NS;
+    if (at == 0 || stale <= 0) return v;
+    return uint32_t(double(v) * std::exp(-double(stale) / BUSY_TAU_NS) + 0.5);
 }
 
 void Reactor::idle_iteration(bool worked)

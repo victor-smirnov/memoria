@@ -80,6 +80,7 @@ final class Native {
     private static final MethodHandle VERSION = fn("msql_version", ADDRESS);
     private static final MethodHandle OPEN = fn("msql_open", JAVA_INT, ADDRESS, ADDRESS);
     private static final MethodHandle CLOSE = fn("msql_close", JAVA_INT, ADDRESS);
+    private static final int MISUSE = 21;
     private static final MethodHandle EXEC = fn("msql_exec", JAVA_INT, ADDRESS, ADDRESS);
     private static final MethodHandle PREPARE = fn("msql_prepare", JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS);
     private static final MethodHandle CHECKPOINT = fn("msql_checkpoint", JAVA_INT, ADDRESS);
@@ -211,9 +212,13 @@ final class Native {
         List<String[]> notices = List.of();
     }
 
-    /** An embedded database. Used by one thread at a time (a connection's). */
+    /** An embedded database. Its calls and its statements' hold its lock: the
+     *  engine's session is one thread's at a time (review Q-R29: a connection
+     *  shared by threads, as JDBC's may be, ran the engine at once and the JVM
+     *  died). Reentrant: a COPY stream's call on the thread gets 55000. */
     static final class Db {
         private MemorySegment h;
+        final Object lock = new Object();
 
         Db(String path) throws SQLException {
             try (Arena a = Arena.ofConfined()) {
@@ -244,59 +249,73 @@ final class Native {
         }
 
         SQLException error() {
-            try {
-                String m = str((MemorySegment) ERRMSG.invokeExact(h));
-                String s = str((MemorySegment) SQLSTATE.invokeExact(h));
-                int pos = (int) ERRPOS.invokeExact(h);
-                String d = str((MemorySegment) ERRDETAIL.invokeExact(h));
-                return new MemoriaSqlException(m, s.isEmpty() ? null : s, pos, d);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    String m = str((MemorySegment) ERRMSG.invokeExact(h));
+                    String s = str((MemorySegment) SQLSTATE.invokeExact(h));
+                    int pos = (int) ERRPOS.invokeExact(h);
+                    String d = str((MemorySegment) ERRDETAIL.invokeExact(h));
+                    return new MemoriaSqlException(m, s.isEmpty() ? null : s, pos, d);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         void exec(String sql) throws SQLException {
-            MemorySegment db = handle();
-            try (Arena a = Arena.ofConfined()) {
-                int rc = (int) EXEC.invokeExact(db, a.allocateFrom(sql));
-                if (rc != OK) throw error();
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                MemorySegment db = handle();
+                try (Arena a = Arena.ofConfined()) {
+                    int rc = (int) EXEC.invokeExact(db, a.allocateFrom(sql));
+                    if (rc != OK) throw error();
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         char status() {
-            if (h == null) return 'I';
-            try {
-                return (char) (byte) STATUS.invokeExact(h);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                if (h == null) return 'I';
+                try {
+                    return (char) (byte) STATUS.invokeExact(h);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         void checkpoint() throws SQLException {
-            MemorySegment db = handle();
-            try {
-                if ((int) CHECKPOINT.invokeExact(db) != OK) throw error();
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                MemorySegment db = handle();
+                try {
+                    if ((int) CHECKPOINT.invokeExact(db) != OK) throw error();
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         void close() throws SQLException {
-            if (h == null) return;
-            MemorySegment db = h;
-            h = null;
-            try {
-                if ((int) CLOSE.invokeExact(db) != OK) throw new SQLException("the database could not be written to its file", "58030");
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                if (h == null) return;
+                MemorySegment db = h;
+                try {
+                    int rc = (int) CLOSE.invokeExact(db);
+                    // Refused inside a COPY stream's call: the handle stays (review
+                    // Q-R29: it was dropped, never closed, the error 58030).
+                    if (rc == MISUSE) throw error();
+                    h = null;
+                    if (rc != OK) throw new SQLException("the database could not be written to its file", "58030");
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
@@ -309,19 +328,21 @@ final class Native {
 
         /** The statement at a byte offset of the text, and the offset past it; null: no more. */
         private Stmt prepareAt(Arena a, MemorySegment text, long len, long offset, long[] next) throws SQLException {
-            MemorySegment db = handle();
-            try {
-                MemorySegment st = a.allocate(ADDRESS);
-                MemorySegment tail = a.allocate(ADDRESS);
-                int rc = (int) PREPARE.invokeExact(db, text.asSlice(offset), len - offset, st, tail);
-                if (rc != OK) throw error();
-                next[0] = tail.get(ADDRESS, 0).address() - text.address();
-                MemorySegment s = st.get(ADDRESS, 0);
-                return s.equals(MemorySegment.NULL) ? null : new Stmt(s);
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                MemorySegment db = handle();
+                try {
+                    MemorySegment st = a.allocate(ADDRESS);
+                    MemorySegment tail = a.allocate(ADDRESS);
+                    int rc = (int) PREPARE.invokeExact(db, text.asSlice(offset), len - offset, st, tail);
+                    if (rc != OK) throw error();
+                    next[0] = tail.get(ADDRESS, 0).address() - text.address();
+                    MemorySegment s = st.get(ADDRESS, 0);
+                    return s.equals(MemorySegment.NULL) ? null : new Stmt(s, lock);
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
@@ -355,180 +376,201 @@ final class Native {
 
         /** Every statement of a script, each prepared when the one before has run. */
         List<Result> runScript(String sql) throws SQLException {
-            byte[] bytes = sql.getBytes(StandardCharsets.UTF_8);
-            List<Result> out = new ArrayList<>();
-            try (Arena a = Arena.ofConfined()) {
-                MemorySegment t = text(a, bytes);
-                long[] next = {0};
-                long offset = 0;
-                while (true) {
-                    Stmt s = prepareAt(a, t, bytes.length, offset, next);
-                    if (s == null) break;
-                    try {
-                        if (s.paramCount() > 0) {
-                            throw new SQLException("No value specified for parameter 1.", "22023");
+            synchronized (lock) {
+                byte[] bytes = sql.getBytes(StandardCharsets.UTF_8);
+                List<Result> out = new ArrayList<>();
+                try (Arena a = Arena.ofConfined()) {
+                    MemorySegment t = text(a, bytes);
+                    long[] next = {0};
+                    long offset = 0;
+                    while (true) {
+                        Stmt s = prepareAt(a, t, bytes.length, offset, next);
+                        if (s == null) break;
+                        try {
+                            if (s.paramCount() > 0) {
+                                throw new SQLException("No value specified for parameter 1.", "22023");
+                            }
+                            out.add(s.run());
+                        } finally {
+                            s.close();
                         }
-                        out.add(s.run());
-                    } finally {
-                        s.close();
+                        offset = next[0];
                     }
-                    offset = next[0];
                 }
+                return out;
             }
-            return out;
         }
     }
 
     /** A prepared statement. */
     static final class Stmt {
         private MemorySegment h;
+        private final Object lock;   // its database's
 
-        Stmt(MemorySegment h) {
+        Stmt(MemorySegment h, Object lock) {
             this.h = h;
+            this.lock = lock;
         }
 
         SQLException error() {
-            try {
-                String m = str((MemorySegment) S_ERRMSG.invokeExact(h));
-                String s = str((MemorySegment) S_SQLSTATE.invokeExact(h));
-                int pos = (int) S_ERRPOS.invokeExact(h);
-                String d = str((MemorySegment) S_ERRDETAIL.invokeExact(h));
-                return new MemoriaSqlException(m, s.isEmpty() ? null : s, pos, d);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    String m = str((MemorySegment) S_ERRMSG.invokeExact(h));
+                    String s = str((MemorySegment) S_SQLSTATE.invokeExact(h));
+                    int pos = (int) S_ERRPOS.invokeExact(h);
+                    String d = str((MemorySegment) S_ERRDETAIL.invokeExact(h));
+                    return new MemoriaSqlException(m, s.isEmpty() ? null : s, pos, d);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         int paramCount() {
-            try {
-                return (int) PARAM_COUNT.invokeExact(h);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    return (int) PARAM_COUNT.invokeExact(h);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         int columnCount() {
-            try {
-                return (int) COLUMN_COUNT.invokeExact(h);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    return (int) COLUMN_COUNT.invokeExact(h);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         String columnName(int i) {
-            try {
-                return str((MemorySegment) COLUMN_NAME.invokeExact(h, i));
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    return str((MemorySegment) COLUMN_NAME.invokeExact(h, i));
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         int columnType(int i) {
-            try {
-                return (int) COLUMN_TYPE.invokeExact(h, i);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    return (int) COLUMN_TYPE.invokeExact(h, i);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
         /** Binds the parameters (Values.Param's kinds), after a reset. */
         void bind(List<Object> params) throws SQLException {
-            try (Arena a = Arena.ofConfined()) {
-                int ignored = (int) RESET.invokeExact(h);
-                ignored = (int) CLEAR.invokeExact(h);
-                int n = paramCount();
-                if (params.size() != n) {
-                    throw new SQLException("The column index is out of range: " + (params.size() > n ? n + 1 : params.size() + 1)
-                            + ", number of columns: " + n + ".", "22023");
-                }
-                for (int i = 0; i < n; i++) {
-                    Object v = params.get(i);
-                    int rc;
-                    if (v == null) rc = (int) BIND_NULL.invokeExact(h, i + 1);
-                    else if (v instanceof Long l) rc = (int) BIND_INT64.invokeExact(h, i + 1, (long) l);
-                    else if (v instanceof Double d) rc = (int) BIND_DOUBLE.invokeExact(h, i + 1, (double) d);
-                    else if (v instanceof Boolean b) rc = (int) BIND_BOOL.invokeExact(h, i + 1, b ? 1 : 0);
-                    else if (v instanceof byte[] bytes) {
-                        MemorySegment seg = a.allocate(Math.max(1, bytes.length));
-                        MemorySegment.copy(bytes, 0, seg, JAVA_BYTE, 0, bytes.length);
-                        rc = (int) BIND_BLOB.invokeExact(h, i + 1, seg, (long) bytes.length);
-                    } else {
-                        byte[] bytes = v.toString().getBytes(StandardCharsets.UTF_8);
-                        MemorySegment seg = a.allocate(Math.max(1, bytes.length));
-                        MemorySegment.copy(bytes, 0, seg, JAVA_BYTE, 0, bytes.length);
-                        rc = (int) BIND_TEXT.invokeExact(h, i + 1, seg, (long) bytes.length);
+            synchronized (lock) {
+                try (Arena a = Arena.ofConfined()) {
+                    // Refused inside its COPY's stream: 55000 (review Q-R29).
+                    if ((int) RESET.invokeExact(h) != OK) throw error();
+                    int ignored = (int) CLEAR.invokeExact(h);
+                    int n = paramCount();
+                    if (params.size() != n) {
+                        throw new SQLException("The column index is out of range: " + (params.size() > n ? n + 1 : params.size() + 1)
+                                + ", number of columns: " + n + ".", "22023");
                     }
-                    if (rc != OK) throw error();
+                    for (int i = 0; i < n; i++) {
+                        Object v = params.get(i);
+                        int rc;
+                        if (v == null) rc = (int) BIND_NULL.invokeExact(h, i + 1);
+                        else if (v instanceof Long l) rc = (int) BIND_INT64.invokeExact(h, i + 1, (long) l);
+                        else if (v instanceof Double d) rc = (int) BIND_DOUBLE.invokeExact(h, i + 1, (double) d);
+                        else if (v instanceof Boolean b) rc = (int) BIND_BOOL.invokeExact(h, i + 1, b ? 1 : 0);
+                        else if (v instanceof byte[] bytes) {
+                            MemorySegment seg = a.allocate(Math.max(1, bytes.length));
+                            MemorySegment.copy(bytes, 0, seg, JAVA_BYTE, 0, bytes.length);
+                            rc = (int) BIND_BLOB.invokeExact(h, i + 1, seg, (long) bytes.length);
+                        } else {
+                            byte[] bytes = v.toString().getBytes(StandardCharsets.UTF_8);
+                            MemorySegment seg = a.allocate(Math.max(1, bytes.length));
+                            MemorySegment.copy(bytes, 0, seg, JAVA_BYTE, 0, bytes.length);
+                            rc = (int) BIND_TEXT.invokeExact(h, i + 1, seg, (long) bytes.length);
+                        }
+                        if (rc != OK) throw error();
+                    }
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
                 }
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
             }
         }
 
         /** Run to the end: a value is null, its text, or bytea's bytes. */
         Result run() throws SQLException {
-            Result r = new Result();
-            try (Arena a = Arena.ofConfined()) {
-                MemorySegment len = a.allocate(JAVA_LONG);
-                int n = -1;
-                List<Object[]> rows = new ArrayList<>();
-                while (true) {
-                    int rc = (int) STEP.invokeExact(h);
-                    if (rc == DONE) break;
-                    if (rc != ROW) throw error();
-                    if (n < 0) {
-                        n = columnCount();
-                        r.oids = new int[n];
-                        for (int c = 0; c < n; c++) r.oids[c] = columnType(c);
+            synchronized (lock) {
+                Result r = new Result();
+                try (Arena a = Arena.ofConfined()) {
+                    MemorySegment len = a.allocate(JAVA_LONG);
+                    int n = -1;
+                    List<Object[]> rows = new ArrayList<>();
+                    while (true) {
+                        int rc = (int) STEP.invokeExact(h);
+                        if (rc == DONE) break;
+                        if (rc != ROW) throw error();
+                        if (n < 0) {
+                            n = columnCount();
+                            r.oids = new int[n];
+                            for (int c = 0; c < n; c++) r.oids[c] = columnType(c);
+                        }
+                        Object[] row = new Object[n];
+                        for (int c = 0; c < n; c++) {
+                            if ((int) COLUMN_NULL.invokeExact(h, c) != 0) continue;
+                            if (r.oids[c] == 17) {
+                                MemorySegment p = (MemorySegment) COLUMN_BLOB.invokeExact(h, c, len);
+                                row[c] = p.reinterpret(len.get(JAVA_LONG, 0)).toArray(JAVA_BYTE);
+                            } else {
+                                MemorySegment p = (MemorySegment) COLUMN_TEXT.invokeExact(h, c, len);
+                                row[c] = new String(p.reinterpret(len.get(JAVA_LONG, 0)).toArray(JAVA_BYTE), StandardCharsets.UTF_8);
+                            }
+                        }
+                        rows.add(row);
                     }
-                    Object[] row = new Object[n];
+                    n = columnCount();
+                    r.names = new String[n];
+                    r.oids = new int[n];
                     for (int c = 0; c < n; c++) {
-                        if ((int) COLUMN_NULL.invokeExact(h, c) != 0) continue;
-                        if (r.oids[c] == 17) {
-                            MemorySegment p = (MemorySegment) COLUMN_BLOB.invokeExact(h, c, len);
-                            row[c] = p.reinterpret(len.get(JAVA_LONG, 0)).toArray(JAVA_BYTE);
-                        } else {
-                            MemorySegment p = (MemorySegment) COLUMN_TEXT.invokeExact(h, c, len);
-                            row[c] = new String(p.reinterpret(len.get(JAVA_LONG, 0)).toArray(JAVA_BYTE), StandardCharsets.UTF_8);
+                        r.names[c] = columnName(c);
+                        r.oids[c] = columnType(c);
+                    }
+                    r.rows = n > 0 ? rows : null;
+                    r.tag = str((MemorySegment) TAG.invokeExact(h));
+                    r.changes = (long) CHANGES.invokeExact(h);
+                    int nn = (int) NOTICE_COUNT.invokeExact(h);
+                    if (nn > 0) {
+                        r.notices = new ArrayList<>();
+                        for (int i = 0; i < nn; i++) {
+                            r.notices.add(new String[] {
+                                str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'S')), str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'C')),
+                                str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'M')), str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'D'))});
                         }
                     }
-                    rows.add(row);
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
                 }
-                n = columnCount();
-                r.names = new String[n];
-                r.oids = new int[n];
-                for (int c = 0; c < n; c++) {
-                    r.names[c] = columnName(c);
-                    r.oids[c] = columnType(c);
-                }
-                r.rows = n > 0 ? rows : null;
-                r.tag = str((MemorySegment) TAG.invokeExact(h));
-                r.changes = (long) CHANGES.invokeExact(h);
-                int nn = (int) NOTICE_COUNT.invokeExact(h);
-                if (nn > 0) {
-                    r.notices = new ArrayList<>();
-                    for (int i = 0; i < nn; i++) {
-                        r.notices.add(new String[] {
-                            str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'S')), str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'C')),
-                            str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'M')), str((MemorySegment) NOTICE.invokeExact(h, i, (byte) 'D'))});
-                    }
-                }
-            } catch (SQLException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
+                return r;
             }
-            return r;
         }
 
         /** 0 another statement, 1 COPY ... FROM STDIN, 2 COPY ... TO STDOUT. */
         int copyDirection() {
-            try {
-                return (int) COPY_DIRECTION.invokeExact(h);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            synchronized (lock) {
+                try {
+                    return (int) COPY_DIRECTION.invokeExact(h);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
             }
         }
 
@@ -536,42 +578,55 @@ final class Native {
          *  IOException of the stream is thrown as it is (pgjdbc's), another
          *  is the cause of the statement's error (57014). */
         Result copy(InputStream in, OutputStream out) throws SQLException, IOException {
-            Copy c = new Copy(in, out);
-            COPY.set(c);
-            try {
-                MemorySegment reader = in != null ? COPY_IN : MemorySegment.NULL;
-                MemorySegment writer = out != null ? COPY_OUT : MemorySegment.NULL;
-                int ignored = (int) COPY_STREAMS.invokeExact(h, reader, writer, MemorySegment.NULL);
+            synchronized (lock) {
+                Copy c = new Copy(in, out);
+                // A COPY run from another's stream on this thread (another
+                // connection's) puts the outer one back when it ends (review Q-R29:
+                // removed, the outer stream's next call a NullPointerException and
+                // the JVM's exit).
+                Copy outer = COPY.get();
+                COPY.set(c);
                 try {
-                    return run();
-                } catch (SQLException e) {
-                    if (c.raised instanceof IOException io) throw io;
-                    if (c.raised != null && e.getCause() == null) e.initCause(c.raised);
+                    MemorySegment reader = in != null ? COPY_IN : MemorySegment.NULL;
+                    MemorySegment writer = out != null ? COPY_OUT : MemorySegment.NULL;
+                    if ((int) COPY_STREAMS.invokeExact(h, reader, writer, MemorySegment.NULL) != OK) throw error();
+                    try {
+                        return run();
+                    } catch (SQLException e) {
+                        if (c.raised instanceof IOException io) throw io;
+                        if (c.raised != null && e.getCause() == null) e.initCause(c.raised);
+                        throw e;
+                    }
+                } catch (SQLException | IOException e) {
                     throw e;
-                }
-            } catch (SQLException | IOException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw rethrow(t);
-            } finally {
-                COPY.remove();
-                try {
-                    int ignored = (int) COPY_STREAMS.invokeExact(h, MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL);
                 } catch (Throwable t) {
                     throw rethrow(t);
+                } finally {
+                    if (outer != null) COPY.set(outer); else COPY.remove();
+                    try {
+                        int ignored = (int) COPY_STREAMS.invokeExact(h, MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL);
+                    } catch (Throwable t) {
+                        throw rethrow(t);
+                    }
+                    c.arena.close();
                 }
-                c.arena.close();
             }
         }
 
-        void close() {
-            if (h == null) return;
-            try {
-                int ignored = (int) FINALIZE.invokeExact(h);
-            } catch (Throwable t) {
-                throw rethrow(t);
+        /** Refused inside a COPY stream's call of its connection (55000): the
+         *  statement stays (review Q-R29: it was dropped, never finalized). */
+        void close() throws SQLException {
+            synchronized (lock) {
+                if (h == null) return;
+                try {
+                    if ((int) FINALIZE.invokeExact(h) != OK) throw error();
+                } catch (SQLException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+                h = null;
             }
-            h = null;
         }
     }
 }

@@ -27,6 +27,26 @@ void check_interrupts() noexcept
 
 bool interrupted() noexcept { return tl_interrupt.has_value(); }
 
+// A statement suspended (StackSuspend, P6's yields): the regex operation's
+// statement and interrupt are its own, kept aside while another statement of
+// the thread runs (P-R1: the other's match overwrote them; the first polled
+// the other's statement, and one's end left a dangling statement behind).
+RegexThreadState suspend_regex_state() noexcept
+{
+    RegexThreadState s{tl_ctx, std::move(tl_interrupt), tl_ticks};
+    tl_ctx = nullptr;
+    tl_interrupt.reset();
+    tl_ticks = 0;
+    return s;
+}
+
+void resume_regex_state(RegexThreadState&& s) noexcept
+{
+    tl_ctx = s.ctx;
+    tl_interrupt = std::move(s.interrupt);
+    tl_ticks = s.ticks;
+}
+
 bool stack_too_deep() noexcept { return memoria::sql::stack_too_deep(); }
 
 }
@@ -44,7 +64,7 @@ namespace {
 
 // regexp.c's MAX_CACHED_RES, most recently used first.
 constexpr size_t MaxCached = 32;
-thread_local std::vector<std::unique_ptr<Compiled>> tl_cache;
+thread_local std::vector<std::shared_ptr<Compiled>> tl_cache;
 
 // The statement for the operation's interrupt; its error, if one came.
 class Watch {
@@ -77,13 +97,13 @@ void decode(std::string_view s, std::u32string& out)
     }
 }
 
-Expected<const Compiled*> compile(std::string_view pattern, int cflags, Ctx* ctx)
+Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int cflags, Ctx* ctx)
 {
     auto& cache = tl_cache;
     for (size_t i = 0; i < cache.size(); i++) {
         if (cache[i]->cflags == cflags && cache[i]->pattern == pattern) {
             if (i > 0) std::rotate(cache.begin(), cache.begin() + ptrdiff_t(i), cache.begin() + ptrdiff_t(i) + 1);
-            return cache.front().get();
+            return std::shared_ptr<const Compiled>(cache.front());
         }
     }
     std::u32string wide;
@@ -98,13 +118,13 @@ Expected<const Compiled*> compile(std::string_view pattern, int cflags, Ctx* ctx
     if (rc != pgre_raw::OKAY) {
         return sql_error("2201B", std::format("invalid regular expression: {}", pgre_raw::error_text(rc, nullptr)));
     }
-    auto c = std::make_unique<Compiled>();
+    auto c = std::make_shared<Compiled>();
     c->re = re;
     c->pattern = std::string(pattern);
     c->cflags = cflags;
     if (cache.size() >= MaxCached) cache.pop_back();
     cache.insert(cache.begin(), std::move(c));
-    return cache.front().get();
+    return std::shared_ptr<const Compiled>(cache.front());
 }
 
 Expected<bool> execute(const Compiled& re, std::u32string_view text, size_t start, std::span<Span> spans, Ctx* ctx)
@@ -122,11 +142,20 @@ size_t groups(const Compiled& re) noexcept { return pgre_raw::groups(*re.re); }
 
 Expected<bool> matches(std::string_view text, std::string_view pattern, int cflags, Ctx* ctx)
 {
-    LOGOS_TRY(const Compiled* re, compile(pattern, cflags | flag::NOSUB, ctx));
+    LOGOS_TRY(auto re, compile(pattern, cflags | flag::NOSUB, ctx));
+    // The thread's buffer, unless a match of another statement of the thread
+    // is using it (suspended in its yield, P6; P-R1: it was overwritten).
     thread_local std::u32string wide;
-    wide.clear();
-    decode(text, wide);
-    return execute(*re, wide, 0, {}, ctx);
+    thread_local bool wide_in_use = false;
+    std::u32string own;
+    std::u32string& buffer = wide_in_use ? own : wide;
+    const bool took = !wide_in_use;
+    buffer.clear();
+    decode(text, buffer);
+    wide_in_use = true;
+    auto r = execute(*re, buffer, 0, {}, ctx);
+    if (took) wide_in_use = false;
+    return r;
 }
 
 }
@@ -214,7 +243,7 @@ Expected<MatchSet> setup(std::string_view str, std::string_view pattern, const R
     m.str = str;
     decode(str, m.wide);
     const int len = int(m.wide.size());
-    LOGOS_TRY(const Compiled* re, compile(pattern, use_sub ? f.cflags : f.cflags | flag::NOSUB, &ctx));
+    LOGOS_TRY(auto re, compile(pattern, use_sub ? f.cflags : f.cflags | flag::NOSUB, &ctx));
     size_t pmatch_len = 1;
     if (use_sub && groups(*re) > 0) {
         m.npatterns = int(groups(*re));
@@ -281,7 +310,7 @@ Expected<Value> replace(std::string_view src, std::string_view pattern, std::str
         cflags |= flag::NOSUB;
         nmatch = 1;
     }
-    LOGOS_TRY(const Compiled* re, compile(pattern, cflags, &ctx));
+    LOGOS_TRY(auto re, compile(pattern, cflags, &ctx));
     MatchSet m;
     m.str = src;
     decode(src, m.wide);
@@ -566,7 +595,7 @@ Expected<Value> call(Fn fn, std::span<const Value> av, Ctx& ctx)
         }
         case Fn::regex_substring: {
             // textregexsubstr: the first parenthesized subexpression's match, or the whole's.
-            LOGOS_TRY(const Compiled* re, compile(pattern, flag::ADVANCED, &ctx));
+            LOGOS_TRY(auto re, compile(pattern, flag::ADVANCED, &ctx));
             MatchSet m;
             m.str = str;
             decode(str, m.wide);

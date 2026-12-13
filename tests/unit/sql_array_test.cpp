@@ -177,7 +177,7 @@ TEST_CASE("sql arrays: literals, output, casts", "[sql][array]")
     CHECK(state_of(db, "SELECT '{{1,2},{3,4}}'::int[]") == "0A000");
     CHECK(state_of(db, "SELECT '{1,2'::int[]") == "22P02");
     CHECK(state_of(db, "SELECT '{a}'::int[]") == "22P02");
-    CHECK(state_of(db, "CREATE TABLE z(a int[], b text[], r record)") == "0A000");   // a record is not a column's type
+    CHECK(state_of(db, "CREATE TABLE z(a int[], b text[], r record)") == "42P16");   // a record is a pseudo-type (Q-R28), no column's
 }
 
 // F10: a table's column of an array type, kept as its bytes; not a key's nor an index's.

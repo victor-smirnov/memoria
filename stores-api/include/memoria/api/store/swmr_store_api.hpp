@@ -254,6 +254,10 @@ struct SWMRCacheStats {
     // open: the blocks M1 sealed in the cache, the blocks it read again (M2).
     uint64_t m1_sealed{};
     uint64_t m2_rereads{};
+    // A read context's misses its domain's cache served (P3.3).
+    uint64_t domain_hits{};
+    // The cache's bound (docs/msqld-cache-budget-design.md: a server's may change it).
+    uint64_t bound{};
 };
 
 // Inspection of an SWMR store's own structures (docs/datascope-design.md,
@@ -291,6 +295,11 @@ struct SWMRSuperblockInfo {
     uint64_t retired_counters_pos{};
     uint64_t retired_counters_blocks{};
     uint64_t retired_counters_cp{};
+    // The second slot (format 10): a run retired since the last consistency
+    // point while the first waits for the next one.
+    uint64_t retired_counters2_pos{};
+    uint64_t retired_counters2_blocks{};
+    uint64_t retired_counters2_cp{};
     Optional<U8String> metadata;  // the metadata document as SDN text
     U8String metadata_error;      // why it could not be read, when metadata is empty
     U8String description;         // the text the store writes at the start of the block
@@ -478,8 +487,10 @@ enum class SWMRReclamation: uint64_t {
 class SWMRParams {
     Optional<uint64_t> file_size_; // in MB
     uint64_t cache_size_{256ull << 20};
+    uint64_t domain_cache_size_{0};
     bool inspect_{false};
     bool shared_lock_{false};
+    bool read_context_{false};
     SWMRReclamation reclamation_{SWMRReclamation::COUNTERS};
     uint64_t max_file_size_{};  // in MB, 0: no bound
     SWMRTrimPolicy trim_{};
@@ -510,6 +521,20 @@ public:
         return *this;
     }
 
+    // An inspection that is an OLTP store's read context (P3.1): it follows
+    // the live writer's published heads and frees nothing, so it does not
+    // load the writer's eviction queue (whose chain a later consistency
+    // point rewrites under it). An inspection made for checks loads it.
+    SWMRParams& read_context() noexcept {
+        inspect_ = true;
+        read_context_ = true;
+        return *this;
+    }
+
+    bool is_read_context() const noexcept {
+        return read_context_;
+    }
+
     const Optional<uint64_t>& file_size() const noexcept {
         return file_size_;
     }
@@ -524,6 +549,20 @@ public:
 
     uint64_t cache_size() const noexcept {
         return cache_size_;
+    }
+
+    // A read context's (docs/msqld-parallelism-design.md, P3.3): the bound of
+    // its domain's cache, in bytes, the second level its own cache misses go
+    // to, shared by the contexts of the store on the same NUMA node (the
+    // first context that asks makes it with this bound). 0 (the default):
+    // none.
+    SWMRParams& domain_cache_size(uint64_t bytes) noexcept {
+        domain_cache_size_ = bytes;
+        return *this;
+    }
+
+    uint64_t domain_cache_size() const noexcept {
+        return domain_cache_size_;
     }
 
     // The reclamation mode of a store being created; an open takes the
@@ -619,6 +658,52 @@ bool is_lmdb_store(U8StringView path);
 
 
 
+// What an OLTP store shares with its read contexts on other threads
+// (stores/include/memoria/store/swmr/common/oltp_reader_hub.hpp).
+class OLTPReaderHub;
+
+// An OLTP store's cache bounds, in bytes (docs/msqld-cache-budget-design.md):
+// its own block cache, each domain's second level of its read contexts, and
+// each read context's first level. 0: unchanged.
+struct OLTPCacheBounds {
+    uint64_t writer{};
+    uint64_t domain{};
+    uint64_t reader{};
+};
+
+// A read context (docs/msqld-parallelism-design.md, P3.1): an OLTP store's
+// reads on another thread. Opened on its thread (open_oltp_read_context())
+// and used there only: its cache, its IO ring and its fibers are that
+// thread's, as the store's are its own thread's. It reads the consistency
+// points the store published (durable ones), never the store's cache.
+template <typename Profile>
+struct IOLTPReadContext {
+    using ReadOnlySnapshotPtr = SharedPtr<ISWMRStoreReadOnlySnapshot<Profile>>;
+
+    virtual ~IOLTPReadContext() noexcept = default;
+
+    // The last consistency point published. Its blocks, and those of the
+    // context's snapshots still open, are not reused by the writer while
+    // they are open.
+    virtual ReadOnlySnapshotPtr open() = 0;
+
+    // The context's snapshots that were closed let the writer reuse what
+    // only they reached (called between statements; open() does it too).
+    virtual void release() = 0;
+
+    // The sequence of the head it follows.
+    virtual uint64_t sequence() const = 0;
+
+    // The cache's hits and misses, as the store's (ISWMRStore::cache_stats()).
+    virtual Optional<SWMRCacheStats> cache_stats() = 0;
+
+    // The store's bounds for its contexts (IOLTPStore::set_cache_bounds())
+    // applied to this one's cache, if they changed, and its reads from the
+    // device reported to the store. open() does it too; a context that opens
+    // nothing new (no commits) calls it between statements.
+    virtual void apply_cache_bounds() = 0;
+};
+
 // The OLTP store (docs/oltp-store-design.md): SWMRStore's code on one linear
 // branch with QUEUE reclamation, no block counters. open() reads the head,
 // begin() starts the writer.
@@ -660,7 +745,31 @@ struct IOLTPStore: IBasicSWMRStore<Profile> {
     // The blocks commits no longer reach and a live snapshot (a reader's,
     // the head's, the last consistency point's) may still reach.
     virtual uint64_t eviction_queue_blocks() = 0;
+
+    // P3.1: what its read contexts on other threads open with. Asked on
+    // the store's thread; the result may go to any thread.
+    virtual std::shared_ptr<OLTPReaderHub> reader_hub() = 0;
+
+    // Its caches' bounds (docs/msqld-cache-budget-design.md, C2), on the
+    // store's thread: its own cache evicts down to `writer` at once (dirty
+    // blocks written back), the domains' at once, each read context's at
+    // its next apply_cache_bounds().
+    virtual void set_cache_bounds(const OLTPCacheBounds& bounds) = 0;
+
+    // The blocks read from the device, by the store and its read contexts
+    // (C3: what a server divides its budget by), on the store's thread.
+    virtual uint64_t device_reads() = 0;
+    // The bytes its caches hold: its own, its domains', its contexts' (as
+    // each last reported at apply_cache_bounds()); on the store's thread.
+    virtual uint64_t cache_resident_bytes() = 0;
+    // Its own cache's statistics (not its read contexts'); none: closed.
+    virtual Optional<SWMRCacheStats> cache_stats() = 0;
 };
+
+// A read context of the store behind `hub`, on the calling thread (P3.1).
+// params: its cache's size (cache_size()); the rest is the store's.
+SharedPtr<IOLTPReadContext<CoreApiProfile>> open_oltp_read_context(std::shared_ptr<OLTPReaderHub> hub,
+                                                                   const SWMRParams& params = SWMRParams());
 
 SharedPtr<IOLTPStore<CoreApiProfile>> create_oltp_store(U8StringView path, const SWMRParams& params);
 SharedPtr<IOLTPStore<CoreApiProfile>> open_oltp_store(U8StringView path, const SWMRParams& params = SWMRParams());

@@ -21,7 +21,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <format>
 #include <string>
+#include <thread>
+
+#include <unistd.h>
 
 using namespace memoria;
 using namespace memoria::sql;
@@ -256,7 +261,8 @@ TEST_CASE("sql session: cursors' lives", "[sql][session][cursor]")
     CHECK(rows_of(db, "SELECT name, statement, is_holdable, is_binary, is_scrollable FROM pg_cursors ORDER BY name")
           == "h|DECLARE h CURSOR WITH HOLD FOR SELECT id FROM ct WHERE id > 3 ORDER BY id|t|f|t;"
              "w|DECLARE w CURSOR WITHOUT HOLD FOR SELECT 1 AS one|f|f|t (SELECT 2)");
-    CHECK(rows_of(db, "SELECT creation_time <= now(), creation_time > now() - interval '1 minute' FROM pg_cursors LIMIT 1") == "t|t (SELECT 1)");
+    // now() is the transaction's (Q-R35): not after the cursor's creation.
+    CHECK(rows_of(db, "SELECT creation_time >= now(), creation_time < now() + interval '1 minute' FROM pg_cursors LIMIT 1") == "t|t (SELECT 1)");
     REQUIRE(db.exec("COMMIT"));
     // At the commit: WITHOUT HOLD closed, WITH HOLD kept.
     CHECK(rows_of(db, "SELECT name FROM pg_cursors") == "h (SELECT 1)");
@@ -457,4 +463,115 @@ TEST_CASE("sql session: LISTEN and NOTIFY", "[sql][session][notify]")
     REQUIRE(db.exec("NOTIFY ch, 'after'"));
     CHECK(woken == 1);
     CHECK(second.take_notifications().empty());
+}
+
+// P-R10 (docs/parallelism-review.md): pg_sleep waits, a cancel and
+// statement_timeout end it; pg_cancel_backend, pg_terminate_backend of the
+// session itself fail its statement as PostgreSQL's (57014, 57P01); of no
+// session: false and a WARNING. An embedded database's sessions all have the
+// process's pid (pg_backend_pid): one of them is the session itself.
+TEST_CASE("sql session: pg_sleep and signals to sessions", "[sql][session][interrupt]")
+{
+    using namespace std::chrono_literals;
+    auto db = open_db();
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(failure(db, "SELECT pg_sleep(0.2), pg_sleep(NULL), pg_sleep(-1), pg_sleep('NaN')").state == "none");
+    CHECK(std::chrono::steady_clock::now() - t0 >= 200ms);
+
+    auto intr = db.interrupt();
+    t0 = std::chrono::steady_clock::now();
+    std::thread canceller([intr] {
+        std::this_thread::sleep_for(100ms);
+        intr->request();
+    });
+    const auto cancelled = failure(db, "SELECT pg_sleep(30)");
+    canceller.join();
+    CHECK(cancelled.state == "57014");
+    CHECK(cancelled.message == "canceling statement due to user request");
+    REQUIRE(db.exec("SET statement_timeout = 50"));
+    const auto timed_out = failure(db, "SELECT pg_sleep(30)");
+    REQUIRE(db.exec("SET statement_timeout = 0"));
+    CHECK(timed_out.state == "57014");
+    CHECK(timed_out.message == "canceling statement due to statement timeout");
+    CHECK(std::chrono::steady_clock::now() - t0 < 5s);
+
+    const auto self_cancel = failure(db, "SELECT pg_cancel_backend(pg_backend_pid())");
+    CHECK(self_cancel.state == "57014");
+    const auto self_terminate = failure(db, "SELECT pg_terminate_backend(pg_backend_pid())");
+    CHECK(self_terminate.state == "57P01");
+    CHECK(self_terminate.message == "terminating connection due to administrator command");
+
+    CHECK(notices_of(db, "SELECT pg_cancel_backend(999999), pg_terminate_backend(999999, 10)")
+          == "WARNING 01000: PID 999999 is not a PostgreSQL backend process\n"
+             "WARNING 01000: PID 999999 is not a PostgreSQL backend process");
+    auto other = db.session();
+    auto pid = other.prepare("SELECT pg_backend_pid()");
+    REQUIRE(pid);
+    REQUIRE(pid->step());
+    const auto other_pid = pid->column(0).i;
+    CHECK(other_pid == ::getpid());
+    CHECK(failure(db, std::format("SELECT pg_cancel_backend({})", other_pid)).state == "57014");
+    CHECK(failure(db, std::format("SELECT pg_terminate_backend({}, -1)", other_pid)).state == "22023");
+    CHECK(failure(db, "SELECT pg_sleep('x')").state == "22P02");
+}
+
+// docs/msqld-databases-design.md, D3, D5: CREATE, DROP, ALTER DATABASE are a
+// server's: without one 0A000; their options checked by the engine; with a
+// server's hooks they reach it (DROP's IF EXISTS a notice when it had none),
+// and pg_database, pg_stat_activity list its databases.
+TEST_CASE("sql session: a server's databases", "[sql][session][databases]")
+{
+    auto db = open_db();
+    const auto none = failure(db, "CREATE DATABASE x");
+    CHECK(none.state == "0A000");
+    CHECK(none.message == "CREATE DATABASE needs a server of many databases");
+    CHECK(failure(db, "DROP DATABASE x").state == "0A000");
+    CHECK(failure(db, "ALTER DATABASE x RENAME TO y").state == "0A000");
+    CHECK(failure(db, "CREATE DATABASE x bogus 1").message == "option \"bogus\" not recognized");
+    CHECK(failure(db, "CREATE DATABASE x bogus 1").position == 19);
+    CHECK(failure(db, "CREATE DATABASE x TEMPLATE a TEMPLATE b").message == "conflicting or redundant options");
+    CHECK(failure(db, "CREATE DATABASE x ENCODING 'LATIN1'").state == "0A000");
+    CHECK(failure(db, "CREATE DATABASE x LOCALE 'en_US.UTF-8'").state == "0A000");
+    CHECK(failure(db, "CREATE DATABASE x IS_TEMPLATE true").state == "0A000");
+    CHECK(failure(db, "CREATE DATABASE x CONNECTION LIMIT 5").state == "0A000");
+    CHECK(failure(db, "CREATE DATABASE x TABLESPACE nope").state == "42704");
+    CHECK(failure(db, "DROP DATABASE x WITH (nope)").message == "unrecognized DROP DATABASE option \"nope\"");
+    REQUIRE(db.exec("BEGIN"));
+    CHECK(failure(db, "DROP DATABASE x").message == "DROP DATABASE cannot run inside a transaction block");
+    REQUIRE(db.exec("ROLLBACK"));
+    // "database" is still a name.
+    REQUIRE(db.exec("CREATE TABLE database(database int)"));
+    CHECK(failure(db, "SELECT database FROM database").state == "none");
+
+    // A server: its hooks called, its databases listed.
+    std::vector<std::string> calls;
+    auto other = std::make_shared<Database>(db.session());
+    Database::ServerHooks hooks;
+    hooks.databases = [&] {
+        return std::vector<Database::DatabaseRow>{{"postgres", 5, nullptr}, {"two", 16384, other}};
+    };
+    hooks.create_database = [&](int32_t, const std::string& name, const std::string& templ) -> Expected<void> {
+        calls.push_back("create " + name + " " + templ);
+        return {};
+    };
+    hooks.drop_database = [&](int32_t, const std::string& name, bool force) -> Expected<bool> {
+        calls.push_back("drop " + name + (force ? " force" : ""));
+        return name == "two";
+    };
+    hooks.rename_database = [&](int32_t, const std::string& name, const std::string& target) -> Expected<void> {
+        calls.push_back("rename " + name + " " + target);
+        return {};
+    };
+    db.set_server_hooks(std::move(hooks));
+    db.set_name("postgres");
+    REQUIRE(db.exec("CREATE DATABASE \"New\" WITH TEMPLATE = two OWNER me; CREATE DATABASE n2 TEMPLATE template0"));
+    REQUIRE(db.exec("DROP DATABASE two (FORCE); ALTER DATABASE a RENAME TO b"));
+    CHECK(notices_of(db, "DROP DATABASE IF EXISTS gone") == "NOTICE 00000: database \"gone\" does not exist, skipping");
+    CHECK(failure(db, "DROP DATABASE gone").state == "3D000");
+    CHECK(calls == std::vector<std::string>{"create New two", "create n2 template0", "drop two force", "rename a b", "drop gone", "drop gone"});
+    auto st = db.prepare("SELECT string_agg(oid || ':' || datname, ',' ORDER BY oid), current_database() FROM pg_database");
+    REQUIRE(st);
+    REQUIRE(st->step());
+    CHECK(std::string(st->column(0).s) == "5:postgres,16384:two");
+    CHECK(std::string(st->column(1).s) == "postgres");
 }

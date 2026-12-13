@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 #include <cerrno>
@@ -113,6 +114,13 @@ Expected<void> TcpStream::shutdown()
         }
     }
     return {};
+}
+
+bool TcpStream::peer_gone() const noexcept
+{
+    if (fd_ < 0 || aborted_) return false;
+    pollfd p{fd_, POLLRDHUP, 0};
+    return ::poll(&p, 1, 0) == 1 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
 }
 
 void TcpStream::abort() noexcept

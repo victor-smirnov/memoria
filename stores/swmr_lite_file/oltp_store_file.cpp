@@ -19,6 +19,7 @@
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
 #include <memoria/store/swmr/block/swmr_file_store.hpp>
 
+#include <sched.h>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -209,6 +210,217 @@ public:
     uint64_t eviction_queue_blocks() override {
         return store_->eviction_queue_blocks();
     }
+
+    std::shared_ptr<OLTPReaderHub> reader_hub() override {
+        return store_->reader_hub(store_->file_name().to_std_string());
+    }
+
+    void set_cache_bounds(const OLTPCacheBounds& bounds) override {
+        if (bounds.writer && store_->is_attached()) {
+            auto& cache = store_->block_cache();
+            cache.set_bound(swmr_cache_bound(bounds.writer));
+            if (auto r = cache.shrink(); !r) {
+                throw_error(std::move(r.error()));
+            }
+        }
+        if (bounds.reader || bounds.domain) {
+            reader_hub()->set_cache_bounds(bounds.reader, bounds.domain);
+        }
+    }
+
+    Optional<SWMRCacheStats> cache_stats() override {
+        return store_->is_attached() ? store_->cache_stats() : Optional<SWMRCacheStats>{};
+    }
+
+    uint64_t cache_resident_bytes() override {
+        const uint64_t own = store_->is_attached() ? store_->block_cache().resident_bytes() : 0;
+        return own + reader_hub()->resident_bytes();
+    }
+
+    uint64_t device_reads() override {
+        const auto own = store_->is_attached() ? store_->block_cache().stats().misses : 0;
+        return own + reader_hub()->device_reads();
+    }
+};
+
+namespace {
+
+// The NUMA node of the core the calling thread runs on (P3.3: its domain),
+// from /sys/devices/system/node; 0 without that information.
+int current_numa_node()
+{
+    static const std::vector<int> node_of_cpu = [] {
+        std::vector<int> map;
+        std::error_code ec;
+        const std::filesystem::path root("/sys/devices/system/node");
+        for (const auto& entry: std::filesystem::directory_iterator(root, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (!name.starts_with("node") || name.size() == 4) continue;
+            const int node = std::atoi(name.c_str() + 4);
+            std::ifstream in(entry.path() / "cpulist");
+            std::string list;
+            std::getline(in, list);
+            // "0-7,16-23"
+            size_t i = 0;
+            while (i < list.size()) {
+                size_t end = list.find(',', i);
+                if (end == std::string::npos) end = list.size();
+                const std::string item = list.substr(i, end - i);
+                const auto dash = item.find('-');
+                const int from = std::atoi(item.c_str());
+                const int to = dash == std::string::npos ? from : std::atoi(item.c_str() + dash + 1);
+                if (from >= 0 && to >= from && to < 65536) {
+                    if (map.size() <= size_t(to)) map.resize(size_t(to) + 1, 0);
+                    for (int c = from; c <= to; c++) map[size_t(c)] = node;
+                }
+                i = end + 1;
+            }
+        }
+        return map;
+    }();
+    const int cpu = sched_getcpu();
+    return cpu >= 0 && size_t(cpu) < node_of_cpu.size() ? node_of_cpu[size_t(cpu)] : 0;
+}
+
+}
+
+// A read context (docs/msqld-parallelism-design.md, P3.1): an inspection
+// open of the store's file on this thread, following the heads the store
+// publishes. Its announcement (the hub's slot) is set before the head it
+// names is read: the writer frees nothing an announced head reaches.
+class OLTPReadContextImpl final: public IOLTPReadContext<ApiProfileT> {
+    std::shared_ptr<OLTPReaderHub> hub_;
+    std::shared_ptr<OLTPReaderHub::Slot> slot_;   // before hub_ is released
+    SharedPtr<StoreT> store_;
+    uint64_t followed_{};
+    // P3.3, P3.4: the second level, the domain's: the thread's domain (set
+    // by what bound it, msqld), else the node it runs on. A thread moved to
+    // another domain takes that one's at its next open().
+    std::shared_ptr<store::DomainCache> domain_;
+    int domain_key_{-1};
+    uint64_t domain_bound_{};
+    // The hub's bounds applied, and the device reads reported (C2, C3).
+    uint64_t bounds_generation_{};
+    uint64_t reads_reported_{};
+
+    static int domain_key()
+    {
+        const int d = store::current_domain();
+        return d >= 0 ? d : -2 - current_numa_node();   // a server's keys are its own, >= 0
+    }
+
+    void take_domain()
+    {
+        if (!domain_bound_) return;
+        domain_key_ = domain_key();
+        auto d = hub_->domain(domain_key_, domain_bound_);
+        store_->block_cache().set_domain(d.get());
+        domain_ = std::move(d);   // the one before let go after
+    }
+
+    // The head to open: announced with the snapshots in use, then checked
+    // to be still the published one (else announced again).
+    OLTPReaderHub::Head announce()
+    {
+        const uint64_t in_use = store_ ? store_->oldest_in_use() : OLTPReaderHub::NONE;
+        for (;;) {
+            const auto head = hub_->head();
+            slot_->oldest.store(std::min(in_use, head.sequence), std::memory_order_seq_cst);
+            if (hub_->published_sequence() == head.sequence) {
+                return head;
+            }
+        }
+    }
+
+    // To `head`: the positions the writer freed since the head followed
+    // leave the cache first (one of them may hold a block of `head`).
+    void follow(const OLTPReaderHub::Head& head)
+    {
+        if (head.sequence == followed_) {
+            return;
+        }
+        std::vector<OLTPReaderHub::Run> runs;
+        hub_->for_each_freed(followed_, head.sequence, [&](const OLTPReaderHub::Run& r) { runs.push_back(r); });
+        store_->discard_cached(runs);
+        store_->follow_consistency_point(head.superblock_pos, head.file_size);
+        followed_ = head.sequence;
+        slot_->followed.store(followed_, std::memory_order_seq_cst);
+    }
+
+public:
+    OLTPReadContextImpl(std::shared_ptr<OLTPReaderHub> hub, const SWMRParams& params):
+        hub_(std::move(hub))
+    {
+        slot_ = hub_->add_slot(OLTPReaderHub::NONE);
+        const auto head = announce();
+        // The file's header may name a later consistency point (written, not
+        // yet published) or one rolled back: the published one is followed.
+        SWMRParams inspect = params;
+        inspect.read_context();
+        store_ = MakeShared<StoreT>(U8String(hub_->path()), inspect);
+        store_->do_open_store();
+        if (MMA_UNLIKELY(!store_->is_queue_mode())) {
+            MEMORIA_MAKE_GENERIC_ERROR("{} is not an OLTP store", hub_->path()).do_throw();
+        }
+        followed_ = store_->head_sequence_id();
+        slot_->followed.store(std::min(followed_, head.sequence), std::memory_order_seq_cst);
+        domain_bound_ = params.domain_cache_size();
+        take_domain();
+        follow(head);
+    }
+
+    ~OLTPReadContextImpl() noexcept override
+    {
+        try {
+            if (store_) {
+                store_->close();
+            }
+        }
+        catch (...) {}
+        store_.reset();
+        slot_.reset();
+    }
+
+    void apply_cache_bounds() override
+    {
+        auto& cache = store_->block_cache();
+        if (const auto g = hub_->bounds_generation(); g != bounds_generation_) {
+            bounds_generation_ = g;
+            if (const auto b = hub_->reader_bound()) {
+                cache.set_bound(swmr_cache_bound(b));
+                (void)cache.shrink();   // a context's blocks are never dirty
+            }
+        }
+        const uint64_t misses = cache.stats().misses;
+        if (misses != reads_reported_) {
+            hub_->add_device_reads(misses - reads_reported_);
+            reads_reported_ = misses;
+        }
+        slot_->resident.store(cache.resident_bytes(), std::memory_order_relaxed);
+    }
+
+    ReadOnlySnapshotPtr open() override
+    {
+        apply_cache_bounds();
+        if (domain_bound_ && domain_key() != domain_key_) take_domain();
+        const auto head = announce();
+        follow(head);
+        return store_->open();
+    }
+
+    void release() override
+    {
+        const uint64_t in_use = store_->oldest_in_use();
+        slot_->oldest.store(in_use, std::memory_order_seq_cst);
+    }
+
+    uint64_t sequence() const override {
+        return followed_;
+    }
+
+    Optional<SWMRCacheStats> cache_stats() override {
+        return store_->cache_stats();
+    }
 };
 
 }
@@ -238,6 +450,12 @@ SharedPtr<IOLTPStore<ApiProfileT>> open_oltp_store(U8StringView path, const SWMR
     }
 
     return MakeShared<OLTPStoreImpl>(ptr);
+}
+
+SharedPtr<IOLTPReadContext<ApiProfileT>> open_oltp_read_context(std::shared_ptr<OLTPReaderHub> hub,
+                                                                const SWMRParams& params)
+{
+    return MakeShared<OLTPReadContextImpl>(std::move(hub), params);
 }
 
 bool is_oltp_store(U8StringView path)

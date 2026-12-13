@@ -30,6 +30,18 @@
 namespace memoria::sql {
 
 namespace {
+// The UTF-8 character at `i` (an error message's: Q-R36, one byte of it was
+// printed, which is no text).
+std::string_view utf8_char_at(std::string_view s, size_t i) noexcept
+{
+    const auto b = uint8_t(s[i]);
+    const size_t n = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
+    return s.substr(i, std::min(n, s.size() - i));
+}
+}
+
+
+namespace {
 
 Unexpected err(std::string_view state, std::string message)
 {
@@ -57,14 +69,15 @@ std::string lower_trim(std::string_view s)
     return r;
 }
 
-// A date's or time's text as ParseDateTime reads it: punctuation that is no
-// part of a field (a quote, a comma, a parenthesis, ...) only separates
-// ("'2022-07-04'" is 2022-07-04); '.', '-', '+', ':', '/', '_' and '@' are kept.
+// A date's, time's or interval's text as ParseDateTime reads it: punctuation
+// that is no part of a field (a quote, a comma, a parenthesis, '@', '_', ...)
+// only separates ("'2022-07-04'" is 2022-07-04; Q-R30: '@' and '_' too, and an
+// interval's); '.', '-', '+', ':' and '/' are kept.
 std::string datetime_text(std::string_view s)
 {
     std::string r(s);
     for (auto& c: r) {
-        if (std::string_view("'\",;!?()[]{}<>|`~=#$%&*^\\").find(c) != std::string_view::npos) c = ' ';
+        if (std::string_view("'\",;!?()[]{}<>|`~=#$%&*^\\@_").find(c) != std::string_view::npos) c = ' ';
     }
     return lower_trim(r);
 }
@@ -166,7 +179,8 @@ bool time_of(Cur& c, int64_t& us, bool& range)
         // M:S.f is not PostgreSQL's time; H:M only.
         return false;
     }
-    if (m > 59 || s > 59 || h > 24 || (h == 24 && (m || s || f))) range = true;
+    // A leap second, :60, PostgreSQL's: the next minute (Q-R35: 22008).
+    if (m > 59 || s > 60 || (s == 60 && f) || h > 24 || (h == 24 && (m || s || f))) range = true;
     us = h * USECS_PER_HOUR + m * USECS_PER_MINUTE + s * USECS_PER_SEC + f;
     return true;
 }
@@ -234,12 +248,36 @@ Expected<Fields> datetime_of(std::string_view text, std::string_view type)
     Fields f;
     int64_t y, m, d;
     size_t nd = 0;
-    if (!c.number(y, &nd) || !c.eat('-')) return bad();
-    // A year of one or two digits is PostgreSQL's month or day (DateStyle
-    // MDY: '01-02-03' is 2003-01-02): refused, not year 1 (Q-R13).
-    if (nd < 3) return range();
-    if (!c.number(m, &nd) || nd > 2 || !c.eat('-')) return bad();
-    if (!c.number(d, &nd) || nd > 2) return bad();
+    if (!c.number(y, &nd)) return bad();
+    // A date's fields are separated by '-', '/', '.' or punctuation (ParseDateTime,
+    // DecodeDate; Q-R30: '2022/07/04', '2022.07.04', '2022_07_04' were refused).
+    auto sep = [&] {
+        if (c.eat('-') || c.eat('/') || c.eat('.')) return true;
+        const size_t at = c.p;
+        c.spaces();
+        if (c.p > at && is_digit(c.peek())) return true;
+        c.p = at;
+        return false;
+    };
+    const char after = c.peek();
+    if ((nd == 8 || nd == 6) && (after == '\0' || after == 't' || std::isspace(static_cast<unsigned char>(after)))) {
+        // YYYYMMDD and YYMMDD (DecodeNumberField; a two-digit year is 1970..2069).
+        d = y % 100;
+        m = y / 100 % 100;
+        y /= 10000;
+        if (nd == 6) y += y < 70 ? 2000 : 1900;
+    }
+    else {
+        // An hour's field ('2022:07:04'): PostgreSQL's time, out of range.
+        if (after == ':') return range();
+        if (!sep()) return bad();
+        // A year of one or two digits is PostgreSQL's month or day (DateStyle
+        // MDY: '01-02-03' is 2003-01-02): refused, not year 1 (Q-R13).
+        // With another separator ('1.5') it is not a date.
+        if (nd < 3) return after == '-' ? range() : bad();
+        if (!c.number(m, &nd) || nd > 2 || !sep()) return bad();
+        if (!c.number(d, &nd) || nd > 2) return bad();
+    }
     bool out = false;
     const bool iso_t = c.eat('t');
     if (iso_t || std::isspace(static_cast<unsigned char>(c.peek()))) {
@@ -490,10 +528,10 @@ Expected<std::string> hex_decode(std::string_view h)
             continue;
         }
         const int a = val(c);
-        if (a < 0) return err("22023", std::format("invalid hexadecimal digit: \"{}\"", c));
+        if (a < 0) return err("22023", std::format("invalid hexadecimal digit: \"{}\"", utf8_char_at(h, i)));
         if (i + 1 >= h.size()) return err("22023", "invalid hexadecimal data: odd number of digits");
         const int b = val(h[i + 1]);
-        if (b < 0) return err("22023", std::format("invalid hexadecimal digit: \"{}\"", h[i + 1]));
+        if (b < 0) return err("22023", std::format("invalid hexadecimal digit: \"{}\"", utf8_char_at(h, i + 1)));
         r.push_back(char(a * 16 + b));
         i += 2;
     }
@@ -597,7 +635,7 @@ Expected<int64_t> parse_timestamp(std::string_view text, bool tz)
 
 Expected<Interval> parse_interval(std::string_view text)
 {
-    const std::string s = lower_trim(text);
+    const std::string s = datetime_text(text);
     auto bad = [&] { return err("22007", std::format("invalid input syntax for type interval: \"{}\"", text)); };
     __int128 months = 0, days = 0, us = 0;
     // A number's whole part and fraction applied with a unit.
@@ -741,7 +779,7 @@ Expected<Interval> parse_interval(std::string_view text)
                         if (!c.number(sec, &nd) || nd > 2) return bad();
                     }
                     if (c.eat('.')) f = c.micros();
-                    if (m > 59 || sec > 59) return err("22015", std::format("interval field value out of range: \"{}\"", text));
+                    if (m > 59 || sec > 60) return err("22015", std::format("interval field value out of range: \"{}\"", text));
                     const __int128 t = __int128(h) * USECS_PER_HOUR + m * USECS_PER_MINUTE + sec * USECS_PER_SEC + f;
                     us += sign == '-' ? -t : t;
                     any = true;
@@ -1039,10 +1077,25 @@ Expected<Interval> age(int64_t a, int64_t b)
     return Interval{((h * 60 + mi) * 60 + s) * USECS_PER_SEC + f, int32_t(d), int32_t(months)};
 }
 
-Interval justify_days(Interval v) noexcept
+// PostgreSQL's interval_justify_*: each step's int32 overflow is 22008
+// (Q-R35: they wrapped silently).
+namespace {
+
+bool add32(int32_t& x, int64_t d) noexcept
 {
-    v.months += v.days / 30;
-    v.days %= 30;
+    const int64_t r = int64_t(x) + d;
+    if (r < INT32_MIN || r > INT32_MAX) return false;
+    x = int32_t(r);
+    return true;
+}
+
+}
+
+Expected<Interval> justify_days(Interval v)
+{
+    const int32_t wholemonth = v.days / 30;
+    v.days -= wholemonth * 30;
+    if (!add32(v.months, wholemonth)) return iv_range();
     if (v.months > 0 && v.days < 0) {
         v.days += 30;
         v.months--;
@@ -1054,10 +1107,11 @@ Interval justify_days(Interval v) noexcept
     return v;
 }
 
-Interval justify_hours(Interval v) noexcept
+Expected<Interval> justify_hours(Interval v)
 {
-    v.days += int32_t(v.us / USECS_PER_DAY);
-    v.us %= USECS_PER_DAY;
+    const int64_t wholeday = v.us / USECS_PER_DAY;
+    v.us -= wholeday * USECS_PER_DAY;
+    if (!add32(v.days, wholeday)) return iv_range();
     if (v.days > 0 && v.us < 0) {
         v.us += USECS_PER_DAY;
         v.days--;
@@ -1069,18 +1123,21 @@ Interval justify_hours(Interval v) noexcept
     return v;
 }
 
-Interval justify_interval(Interval v) noexcept
+Expected<Interval> justify_interval(Interval v)
 {
+    // Pre-justify days when they and the time have the same sign: the days
+    // part can then only grow by the time's whole days.
     if ((v.days > 0 && v.us > 0) || (v.days < 0 && v.us < 0)) {
-        const int32_t wm = v.days / 30;
-        v.days -= wm * 30;
-        v.months += wm;
+        const int32_t wholemonth = v.days / 30;
+        v.days -= wholemonth * 30;
+        if (!add32(v.months, wholemonth)) return iv_range();
     }
-    v.days += int32_t(v.us / USECS_PER_DAY);
-    v.us %= USECS_PER_DAY;
-    const int32_t wm = v.days / 30;
-    v.days -= wm * 30;
-    v.months += wm;
+    const int64_t wholeday = v.us / USECS_PER_DAY;
+    v.us -= wholeday * USECS_PER_DAY;
+    if (!add32(v.days, wholeday)) return iv_range();
+    const int32_t wholemonth = v.days / 30;
+    v.days -= wholemonth * 30;
+    if (!add32(v.months, wholemonth)) return iv_range();
     if (v.months > 0 && (v.days < 0 || (v.days == 0 && v.us < 0))) {
         v.days += 30;
         v.months--;
@@ -1297,7 +1354,8 @@ Expected<std::string> decode_bytes(std::string_view text, std::string_view forma
         std::string r;
         uint32_t acc = 0;
         int bits = 0, pad = 0;
-        for (char ch: text) {
+        for (size_t at = 0; at < text.size(); at++) {
+            const char ch = text[at];
             if (ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r') continue;
             if (ch == '=') {
                 pad++;
@@ -1305,7 +1363,7 @@ Expected<std::string> decode_bytes(std::string_view text, std::string_view forma
             }
             const char* p = std::strchr(B64, ch);
             if (!p || !ch || pad) {
-                return err("22023", std::format("invalid symbol \"{}\" found while decoding base64 sequence", ch));
+                return err("22023", std::format("invalid symbol \"{}\" found while decoding base64 sequence", utf8_char_at(text, at)));
             }
             acc = acc << 6 | uint32_t(p - B64);
             bits += 6;

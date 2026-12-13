@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/sql/value.hpp>
+#include <memoria/sql/datetime.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
 #include <memoria/sql/json.hpp>
@@ -230,6 +231,140 @@ int64_t round_time(int64_t us, int32_t mod) noexcept
     const int64_t k = scale[mod];
     const int64_t q = us >= 0 ? (us + k / 2) / k : -((-us + k / 2) / k);
     return q * k;
+}
+
+namespace {
+size_t u8_len(uint8_t b) noexcept
+{
+    return b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
+}
+
+bool in_chars(std::string_view c, std::string_view chars) noexcept
+{
+    for (size_t i = 0; i < chars.size();) {
+        const size_t n = std::min(u8_len(uint8_t(chars[i])), chars.size() - i);
+        if (chars.substr(i, n) == c) return true;
+        i += n;
+    }
+    return false;
+}
+}
+
+std::string_view trim_chars(std::string_view s, std::string_view chars, bool left, bool right) noexcept
+{
+    if (left) {
+        while (!s.empty()) {
+            const size_t n = std::min(u8_len(uint8_t(s[0])), s.size());
+            if (!in_chars(s.substr(0, n), chars)) break;
+            s.remove_prefix(n);
+        }
+    }
+    if (right) {
+        while (!s.empty()) {
+            size_t k = s.size() - 1;
+            while (k > 0 && (uint8_t(s[k]) & 0xC0) == 0x80 && s.size() - k < 4) k--;
+            if (!in_chars(s.substr(k), chars)) break;
+            s.remove_suffix(s.size() - k);
+        }
+    }
+    return s;
+}
+
+int32_t iv_mod(IvRange r, int32_t precision) noexcept
+{
+    if (r == IvRange::none) return precision;
+    return (int32_t(r) << 16) | (precision < 0 ? 0xFFFF : precision);
+}
+
+IvRange iv_range_of(int32_t mod) noexcept
+{
+    return mod < 0x10000 ? IvRange::none : IvRange(mod >> 16);
+}
+
+int32_t iv_precision_of(int32_t mod) noexcept
+{
+    if (mod < 0x10000) return mod;
+    return (mod & 0xFFFF) == 0xFFFF ? -1 : (mod & 0xFFFF);
+}
+
+namespace {
+constexpr std::string_view IvRangeNames[] = {
+    "", "year", "month", "day", "hour", "minute", "second", "year to month", "day to hour", "day to minute",
+    "day to second", "hour to minute", "hour to second", "minute to second"};
+
+// The range's lowest field: 1 year .. 6 second.
+int lowest_field(IvRange r) noexcept
+{
+    switch (r) {
+        case IvRange::year: return 1;
+        case IvRange::month: case IvRange::year_month: return 2;
+        case IvRange::day: return 3;
+        case IvRange::hour: case IvRange::day_hour: return 4;
+        case IvRange::minute: case IvRange::day_minute: case IvRange::hour_minute: return 5;
+        default: return 6;
+    }
+}
+}
+
+std::string_view iv_range_name(IvRange r) noexcept
+{
+    const auto i = size_t(r);
+    return i < std::size(IvRangeNames) ? IvRangeNames[i] : std::string_view{};
+}
+
+std::optional<IvRange> iv_range_named(std::string_view name) noexcept
+{
+    for (size_t i = 1; i < std::size(IvRangeNames); i++) {
+        if (IvRangeNames[i] == name) return IvRange(i);
+    }
+    return std::nullopt;
+}
+
+Interval iv_restrict(Interval v, int32_t mod) noexcept
+{
+    const IvRange r = iv_range_of(mod);
+    if (r != IvRange::none) {
+        switch (lowest_field(r)) {
+            case 1: v.months = v.months / 12 * 12; v.days = 0; v.us = 0; break;
+            case 2: v.days = 0; v.us = 0; break;
+            case 3: v.us = 0; break;
+            case 4: v.us = v.us / USECS_PER_HOUR * USECS_PER_HOUR; break;
+            case 5: v.us = v.us / USECS_PER_MINUTE * USECS_PER_MINUTE; break;
+            default: break;
+        }
+    }
+    v.us = round_time(v.us, iv_precision_of(mod));
+    return v;
+}
+
+std::string iv_text_for(std::string_view text, int32_t mod)
+{
+    const IvRange r = iv_range_of(mod);
+    if (r == IvRange::none) return std::string(text);
+    size_t a = 0, b = text.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(text[a]))) a++;
+    while (b > a && std::isspace(static_cast<unsigned char>(text[b - 1]))) b--;
+    const std::string_view t = text.substr(a, b - a);
+    // A bare number: [+-]digits[.digits]
+    size_t i = 0;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) i++;
+    const size_t d0 = i;
+    while (i < t.size() && std::isdigit(static_cast<unsigned char>(t[i]))) i++;
+    if (i < t.size() && t[i] == '.') {
+        i++;
+        while (i < t.size() && std::isdigit(static_cast<unsigned char>(t[i]))) i++;
+    }
+    if (i == t.size() && i > d0) {
+        static constexpr std::string_view units[] = {"", " years", " months", " days", " hours", " minutes", " seconds"};
+        return std::string(t) + std::string(units[lowest_field(r)]);
+    }
+    // MINUTE TO SECOND's m:s
+    if (r == IvRange::minute_second && std::count(t.begin(), t.end(), ':') == 1) {
+        const bool neg = !t.empty() && t[0] == '-';
+        const std::string_view body = (neg || (!t.empty() && t[0] == '+')) ? t.substr(1) : t;
+        return std::string(neg ? "-" : "") + "0:" + std::string(body);
+    }
+    return std::string(text);
 }
 
 Expected<int64_t> check_range(TypeId t, int64_t v)
@@ -547,9 +682,8 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             return Value::of_int(t.id, round_time(x, t.mod));
         }
         case TypeId::interval: {
-            LOGOS_TRY(auto x, parse_interval(text));
-            x.us = round_time(x.us, t.mod);
-            return Value::of_interval(x);
+            LOGOS_TRY(auto x, parse_interval(iv_range_of(t.mod) == IvRange::none ? std::string(text) : iv_text_for(text, t.mod)));
+            return Value::of_interval(iv_restrict(x, t.mod));
         }
         case TypeId::bytea: {
             LOGOS_TRY(auto b, parse_bytea(text));
@@ -665,7 +799,7 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
     }
     if (from == to.id && (is_datetime(from) || from == TypeId::interval)) {
         Value r = v;
-        if (from == TypeId::interval) r.iv.us = round_time(r.iv.us, to.mod);
+        if (from == TypeId::interval) r.iv = iv_restrict(r.iv, to.mod);
         else if (from != TypeId::date) r.i = round_time(r.i, to.mod);
         return r;
     }
@@ -681,7 +815,10 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
             if (from == TypeId::date) {
                 if (!date_finite(v.i)) return Value::of_int(to.id, v.i == DATE_NOEND ? TS_NOEND : TS_NOBEGIN);
                 const __int128 x = __int128(v.i) * USECS_PER_DAY;
-                if (x < INT64_MIN || x > INT64_MAX) return make_error(ErrorCode::INVALID_ARGUMENT, "date out of range for timestamp (SQLSTATE 22008)");
+                // PostgreSQL's range, not int64's (Q-R35: 294277-01-01 was taken).
+                if (x < INT64_MIN || x > INT64_MAX || !ts_valid(int64_t(x))) {
+                    return make_error(ErrorCode::INVALID_ARGUMENT, "date out of range for timestamp (SQLSTATE 22008)");
+                }
                 return Value::of_int(to.id, int64_t(x));
             }
             if (from == TypeId::timestamp || from == TypeId::timestamptz) return Value::of_int(to.id, round_time(v.i, to.mod));

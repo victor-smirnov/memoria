@@ -54,6 +54,13 @@ catch_discover_tests(memoria_unit_tests
   PROPERTIES LABELS "unit"
 )
 
+# The SQL engine's tests on the OLTP store (docs/msqld-parallelism-design.md,
+# P0): every in-memory database of theirs an OLTP store in a file of its own;
+# savepoints (0A000 there) and sessions of two threads (the store is one
+# thread's) left out.
+add_test(NAME oltp.sql COMMAND memoria_unit_tests "[sql]~[savepoints]~[threads]")
+set_tests_properties(oltp.sql PROPERTIES TIMEOUT 1500 LABELS "oltp;unit" ENVIRONMENT "MEMORIA_SQL_STORE=oltp")
+
 # The malloc replacement (docs/memory-design.md, step 2) in a program of its
 # own: once malloc has used the CPU heaps they stay started.
 add_executable(memoria_malloc_tests malloc/malloc_test.cpp)

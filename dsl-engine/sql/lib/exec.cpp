@@ -25,6 +25,7 @@
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
 #include "relation.hpp"
+#include <memoria/fibers/fibers.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,12 @@ int interval_sign(Interval v) noexcept
 }
 
 
+// The non-finite inputs of an exact float sum (fsum_add).
+struct FSumSpecial {
+    bool any{};
+    double sum{};
+};
+
 struct AggState {
     int64_t count{};
     __int128 isum{};
@@ -65,7 +72,8 @@ struct AggState {
     Value best;         // its string in the statement's pool
     Row witness;        // dl_min, dl_max: the extremum's row's witnesses
     // Q6's (6.5, R6)
-    __int128 isum2{};   // variances of integers: the sum of squares
+    __int128 isum2{};   // variances of integers: the sum of squares (past 127 bits, the rest in nsum2)
+    bool spilled{};     // nsum2 holds integer squares
     Numeric nsum2{};    // of numerics
     double fsum2{};     // of floats: Youngs-Cramer's Sxx, as PostgreSQL's float8_accum
     bool flag{};        // bool_and, bool_or
@@ -74,31 +82,62 @@ struct AggState {
     // Datalog's sums of floats (sum, mean): exact, Shewchuk's partials (Python's
     // math.fsum), so the result does not depend on the rows' order, which the
     // incremental mode changes (docs/sql-engine-design.md, 5.2.1, V7).
-    std::vector<double> fparts;
+    std::vector<long double> fparts;
+    FSumSpecial fspecial;
 };
 
 namespace {
 
-void fsum_add(std::vector<double>& parts, double& naive, double x)
+// Shewchuk's partials in long double: its exponent's range (15 bits) holds
+// any sum of doubles, so no partial overflows where the sum of the doubles
+// does not (Q-R28: 1e308 + 9e307 - 1e308 was inf; the exact 9e307). The
+// non-finite inputs are summed apart (Python's special_sum).
+void fsum_add(std::vector<long double>& parts, FSumSpecial& special, double v)
 {
-    naive += x;
-    if (!std::isfinite(x) || !std::isfinite(naive)) return;   // the naive sum is the result then
+    if (!std::isfinite(v)) {
+        special.any = true;
+        special.sum += v;
+        return;
+    }
+    long double x = v;
     size_t i = 0;
-    for (double y: parts) {
-        if (std::abs(x) < std::abs(y)) std::swap(x, y);
-        const double hi = x + y;
-        const double lo = y - (hi - x);
-        if (lo != 0.0) parts[i++] = lo;
+    for (long double y: parts) {
+        if (std::fabs(x) < std::fabs(y)) std::swap(x, y);
+        const long double hi = x + y;
+        const long double lo = y - (hi - x);
+        if (lo != 0.0L) parts[i++] = lo;
         x = hi;
     }
     parts.resize(i);
     parts.push_back(x);
 }
 
-// The partials' sum, correctly rounded (half to even).
-double fsum_result(const std::vector<double>& parts, double naive)
+// The partials' sum as a double, correctly rounded (half to even): each
+// long double partial split into two doubles exactly, those summed by
+// Shewchuk's algorithm in double. A partial beyond the doubles' range is the
+// sum's overflow (the others are below its ulp).
+double fsum_result(const std::vector<long double>& lparts, const FSumSpecial& special)
 {
-    if (!std::isfinite(naive)) return naive;
+    if (special.any) return special.sum;
+    std::vector<double> parts;
+    for (long double p: lparts) {
+        const double d1 = double(p);
+        if (std::isinf(d1)) return d1;
+        const double d2 = double(p - static_cast<long double>(d1));
+        for (double x: {d2, d1}) {
+            if (x == 0.0) continue;
+            size_t i = 0;
+            for (double y: parts) {
+                if (std::abs(x) < std::abs(y)) std::swap(x, y);
+                const double hi = x + y;
+                const double lo = y - (hi - x);
+                if (lo != 0.0) parts[i++] = lo;
+                x = hi;
+            }
+            parts.resize(i);
+            parts.push_back(x);
+        }
+    }
     size_t n = parts.size();
     if (n == 0) return 0.0;
     double hi = parts[--n], lo = 0.0;
@@ -115,6 +154,17 @@ double fsum_result(const std::vector<double>& parts, double naive)
         if (y == x - hi) hi = x;
     }
     return hi;
+}
+
+// The mean: the sum over the count; a sum beyond the doubles' range divided
+// in long double (Q-R28: the mean of 1e308 and 1.7e308 was inf).
+double fmean_result(const std::vector<long double>& parts, const FSumSpecial& special, int64_t count)
+{
+    const double sum = fsum_result(parts, special);
+    if (special.any || std::isfinite(sum)) return sum / double(count);
+    long double total = 0;
+    for (long double p: parts) total += p;
+    return double(total / static_cast<long double>(count));
 }
 
 }
@@ -138,11 +188,11 @@ Expected<bool> accumulate_dl(const AggSpec& a, AggState& s, const Value& v, Text
     switch (a.fn) {
         case AggFn::dl_count: return false;
         case AggFn::dl_sum:
-            if (is_float(v.type)) fsum_add(s.fparts, s.fsum, v.f);
+            if (is_float(v.type)) fsum_add(s.fparts, s.fspecial, v.f);
             else s.usum += uint64_t(v.i);
             return false;
         case AggFn::dl_mean:
-            fsum_add(s.fparts, s.fsum, is_float(v.type) ? v.f : v.type == TypeId::ubigint ? double(uint64_t(v.i)) : double(v.i));
+            fsum_add(s.fparts, s.fspecial, is_float(v.type) ? v.f : v.type == TypeId::ubigint ? double(uint64_t(v.i)) : double(v.i));
             return false;
         case AggFn::dl_min:
         case AggFn::dl_max: {
@@ -201,22 +251,38 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
                 s.isum += v.i;
             }
             else if (is_float(v.type)) {
-                // PostgreSQL's float8pl: an overflow of finite values (Q-R6).
-                const double n = s.fsum + v.f;
+                // PostgreSQL's float8pl: an overflow of finite values (Q-R6);
+                // sum(float4) is float4pl's, in float4 (Q-R33: 3e38 + 3e38).
+                double n = s.fsum + v.f;
+                if (v.type == TypeId::float4 && a.fn == AggFn::sum) n = double(float(n));
                 if (std::isinf(n) && std::isfinite(s.fsum) && std::isfinite(v.f)) {
                     return sql_error("22003", "value out of range: overflow");
                 }
-                s.fsum = n;
+                // avg's transition is float8_accum: its Sxx's overflow too
+                // (Q-R34: avg of 1e200 and 1 was 5e+199, PostgreSQL's 22003).
+                if (a.fn == AggFn::avg && s.count > 1) {
+                    const double t = v.f * double(s.count) - n;
+                    const double sxx = s.fsum2 + t * t / (double(s.count) * double(s.count - 1));
+                    if ((std::isinf(n) || std::isinf(sxx)) && !std::isinf(s.fsum) && !std::isinf(v.f)) {
+                        return sql_error("22003", "value out of range: overflow");
+                    }
+                    s.fsum2 = sxx;
+                }
+                // sum's state starts at its first value, -0 kept (float8pl's
+                // initial NULL); avg's at 0 (float8_accum's).
+                s.fsum = s.count == 1 && a.fn == AggFn::sum ? v.f : n;
             }
             else {
                 LOGOS_TRY(s.nsum, accum_add(s.nsum, v.n, pool));
             }
             break;
+        // PostgreSQL's numeric_larger and the others: of equal values the
+        // later (Q-R31: max of 3 and 3.000 is 3.000).
         case AggFn::min:
-            if (s.best.null || compare(v, s.best) < 0) s.best = own(v, pool);
+            if (s.best.null || compare(v, s.best) <= 0) s.best = own(v, pool);
             break;
         case AggFn::max:
-            if (s.best.null || compare(v, s.best) > 0) s.best = own(v, pool);
+            if (s.best.null || compare(v, s.best) >= 0) s.best = own(v, pool);
             break;
         case AggFn::string_agg:
             // PostgreSQL's StringInfo bound, MaxAllocSize (Q-R8).
@@ -248,20 +314,36 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, Seen* s
         case AggFn::stddev_samp:
         case AggFn::stddev_pop:
             if (is_float(v.type)) {
-                // PostgreSQL's float8_accum (Youngs-Cramer).
-                const double n = s.fsum + v.f;
-                if (std::isinf(n) && std::isfinite(s.fsum) && std::isfinite(v.f)) {
-                    return sql_error("22003", "value out of range: overflow");
-                }
-                s.fsum = n;
+                // PostgreSQL's float8_accum (Youngs-Cramer): an overflow of
+                // finite values 22003, an infinite or NaN input Sxx NaN (Q-R33:
+                // Infinity's variance was Infinity, one row's 0).
+                const double sx = s.fsum + v.f;
                 if (s.count > 1) {
-                    const double t = v.f * double(s.count) - s.fsum;
-                    s.fsum2 += t * t / (double(s.count) * double(s.count - 1));
+                    const double t = v.f * double(s.count) - sx;
+                    double sxx = s.fsum2 + t * t / (double(s.count) * double(s.count - 1));
+                    if (std::isinf(sx) || std::isinf(sxx)) {
+                        if (!std::isinf(s.fsum) && !std::isinf(v.f)) {
+                            return sql_error("22003", "value out of range: overflow");
+                        }
+                        sxx = std::numeric_limits<double>::quiet_NaN();
+                    }
+                    s.fsum2 = sxx;
                 }
+                else if (!std::isfinite(v.f)) {
+                    s.fsum2 = std::numeric_limits<double>::quiet_NaN();
+                }
+                s.fsum = sx;
             }
             else if (is_integer(v.type)) {
                 s.isum += v.i;
-                s.isum2 += __int128(v.i) * v.i;
+                // A square fits 127 bits, their sum may not: the overflow
+                // spills to numeric (Q-R33: three values near 2^63 wrapped).
+                const __int128 sq = __int128(v.i) * v.i;
+                if (__builtin_add_overflow(s.isum2, sq, &s.isum2)) {
+                    LOGOS_TRY(s.nsum2, accum_add(s.nsum2, Numeric::of_i128(s.isum2 - sq, pool), pool));
+                    s.isum2 = sq;
+                    s.spilled = true;
+                }
             }
             else {
                 LOGOS_TRY(s.nsum, accum_add(s.nsum, v.n, pool));
@@ -286,6 +368,9 @@ Expected<Value> variance_of(const AggSpec& a, const AggState& s, TextPool& pool)
     if (is_integer(a.arg->type.id)) {
         sx = Numeric::of_i128(s.isum, pool);
         sx2 = Numeric::of_i128(s.isum2, pool);
+        if (s.spilled) {
+            LOGOS_TRY(sx2, accum_add(s.nsum2, sx2, pool));
+        }
     }
     LOGOS_TRY(auto r, variance(s.count, sx, sx2, samp, root, pool));
     return Value::of_numeric(r);
@@ -296,11 +381,11 @@ Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
     switch (a.fn) {
         case AggFn::dl_count: return Value::of_int(TypeId::int8, s.count);
         case AggFn::dl_sum:
-            if (is_float(a.type.id)) return Value::of_float(TypeId::float8, fsum_result(s.fparts, s.fsum));
+            if (is_float(a.type.id)) return Value::of_float(TypeId::float8, fsum_result(s.fparts, s.fspecial));
             return Value::of_int(a.type.id, int64_t(s.usum));
         case AggFn::dl_mean:
             if (!s.count) return Value::null_of(TypeId::float8);
-            return Value::of_float(TypeId::float8, fsum_result(s.fparts, s.fsum) / double(s.count));
+            return Value::of_float(TypeId::float8, fmean_result(s.fparts, s.fspecial, s.count));
         case AggFn::dl_min:
         case AggFn::dl_max:
             return s.count ? s.best : Value::null_of(a.type.id);
@@ -381,6 +466,11 @@ std::vector<SqlType> types_of(std::span<const BExprP> b)
 
 // ---- window functions (6.5)
 
+bool is_nan_key(const Value& v)
+{
+    return !v.null && ((is_float(v.type) && std::isnan(v.f)) || (v.type == TypeId::numeric && v.n.is_nan()));
+}
+
 // A RANGE frame's bound: the order key moved by the offset; nullopt when
 // beyond the type's range (every row is on its side).
 Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir, bool& every, TextPool& pool)
@@ -401,6 +491,12 @@ Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir, bo
             return std::optional<Value>{};
         }
         return std::optional<Value>{Value::of_float(TypeId::float8, t)};
+    }
+    // An infinite key moved by an infinite offset against it: every row, as
+    // a float's (Q-R33: NaN, no rows).
+    if (v.n.is_inf() && n.n.is_inf() && (v.n.sign() > 0) != (dir > 0)) {
+        every = true;
+        return std::optional<Value>{};
     }
     // Past numeric's range: every row, as an integer's (Q-R11: 22003).
     auto r = dir > 0 ? add(v.n, n.n, pool) : sub(v.n, n.n, pool);
@@ -488,8 +584,22 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
             size_t lo = 0, hi = m;
             while (lo < m && kv.cell(part[lo], np).null) lo++;
             while (hi > lo && kv.cell(part[hi - 1], np).null) hi--;
-            if (every) return after ? hi : lo;
-            if (!t) return size_t(sign * dir > 0 ? (after ? hi : hi) : lo);
+            if (every) {
+                // Every row, but the NaN ones, which sort past +Infinity and
+                // are not reached from a key that is not NaN (PostgreSQL's
+                // in_range; Q-R33).
+                if (after == (dir > 0)) {
+                    size_t e = after ? hi : lo;
+                    if (after) { while (e > lo && is_nan_key(kv.cell(part[e - 1], np))) e--; }
+                    else { while (e < hi && is_nan_key(kv.cell(part[e], np))) e++; }
+                    return e;
+                }
+                return after ? hi : lo;
+            }
+            // Past the type's range: following past the end, preceding before
+            // the start, in sort order whatever the direction (Q-R33: DESC
+            // took the key's direction).
+            if (!t) return size_t(sign > 0 ? hi : lo);
             // The first row past the bound: dir*cmp(key, t) > 0 (after) or >= 0.
             size_t a = lo, b = hi;
             while (a < b) {
@@ -536,6 +646,7 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
                              (ws.mode == ast::FrameMode::none || ws.start.kind == BoundKind::unbounded_preceding);
         st = AggState{};
         size_t added = 0;
+        size_t ntile_from = SIZE_MAX;   // ntile's first row with a count
         for (size_t pos = 0; pos < m; pos++) {
             Value& r = out[part[pos]];
             switch (ws.fn) {
@@ -547,19 +658,25 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
                     break;
                 case WinFn::cume_dist: r = Value::of_float(TypeId::float8, double(ge[pos]) / double(m)); break;
                 case WinFn::ntile: {
-                    // PostgreSQL's: the count is the partition's first row's
-                    // (Q-R11: it was read on every row).
-                    const Value k = arg(0, 0);
-                    if (k.null) {
-                        r = Value::null_of(TypeId::int4);
-                        break;
+                    // PostgreSQL's: the count is the first row's that gives
+                    // one, NULL before it (Q-R11: it was read on every row;
+                    // Q-R33: a NULL first count made every row NULL). Its
+                    // buckets count from that row, of the partition's size.
+                    if (ntile_from == SIZE_MAX) {
+                        if (arg(pos, 0).null) {
+                            r = Value::null_of(TypeId::int4);
+                            break;
+                        }
+                        ntile_from = pos;
                     }
+                    const Value k = arg(ntile_from, 0);
                     if (k.i <= 0) return sql_error("22014", "argument of ntile must be greater than zero");
                     const size_t q = m / size_t(k.i), rem = m % size_t(k.i);
+                    const size_t i = pos - ntile_from;
                     size_t b;
-                    if (q == 0) b = pos;
-                    else if (pos < rem * (q + 1)) b = pos / (q + 1);
-                    else b = rem + (pos - rem * (q + 1)) / q;
+                    if (q == 0) b = i;
+                    else if (i < rem * (q + 1)) b = i / (q + 1);
+                    else b = rem + (i - rem * (q + 1)) / q;
                     r = Value::of_int(TypeId::int4, int64_t(b + 1));
                     break;
                 }
@@ -709,8 +826,43 @@ Expected<int64_t> count_of(const BExprP& e, Ctx& ctx, std::string_view what)
 
 // docs/sql-interrupt.md: 57014 once the statement's interrupt was
 // requested or its deadline passed.
+namespace {
+std::atomic<int64_t> statement_slice_us{0};
+std::atomic<void (*)()> statement_yield{nullptr};
+}
+
+void set_statement_slice(std::chrono::microseconds slice, void (*yield)()) noexcept
+{
+    statement_yield.store(yield, std::memory_order_relaxed);
+    statement_slice_us.store(slice.count() > 0 ? slice.count() : 0, std::memory_order_relaxed);
+}
+
+std::chrono::microseconds statement_slice() noexcept
+{
+    return std::chrono::microseconds(statement_slice_us.load(std::memory_order_relaxed));
+}
+
 Expected<void> Ctx::poll_interrupt()
 {
+    // P6 (docs/msqld-parallelism-design.md): a statement running longer than
+    // the slice lets the thread's other fibers run, its statement state kept
+    // aside (StackSuspend: the thread's statement lock released). Its
+    // snapshot stays announced; another statement of the thread opening a
+    // newer head keeps it (the context announces the oldest in use).
+    if (const int64_t slice = statement_slice_us.load(std::memory_order_relaxed); slice > 0) [[unlikely]] {
+        const auto now = std::chrono::steady_clock::now();
+        if (next_yield == std::chrono::steady_clock::time_point{}) {
+            next_yield = now + std::chrono::microseconds(slice);
+        }
+        else if (now >= next_yield) {
+            {
+                StackSuspend suspend;
+                if (auto y = statement_yield.load(std::memory_order_relaxed)) y();
+                else fibers::this_fiber::yield();
+            }
+            next_yield = std::chrono::steady_clock::now() + std::chrono::microseconds(slice);
+        }
+    }
     if (!interrupt) {
         return {};
     }
@@ -1719,7 +1871,13 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                         if (!b) return true;
                     }
                     any = true;
-                    return sink(out);
+                    // The consumers above read the enclosing frame, not the
+                    // unit's (Q-R31: a correlated reference above a LATERAL
+                    // read the unit's values).
+                    ctx.corr.pop_back();
+                    auto more = sink(out);
+                    ctx.corr.push_back(frame.data());
+                    return more;
                 });
                 ctx.corr.pop_back();
                 LOGOS_TRY(bool more, std::move(st));
@@ -1773,7 +1931,10 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     }
                     std::copy(r.begin(), r.end(), out.begin());
                     std::copy(x.begin(), x.end(), out.begin() + ptrdiff_t(w));
-                    return sink(out);
+                    ctx.corr.pop_back();   // the consumers' frame (as PK::lateral's)
+                    auto more = sink(out);
+                    ctx.corr.push_back(r.data());
+                    return more;
                 });
                 ctx.corr.pop_back();
                 return st;

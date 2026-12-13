@@ -91,6 +91,15 @@ const std::vector<std::pair<std::string, std::string>> queries = {
     {"copy-to-binary", "COPY a TO STDOUT (FORMAT binary)"},
     {"select-all", "SELECT id, g, v, s FROM a"},
     {"jsonb-insert", "INSERT INTO h SELECT id, j FROM e"},
+    // Sequences (docs/sql-sequences-design.md, S-R8): n rows into sq, its key a
+    // default nextval, beside sk's given; n values in one statement; one value
+    // in a statement of its own (it writes: the writer, the commit).
+    {"serial-insert", "INSERT INTO sq(g) SELECT g FROM a"},
+    {"keyed-insert", "INSERT INTO sk SELECT id, g FROM a"},
+    {"nextval-rows", "SELECT nextval('qs') FROM a"},
+    {"nextval-one", "SELECT nextval('qs')"},
+    // SQ3: n rows into si, its key an identity column (ALWAYS).
+    {"identity-insert", "INSERT INTO si(g) SELECT g FROM a"},
 };
 
 void check(const Expected<void>& r)
@@ -134,6 +143,9 @@ int main(int argc, char** argv)
     check(db->exec("INSERT INTO b " + gen + "SELECT n, n % 7 FROM r"));
     check(db->exec("CREATE TABLE c(k int); CREATE TABLE d(id int PRIMARY KEY, g int); CREATE INDEX d_g ON d(g)"));
     check(db->exec("CREATE TABLE k(id int, g int, v float8, s text)"));
+    check(db->exec("CREATE SEQUENCE qs; CREATE TABLE sq(id bigint PRIMARY KEY DEFAULT nextval('qs'), g int); "
+                   "CREATE TABLE sk(id bigint PRIMARY KEY, g int); "
+                   "CREATE TABLE si(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, g int)"));
     check(db->exec("INSERT INTO c WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 100 FROM r WHERE n < 99901) SELECT n FROM r"));
     const bool jsonb = jsonb_supported();
     if (jsonb) {
@@ -165,7 +177,7 @@ int main(int argc, char** argv)
     size_t at = 0;
     size_t sunk = 0;
     for (const auto& [name, sql]: queries) {
-        const bool load = name.ends_with("insert") || name.starts_with("copy-from") || name == "insert-select";
+        const bool load = name.ends_with("insert") || name.starts_with("copy-from") || name == "insert-select" || name.starts_with("nextval");
         if ((!only.empty() && name != only) || (only.empty() && load)) continue;
         if (!jsonb && (name.starts_with("gin") || name.starts_with("jsonb"))) continue;
         auto st = db->prepare(sql);

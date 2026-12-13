@@ -24,7 +24,7 @@ CREATE VIEW big AS SELECT id, total FROM app.orders WHERE total > 100;
 CREATE TABLE kept(k integer);
 INSERT INTO kept VALUES (1), (2);
 \checkpoint
-\c
+\c ''
 \dt
 \c db.mdb
 SELECT sum(k) FROM kept;

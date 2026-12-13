@@ -220,6 +220,8 @@ public:
             .dirty_bytes = cache_->dirty_bytes(), .read_transfers = qs.reads, .merged = qs.merged,
             .bytes_read = qs.bytes_read,
             .m1_sealed = this->m1_sealed_total_, .m2_rereads = this->m2_rereads_total_,
+            .domain_hits = st.domain_hits,
+            .bound = cache_->bound(),
         };
     }
 
@@ -324,12 +326,35 @@ public:
     // extents. A block is at least 4 KiB and starts on a 4 KiB position.
     void forget_blocks(Span<const typename Base::AllocationMetadataT> extents) override
     {
+        // The read contexts' caches drop them before a later head (P3.1).
+        if (this->reader_hub_ && this->reader_hub_->has_readers() && extents.size()) {
+            std::vector<OLTPReaderHub::Run> runs;
+            runs.reserve(extents.size());
+            for (const auto& alc: extents) {
+                runs.emplace_back(static_cast<uint64_t>(alc.position()) * BASIC_BLOCK_SIZE,
+                                  static_cast<uint64_t>(alc.limit() - alc.position()) * BASIC_BLOCK_SIZE);
+            }
+            this->reader_hub_->log_freed(this->head_sequence_id(), runs);
+        }
         if (!cache_ || !cache_->resident_bytes()) {
             return;
         }
         for (const auto& alc: extents) {
             for (uint64_t p = alc.position(); p < static_cast<uint64_t>(alc.limit()); p++) {
                 cache_->discard(p * BASIC_BLOCK_SIZE);
+            }
+        }
+    }
+
+    // A read context's (P3.1): the runs its writer freed, out of its cache.
+    void discard_cached(std::span<const OLTPReaderHub::Run> runs)
+    {
+        if (!cache_ || !cache_->resident_bytes()) {
+            return;
+        }
+        for (const auto& [pos, length]: runs) {
+            for (uint64_t p = pos; p < pos + length; p += BASIC_BLOCK_SIZE) {
+                cache_->discard(p);
             }
         }
     }
@@ -597,6 +622,12 @@ public:
             throw_closed();
         }
         return device_->size();
+    }
+
+    void follow_file_size(uint64_t file_size) override {
+        if (device_) {
+            device_->follow_size(file_size);
+        }
     }
 
     uint64_t inspect_buffer_size() override {

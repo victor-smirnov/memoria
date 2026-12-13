@@ -267,7 +267,7 @@ Expected<CachePin> BlockCache::get(uint64_t pos, size_t size, const Validator& v
             if (e->prefetched) {
                 // Loaded by prefetch(): validated now, as a load is (C7).
                 Expected<void> valid;
-                if (validator_) {
+                if (validator_ && !e->from_domain) {
                     valid = validator_(pos, e->bytes.span());
                 }
                 if (valid && validator) {
@@ -282,6 +282,7 @@ Expected<CachePin> BlockCache::get(uint64_t pos, size_t size, const Validator& v
                 }
                 e->prefetched = false;
                 prefetch_hits_++;
+                if (domain_ && !e->from_domain) domain_->put(pos, e->bytes.span());
             }
             hits_++;
             return CachePin(this, e);
@@ -291,9 +292,11 @@ Expected<CachePin> BlockCache::get(uint64_t pos, size_t size, const Validator& v
         e->pins = 1;
         insert(e);
 
-        // May suspend: other fibers find the entry LOADING and wait on it.
-        auto loaded = queue_.read(pos, e->bytes.span(), IoClass::SYNC_READ);
-        if (loaded && validator_) {
+        // The domain's copy, else the device's. May suspend: other fibers
+        // find the entry LOADING and wait on it.
+        const bool from_domain = domain_ && domain_->get(pos, e->bytes.span());
+        auto loaded = from_domain ? Expected<void>{} : queue_.read(pos, e->bytes.span(), IoClass::SYNC_READ);
+        if (loaded && validator_ && !from_domain) {
             loaded = validator_(pos, e->bytes.span());
         }
         if (loaded && validator) {
@@ -309,7 +312,13 @@ Expected<CachePin> BlockCache::get(uint64_t pos, size_t size, const Validator& v
         }
         e->state = CacheEntry::CLEAN;
         e->waiters.notify_all();
-        misses_++;
+        if (from_domain) {
+            domain_hits_++;
+        }
+        else {
+            misses_++;
+            if (domain_) domain_->put(pos, e->bytes.span());
+        }
 
         CachePin pin(this, e);
         LOGOS_TRY_VOID(after_grow());
@@ -776,6 +785,15 @@ bool BlockCache::prefetch(uint64_t pos, size_t size) noexcept
     auto* e = new CacheEntry(pos, size);
     e->pins = 1;
     e->prefetched = true;
+    if (domain_ && domain_->get(pos, e->bytes.span())) {
+        // The domain's copy: resident at once, validated by the first get().
+        e->pins = 0;
+        e->state = CacheEntry::CLEAN;
+        e->from_domain = true;
+        insert(e);
+        prefetches_++;
+        return true;
+    }
     insert(e);
 
     auto* r = new PrefetchRead{
@@ -946,6 +964,7 @@ BlockCacheStats BlockCache::stats() const noexcept
         .prefetches = prefetches_,
         .prefetch_hits = prefetch_hits_,
         .sealed = sealed_,
+        .domain_hits = domain_hits_,
     };
 }
 

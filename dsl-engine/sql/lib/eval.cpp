@@ -24,6 +24,7 @@
 #include <memoria/sql/record.hpp>
 
 #include <memoria/sql/md5.hpp>
+#include <memoria/fibers/fibers.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -184,9 +185,13 @@ Expected<Value> arith(Fn fn, TypeId t, const Value& a, const Value& b, TextPool&
             case Fn::sub: return checked_float(t, a.f - b.f, a.f, b.f, true);
             case Fn::mul: return checked_float(t, a.f * b.f, a.f, b.f, false);
             case Fn::div:
-                if (b.f == 0) return div_zero();
+                if (b.f == 0 && !std::isnan(a.f)) return div_zero();   // float8_div: NaN / 0 is NaN (Q-R34)
                 return checked_float(t, a.f / b.f, a.f, std::isinf(b.f) ? b.f : 1.0, false);
             case Fn::pow: {
+                // PostgreSQL's dpow: a NaN argument first, NaN unless 1 ^ y or
+                // x ^ 0 (Q-R34: (-2) ^ NaN was 2201F).
+                if (std::isnan(a.f)) return float_result(t, b.f == 0 ? 1.0 : a.f);
+                if (std::isnan(b.f)) return float_result(t, a.f == 1.0 ? 1.0 : b.f);
                 if (a.f == 0 && b.f < 0) {
                     return sql_error("2201F", "zero raised to a negative power is undefined");
                 }
@@ -459,8 +464,6 @@ Expected<bool> eval_pred(const BExpr& e, RowRef row, Ctx& ctx)
     return !v.null && v.b;
 }
 
-namespace {
-
 // A qualified name's parts as PostgreSQL's identifiers: split at dots outside
 // quotes, unquoted parts in lower case.
 std::vector<std::string> name_parts(std::string_view text)
@@ -487,6 +490,8 @@ std::vector<std::string> name_parts(std::string_view text)
     }
     return parts;
 }
+
+namespace {
 
 bool all_digits(std::string_view s)
 {
@@ -779,6 +784,29 @@ Expected<Value> eval_json_expr(const BExpr& e, RowRef row, Ctx& ctx)
             return behave(sp.on_error, e.else_, sp.error_json, "ON ERROR");
     }
     return Value::null_of(e.type.id);
+}
+
+namespace {
+
+// pg_sleep's and pg_terminate_backend's wait (P-R10): till `until` or done(),
+// the statement's interrupt polled every 10 ms; the thread's other fibers run
+// meanwhile (its statement state kept aside). True: done() came.
+template <typename Done>
+Expected<bool> wait_polling(Ctx& ctx, std::chrono::steady_clock::time_point until, Done&& done)
+{
+    using namespace std::chrono;
+    while (true) {
+        if (done()) return true;
+        const auto now = steady_clock::now();
+        if (now >= until) return false;
+        {
+            StackSuspend suspend;
+            fibers::this_fiber::sleep_for(std::min<steady_clock::duration>(until - now, milliseconds(10)));
+        }
+        LOGOS_TRY_VOID(ctx.poll_interrupt());
+    }
+}
+
 }
 
 Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
@@ -1412,6 +1440,135 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             LOGOS_TRY(auto v, ctx.session->show(a.s));
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)));
         }
+        case Fn::set_domains: {
+            if (!ctx.session) return sql_error("0A000", "no session here");
+            LOGOS_TRY(auto v, ctx.session->set_domains(a.s));
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)));
+        }
+        case Fn::backend_thread:
+            return Value::of_int(TypeId::int4, ctx.session ? ctx.session->thread() : -1);
+        case Fn::nextval: case Fn::currval: case Fn::setval: case Fn::seq_last_value: {
+            // docs/sql-sequences-design.md, SQ1.
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            auto& st = *ctx.st;
+            auto q = st.sequence_of_pg_oid(uint32_t(a.i));
+            if (!q) {
+                if (const auto* r = relation_ref(st, uint64_t(a.i))) {
+                    return sql_error("42809", std::format("\"{}\" is not a sequence", r->name));
+                }
+                return sql_error("XX000", std::format("could not open relation with OID {}", uint32_t(a.i)));
+            }
+            const bool changes = e.fn == Fn::nextval || e.fn == Fn::setval;
+            if (changes && ctx.session && !ctx.read_only) {
+                auto ro = ctx.session->show("transaction_read_only");
+                ctx.read_only = ro && *ro == "on";
+            }
+            if (changes && ctx.read_only.value_or(false) && !Storage::is_temp_schema(st.schema_name(q->schema))) {
+                {
+                    return sql_error("25006", std::format("cannot execute {}() in a read-only transaction",
+                                                          e.fn == Fn::nextval ? "nextval" : "setval"));
+                }
+            }
+            switch (e.fn) {
+                case Fn::nextval: {
+                    LOGOS_TRY(int64_t v, st.nextval(*q));
+                    return Value::of_int(TypeId::int8, v);
+                }
+                case Fn::currval: {
+                    auto v = st.currval(q->oid);
+                    if (!v) {
+                        return sql_error("55000", std::format("currval of sequence \"{}\" is not yet defined in this session", q->name));
+                    }
+                    return Value::of_int(TypeId::int8, *v);
+                }
+                case Fn::setval: {
+                    const bool called = n > 2 ? av[2].b : true;
+                    LOGOS_TRY_VOID(st.setval(*q, b.i, called, true));
+                    return Value::of_int(TypeId::int8, b.i);
+                }
+                default: {
+                    LOGOS_TRY(auto v, st.sequence_value(*q));
+                    if (!v.called) return Value::null_of(TypeId::int8);
+                    return Value::of_int(TypeId::int8, v.last);
+                }
+            }
+        }
+        case Fn::serial_sequence: {
+            // The sequence the column owns (SQ2): its qualified name; NULL
+            // when none. The table's name as regclass input, the column's
+            // as written (PostgreSQL's: case kept).
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            auto& st = *ctx.st;
+            const auto parts = name_parts(a.s);
+            if (parts.empty() || parts.size() > 2) return sql_error("42601", std::format("improper relation name (too many dotted names): {}", a.s));
+            const auto key = parts.size() == 2 ? st.resolve(parts[0], parts[1]) : st.resolve({}, parts[0]);
+            if (key.empty()) return sql_error("42P01", std::format("relation \"{}\" does not exist", a.s));
+            auto t = st.table(key);
+            if (!t) return Value::null_of(TypeId::text);
+            const int i = t->find(b.s);
+            if (i < 0) return sql_error("42703", std::format("column \"{}\" of relation \"{}\" does not exist", b.s, t->name));
+            const int16_t attnum = attnum_of(*t, size_t(i));
+            for (const auto& q: st.contents().sequences) {
+                if (q->owner == t->oid && q->owner_col == attnum) {
+                    return Value::of_text(TypeId::text, ctx.pool.keep(sql_ident(st.schema_name(q->schema)) + "." + sql_ident(q->name)));
+                }
+            }
+            return Value::null_of(TypeId::text);
+        }
+        case Fn::lastval: {
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            auto lv = ctx.st->lastval();
+            // Its sequence dropped since: none (PostgreSQL's).
+            bool there = false;
+            if (lv) {
+                for (const auto& q: ctx.st->contents().sequences) there |= q->oid == lv->first;
+            }
+            if (!there) return sql_error("55000", "lastval is not yet defined in this session");
+            return Value::of_int(TypeId::int8, lv->second);
+        }
+        case Fn::sleep: {
+            // PostgreSQL's: no positive time (NaN, negative) no wait. The
+            // thread's other fibers run meanwhile; a cancel, the statement's
+            // timeout end it.
+            if (!(a.f > 0)) return Value::of_text(TypeId::text, "");
+            const double secs = std::min(a.f, 1e9);
+            const auto until = std::chrono::steady_clock::now()
+                + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(secs));
+            LOGOS_TRY_VOID(wait_polling(ctx, until, [] { return false; }));
+            return Value::of_text(TypeId::text, "");
+        }
+        case Fn::cancel_backend: case Fn::terminate_backend: {
+            if (!ctx.session) return sql_error("0A000", "no session here");
+            const bool terminate = e.fn == Fn::terminate_backend;
+            const int32_t pid = int32_t(a.i);
+            const int64_t timeout = terminate && n > 1 ? b.i : 0;
+            if (timeout < 0) return sql_error("22023", "\"timeout\" must not be negative");
+            LOGOS_TRY(bool found, ctx.session->signal_backend(pid, terminate));
+            if (!found) {
+                if (ctx.notices) {
+                    ctx.notices->push_back(Notice{"WARNING", "01000", std::format("PID {} is not a PostgreSQL backend process", pid), {}});
+                }
+                return Value::of_bool(false);
+            }
+            if (timeout > 0) {
+                // Its end awaited: gone from the sessions.
+                const auto gone = [&] {
+                    for (const auto& s: ctx.session->activity()) {
+                        if (s->pid == pid) return false;
+                    }
+                    return true;
+                };
+                LOGOS_TRY(bool ended, wait_polling(ctx, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout), gone));
+                if (!ended) {
+                    if (ctx.notices) {
+                        ctx.notices->push_back(Notice{"WARNING", "01000",
+                            std::format("backend with PID {} did not terminate within {} milliseconds", pid, timeout), {}});
+                    }
+                    return Value::of_bool(false);
+                }
+            }
+            return Value::of_bool(true);
+        }
         case Fn::backend_pid:
             return Value::of_int(TypeId::int4, ctx.session ? ctx.session->backend_pid() : int32_t(::getpid()));
         case Fn::listening_channels: {
@@ -1453,16 +1610,34 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_text(TypeId::record, ctx.pool.keep(make_record(fs)));
         }
         case Fn::quote_ident: {
-            // PostgreSQL's: a reserved word quoted too.
+            // PostgreSQL's: a keyword that is not unreserved quoted too, by
+            // PostgreSQL 19's list (Q-R36: by this grammar's, 90 words differed).
+            static constexpr std::string_view quoted[] = {
+                "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+                "authorization", "between", "bigint", "binary", "bit", "boolean", "both", "case",
+                "cast", "char", "character", "check", "coalesce", "collate", "collation", "column",
+                "concurrently", "constraint", "create", "cross", "current_catalog", "current_date",
+                "current_role", "current_schema", "current_time", "current_timestamp",
+                "current_user", "dec", "decimal", "default", "deferrable", "desc", "distinct", "do",
+                "else", "end", "except", "exists", "extract", "false", "fetch", "float", "for",
+                "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping",
+                "having", "ilike", "in", "initially", "inner", "inout", "int", "integer",
+                "intersect", "interval", "into", "is", "isnull", "join", "json", "json_array",
+                "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query",
+                "json_scalar", "json_serialize", "json_table", "json_value", "lateral", "leading",
+                "least", "left", "like", "limit", "localtime", "localtimestamp", "merge_action",
+                "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null",
+                "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer",
+                "overlaps", "overlay", "placing", "position", "precision", "primary", "real",
+                "references", "returning", "right", "row", "select", "session_user", "setof",
+                "similar", "smallint", "some", "substring", "symmetric", "system_user", "table",
+                "tablesample", "then", "time", "timestamp", "to", "trailing", "treat", "trim",
+                "true", "union", "unique", "user", "using", "values", "varchar", "variadic",
+                "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
+                "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
+                "xmlroot", "xmlserialize", "xmltable"};
             std::string q = sql_ident(a.s);
-            if (q.size() == a.s.size()) {
-                for (const auto& k: sql_keywords()) {
-                    if (k.catcode == 'R' && k.word == a.s) {
-                        q = "\"" + q + "\"";
-                        break;
-                    }
-                }
-            }
+            if (q.size() == a.s.size() && std::ranges::binary_search(quoted, std::string_view(a.s))) q = "\"" + q + "\"";
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(q)));
         }
         case Fn::pg_get_indexdef: {
@@ -1699,14 +1874,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::rtrim:
         case Fn::btrim: {
             const std::string_view chars = n > 1 ? b.s : std::string_view(" ");
-            std::string_view s = a.s;
-            if (e.fn != Fn::rtrim) {
-                while (!s.empty() && chars.find(s.front()) != std::string_view::npos) s.remove_prefix(1);
-            }
-            if (e.fn != Fn::ltrim) {
-                while (!s.empty() && chars.find(s.back()) != std::string_view::npos) s.remove_suffix(1);
-            }
-            return Value::of_text(TypeId::text, s);
+            return Value::of_text(TypeId::text, trim_chars(a.s, chars, e.fn != Fn::rtrim, e.fn != Fn::ltrim));
         }
         case Fn::split_part: {
             const int64_t k = av[2].i;
@@ -1797,6 +1965,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case Fn::date_pl_time:
             if (!date_finite(a.i)) return Value::of_int(TypeId::timestamp, a.i == DATE_NOEND ? TS_NOEND : TS_NOBEGIN);
+            if (!ts_valid(a.i * USECS_PER_DAY + b.i)) return sql_error("22008", "timestamp out of range");   // Q-R35
             return Value::of_int(TypeId::timestamp, a.i * USECS_PER_DAY + b.i);
         case Fn::time_pl_iv: return Value::of_int(TypeId::time, time_plus(a.i, b.iv));
         case Fn::time_mi_iv: return Value::of_int(TypeId::time, time_plus(a.i, Interval{-b.iv.us, 0, 0}));
@@ -1882,6 +2051,11 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (y < 0) y++;
             const int64_t us = days_of(y, int(b.i), int(av[2].i)) * USECS_PER_DAY + av[3].i * USECS_PER_HOUR
                                + av[4].i * USECS_PER_MINUTE + int64_t(std::rint(sec * double(USECS_PER_SEC)));
+            if (!ts_valid(us)) {   // Q-R35: 294277-01-01 was taken
+                char secs[32];   // PostgreSQL's %02g
+                std::snprintf(secs, sizeof secs, "%02g", sec);
+                return sql_error("22008", std::format("timestamp out of range: {}-{:02}-{:02} {}:{:02}:{}", a.i, b.i, av[2].i, av[3].i, av[4].i, secs));
+            }
             return Value::of_int(t, us);
         }
         case Fn::to_timestamp: {
@@ -1927,9 +2101,18 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             LOGOS_TRY(auto x, sql::age(a.i, from));
             return Value::of_interval(x);
         }
-        case Fn::justify_days: return Value::of_interval(sql::justify_days(a.iv));
-        case Fn::justify_hours: return Value::of_interval(sql::justify_hours(a.iv));
-        case Fn::justify_interval: return Value::of_interval(sql::justify_interval(a.iv));
+        case Fn::justify_days: {
+            LOGOS_TRY(auto r, sql::justify_days(a.iv));
+            return Value::of_interval(r);
+        }
+        case Fn::justify_hours: {
+            LOGOS_TRY(auto r, sql::justify_hours(a.iv));
+            return Value::of_interval(r);
+        }
+        case Fn::justify_interval: {
+            LOGOS_TRY(auto r, sql::justify_interval(a.iv));
+            return Value::of_interval(r);
+        }
         case Fn::bytea_concat: return Value::of_text(TypeId::bytea, ctx.pool.keep(std::string(a.s) + std::string(b.s)));
         case Fn::octet_length: return Value::of_int(TypeId::int4, int64_t(a.s.size()));
         case Fn::relation_size: {
@@ -1954,6 +2137,23 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (key.empty()) return sql_error("42P01", std::format("relation \"{}\" does not exist", a.s));
             LOGOS_TRY(auto bytes, ctx.st->relation_size(key, RelPart(b.i)));
             return Value::of_int(TypeId::int8, bytes);
+        }
+        case Fn::database_size: {
+            // PostgreSQL's pg_database_size: a name not there is 3D000, an OID
+            // not there NULL. A server's databases, else this one (its file's
+            // bytes; 0 in memory).
+            std::vector<Session::DatabaseActivity> dbs;
+            if (ctx.session) dbs = ctx.session->databases(false);
+            if (dbs.empty() && ctx.st) {
+                std::error_code ec;
+                const auto n = ctx.st->path().empty() ? 0 : std::filesystem::file_size(ctx.st->path(), ec);
+                dbs.push_back({database_name(*ctx.st), ctx.st->database_oid(), {}, ec ? 0 : int64_t(n)});
+            }
+            for (const auto& d: dbs) {
+                if (a.type == TypeId::oid ? d.oid == uint64_t(a.i) : d.name == a.s) return Value::of_int(TypeId::int8, d.bytes);
+            }
+            if (a.type == TypeId::oid) return Value::null_of(TypeId::int8);
+            return sql_error("3D000", std::format("database \"{}\" does not exist", a.s));
         }
         case Fn::encode: {
             LOGOS_TRY(auto x, encode_bytes(a.s, b.s));
@@ -2092,11 +2292,12 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::position: {
             const auto p = a.s.find(b.s);
             if (p == std::string_view::npos) return Value::of_int(TypeId::int4, 0);
+            if (a.type == TypeId::bytea) return Value::of_int(TypeId::int4, int64_t(p) + 1);
             return Value::of_int(TypeId::int4, int64_t(utf8_length(a.s.substr(0, p)) + 1));
         }
         case Fn::nullif: {
             if (!b.null && compare(a, b) == 0) return Value::null_of(t);
-            return a;
+            return n > 2 ? av[2] : a;   // the first argument unpromoted (binder)
         }
         default: break;
     }

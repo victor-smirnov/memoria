@@ -133,6 +133,35 @@ private:
     uint64_t idle_iterations_{};
     std::chrono::steady_clock::time_point idle_since_{};
     std::atomic<uint64_t> idle_sleeps_{0};
+    // The busy fraction (docs/msqld-parallelism-design.md, P5a): the time of
+    // the iterations that worked, over a window of at least BUSY_WINDOW_NS,
+    // folded into an EWMA of about BUSY_TAU_NS; permille.
+    static constexpr int64_t BUSY_WINDOW_NS = 1'000'000;
+    static constexpr double BUSY_TAU_NS = 100'000'000.0;
+    std::atomic<uint32_t> busy_permille_{0};
+    std::atomic<int64_t> busy_published_ns_{0};   // when busy_permille_ was written
+    // Iterations are timed in the CPU's cycle counter (rdtsc: no system call,
+    // two instructions; the clock read an iteration cost 1500 instructions a
+    // point query in the idle spin); the window's end is told by its count
+    // of ticks a millisecond, measured against steady_clock at each window.
+    uint64_t busy_ticks_{};
+    uint64_t busy_window_ticks_{};      // the window's start, in ticks
+    int64_t busy_window_ns_{};          // and in steady_clock's ns
+    uint64_t ticks_per_window_{1'000'000};
+    double busy_ewma_{};
+    void account_busy(uint64_t iteration_start, uint64_t now, bool worked) noexcept;
+    static uint64_t busy_ticks() noexcept
+    {
+#if defined(__x86_64__) || defined(__i386__)
+        return __builtin_ia32_rdtsc();
+#else
+        return uint64_t(steady_ns());
+#endif
+    }
+    static int64_t steady_ns() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
 public:
 	using EventLoopTask = std::function<void(void)>;
@@ -173,6 +202,17 @@ public:
     uint64_t idle_sleeps() const noexcept {
         return idle_sleeps_.load(std::memory_order_relaxed);
     }
+
+    // The next iteration of the event loop polls I/O (it does every 32): a
+    // fiber yielding for others (a long statement, P6) lets the ones whose
+    // sockets became ready run, not only those ready already.
+    void poll_io_soon() noexcept { io_poll_cnt_ = uint64_t(1) << 40; }
+
+    // The share of its time the event loop worked (messages, tasks, fibers,
+    // I/O) over the last ~100 ms, in permille; any thread (P5a).
+    // A loop asleep publishes nothing: the value read decays as an idle
+    // loop's would since it was written.
+    uint32_t busy() const noexcept;
     
     int cpu() const {return cpu_;}
     int cpu_num() const {return smp_->cpu_num();}

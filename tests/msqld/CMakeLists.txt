@@ -14,6 +14,7 @@
 
 # msqld (docs/msql-design.md, M-c), label `msqld`:
 #  - msqld.protocol: a client of the protocol in Python, message by message;
+#  - msqld.protocol_threads: the same, msqld on four threads (P3.2);
 #  - msqld.msql_remote: msql's remote connections (msql_remote_test.py);
 #  - msqld.psql: psql against msqld on tests/msql/formats.sql, its output
 #    compared with PostgreSQL's (tests/msql/formats.expected), when psql is here.
@@ -26,6 +27,12 @@ if (MSQLD_PYTHON)
   add_test(NAME msqld.protocol
     COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol)
   set_tests_properties(msqld.protocol PROPERTIES LABELS msqld TIMEOUT 300)
+  # The same with the sessions spread over four threads (P3.2,
+  # docs/msqld-parallelism-design.md): reads on their sessions' threads,
+  # the rest on the database's.
+  add_test(NAME msqld.protocol_threads
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol_threads)
+  set_tests_properties(msqld.protocol_threads PROPERTIES LABELS msqld TIMEOUT 300 ENVIRONMENT "MSQLD_ARGS=--threads 4")
 endif()
 find_program(MSQLD_PSQL psql)
 if (MSQLD_PYTHON)

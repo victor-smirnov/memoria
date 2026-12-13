@@ -1,0 +1,4 @@
+# PREPARE does not bind an INSERT: PostgreSQL's errors of the statement come at
+# PREPARE, Memoria's at EXECUTE (not identity's own).
+122
+123

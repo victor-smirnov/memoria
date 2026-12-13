@@ -89,4 +89,29 @@ Expected<int64_t> check_range(TypeId t, int64_t v);
 // A time's fraction rounded to `mod` digits (time(p), timestamp(p)); mod < 0: as it is.
 int64_t round_time(int64_t us, int32_t mod) noexcept;
 
+// btrim/ltrim/rtrim's: `s` without its leading (`left`) and trailing
+// (`right`) characters found in `chars`, by UTF-8 characters (Q-R36: by bytes,
+// a multibyte character was cut apart).
+std::string_view trim_chars(std::string_view s, std::string_view chars, bool left, bool right) noexcept;
+
+// An interval's typmod with fields (Q-R35; PostgreSQL's INTERVAL_TYPMOD): the
+// fields' range in the high half, SECOND's precision in the low (0xFFFF:
+// none); without fields the precision alone, as before (-1: none).
+enum class IvRange: int32_t {
+    none, year, month, day, hour, minute, second, year_month, day_hour, day_minute, day_second,
+    hour_minute, hour_second, minute_second
+};
+int32_t iv_mod(IvRange r, int32_t precision) noexcept;
+IvRange iv_range_of(int32_t mod) noexcept;
+int32_t iv_precision_of(int32_t mod) noexcept;   // -1: none
+std::string_view iv_range_name(IvRange r) noexcept;   // "day to second"; "" for none
+std::optional<IvRange> iv_range_named(std::string_view name) noexcept;
+// A value restricted to the typmod: the fields below the range's lowest
+// dropped, the seconds rounded to the precision (AdjustIntervalForTypmod).
+Interval iv_restrict(Interval v, int32_t mod) noexcept;
+// An interval's text read under the typmod: a bare number is of the range's
+// lowest field ('1' YEAR is a year), MINUTE TO SECOND's 'm:s' is minutes and
+// seconds (DecodeInterval's).
+std::string iv_text_for(std::string_view text, int32_t mod);
+
 }

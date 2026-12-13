@@ -116,4 +116,7 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | errors | [docs/error-model.md](docs/error-model.md) |
 | stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/memory-store-image.md](docs/memory-store-image.md) (the memory store's file, its checksum), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
+| msqld on many cores | [docs/msqld-parallelism-design.md](docs/msqld-parallelism-design.md) (draft: workers, the writer's queue, the balancer) |
+| msqld's databases | [docs/msqld-databases-design.md](docs/msqld-databases-design.md) (`--data DIR`, CREATE / DROP / ALTER DATABASE) |
+| msqld's cache budget | [docs/msqld-cache-budget-design.md](docs/msqld-cache-budget-design.md) (B1: one `--cache-budget` divided among the stores by their device reads) |
 | network | [docs/hrpc-transport.md](docs/hrpc-transport.md), [docs/hrpc-quic.md](docs/hrpc-quic.md), [docs/http-design.md](docs/http-design.md) |

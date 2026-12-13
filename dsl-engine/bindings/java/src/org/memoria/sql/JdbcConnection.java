@@ -33,9 +33,11 @@ import java.util.Properties;
 public final class JdbcConnection {
     final Native.Db db;
     // Its open statements: closed with it (review Q-R10: a statement left
-    // open kept the native database alive after close()).
+    // open kept the native database alive after close()). Concurrent: a
+    // connection's threads add and remove theirs (review Q-R29: an
+    // IdentityHashMap's, torn, close() threw ConcurrentModificationException).
     final java.util.Set<JdbcStatement> statements =
-        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     final String url;
     final String path;
     Connection self;
@@ -136,9 +138,17 @@ public final class JdbcConnection {
 
     public void close() throws SQLException {
         if (db.closed()) return;
-        for (JdbcStatement st: new java.util.ArrayList<>(statements)) st.close();
-        statements.clear();
-        db.close();
+        // The database first: refused inside a COPY stream's call (55000), the
+        // connection and its statements stay open (review Q-R29: the statements
+        // were closed, the handle dropped).
+        try {
+            db.close();
+        } finally {
+            if (db.closed()) {
+                for (JdbcStatement st: new java.util.ArrayList<>(statements)) st.close();
+                statements.clear();
+            }
+        }
     }
 
     public boolean isClosed() {

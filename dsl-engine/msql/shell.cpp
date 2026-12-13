@@ -124,6 +124,43 @@ std::vector<std::string> words(std::string_view s)
     return r;
 }
 
+// \connect's words as psql's OT_SQLIDHACK reads them: a word's parts may be
+// '...' ('' a quote) and "..." ("" a quote), the quotes dropped, the case kept
+// (A-R6: a name in double quotes was taken with its quotes, and a space in it
+// split it).
+std::vector<std::string> connect_words(std::string_view s)
+{
+    std::vector<std::string> r;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(uint8_t(s[i]))) i++;
+        if (i >= s.size()) break;
+        std::string w;
+        while (i < s.size() && !std::isspace(uint8_t(s[i]))) {
+            const char q = s[i];
+            if (q != '\'' && q != '"') {
+                w += s[i++];
+                continue;
+            }
+            i++;
+            while (i < s.size()) {
+                if (s[i] == q) {
+                    if (i + 1 < s.size() && s[i + 1] == q) {
+                        w += q;
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    break;
+                }
+                w += s[i++];
+            }
+        }
+        r.push_back(std::move(w));
+    }
+    return r;
+}
+
 std::string sql_literal(std::string_view s)
 {
     std::string r = "'";
@@ -157,6 +194,8 @@ const char* HelpText =
     "  \\? | help              this help\n"
     "  \\h                     the SQL statements msql's engine runs\n"
     "  \\c[onnect] TARGET      connect to another database (a file, memory: '', a URL)\n"
+    "  \\c DBNAME [USER [HOST [PORT]]]  another database of the server connected to ('-': as now;\n"
+    "                         a file then is ./NAME)\n"
     "  \\conninfo              the current connection\n"
     "  \\checkpoint            write the embedded database to its file\n"
     "\n"
@@ -178,6 +217,7 @@ const char* HelpText =
     "  \\d [NAME]              the relations, or one relation's columns and indexes\n"
     "  \\dt, \\dv, \\di [PAT]    tables, views, indexes\n"
     "  \\dn                    schemas\n"
+    "  \\l                     databases\n"
     "\n"
     "Formatting\n"
     "  \\a                     toggle aligned and unaligned output\n"
@@ -198,6 +238,29 @@ const char* SqlHelp =
     "  BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK TO\n"
     "  SET, RESET, SHOW, EXPLAIN, CHECKPOINT\n";
 
+}
+
+// key=value pairs as libpq reads them: a value quoted when it has a space,
+// a quote or a backslash, or is empty.
+static std::string conninfo_text(const std::map<std::string, std::string>& kv)
+{
+    std::string r;
+    for (const auto& [k, v]: kv) {
+        if (!r.empty()) r += ' ';
+        r += k + '=';
+        const bool quote = v.empty() || v.find_first_of(" '\\") != std::string::npos;
+        if (!quote) {
+            r += v;
+            continue;
+        }
+        r += '\'';
+        for (char c: v) {
+            if (c == '\'' || c == '\\') r += '\\';
+            r += c;
+        }
+        r += '\'';
+    }
+    return r;
 }
 
 std::unique_ptr<Connection> connect(const std::string& target, std::optional<RunError>& err)
@@ -448,6 +511,12 @@ void Shell::describe(const std::vector<std::string>& args, const std::string& cm
         print_result(rs, o, ss);
         emit(ss.str());
     };
+    if (cmd == "\\l") {
+        list("SELECT datname AS \"Name\", pg_get_userbyid(datdba) AS \"Owner\", pg_encoding_to_char(encoding) AS \"Encoding\", "
+             "datcollate AS \"Collate\", datctype AS \"Ctype\" FROM pg_catalog.pg_database ORDER BY 1",
+             "List of databases", "Did not find any databases.");
+        return;
+    }
     if (cmd == "\\dn") {
         list("SELECT schema_name AS \"Name\" FROM information_schema.schemata "
              "WHERE schema_name NOT LIKE 'pg\\_%' AND schema_name <> 'information_schema' ORDER BY 1",
@@ -620,17 +689,36 @@ Shell::End Shell::meta(const std::string& line, const std::string& where, Scanne
         return End::done;
     }
     if (cmd == "\\c" || cmd == "\\connect") {
-        const std::string t = a.size() > 1 ? a[1] : std::string();
+        const auto ca = connect_words(line);
+        std::string t = ca.size() > 1 ? ca[1] : std::string();
+        // Connected to a server: a word that is not a connection string and
+        // has no '/' is another of its databases (A-R6: a name with a '.'
+        // was taken for a file, and made in the working directory; a file
+        // is "./name"), psql's \c DBNAME [USER [HOST [PORT]]] ('-': the
+        // current one's); none: the same again.
+        if (is_remote_target(target_) && !is_remote_target(t) && t.find('/') == std::string::npos) {
+            std::string error;
+            if (auto kv = parse_conninfo(target_, error)) {
+                const char* keys[] = {"dbname", "user", "host", "port"};
+                for (size_t i = 0; i < 4 && i + 1 < ca.size(); i++) {
+                    if (ca[i + 1] != "-") (*kv)[keys[i]] = ca[i + 1];
+                }
+                t = conninfo_text(*kv);
+            }
+        }
+        else if (t == "-" || ca.size() == 1) {
+            t = target_;   // the current one again ('' is memory)
+        }
         std::optional<RunError> err;
-        auto c = connect(t == "''" ? std::string() : t, err);
+        auto c = connect(t, err);
         if (!c) {
             report(err.value_or(RunError{}), where);
-            emit("Previous connection kept\n");
+            std::cerr << "Previous connection kept\n";   // psql's pg_log_info: stderr
             return on_error_stop() ? End::error_stop : End::done;
         }
         conn_ = std::move(c);
         target_ = t;
-        emit(conn_->info() + "\n");
+        if (!quiet()) emit(conn_->info() + "\n");
         return End::done;
     }
     if (cmd == "\\checkpoint") {
@@ -640,7 +728,7 @@ Shell::End Shell::meta(const std::string& line, const std::string& where, Scanne
         }
         return End::done;
     }
-    if (cmd == "\\d" || cmd == "\\dt" || cmd == "\\dv" || cmd == "\\di" || cmd == "\\dn" || cmd == "\\d+" || cmd == "\\dt+") {
+    if (cmd == "\\d" || cmd == "\\dt" || cmd == "\\dv" || cmd == "\\di" || cmd == "\\dn" || cmd == "\\l" || cmd == "\\d+" || cmd == "\\dt+") {
         describe(a, cmd.back() == '+' ? cmd.substr(0, cmd.size() - 1) : cmd, where);
         return End::done;
     }

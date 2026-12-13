@@ -258,8 +258,25 @@
                                 //   ITEMS: the options (COPY_OPT); WHERE
     COPY_OPT            = 155   // NAME: the option (a token, or the old syntax's keyword(s)); VALUE: its
                                 //   argument (a token, `*`, or a LIST of tokens); OP: the old syntax's word
+    IV_FIELDS           = 157   // Q-R35: an interval's fields: OP "year", "day to second", ...; MODS: SECOND's precision
+                                // (a TYPE_NAME's or a CAST's RHS)
     TABLE_LIKE          = 156   // F79: NAME (QNAME); ITEMS: its options (WORD: VALUE INCLUDING | EXCLUDING, NAME the word)
     GROUPING_SET        = 151   // V6: OP: ROLLUP | CUBE | SETS, or null for (); ITEMS: the elements
+    CREATE_SEQUENCE     = 158   // SQ1: KIND: TEMP; IF_EXISTS; NAME (QNAME); ITEMS: SEQ_OPT
+    ALTER_SEQUENCE      = 159   // SQ1: IF_EXISTS; NAME (QNAME); ITEMS: SEQ_OPT
+    SEQ_OPT             = 160   // SQ1: OP: the option's keyword (AS, INCREMENT, MINVALUE, MAXVALUE, START,
+                                //   CACHE, CYCLE, OWNED, RESTART); NEG: NO; VALUE: its number (signed_number)
+                                //   or OWNED BY's names (LIST of IDENTIFIER); TYPE: AS's
+    ALTER_DEFAULT       = 161   // SQ2: ALTER [COLUMN] name SET DEFAULT expr (VALUE) | DROP DEFAULT (no VALUE)
+    IDENTITY_COL        = 162   // SQ3: GENERATED ALWAYS | BY DEFAULT AS IDENTITY: OP: ALWAYS | BY; ITEMS: SEQ_OPT
+                                //   (SEQUENCE NAME's: OP SEQUENCE, VALUE its QNAME)
+    ALTER_IDENTITY      = 163   // SQ3: ALTER [COLUMN] name (NAME): OP: ADD (VALUE: IDENTITY_COL) | DROP (IF_EXISTS);
+                                //   else ITEMS: SET GENERATED (IDENTITY_COL), SET option, RESTART (SEQ_OPT)
+    CREATE_DATABASE     = 164   // DB2 (docs/msqld-databases-design.md): NAME; ITEMS: DB_OPT
+    DROP_DATABASE       = 165   // DB2: IF_EXISTS; NAME; ITEMS: the options' words (FORCE)
+    ALTER_DATABASE      = 166   // DB2: NAME; TARGET (RENAME TO)
+    DB_OPT              = 167   // DB2: NAME: the option's word(s) (CONNECTION LIMIT: OP LIMIT); VALUE: its
+                                //   value (a LIT_STR, an IDENTIFIER, a signed_number, DEFAULT, TRUE, FALSE) or null
 }
 
 %tokens {
@@ -358,6 +375,12 @@
     KW_BOTH        = /[bB][oO][tT][hH]/
     KW_RELEASE     = /[rR][eE][lL][eE][aA][sS][eE]/
     KW_TO          = /[tT][oO]/
+    KW_YEAR        = /[yY][eE][aA][rR]/
+    KW_MONTH       = /[mM][oO][nN][tT][hH]/
+    KW_DAY         = /[dD][aA][yY]/
+    KW_HOUR        = /[hH][oO][uU][rR]/
+    KW_MINUTE      = /[mM][iI][nN][uU][tT][eE]/
+    KW_SECOND      = /[sS][eE][cC][oO][nN][dD]/
     KW_ALTER       = /[aA][lL][tT][eE][rR]/
     KW_RENAME      = /[rR][eE][nN][aA][mM][eE]/
     KW_CASCADE     = /[cC][aA][sS][cC][aA][dD][eE]/
@@ -424,6 +447,7 @@
     KW_QUOTE       = /[Qq][Uu][Oo][Tt][Ee]/
     KW_FORCE       = /[Ff][Oo][Rr][Cc][Ee]/
     KW_FREEZE      = /[Ff][Rr][Ee][Ee][Zz][Ee]/
+    KW_DATABASE    = /[Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee]/
     KW_SIMILAR     = /[sS][iI][mM][iI][lL][aA][rR]/
     KW_LOCKED      = /[Ll][Oo][Cc][Kk][Ee][Dd]/
     KW_OF          = /[Oo][Ff]/
@@ -491,6 +515,19 @@
     KW_DISCARD     = /[dD][iI][sS][cC][aA][rR][dD]/
     KW_PLANS       = /[pP][lL][aA][nN][sS]/
     KW_SEQUENCES   = /[sS][eE][qQ][uU][eE][nN][cC][eE][sS]/
+    KW_SEQUENCE    = /[sS][eE][qQ][uU][eE][nN][cC][eE]/
+    KW_INCREMENT   = /[iI][nN][cC][rR][eE][mM][eE][nN][tT]/
+    KW_MINVALUE    = /[mM][iI][nN][vV][aA][lL][uU][eE]/
+    KW_MAXVALUE    = /[mM][aA][xX][vV][aA][lL][uU][eE]/
+    KW_CACHE       = /[cC][aA][cC][hH][eE]/
+    KW_CYCLE       = /[cC][yY][cC][lL][eE]/
+    KW_OWNED       = /[oO][wW][nN][eE][dD]/
+    KW_RESTART     = /[rR][eE][sS][tT][aA][rR][tT]/
+    KW_IDENTITY    = /[iI][dD][eE][nN][tT][iI][tT][yY]/
+    KW_GENERATED   = /[gG][eE][nN][eE][rR][aA][tT][eE][dD]/
+    KW_ALWAYS      = /[aA][lL][wW][aA][yY][sS]/
+    KW_OVERRIDING  = /[oO][vV][eE][rR][rR][iI][dD][iI][nN][gG]/
+    KW_CONTINUE    = /[cC][oO][nN][tT][iI][nN][uU][eE]/
     KW_RANGE       = /[rR][aA][nN][gG][eE]/
     KW_GROUPS      = /[gG][rR][oO][uU][pP][sS]/
     KW_UNBOUNDED   = /[uU][nN][bB][oO][uU][nN][dD][eE][dD]/
@@ -576,10 +613,24 @@
 %rules {
     script <- stmt? (SEMI stmt?)* => { CODE: SCRIPT, ITEMS: $... }
 
-    stmt <- explain_stmt / query / create_table / create_index / create_view / drop_stmt
+    stmt <- explain_stmt / query / create_table / create_index / create_view / create_sequence / drop_stmt
           / insert_stmt / update_stmt / delete_stmt / txn_stmt / truncate_stmt / alter_stmt
           / create_schema / set_stmt / show_stmt / checkpoint_stmt / deallocate_stmt / discard_stmt / notify_stmt
           / declare_stmt / fetch_stmt / close_stmt / prepare_stmt / execute_stmt / maintenance_stmt / copy_stmt
+          / database_stmt
+
+    // Databases (docs/msqld-databases-design.md, D3): gram.y's CreatedbStmt,
+    // DropdbStmt and RenameStmt's ALTER DATABASE ... RENAME TO.
+    database_stmt <- KW_CREATE KW_DATABASE name KW_WITH? db_opt*
+                     => { CODE: CREATE_DATABASE, NAME: $3, ITEMS: $5 }
+                   / KW_DROP KW_DATABASE if_exists? name (KW_WITH? LPAREN name_list RPAREN => { CODE: LIST, VALUE: $3 })?
+                     => { CODE: DROP_DATABASE, IF_EXISTS: $3, NAME: $4, ITEMS: $5 }
+                   / KW_ALTER KW_DATABASE name KW_RENAME KW_TO name
+                     => { CODE: ALTER_DATABASE, NAME: $3, TARGET: $6 }
+    db_opt <- name_token KW_LIMIT EQ? db_opt_value => { CODE: DB_OPT, NAME: $1, OP: $2, VALUE: $4 }
+            / name_token EQ? db_opt_value => { CODE: DB_OPT, NAME: $1, VALUE: $3 }
+    db_opt_value <- signed_number / str_lit / KW_DEFAULT => { CODE: WORD, OP: $1 }
+                  / KW_TRUE => { CODE: WORD, OP: $1 } / KW_FALSE => { CODE: WORD, OP: $1 } / name
 
     // COPY (docs/sql-copy-design.md): gram.y's CopyStmt, the options in parentheses or
     // in the old syntax.
@@ -618,7 +669,10 @@
                   / KW_FORCE KW_NULL copy_cols => { CODE: COPY_OPT, OP: $1, NAME: $2, VALUE: $3 }
     copy_cols <- STAR / name_list
 
-    truncate_stmt <- KW_TRUNCATE KW_TABLE? qname_list => { CODE: TRUNCATE, COLS: $3 }
+    truncate_stmt <- KW_TRUNCATE KW_TABLE? qname_list truncate_identity? drop_behavior?
+                     => { CODE: TRUNCATE, COLS: $3, OP: $4 }
+    truncate_identity <- KW_RESTART KW_IDENTITY => { CODE: SEQ_OPT, OP: $1 }
+                       / KW_CONTINUE KW_IDENTITY => { CODE: SEQ_OPT, OP: $1 }
     // EXPLAIN's options: the engine's plan is one text (FORMAT TEXT); the
     // others (COSTS, VERBOSE, ANALYZE, ...) are taken and do not change it.
     explain_stmt <- KW_EXPLAIN LPAREN generic_opts RPAREN query => { CODE: EXPLAIN, ITEMS: $3, QUERY: $5 }
@@ -680,6 +734,27 @@
                     / KW_CONSTRAINT name => { CODE: CONSTRAINT_NAME, NAME: $2 }
                     / KW_CHECK LPAREN expr RPAREN => { CODE: CHECK, VALUE: $3 }
                     / references => { CODE: REFERENCES }
+                    / identity_col
+    // SQ3: an identity column; its options a sequence's (gram.y's SeqOptElem).
+    identity_col <- KW_GENERATED KW_ALWAYS KW_AS KW_IDENTITY identity_opts? => { CODE: IDENTITY_COL, OP: $2, ITEMS: $5 }
+                  / KW_GENERATED KW_BY KW_DEFAULT KW_AS KW_IDENTITY identity_opts? => { CODE: IDENTITY_COL, OP: $2, ITEMS: $6 }
+    identity_opts <- LPAREN identity_opt* RPAREN => { CODE: LIST, ITEMS: $2 }
+    identity_opt <- KW_SEQUENCE name_token qname => { CODE: SEQ_OPT, OP: $1, NAME: $2, VALUE: $3 }
+                  / seq_alter_opt
+    // ALTER COLUMN's identity changes, any of them together (gram.y's alter_identity_column_option).
+    identity_alter <- KW_SET KW_GENERATED KW_ALWAYS => { CODE: IDENTITY_COL, OP: $3 }
+                    / KW_SET KW_GENERATED KW_BY KW_DEFAULT => { CODE: IDENTITY_COL, OP: $3 }
+                    / KW_RESTART KW_WITH? signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $3 }
+                    / KW_RESTART => { CODE: SEQ_OPT, OP: $1 }
+                    / KW_SET KW_INCREMENT KW_BY? signed_number => { CODE: SEQ_OPT, OP: $2, VALUE: $4 }
+                    / KW_SET KW_MINVALUE signed_number => { CODE: SEQ_OPT, OP: $2, VALUE: $3 }
+                    / KW_SET KW_MAXVALUE signed_number => { CODE: SEQ_OPT, OP: $2, VALUE: $3 }
+                    / KW_SET KW_NO KW_MINVALUE => { CODE: SEQ_OPT, OP: $3, NEG: $2 }
+                    / KW_SET KW_NO KW_MAXVALUE => { CODE: SEQ_OPT, OP: $3, NEG: $2 }
+                    / KW_SET KW_NO KW_CYCLE => { CODE: SEQ_OPT, OP: $3, NEG: $2 }
+                    / KW_SET KW_START KW_WITH? signed_number => { CODE: SEQ_OPT, OP: $2, VALUE: $4 }
+                    / KW_SET KW_CACHE signed_number => { CODE: SEQ_OPT, OP: $2, VALUE: $3 }
+                    / KW_SET KW_CYCLE => { CODE: SEQ_OPT, OP: $2 }
 
     // CONCURRENTLY: an index is built under the statement's lock anyway.
     create_index <- KW_CREATE KW_UNIQUE? KW_INDEX KW_CONCURRENTLY? if_not_exists? name? KW_ON KW_ONLY? qname index_method? LPAREN index_cols RPAREN
@@ -699,7 +774,25 @@
                  => { CODE: DROP, KIND: $2, IF_EXISTS: $3, COLS: $4, OP: $5 }
                / KW_DROP KW_SCHEMA if_exists? name_list drop_behavior?
                  => { CODE: DROP, KIND: $2, IF_EXISTS: $3, COLS: $4, OP: $5 }
-    drop_kind <- KW_TABLE / KW_INDEX / KW_VIEW
+    drop_kind <- KW_TABLE / KW_INDEX / KW_VIEW / KW_SEQUENCE
+    // Sequences (docs/sql-sequences-design.md, SQ1): gram.y's CreateSeqStmt and
+    // AlterSeqStmt, their options in any order.
+    create_sequence <- KW_CREATE temp? KW_SEQUENCE if_not_exists? qname seq_opt*
+                       => { CODE: CREATE_SEQUENCE, KIND: $2, IF_EXISTS: $4, NAME: $5, ITEMS: $6 }
+    seq_opt <- KW_AS type_name => { CODE: SEQ_OPT, OP: $1, TYPE: $2 }
+             / KW_INCREMENT KW_BY? signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $3 }
+             / KW_MINVALUE signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $2 }
+             / KW_MAXVALUE signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $2 }
+             / KW_NO KW_MINVALUE => { CODE: SEQ_OPT, OP: $2, NEG: $1 }
+             / KW_NO KW_MAXVALUE => { CODE: SEQ_OPT, OP: $2, NEG: $1 }
+             / KW_NO KW_CYCLE => { CODE: SEQ_OPT, OP: $2, NEG: $1 }
+             / KW_START KW_WITH? signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $3 }
+             / KW_CACHE signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $2 }
+             / KW_CYCLE => { CODE: SEQ_OPT, OP: $1 }
+             / KW_OWNED KW_BY dotted_names => { CODE: SEQ_OPT, OP: $1, VALUE: $3 }
+    seq_alter_opt <- KW_RESTART KW_WITH? signed_number => { CODE: SEQ_OPT, OP: $1, VALUE: $3 }
+                   / KW_RESTART => { CODE: SEQ_OPT, OP: $1 }
+                   / seq_opt
     drop_behavior <- KW_CASCADE / KW_RESTRICT
     create_schema <- KW_CREATE KW_SCHEMA if_not_exists? name => { CODE: CREATE_SCHEMA, IF_EXISTS: $3, NAME: $4 }
     // SET name TO | = values, RESET name, SHOW name: of the session's settings.
@@ -786,17 +879,27 @@
                      / KW_DEALLOCATE KW_PREPARE? name => { CODE: DEALLOCATE, NAME: $3 }
     alter_stmt <- KW_ALTER drop_kind if_exists? qname KW_RENAME KW_TO name
                   => { CODE: ALTER_RENAME, KIND: $2, IF_EXISTS: $3, NAME: $4, TARGET: $7 }
+                / KW_ALTER KW_SEQUENCE if_exists? qname seq_alter_opt+
+                  => { CODE: ALTER_SEQUENCE, IF_EXISTS: $3, NAME: $4, ITEMS: $5 }
                 / KW_ALTER KW_TABLE if_exists? qname alter_column
                   => { CODE: ALTER_TABLE, IF_EXISTS: $3, NAME: $4, VALUE: $5 }
     alter_column <- KW_ADD KW_COLUMN? if_not_exists? column_def => { CODE: ADD_COLUMN, IF_EXISTS: $3, VALUE: $4 }
                   / KW_DROP KW_COLUMN? if_exists? name drop_behavior?
                     => { CODE: DROP_COLUMN, IF_EXISTS: $3, NAME: $4, OP: $5 }
                   / KW_RENAME KW_COLUMN? name KW_TO name => { CODE: RENAME_COLUMN, NAME: $3, TARGET: $5 }
+                  / KW_ALTER KW_COLUMN? name KW_SET KW_DEFAULT expr => { CODE: ALTER_DEFAULT, NAME: $3, VALUE: $6 }
+                  / KW_ALTER KW_COLUMN? name KW_DROP KW_DEFAULT => { CODE: ALTER_DEFAULT, NAME: $3 }
+                  / KW_ALTER KW_COLUMN? name KW_ADD identity_col => { CODE: ALTER_IDENTITY, NAME: $3, OP: $4, VALUE: $5 }
+                  / KW_ALTER KW_COLUMN? name KW_DROP KW_IDENTITY if_exists? => { CODE: ALTER_IDENTITY, NAME: $3, OP: $4, IF_EXISTS: $6 }
+                  / KW_ALTER KW_COLUMN? name identity_alter+ => { CODE: ALTER_IDENTITY, NAME: $3, ITEMS: $4 }
 
     // ── DML
 
-    insert_stmt <- KW_INSERT KW_INTO qname as_alias? paren_names? insert_source on_conflict? returning?
-                   => { CODE: INSERT, NAME: $3, ALIAS: $4, COLS: $5, QUERY: $6, CONFLICT: $7, RETURNING: $8 }
+    insert_stmt <- KW_INSERT KW_INTO qname as_alias? paren_names? overriding? insert_source on_conflict? returning?
+                   => { CODE: INSERT, NAME: $3, ALIAS: $4, COLS: $5, KIND: $6, QUERY: $7, CONFLICT: $8, RETURNING: $9 }
+    // SQ3: OVERRIDING SYSTEM | USER VALUE (the word checked by the lowering).
+    overriding <- KW_OVERRIDING KW_VALUE => { CODE: WORD, OP: $2 }
+                / KW_OVERRIDING name_token KW_VALUE => { CODE: WORD, VALUE: $2 }
     on_conflict <- KW_ON KW_CONFLICT conflict_target? KW_DO conflict_action
                    => { CODE: ON_CONFLICT, TARGET: $3, VALUE: $5 }
     conflict_target <- LPAREN name_list RPAREN => { CODE: CONFLICT_COLS, COLS: $2 }
@@ -892,7 +995,9 @@
              / KW_JSON_TABLE / KW_COLUMNS / KW_NESTED / KW_PATH / KW_ROLLUP / KW_CUBE / KW_GROUPING / KW_SETS
              / KW_PRESERVE / KW_DISCARD / KW_PLANS / KW_SEQUENCES / KW_LISTEN / KW_UNLISTEN / KW_NOTIFY
              / KW_COPY / KW_STDIN / KW_STDOUT / KW_PROGRAM / KW_CSV / KW_HEADER / KW_DELIMITER / KW_DELIMITERS
-             / KW_QUOTE / KW_FORCE / KW_FREEZE
+             / KW_QUOTE / KW_FORCE / KW_FREEZE / KW_DATABASE
+             / KW_SEQUENCE / KW_INCREMENT / KW_MINVALUE / KW_MAXVALUE / KW_CACHE / KW_CYCLE / KW_OWNED / KW_RESTART
+             / KW_IDENTITY / KW_CONTINUE / KW_GENERATED / KW_ALWAYS / KW_OVERRIDING
 
     from_clause <- KW_FROM table_ref (COMMA table_ref)* => { CODE: LIST, ITEMS: $... }
     table_ref <- table_primary
@@ -965,7 +1070,8 @@
              / KW_ADD / KW_CHECKPOINT / KW_DEALLOCATE / KW_PREPARE / KW_EXECUTE / KW_OPERATOR
              / KW_ISOLATION / KW_LEVEL / KW_READ / KW_WRITE / KW_DEFERRABLE / KW_SERIALIZABLE / KW_REPEATABLE
              / KW_COMMITTED / KW_UNCOMMITTED / KW_VACUUM / KW_REINDEX / KW_MATERIALIZED / KW_SHARE / KW_NOWAIT
-             / KW_SKIP / KW_LOCKED / KW_OF / KW_SESSION / KW_LOCAL / KW_ORDINALITY / KW_CHARACTERISTICS / bare_kw
+             / KW_SKIP / KW_LOCKED / KW_OF / KW_SESSION / KW_LOCAL / KW_ORDINALITY / KW_CHARACTERISTICS
+             / KW_YEAR / KW_MONTH / KW_DAY / KW_HOUR / KW_MINUTE / KW_SECOND / bare_kw
     // A column's label after AS: any name, a reserved word too (PostgreSQL's ColLabel).
     col_label <- name
                / reserved_kw => { CODE: IDENTIFIER, VALUE: $1 }
@@ -980,6 +1086,7 @@
                  / KW_BOTH / KW_REFERENCES / KW_FOREIGN / KW_COLUMN / KW_VERBOSE / KW_ANALYZE / KW_EXPLAIN
                  / KW_LATERAL / KW_ARRAY
     name_list <- name (COMMA name)* => { CODE: LIST, ITEMS: $... }
+    dotted_names <- name (DOT name)* => { CODE: LIST, ITEMS: $... }
     // A relation's name, its schema's before it or not.
     qname <- name DOT name => { CODE: QNAME, SCHEMA: $1, NAME: $3 }
            / name
@@ -995,8 +1102,25 @@
                / KW_CHARACTER KW_VARYING type_mods? => { CODE: TYPE_NAME, NAME: "character varying", MODS: $3 }
                / KW_TIMESTAMP type_mods? tz_spec? => { CODE: TYPE_NAME, NAME: "timestamp", MODS: $2, TZ: $3 }
                / KW_TIME type_mods? tz_spec? => { CODE: TYPE_NAME, NAME: "time", MODS: $2, TZ: $3 }
+               / KW_INTERVAL type_mods? iv_fields => { CODE: TYPE_NAME, NAME: "interval", MODS: $2, RHS: $3 }
                / name DOT name type_mods? => { CODE: TYPE_NAME, SCHEMA: $1, NAME: $3, MODS: $4 }
                / name type_mods? => { CODE: TYPE_NAME, NAME: $1, MODS: $2 }
+    // An interval's fields (PostgreSQL's opt_interval; Q-R35: `interval '1' year`
+    // was a literal named year).
+    iv_fields <- KW_YEAR KW_TO KW_MONTH => { CODE: IV_FIELDS, OP: "year to month" }
+               / KW_DAY KW_TO KW_HOUR => { CODE: IV_FIELDS, OP: "day to hour" }
+               / KW_DAY KW_TO KW_MINUTE => { CODE: IV_FIELDS, OP: "day to minute" }
+               / KW_DAY KW_TO KW_SECOND type_mods? => { CODE: IV_FIELDS, OP: "day to second", MODS: $4 }
+               / KW_HOUR KW_TO KW_MINUTE => { CODE: IV_FIELDS, OP: "hour to minute" }
+               / KW_HOUR KW_TO KW_SECOND type_mods? => { CODE: IV_FIELDS, OP: "hour to second", MODS: $4 }
+               / KW_MINUTE KW_TO KW_SECOND type_mods? => { CODE: IV_FIELDS, OP: "minute to second", MODS: $4 }
+               / KW_YEAR => { CODE: IV_FIELDS, OP: "year" }
+               / KW_MONTH => { CODE: IV_FIELDS, OP: "month" }
+               / KW_DAY => { CODE: IV_FIELDS, OP: "day" }
+               / KW_HOUR => { CODE: IV_FIELDS, OP: "hour" }
+               / KW_MINUTE => { CODE: IV_FIELDS, OP: "minute" }
+               / KW_SECOND type_mods? => { CODE: IV_FIELDS, OP: "second", MODS: $2 }
+    iv_lit_type <- KW_INTERVAL type_mods? => { CODE: TYPE_NAME, NAME: "interval", MODS: $2 }
     tz_spec <- KW_WITH KW_TIME KW_ZONE => { CODE: TIME_ZONE, OP: $1 }
              / KW_WITHOUT KW_TIME KW_ZONE => { CODE: TIME_ZONE, OP: $1 }
     type_mods <- LPAREN INTEGER int_mod? RPAREN => { CODE: TYPE_MODS, LHS: $2, RHS: $3 }
@@ -1126,6 +1250,7 @@
              / KW_CASE expr? when_clause+ else_clause? KW_END => { CODE: CASE, VALUE: $2, ITEMS: $3, ELSE: $4 }
              / KW_CAST LPAREN expr KW_AS type_name RPAREN => { CODE: CAST, VALUE: $3, TYPE: $5 }
              / KW_EXTRACT LPAREN extract_field KW_FROM expr RPAREN => { CODE: FUNC, NAME: $1, ARGS: $... }
+             / iv_lit_type str_lit iv_fields => { CODE: CAST, TYPE: $1, VALUE: $2, RHS: $3 }
              / type_name str_lit => { CODE: CAST, TYPE: $1, VALUE: $2 }
              / func_name LPAREN STAR RPAREN filter_clause? over_clause?
                    => { CODE: FUNC, NAME: $1, STAR: $3, FILTER: $5, OVER: $6 }

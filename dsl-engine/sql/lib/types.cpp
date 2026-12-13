@@ -59,7 +59,12 @@ std::string type_name(SqlType t)
             return t.mod < 0 ? "timestamp without time zone" : std::format("timestamp({}) without time zone", t.mod);
         case TypeId::timestamptz:
             return t.mod < 0 ? "timestamp with time zone" : std::format("timestamp({}) with time zone", t.mod);
-        case TypeId::interval: return t.mod < 0 ? "interval" : std::format("interval({})", t.mod);
+        case TypeId::interval: {
+            const auto r = iv_range_of(t.mod);
+            const int32_t p = iv_precision_of(t.mod);
+            if (r == IvRange::none) return p < 0 ? "interval" : std::format("interval({})", p);
+            return std::format("interval {}{}", iv_range_name(r), p < 0 ? std::string() : std::format("({})", p));
+        }
         case TypeId::bytea: return "bytea";
         case TypeId::array: return type_name(t.element()) + "[]";
         case TypeId::record: return "record";
@@ -101,7 +106,7 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
         // float(p): p ≤ 24 is real, as PostgreSQL.
         return SqlType{m1 >= 1 && m1 <= 24 ? TypeId::float4 : TypeId::float8};
     }
-    if (n == "numeric" || n == "decimal") {
+    if (n == "numeric" || n == "decimal" || n == "dec") {   // DEC: gram.y's (Q-R34)
         if (m1 < 0) return SqlType{TypeId::numeric};
         return SqlType{TypeId::numeric, numeric_mod(m1, m2 == INT32_MIN ? 0 : m2)};
     }
@@ -111,6 +116,9 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
     if (n == "timestamp" || n == "timestamp without time zone") return SqlType{TypeId::timestamp, m1};
     if (n == "timestamptz" || n == "timestamp with time zone") return SqlType{TypeId::timestamptz, m1};
     if (n == "interval") return SqlType{TypeId::interval, m1};
+    if (n.starts_with("interval ")) {   // its fields (Q-R35)
+        if (auto r = iv_range_named(n.substr(9))) return SqlType{TypeId::interval, iv_mod(*r, m1)};
+    }
     if (n == "bytea") return SqlType{TypeId::bytea};
     if (n == "oid") return SqlType{TypeId::oid};
     if (n == "name") return SqlType{TypeId::name};

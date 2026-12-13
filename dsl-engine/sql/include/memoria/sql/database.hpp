@@ -170,6 +170,9 @@ public:
     const std::string& tag() const;
 
     const std::string& text() const;
+    // A SELECT that calls nextval or setval: it writes the snapshot (a
+    // server runs it on the database's thread; docs/sql-sequences-design.md, W).
+    bool writes_sequences() const;
 
     // COPY ... FROM STDIN | TO STDOUT (docs/sql-copy-design.md): its streams,
     // given before its step; its direction, its format binary or not, its
@@ -181,8 +184,14 @@ public:
 
 private:
     friend class Database;
-    explicit Statement(std::shared_ptr<Prepared> p): p_(std::move(p)) {}
+    Statement(std::shared_ptr<Prepared> p, std::shared_ptr<Engine> owner): p_(std::move(p)), owner_(std::move(owner)) {}
     std::shared_ptr<Prepared> p_;
+    // The session it runs in, kept while the statement is (a database ends
+    // with its last Database and Statement). The statement's own state
+    // points to it without owning it: the session keeps PREPARE's and a
+    // server's named statements, and its cursors (they owned the session
+    // they were kept by: neither ended).
+    std::shared_ptr<Engine> owner_;
 };
 
 // Stops a running statement (docs/sql-interrupt.md): request() from any
@@ -208,16 +217,48 @@ private:
     std::atomic<int64_t> budget_ms_{0};
 };
 
+// The store a new database file is made as (docs/msqld-parallelism-design.md,
+// P0). memory: a memory store, its image written at checkpoints and at the
+// end; oltp: an OLTP store, each commit durable, no savepoints (0A000).
+enum class StoreKind { memory, oltp };
+
+// P6 (docs/msqld-parallelism-design.md): a statement running longer than
+// `slice` lets the other fibers of its thread run at its polls (every 1024
+// rows), then goes on; 0 (the default): never. Process-wide; a server of
+// many sessions on fibers sets it (msqld --statement-slice).
+// `yield` (none: the fiber's yield) is what a statement calls to let the
+// others run: msqld's polls the reactor's I/O on the way.
+void set_statement_slice(std::chrono::microseconds slice, void (*yield)() = nullptr) noexcept;
+std::chrono::microseconds statement_slice() noexcept;
+
 // kb-anchor: sql.database.api
 class Database {
 public:
-    // A database in a new memory store.
+    // A database in a new memory store (MEMORIA_SQL_STORE=oltp: an OLTP store
+    // in a file of its own under TMPDIR, removed at its end; for tests).
     static Expected<Database> open();
     // A database in a file: read when the file is there, made when it is not.
     // It is written by checkpoint() (and CHECKPOINT) and when the database is
     // closed (its last Database and Statement gone), not at each commit: a
     // process that dies loses the commits since (docs/sql-tables-design.md, T-i).
     static Expected<Database> open(std::string_view path);
+    // A file made as `kind` when it is not there; an existing file is opened
+    // as the kind it is (an OLTP store: each commit durable, the file is the
+    // store, checkpoint() flushes).
+    static Expected<Database> open(std::string_view path, StoreKind kind);
+    // The store the database is in.
+    StoreKind store_kind() const;
+    // A new session of the same database (P1, docs/msqld-parallelism-design.md):
+    // its own transactions, settings, search path, temporary schema, prepared
+    // statements and cursors, over the same store and committed catalog. It
+    // sees the others' commits at its next statement outside a transaction.
+    // One writer at a time (P0): a transaction that writes holds the database
+    // from its first write to its end; another session's write waits for it
+    // (lock_timeout: 55P03), or fails with 40P01 when that session is of the
+    // same thread; it writes on the others' commits, 40001 when their DDL
+    // changed the catalog its transaction read. The sessions are used from one
+    // thread at a time.
+    Database session() const;
     // The database to its file, outside a transaction (none: an error).
     Expected<void> checkpoint();
     // The end of the database's use: a file's database written if it changed
@@ -239,7 +280,143 @@ public:
     // file is PostgreSQL's 42501 for a role without pg_read_server_files.
     void allow_server_files(bool on);
 
+    // A server's domains and threads (docs/msqld-parallelism-design.md,
+    // P3.4, P5): the msql_domains and msql_workers views list them, SELECT
+    // msql_set_domains('...') changes the domains. Set once, before the
+    // sessions are made; every session's.
+    struct DomainRow {
+        int domain{};              // its number, from 0
+        std::string cores;         // "0-7,16-23"
+        int node{};                // its memory node
+        int threads{};             // the server's threads on it
+        int cache_key{-1};         // its cache's (the read contexts'), -1: none
+    };
+    // A server's database's part of the cache budget (msql_caches;
+    // docs/msqld-cache-budget-design.md).
+    struct CacheRow {
+        std::string name;
+        uint64_t share{};          // bytes of the budget
+        uint64_t writer{}, domain{}, reader{};   // the bounds set from it
+        uint64_t device_reads{};   // its store's and contexts', at the last division
+        uint64_t resident{};       // its caches' bytes, at the last division
+    };
+    struct WorkerRow {
+        int cpu{};                 // the reactor's thread
+        int domain{};
+        int sessions{};
+        double busy{};             // the share of its time it worked, ~100 ms
+        int running{};             // statements started and not ended (P5c)
+        int queued{};              // statements waiting to start (P5c's cap)
+        bool home{};               // the database's thread: the writes run there
+        int64_t moves{};           // its sessions' reads sent to another thread (P5d)
+    };
+    // A server's database as pg_database and pg_stat_activity show it (D5):
+    // `db` one of its sessions (its registry of sessions: their activity).
+    struct DatabaseRow {
+        std::string name;
+        uint32_t oid{};
+        std::shared_ptr<const Database> db;
+    };
+    struct ServerHooks {
+        std::function<std::vector<DomainRow>()> list;
+        std::function<std::vector<WorkerRow>()> workers;
+        // The databases' parts of the cache budget (docs/msqld-cache-budget-design.md).
+        std::function<std::vector<CacheRow>()> caches;
+        // The thread the calling statement runs on (msql_backend_thread()).
+        std::function<int()> thread;
+        // The domains given ("numa", "l3" or "CORES@NODE; ..."): the ones in
+        // force after, described; an error names what is wrong.
+        std::function<Expected<std::string>(std::string_view)> set;
+        // pg_cancel_backend (false) and pg_terminate_backend (true) of
+        // another session (P-R10): false when the server has no session `pid`.
+        std::function<bool(int32_t pid, bool terminate)> signal;
+
+        // A server's databases (docs/msqld-databases-design.md, D3, D5).
+        // `pid`: the calling session's. None set: the database is the only
+        // one (pg_database lists it; CREATE, DROP, ALTER DATABASE: 0A000).
+        // Every database the server serves, this one too.
+        std::function<std::vector<DatabaseRow>()> databases;
+        // CREATE DATABASE: an empty database, or a copy of `templ`'s last commit.
+        std::function<Expected<void>(int32_t pid, const std::string& name, const std::string& templ)> create_database;
+        // DROP DATABASE: false when there is none of that name; `force`: its
+        // sessions ended first (WITH (FORCE)).
+        std::function<Expected<bool>(int32_t pid, const std::string& name, bool force)> drop_database;
+        // ALTER DATABASE name RENAME TO target.
+        std::function<Expected<void>(int32_t pid, const std::string& name, const std::string& target)> rename_database;
+    };
+    void set_server_hooks(ServerHooks hooks);
+
+    // A server's database (docs/msqld-databases-design.md, D2): the name
+    // current_database() and pg_database give (none set: the file's without
+    // its extension), every session's; its OID among the server's
+    // databases (pg_database.oid; 5, PostgreSQL's postgres's, until one is
+    // written), set outside a transaction, written to its store.
+    void set_name(std::string name);
+    std::string name() const;
+    uint32_t database_oid() const;
+    Expected<void> set_database_oid(uint32_t oid);
+
     bool in_transaction() const;
+
+
+    // P3.2 (docs/msqld-parallelism-design.md): a database in an OLTP store is
+    // read by sessions of other threads than the one that opened it (its home:
+    // the writer's, the store's). A session made on such a thread
+    // (session() called there) reads the last durable commit through the
+    // thread's read context, with the catalog that goes with it; a statement
+    // there that writes fails (0A000): a server runs it on the home thread.
+    // portable(): the session's next statement may run on either thread (it
+    // has no transaction open and no temporary schema: no state of a thread).
+    bool portable() const;
+    // A view of the committed catalog calls nextval or setval (by its text):
+    // a server runs a session's reads on the database's thread then
+    // (docs/sql-sequences-design.md, W).
+    bool views_write_sequences() const;
+    // The store changed since its file was written (a memory store's commits
+    // since its last checkpoint; S-R14: a SELECT nextval commits too).
+    bool dirty() const;
+    // The calling thread's read contexts: release lets the writer reuse the
+    // blocks of heads no session of the thread reads (an idle thread's
+    // call); close closes them (before the thread's runtime ends; a thread's
+    // end closes them too).
+    static void release_thread_reads() noexcept;
+    // The session's committed snapshot let go (it is kept between statements
+    // while nothing commits): on the thread that read it, by a server that
+    // ran this session's statement on another thread than its own (P-R2).
+    // Outside a transaction only; none open: nothing.
+    void release_view() noexcept;
+    static void close_thread_reads() noexcept;
+    // The calling thread's read context of this database's store closed (a
+    // server's database dropped; docs/msqld-databases-design.md).
+    void close_thread_reads_of() const noexcept;
+    // The last commit copied to a new file (a store of the same kind) at
+    // `path` (CREATE DATABASE ... TEMPLATE); on the database's thread,
+    // outside a transaction.
+    Expected<void> copy_to(const std::string& path);
+
+    // Its caches' bounds, in bytes (docs/msqld-cache-budget-design.md): the
+    // store's block cache, each domain's second level of the read contexts,
+    // each read context's first level. 0: unchanged.
+    struct CacheBounds {
+        uint64_t writer{};
+        uint64_t domain{};
+        uint64_t reader{};
+        friend bool operator==(const CacheBounds&, const CacheBounds&) = default;
+    };
+    // An OLTP store's bounds now (its own process's defaults and
+    // environment: MEMORIA_SWMR_CACHE_BOUND, MEMORIA_SQL_DOMAIN_CACHE,
+    // MEMORIA_SQL_READER_CACHE).
+    static CacheBounds default_cache_bounds() noexcept;
+    // Set on the database's thread, outside a statement; false: the store has
+    // no caches (a memory store: its image is the database).
+    Expected<bool> set_cache_bounds(const CacheBounds& bounds);
+    // The blocks its store and read contexts read from the device; none for
+    // a memory store. On the database's thread.
+    std::optional<uint64_t> device_reads() const;
+    // The bytes its caches hold (the store's, its domains', its read
+    // contexts' as each last reported); none for a memory store.
+    std::optional<uint64_t> cache_resident_bytes() const;
+
     // PostgreSQL's transaction status: 'I' idle, 'T' in a transaction, 'E' in
     // a failed one (its statements refused until ROLLBACK).
     char transaction_status() const;
@@ -247,12 +424,8 @@ public:
     // parse) in a transaction: aborts it, as the engine's own errors do
     // (PostgreSQL's 25P02 until ROLLBACK; review Q-R5). Outside one: nothing.
     void fail_transaction();
-    // Statements of a session not holding the database (a server's SET,
-    // SHOW, Describe while another session's transaction is open): they
-    // neither see nor abort that transaction (Q-R9).
-    void set_detached(bool on);
-    // A server's implicit transaction block of statements not holding the
-    // database (a Query's or an extended batch's settings-only statements):
+    // A server's implicit transaction block of statements run without its
+    // transaction lock (a Query's or an extended batch's settings-only statements):
     // SET LOCAL and set_config(..., true) last to its end, as PostgreSQL's
     // implicit block (Q-R27): on while its statements run; its end puts
     // their settings back.
@@ -262,9 +435,8 @@ public:
     void end_implicit_block();
 
     // The session's settings (SET, RESET, SHOW: PostgreSQL's parameters the
-    // engine knows). A server with many connections on one database keeps one
-    // per connection and gives it to the database before each of the
-    // connection's statements (msqld: docs/msql-design.md, M3).
+    // engine knows). A server gives each connection a session of its own
+    // (session(); msqld: docs/msqld-parallelism-design.md, P1).
     struct Settings {
         std::vector<std::string> search_path{"$user", "public"};
         std::map<std::string, std::string> values;   // the ones set, by lower-case name
@@ -292,6 +464,8 @@ public:
         // Its notifications received, taken (whichever session's settings the
         // database holds now).
         std::vector<Notification> take_notifications() const;
+        // Some received and not taken (no lock).
+        bool has_notifications() const noexcept;
         // The session ended: it leaves the registry's deliveries (its wake not called again).
         void end_session() const;
         // The text pg_stat_activity shows for the statements run next: the
@@ -301,6 +475,8 @@ public:
         // session active, its query, wait_event Lock; after, the wait ended
         // (not `acquired`: the statement failed, the session idle).
         void set_waiting(bool on, bool acquired = true) const;
+        // The session waits for a lock (the database's, the store's writer).
+        bool waiting() const;
     };
     Settings settings() const;
     void set_settings(Settings s);
@@ -346,6 +522,7 @@ public:
     Expected<void> attach(std::string name, std::shared_ptr<const tables::Relation> rel);
 
 private:
+    friend struct DatabaseAccess;
     explicit Database(std::shared_ptr<Engine> e): e_(std::move(e)) {}
     std::shared_ptr<Engine> e_;
 };

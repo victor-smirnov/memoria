@@ -1303,8 +1303,10 @@ public:
             }
         };
         add_run(sb->global_block_counters_file_pos() / BASIC_BLOCK_SIZE, sb->global_block_counters_blocks());
-        if (sb->has_retired_counters()) {
-            add_run(sb->retired_counters_pos() / BASIC_BLOCK_SIZE, sb->retired_counters_blocks());
+        for (size_t i = 0; i < Superblock::RETIRED_RUNS; i++) {
+            if (const auto& r = sb->retired_run(i); r.blocks > 0) {
+                add_run(r.pos / BASIC_BLOCK_SIZE, r.blocks);
+            }
         }
 
         AllocationPool<ApiProfileT, ALLOCATION_MAP_LEVELS> pool(Superblock::alc_pool_data_capacity());

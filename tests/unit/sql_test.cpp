@@ -17,6 +17,7 @@
 // and SQLSTATEs. The SQL semantics are tested by tests/sql (sqllogictest's
 // records with PostgreSQL's outcomes).
 
+#include <sys/wait.h>
 #include <memoria/sql/database.hpp>
 #include <memoria/sql/inspect.hpp>
 #include <memoria/api/store/memory_store_api.hpp>
@@ -36,6 +37,9 @@
 #include <filesystem>
 #include <thread>
 #include <fstream>
+#include <random>
+#include <memoria/fibers/fiber.hpp>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -451,7 +455,7 @@ TEST_CASE("sql: tables are read by their indexes", "[sql]")
 
 // C12 (docs/sql-engine-design.md, 12.1): savepoints, and a transaction an
 // error aborts, with PostgreSQL's SQLSTATEs.
-TEST_CASE("sql: savepoints and aborted transactions", "[sql]")
+TEST_CASE("sql: savepoints and aborted transactions", "[sql][savepoints]")
 {
     auto db = open_db();
     exec(db, "CREATE TABLE t(a int PRIMARY KEY)");
@@ -530,6 +534,37 @@ TEST_CASE("sql: dates and timestamps of the catalog's datatypes", "[sql]")
     CHECK(rows(db, "SELECT d, ts FROM t ORDER BY d") ==
           std::vector<std::string>{"1900-03-01|1901-01-01 00:00:01+00", "1970-01-02|1970-01-02 01:00:00+00",
                                    "1999-12-31|1999-12-31 01:00:00+00", "2024-02-29|2024-02-29 01:00:00+00"});
+}
+
+TEST_CASE("sql: the files of saves a crash cut short are removed at the open (review Q-R39)", "[sql]")
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("memoria-sql-q39-" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string path = (dir / "db.mdb").string();
+    // A process that ran and is gone: its number free.
+    const pid_t child = ::fork();
+    if (child == 0) ::_exit(0);
+    REQUIRE(child > 0);
+    ::waitpid(child, nullptr, 0);
+    auto touch = [](const fs::path& f) { std::ofstream(f) << "x"; };
+    const fs::path dead = dir / std::format("db.mdb.tmp.{}.3", child);
+    const fs::path live = dir / std::format("db.mdb.tmp.{}.0", ::getppid());
+    const fs::path other = dir / "db.mdb.tmp.x.0";
+    const fs::path another = dir / std::format("other.mdb.tmp.{}.0", child);
+    for (const auto& f: {dead, live, other, another}) touch(f);
+    {
+        auto db = Database::open(path);
+        REQUIRE(db);
+        exec(*db, "CREATE TABLE t(a int)");
+        REQUIRE(db->close());
+    }
+    CHECK(!fs::exists(dead));
+    CHECK(fs::exists(live));
+    CHECK(fs::exists(other));
+    CHECK(fs::exists(another));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 TEST_CASE("sql: a damaged database file is refused, not parsed (review Q-R15)", "[sql]")
@@ -907,7 +942,7 @@ TEST_CASE("sql: an index key too long is 54000", "[sql]")
 // Q-R5: transactions. A statement not parsed aborts one; its modes fixed
 // after a query and in a savepoint; SET undone by ROLLBACK and ROLLBACK TO;
 // CHECKPOINT in a block.
-TEST_CASE("sql: transactions' errors, modes and settings", "[sql]")
+TEST_CASE("sql: transactions' errors, modes and settings", "[sql][savepoints]")
 {
     auto db = open_db();
     exec(db, "CREATE TABLE t(a int)");
@@ -994,9 +1029,645 @@ TEST_CASE("sql: a CHECK after a rename and keys' names, reopened", "[sql]")
         exec(db, "INSERT INTO ck2 VALUES (1, 3)");
         CHECK(error_of(db, "INSERT INTO ck2 VALUES (2, -3)").first == "23514");
         CHECK(rows(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'ck2'::regclass AND contype = 'u' ORDER BY 1") ==
-              std::vector<std::string>{"ck_a_key", "ck_a_key1"});
+              std::vector<std::string>{"ck_a_key"});   // one key of the same columns (Q-R37)
     }
     std::filesystem::remove(path);
+}
+
+// P1 step 2b (docs/msqld-parallelism-design.md): a rollback goes back to the
+// committed catalog, not to the store's objects read again. A table's
+// large-value table, made in a transaction rolled back, is forgotten with it
+// (it changes the catalog without a new version); a rollback of DDL brings the
+// relations back as they were; a data-only rollback keeps the catalog.
+TEST_CASE("sql: a rollback restores the committed catalog (P1 step 2b)", "[sql]")
+{
+    auto o = Database::open();
+    REQUIRE(o);
+    auto db = std::move(*o);
+    exec(db, "CREATE TABLE lg(id int, s text)");
+    exec(db, "BEGIN; INSERT INTO lg VALUES (1, repeat('x', 100000)); ROLLBACK");
+    exec(db, "INSERT INTO lg VALUES (2, repeat('y', 100000))");
+    CHECK(rows(db, "SELECT id, length(s) FROM lg") == std::vector<std::string>{"2|100000"});
+
+    // A failed autocommit statement that made the large-value table.
+    exec(db, "CREATE TABLE lg2(id int, s text)");
+    CHECK(error_of(db, "INSERT INTO lg2 VALUES (1, repeat('z', 100000)), (2, (1/0)::text)").first == "22012");
+    exec(db, "INSERT INTO lg2 VALUES (3, repeat('w', 100000))");
+    CHECK(rows(db, "SELECT id, length(s) FROM lg2") == std::vector<std::string>{"3|100000"});
+
+    exec(db, "BEGIN; CREATE TABLE gone(a int); ALTER TABLE lg ADD COLUMN c int; DROP TABLE lg2; ROLLBACK");
+    CHECK(error_of(db, "SELECT * FROM gone").first == "42P01");
+    CHECK(rows(db, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'lg'") == std::vector<std::string>{"2"});
+    CHECK(rows(db, "SELECT count(*) FROM lg2") == std::vector<std::string>{"1"});
+
+    exec(db, "BEGIN; INSERT INTO lg VALUES (5, 'a'); DELETE FROM lg2; ROLLBACK");
+    CHECK(rows(db, "SELECT count(*) FROM lg") == std::vector<std::string>{"1"});
+    CHECK(rows(db, "SELECT count(*) FROM lg2") == std::vector<std::string>{"1"});
+    exec(db, "INSERT INTO lg VALUES (6, 'b')");
+    CHECK(rows(db, "SELECT id FROM lg ORDER BY id") == std::vector<std::string>{"2", "6"});
+}
+
+// P1 step 2c (docs/msqld-parallelism-design.md): sessions of one database,
+// each its own transactions, settings, temporary schema and prepared
+// statements, over one store and one committed catalog.
+TEST_CASE("sql: sessions of one database (P1 step 2c)", "[sql]")
+{
+    auto o = Database::open();
+    REQUIRE(o);
+    auto a = std::move(*o);
+    auto b = a.session();
+
+    // Committed DDL and rows are the others' at their next statement.
+    exec(a, "CREATE TABLE t(x int)");
+    exec(b, "INSERT INTO t VALUES (1)");
+    CHECK(rows(a, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+
+    // Settings, temporary relations and prepared statements are the session's.
+    exec(b, "SET application_name = 'bee'; CREATE TEMP TABLE tt(y int); PREPARE p AS SELECT 1");
+    CHECK(rows(a, "SHOW application_name") == std::vector<std::string>{""});
+    CHECK(rows(b, "SHOW application_name") == std::vector<std::string>{"bee"});
+    CHECK(error_of(a, "SELECT * FROM tt").first == "42P01");
+    CHECK(error_of(a, "EXECUTE p").first == "26000");
+
+    // A transaction block reads its snapshot; one that only read commits
+    // without putting back the master it began with.
+    exec(b, "BEGIN");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+    exec(a, "INSERT INTO t VALUES (2); CREATE TABLE u(z int)");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
+    CHECK(error_of(b, "SELECT * FROM u").first == "42P01");
+    exec(b, "COMMIT");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+    CHECK(rows(b, "SELECT count(*) FROM u") == std::vector<std::string>{"0"});
+
+    // One writer per branch (P0): a block that writes holds it to its end; a
+    // session of the same thread that would write fails at once (it would
+    // wait forever), one that reads does not wait.
+    exec(b, "BEGIN; INSERT INTO t VALUES (3)");
+    CHECK(error_of(a, "INSERT INTO t VALUES (4)").first == "40P01");
+    CHECK(rows(a, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+    exec(b, "COMMIT");
+    exec(a, "INSERT INTO t VALUES (4)");
+    CHECK(rows(b, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "2", "3", "4"});
+
+    // A block that read, then writes after another's commit: it writes on the
+    // head, the other's rows kept; after another's DDL: 40001.
+    exec(b, "BEGIN");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"4"});
+    exec(a, "INSERT INTO t VALUES (5)");
+    exec(b, "INSERT INTO t VALUES (6); COMMIT");
+    CHECK(rows(a, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+    exec(b, "BEGIN");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+    exec(a, "CREATE TABLE w(q int)");
+    CHECK(error_of(b, "INSERT INTO t VALUES (7)").first == "40001");
+    exec(b, "ROLLBACK");
+    exec(a, "DROP TABLE w; DELETE FROM t WHERE x > 4");
+    CHECK(rows(b, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "2", "3", "4"});
+
+    // A session's rolled back DDL is not the other's.
+    exec(b, "BEGIN; DROP TABLE u; CREATE TABLE v(w int); ROLLBACK");
+    CHECK(rows(a, "SELECT count(*) FROM u") == std::vector<std::string>{"0"});
+    CHECK(error_of(a, "SELECT * FROM v").first == "42P01");
+    CHECK(rows(b, "SELECT count(*) FROM u") == std::vector<std::string>{"0"});
+}
+
+// P1 step 3: a transaction block that only read, with savepoints, commits
+// nothing and drops its savepoints' snapshots (they were left in the store's
+// history and written to its file, which then crashed the next process at
+// its close).
+TEST_CASE("sql: a read-only block's savepoints leave nothing in the file (P1 step 3)", "[sql]")
+{
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+                             std::format("/sql_test_ro_sp_{}.mdb", ::getpid());
+    std::filesystem::remove(path);
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        auto other = db.session();
+        exec(db, "CREATE TABLE t(x int); INSERT INTO t VALUES (1)");
+        exec(other, "BEGIN; SAVEPOINT s; SELECT 1; ROLLBACK TO s; SAVEPOINT u; COMMIT");
+        exec(db, "BEGIN; SELECT 1");
+        exec(other, "SELECT 1");
+        exec(db, "COMMIT; CREATE TABLE u(y int); BEGIN; INSERT INTO u VALUES (1); ROLLBACK; DROP TABLE u");
+        exec(db, "CHECKPOINT");
+        REQUIRE(db.close());
+    }
+    for (int i = 0; i < 2; i++) {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        CHECK(rows(db, "SELECT x FROM t") == std::vector<std::string>{"1"});
+        REQUIRE(db.close());
+    }
+    std::filesystem::remove(path);
+}
+
+// P1 step 4's law (docs/msqld-parallelism-design.md): sessions of one
+// database never see each other's settings, search paths, temporary
+// relations, prepared statements, cursors or channels. Three sessions run a
+// random interleaving of operations on that state; each one's observations
+// are those of a model of it alone.
+TEST_CASE("sql: a database in an OLTP store (P0)", "[sql][oltp]")
+{
+    namespace fs = std::filesystem;
+    const char* dir = std::getenv("TMPDIR");
+    const fs::path path = fs::path(dir && *dir ? dir : "/tmp") / std::format("sql-oltp-{}.db", ::getpid());
+    std::error_code ec;
+    fs::remove(path, ec);
+    struct Remove {
+        fs::path p;
+        ~Remove() { std::error_code e; fs::remove(p, e); }
+    } remove{path};
+    {
+        auto o = Database::open(path.string(), StoreKind::oltp);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "CREATE TABLE t(x int PRIMARY KEY, s text); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        // A rolled back block leaves nothing; a committed one is the file's.
+        exec(db, "BEGIN; INSERT INTO t VALUES (3, 'c'); DELETE FROM t WHERE x = 1; ROLLBACK");
+        exec(db, "BEGIN; UPDATE t SET s = 'bb' WHERE x = 2; INSERT INTO t VALUES (4, 'd'); COMMIT");
+        // No savepoints: 0A000, the block aborted.
+        exec(db, "BEGIN; INSERT INTO t VALUES (5, 'e')");
+        CHECK(error_of(db, "SAVEPOINT s").first == "0A000");
+        CHECK(error_of(db, "SELECT 1").first == "25P02");
+        exec(db, "ROLLBACK");
+        // A block that read first writes on the head.
+        exec(db, "BEGIN");
+        CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"3"});
+        exec(db, "INSERT INTO t VALUES (6, 'f'); COMMIT");
+        exec(db, "CHECKPOINT");
+        CHECK(rows(db, "SELECT current_database()") == std::vector<std::string>{path.stem().string()});
+        // A failed statement outside a block writes nothing.
+        CHECK(error_of(db, "INSERT INTO t VALUES (7, 'g'), (1, 'dup')").first == "23505");
+    }
+    // Opened again as the kind it is.
+    auto o = Database::open(path.string());
+    REQUIRE(o);
+    auto db = std::move(*o);
+    CHECK(rows(db, "SELECT x, s FROM t ORDER BY x") == std::vector<std::string>{"1|a", "2|bb", "4|d", "6|f"});
+    CHECK(error_of(db, "SAVEPOINT x").first == "25P01");   // outside a block: as PostgreSQL
+}
+
+TEST_CASE("sql: a session's user or search path changed is no change of the catalog", "[sql]")
+{
+    // A commit after SET search_path or SET SESSION AUTHORIZATION published a
+    // catalog version: another session's transaction then failed its write
+    // with 40001 (found by P3.2's load: every msqld session sets its user).
+    for (const char* set: {"SET search_path = public", "SET session_authorization = 'bob'"}) {
+        auto o = Database::open();
+        REQUIRE(o);
+        auto a = std::move(*o);
+        exec(a, "CREATE TABLE t(k int)");
+        auto b = a.session();
+        exec(b, "BEGIN");
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"0"});
+        exec(a, set);
+        exec(a, "INSERT INTO t VALUES (1)");
+        INFO(set);
+        CHECK(error_of(b, "INSERT INTO t VALUES (2)").first == "none");
+        exec(b, "COMMIT");
+        CHECK(rows(a, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+    }
+}
+
+TEST_CASE("sql: reads on other threads, an OLTP store (P3.2)", "[sql][oltp][threads]")
+{
+    namespace fs = std::filesystem;
+    const char* dir = std::getenv("TMPDIR");
+    const fs::path path = fs::path(dir && *dir ? dir : "/tmp") / std::format("sql-readers-{}.db", ::getpid());
+    std::error_code ec;
+    fs::remove(path, ec);
+    struct Remove {
+        fs::path p;
+        ~Remove() { std::error_code e; fs::remove(p, e); }
+    } remove{path};
+    auto o = Database::open(path.string(), StoreKind::oltp);
+    REQUIRE(o);
+    auto db = std::move(*o);
+    exec(db, "CREATE TABLE t(k int PRIMARY KEY, v int)");
+    exec(db, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 500) g");
+
+    // The readers' checks: thrown, not Catch2's (not for other threads).
+    std::mutex fm;
+    std::string failure;
+    auto fail = [&](std::string m) {
+        std::lock_guard lk(fm);
+        if (failure.empty()) failure = std::move(m);
+    };
+    auto query = [](Database& s, std::string_view q) -> Expected<std::vector<std::string>> {
+        LOGOS_TRY(auto st, s.prepare(q));
+        std::vector<std::string> r;
+        while (true) {
+            LOGOS_TRY(bool more, st.step());
+            if (!more) break;
+            std::string line;
+            for (size_t c = 0; c < st.column_count(); c++) line += (c ? "|" : "") + format(st.column(c)).value_or("NULL");
+            r.push_back(line);
+        }
+        return r;
+    };
+
+    std::atomic<bool> done{false};
+    std::atomic<int64_t> reads{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 3; i++) {
+        readers.emplace_back([&] {
+            {
+                // A session made on this thread reads through its read context.
+                auto s = db.session();
+                int64_t last = -1;
+                while (!done.load()) {
+                    // Each commit set every row's v: a head is one commit's.
+                    auto r = query(s, "SELECT count(*), min(v), max(v) FROM t");
+                    if (!r) { fail(to_string(r.error())); break; }
+                    int64_t n = 0, lo = 0, hi = 0;
+                    if (std::sscanf((*r)[0].c_str(), "%ld|%ld|%ld", &n, &lo, &hi) != 3 || n != 500 || lo != hi) {
+                        fail("not one commit's rows: " + (*r)[0]);
+                        break;
+                    }
+                    if (lo < last) { fail("a head went back"); break; }
+                    last = lo;
+                    // The catalog goes with the head: the columns ALTER added
+                    // are there with their defaults, or not yet.
+                    auto w = query(s, "SELECT * FROM t WHERE k = 1");
+                    if (!w || w->size() != 1) { fail(w ? "no row 1" : to_string(w.error())); break; }
+                    auto side = query(s, "SELECT count(*) FROM side");
+                    if (!side && sqlstate(side.error()) != "42P01") { fail(to_string(side.error())); break; }
+                    reads++;
+                }
+                // A write here is the database's thread's.
+                auto w = s.exec("INSERT INTO t VALUES (100000, 0)");
+                if (w || sqlstate(w.error()) != "0A000") fail("a write on a reader thread");
+                if (!s.portable()) fail("a reader's session not portable");
+            }
+            Database::close_thread_reads();
+        });
+    }
+    for (int v = 1; v <= 40; v++) {
+        exec(db, std::format("UPDATE t SET v = {}", v));
+        if (v % 10 == 0) exec(db, std::format("ALTER TABLE t ADD COLUMN c{} int DEFAULT {}", v, v));
+        if (v % 7 == 0) exec(db, "CREATE TABLE side(x int); INSERT INTO side VALUES (1)");
+        if (v % 7 == 3) exec(db, "DROP TABLE IF EXISTS side");
+        // The readers along.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const int64_t r0 = reads.load();
+        while (reads.load() < r0 + 2 && failure.empty() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    }
+    done = true;
+    for (auto& t: readers) t.join();
+    INFO(failure);
+    CHECK(failure.empty());
+    CHECK(reads.load() >= 80);
+    CHECK(rows(db, "SELECT min(v), max(v), count(*) FROM t") == std::vector<std::string>{"40|40|500"});
+}
+
+TEST_CASE("sql: sessions in fibers, group commit on an OLTP store (P4)", "[sql][oltp]")
+{
+    namespace fs = std::filesystem;
+    const char* dir = std::getenv("TMPDIR");
+    const fs::path path = fs::path(dir && *dir ? dir : "/tmp") / std::format("sql-group-{}.db", ::getpid());
+    std::error_code ec;
+    fs::remove(path, ec);
+    struct Remove {
+        fs::path p;
+        ~Remove() { std::error_code e; fs::remove(p, e); }
+    } remove{path};
+    {
+        auto o = Database::open(path.string(), StoreKind::oltp);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "CREATE TABLE g(c int, i int, PRIMARY KEY (c, i))");
+        // Writers in fibers: each commit waits for the group's consistency
+        // point; the writer of one block makes the others wait, none lost.
+        constexpr int F = 6, N = 25;
+        std::vector<fibers::fiber> fs;
+        std::vector<std::string> errors;
+        for (int f = 0; f < F; f++) {
+            fs.emplace_back([&, f] {
+                auto s = db.session();
+                for (int i = 0; i < N; i++) {
+                    const bool block = i % 5 == 0;
+                    auto r = s.exec(block ? std::format("BEGIN; INSERT INTO g VALUES ({}, {}); COMMIT", f, i)
+                                          : std::format("INSERT INTO g VALUES ({}, {})", f, i));
+                    if (!r) errors.push_back(to_string(r.error()));
+                    fibers::this_fiber::yield();
+                }
+            });
+        }
+        // A reader beside them does not wait, and sees only commits.
+        auto reader = db.session();
+        int64_t last = 0;
+        for (int k = 0; k < 20; k++) {
+            auto n = std::stoll(rows(reader, "SELECT count(*) FROM g")[0]);
+            CHECK(n >= last);
+            last = n;
+            fibers::this_fiber::yield();
+        }
+        for (auto& f: fs) f.join();
+        CHECK(errors.empty());
+        CHECK(rows(db, "SELECT count(*), count(DISTINCT c) FROM g") == std::vector<std::string>{std::format("{}|{}", F * N, F)});
+    }
+    // Every commit durable: read again from the file.
+    auto o = Database::open(path.string());
+    REQUIRE(o);
+    auto db = std::move(*o);
+    CHECK(rows(db, "SELECT count(*) FROM g") == std::vector<std::string>{"150"});
+}
+
+TEST_CASE("sql: a long statement lets its thread's other sessions run (P6)", "[sql][oltp]")
+{
+    namespace fs = std::filesystem;
+    const char* dir = std::getenv("TMPDIR");
+    const fs::path path = fs::path(dir && *dir ? dir : "/tmp") / std::format("sql-slice-{}.db", ::getpid());
+    std::error_code ec;
+    fs::remove(path, ec);
+    struct Remove {
+        fs::path p;
+        ~Remove() { std::error_code e; fs::remove(p, e); sql::set_statement_slice(std::chrono::microseconds(0)); }
+    } remove{path};
+    auto o = Database::open(path.string(), StoreKind::oltp);
+    REQUIRE(o);
+    auto db = std::move(*o);
+    exec(db, "CREATE TABLE p(k int PRIMARY KEY, v int)");
+    exec(db, "INSERT INTO p SELECT g, g FROM generate_series(1, 1000) g");
+    const auto long_one = "SELECT count(*) FROM generate_series(1, 20000000) a WHERE a % 7 = 3";
+    // Short reads in a fiber while a long one runs in another: with a slice
+    // they end before it (each between two of its slices); without one
+    // they wait for it.
+    auto run = [&](std::chrono::microseconds slice) {
+        sql::set_statement_slice(slice);
+        bool long_done = false;
+        int short_before = 0;
+        std::string error;
+        fibers::fiber l([&] {
+            auto s = db.session();
+            auto r = s.exec(long_one);
+            if (!r) error = to_string(r.error());
+            long_done = true;
+        });
+        fibers::fiber q([&] {
+            auto s = db.session();
+            for (int i = 0; i < 5; i++) {
+                auto r = s.exec(std::format("SELECT v FROM p WHERE k = {}", i + 1));
+                if (!r) error = to_string(r.error());
+                if (!long_done) short_before++;
+                fibers::this_fiber::yield();
+            }
+        });
+        l.join();
+        q.join();
+        INFO(error);
+        CHECK(error.empty());
+        return short_before;
+    };
+    CHECK(run(std::chrono::microseconds(500)) == 5);
+    CHECK(run(std::chrono::microseconds(0)) <= 1);
+    // The long statement's result is the same with yields.
+    sql::set_statement_slice(std::chrono::microseconds(100));
+    CHECK(rows(db, "SELECT count(*) FROM generate_series(1, 2000000) a WHERE a % 7 = 3") == std::vector<std::string>{"285714"});
+}
+
+// P-R4: a long write polls between its rows as a read does (it polled
+// nowhere: statement_timeout and a cancel were ignored to its end, its
+// thread's other sessions waited for it), often enough for the slice.
+TEST_CASE("sql: a long write is interrupted and yields (P-R4)", "[sql][oltp]")
+{
+    namespace fs = std::filesystem;
+    const char* dir = std::getenv("TMPDIR");
+    const fs::path path = fs::path(dir && *dir ? dir : "/tmp") / std::format("sql-write-slice-{}.db", ::getpid());
+    std::error_code ec;
+    fs::remove(path, ec);
+    struct Remove {
+        fs::path p;
+        ~Remove() { std::error_code e; fs::remove(p, e); sql::set_statement_slice(std::chrono::microseconds(0)); }
+    } remove{path};
+    auto o = Database::open(path.string(), StoreKind::oltp);
+    REQUIRE(o);
+    auto db = std::move(*o);
+    exec(db, "CREATE TABLE p(k int PRIMARY KEY, v int)");
+    exec(db, "INSERT INTO p SELECT g, g FROM generate_series(1, 1000) g");
+    exec(db, "CREATE TABLE w(k int PRIMARY KEY, v int)");
+    exec(db, "INSERT INTO w SELECT g, 0 FROM generate_series(1, 100000) g");
+
+    // statement_timeout ends UPDATE, DELETE and INSERT ... SELECT; nothing of
+    // them is left.
+    for (const char* q: {"UPDATE w SET v = v + 1", "DELETE FROM w WHERE k > 0",
+                         "INSERT INTO w SELECT g, 0 FROM generate_series(200001, 400000) g"}) {
+        INFO(q);
+        exec(db, "SET statement_timeout = 5");
+        CHECK(error_of(db, q).first == "57014");
+        exec(db, "SET statement_timeout = 0");
+        CHECK(rows(db, "SELECT count(*), sum(v) FROM w") == std::vector<std::string>{"100000|0"});
+    }
+
+    // Short reads in a fiber while a long UPDATE runs in another end before it.
+    sql::set_statement_slice(std::chrono::microseconds(200));
+    bool long_done = false;
+    int short_before = 0;
+    std::string error;
+    fibers::fiber l([&] {
+        auto s = db.session();
+        auto r = s.exec("UPDATE w SET v = v + 1");
+        if (!r) error = to_string(r.error());
+        long_done = true;
+    });
+    fibers::fiber q([&] {
+        auto s = db.session();
+        for (int i = 0; i < 5; i++) {
+            auto r = s.exec(std::format("SELECT v FROM p WHERE k = {}", i + 1));
+            if (!r) error = to_string(r.error());
+            if (!long_done) short_before++;
+            fibers::this_fiber::yield();
+        }
+    });
+    l.join();
+    q.join();
+    INFO(error);
+    CHECK(error.empty());
+    CHECK(short_before == 5);
+    CHECK(rows(db, "SELECT count(*), sum(v) FROM w") == std::vector<std::string>{"100000|100000"});
+}
+
+TEST_CASE("sql: the catalog as immutable versions (P2)", "[sql]")
+{
+    auto o = Database::open();
+    REQUIRE(o);
+    auto a = std::move(*o);
+    exec(a, "CREATE TABLE t(x int)");
+    exec(a, "INSERT INTO t VALUES (1)");
+    auto b = a.session();
+    auto c = a.session();
+
+    // A transaction reads the version it took; another's DDL is published at
+    // its commit and taken by the others at their next statement after.
+    exec(b, "BEGIN");
+    CHECK(rows(b, "SELECT * FROM t") == std::vector<std::string>{"1"});
+    exec(a, "ALTER TABLE t ADD COLUMN y int DEFAULT 7");
+    CHECK(rows(b, "SELECT count(*) FROM information_schema.columns WHERE table_name = 't'") == std::vector<std::string>{"1"});
+    exec(b, "COMMIT");
+    CHECK(rows(b, "SELECT * FROM t") == std::vector<std::string>{"1|7"});
+    CHECK(rows(c, "SELECT * FROM t") == std::vector<std::string>{"1|7"});
+
+    // DDL rolled back leaves the published version: no session sees it.
+    exec(a, "BEGIN; CREATE TABLE gone(z int); CREATE INDEX t_x ON t(x); ALTER TABLE t RENAME TO t2; ROLLBACK");
+    CHECK(error_of(c, "SELECT * FROM gone").first == "42P01");
+    CHECK(rows(c, "SELECT * FROM t") == std::vector<std::string>{"1|7"});
+    CHECK(rows(a, "SELECT count(*) FROM pg_indexes WHERE indexname = 't_x'") == std::vector<std::string>{"0"});
+
+    // A table's first large value makes its large-value table: a catalog
+    // change of the transaction's draft. Rolled back, the published table
+    // has none, and the next first large value makes it again.
+    exec(a, "CREATE TABLE lg(k int, v text)");
+    exec(b, "BEGIN; INSERT INTO lg VALUES (1, repeat('x', 100000))");
+    CHECK(rows(b, "SELECT k, length(v) FROM lg") == std::vector<std::string>{"1|100000"});
+    exec(b, "ROLLBACK");
+    exec(c, "INSERT INTO lg VALUES (2, repeat('y', 100000)), (3, repeat('z', 90000))");
+    CHECK(rows(a, "SELECT k, length(v) FROM lg ORDER BY k") == std::vector<std::string>{"2|100000", "3|90000"});
+    exec(b, "UPDATE lg SET v = repeat('w', 80000) WHERE k = 2");
+    CHECK(rows(c, "SELECT k, length(v), left(v, 1) FROM lg ORDER BY k") == std::vector<std::string>{"2|80000|w", "3|90000|z"});
+}
+
+TEST_CASE("sql: one writer per branch, the others wait (P0)", "[sql][threads]")
+{
+    auto o = Database::open();
+    REQUIRE(o);
+    auto a = std::move(*o);
+    exec(a, "CREATE TABLE t(x int)");
+
+    // A writer of another thread waits for the block's end, then writes on
+    // what it committed (no update lost); a reader does not wait.
+    exec(a, "BEGIN; INSERT INTO t VALUES (1)");
+    std::atomic<int> state{0};
+    std::thread other([&] {
+        auto b = a.session();
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"0"});
+        state = 1;
+        exec(b, "INSERT INTO t SELECT count(*) + 10 FROM t");
+        state = 2;
+    });
+    while (state.load() == 0) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(state.load() == 1);   // still waiting
+    exec(a, "COMMIT");
+    other.join();
+    CHECK(rows(a, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "11"});
+
+    // lock_timeout bounds the wait: 55P03.
+    exec(a, "BEGIN; INSERT INTO t VALUES (2)");
+    std::thread timed([&] {
+        auto b = a.session();
+        exec(b, "SET lock_timeout = '30ms'");
+        CHECK(error_of(b, "INSERT INTO t VALUES (3)").first == "55P03");
+    });
+    timed.join();
+    exec(a, "ROLLBACK");
+    CHECK(rows(a, "SELECT count(*) FROM t") == std::vector<std::string>{"2"});
+}
+
+TEST_CASE("sql: sessions keep their own state when interleaved (P1 step 4)", "[sql]")
+{
+    auto o = Database::open();
+    REQUIRE(o);
+    auto first = std::move(*o);
+    exec(first, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.r(v int); CREATE TABLE s2.r(v int); "
+                "INSERT INTO s1.r VALUES (1); INSERT INTO s2.r VALUES (2)");
+    constexpr int N = 3;
+    std::vector<Database> dbs;
+    dbs.push_back(std::move(first));
+    for (int i = 1; i < N; i++) dbs.push_back(dbs[0].session());
+
+    struct Model {
+        std::string app;
+        int schema = 1;
+        std::optional<int> prepared;
+        int64_t temp_sum = 0;
+        std::optional<int> cursor;   // a cursor declared in an open block: its value
+        std::optional<std::string> channel;
+    };
+    std::vector<Model> m(N);
+    for (int i = 0; i < N; i++) {
+        exec(dbs[size_t(i)], std::format("SET application_name = 'a{}'; SET search_path = s1, public; CREATE TEMP TABLE tt(v int)", i));
+        m[size_t(i)].app = std::format("a{}", i);
+    }
+
+    std::mt19937 rng(20261212);
+    for (int step = 0; step < 600; step++) {
+        const int i = int(rng() % N);
+        auto& db = dbs[size_t(i)];
+        auto& mi = m[size_t(i)];
+        const int k = int(rng() % 1000);
+        INFO("step " << step << ", session " << i << ", k " << k);
+        switch (rng() % 10) {
+            case 0:
+                exec(db, std::format("SET application_name = 'a{}_{}'", i, k));
+                mi.app = std::format("a{}_{}", i, k);
+                break;
+            case 1:
+                CHECK(rows(db, "SHOW application_name") == std::vector<std::string>{mi.app});
+                break;
+            case 2:
+                mi.schema = 1 + k % 2;
+                exec(db, std::format("SET search_path = s{}, public", mi.schema));
+                CHECK(rows(db, "SELECT v FROM r") == std::vector<std::string>{std::to_string(mi.schema)});
+                break;
+            case 3:
+                if (mi.prepared) exec(db, "DEALLOCATE p");
+                exec(db, std::format("PREPARE p AS SELECT {}", k));
+                mi.prepared = k;
+                break;
+            case 4:
+                if (mi.prepared) CHECK(rows(db, "EXECUTE p") == std::vector<std::string>{std::to_string(*mi.prepared)});
+                else if (!mi.cursor) CHECK(error_of(db, "EXECUTE p").first == "26000");   // in a block: it would abort it
+                break;
+            case 5:
+                if (mi.cursor) break;   // not in a block: its temporary table's write commits
+                exec(db, std::format("INSERT INTO tt VALUES ({})", k));
+                mi.temp_sum += k;
+                break;
+            case 6:
+                CHECK(rows(db, "SELECT coalesce(sum(v), 0) FROM tt") == std::vector<std::string>{std::to_string(mi.temp_sum)});
+                break;
+            case 7:
+                if (mi.cursor) {
+                    CHECK(rows(db, "FETCH c") == std::vector<std::string>{std::to_string(*mi.cursor)});
+                    exec(db, "COMMIT");
+                    mi.cursor.reset();
+                }
+                else {
+                    exec(db, std::format("BEGIN; DECLARE c CURSOR FOR SELECT {}", k));
+                    mi.cursor = k;
+                }
+                break;
+            case 8:
+                if (mi.cursor) break;   // in a block: LISTEN takes effect at its commit
+                if (mi.channel) exec(db, "UNLISTEN *");
+                mi.channel = std::format("ch{}_{}", i, k % 5);
+                exec(db, "LISTEN " + *mi.channel);
+                break;
+            case 9: {
+                auto want = mi.channel ? std::vector<std::string>{*mi.channel} : std::vector<std::string>{};
+                CHECK(rows(db, "SELECT * FROM pg_listening_channels()") == want);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        auto& db = dbs[size_t(i)];
+        if (m[size_t(i)].cursor) exec(db, "COMMIT");
+        CHECK(rows(db, "SHOW application_name") == std::vector<std::string>{m[size_t(i)].app});
+        CHECK(rows(db, "SELECT coalesce(sum(v), 0) FROM tt") == std::vector<std::string>{std::to_string(m[size_t(i)].temp_sum)});
+        CHECK(rows(db, "SELECT v FROM r") == std::vector<std::string>{std::to_string(m[size_t(i)].schema)});
+    }
+    // Their temporary schemas are distinct.
+    std::set<std::string> temps;
+    for (auto& db: dbs) {
+        auto r = rows(db, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()");
+        REQUIRE(r.size() == 1);
+        temps.insert(r[0]);
+    }
+    CHECK(temps.size() == size_t(N));
 }
 
 // docs/sql-interrupt.md: a running statement stopped by its budget, by a
@@ -1074,4 +1745,17 @@ TEST_CASE("sql: a running statement is interrupted", "[sql][interrupt]")
         exec(db, "ROLLBACK");
         CHECK(rows(db, "SELECT count(*) FROM t") == std::vector<std::string>{"1"});
     }
+}
+
+// Database::exec binds against the catalog committed now, as prepare(): a
+// session made before another's DDL found no table made since (42P01).
+TEST_CASE("sql: exec sees another session's committed DDL", "[sql]")
+{
+    auto db = open_db();
+    auto other = db.session();
+    exec(db, "CREATE TABLE made_later(x int)");
+    CHECK(error_of(other, "INSERT INTO made_later VALUES (1)").first == "none");
+    exec(db, "ALTER TABLE made_later ADD COLUMN y int DEFAULT 7");
+    CHECK(error_of(other, "INSERT INTO made_later(x) VALUES (2)").first == "none");
+    CHECK(rows(db, "SELECT x, y FROM made_later ORDER BY x") == std::vector<std::string>{"1|7", "2|7"});
 }

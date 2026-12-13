@@ -75,8 +75,20 @@ public:
     // 9 (2026-12-10): a counters or eviction queue block names its
     // consistency point (review M-R12: a lost write left a sealed block of
     // an older one in the area, read as the current one).
+    // 10 (2026-12-13): two retired counters runs (docs/swmr-file-growth-design.md,
+    // G4: one retired before the last consistency point, one since; with one
+    // slot a growth after a consistency point was refused: OUT_OF_SPACE).
     // Older files are refused (no migration).
-    static constexpr uint64_t VERSION = 9;
+    static constexpr uint64_t VERSION = 10;
+
+    // A counters run a growth replaced (G4): allocated until the prepare()
+    // of consistency point `cp` frees it. Zero blocks: none.
+    struct RetiredRun {
+        uint64_t pos;
+        uint64_t blocks;
+        uint64_t cp;
+    };
+    static constexpr size_t RETIRED_RUNS = 2;
 
     // b18ba23f-fb6d-4c70-a2c5-f759a3c38b5a
     static constexpr UUID MAGICK1 = UUID(8091963556349774769ull, 6524523591532791202ull);
@@ -105,10 +117,10 @@ private:
     // stands.
     uint64_t check_word_;
 
-    // 376 bytes: with the check word, the retired counters run, the block
+    // 352 bytes: with the check word, the retired counters runs, the block
     // ID counter and the roots' hashes the superblock stays within its 4 KiB
     // (the description is under 300 characters).
-    char magic_buffer_[376];
+    char magic_buffer_[352];
     SequenceID sequence_id_;
     SequenceID consistency_point_sequence_id_;
     SnapshotID snapshot_id_;
@@ -142,12 +154,8 @@ private:
     uint64_t evc_queue_file_pos_;
     uint64_t evc_queue_size_;
 
-    // A counters run a growth replaced (docs/swmr-file-growth-design.md, G4):
-    // allocated until the prepare() of consistency point
-    // retired_counters_cp_ frees it. Zero blocks: none.
-    uint64_t retired_counters_pos_;
-    uint64_t retired_counters_blocks_;
-    uint64_t retired_counters_cp_;
+    // The counters runs growths replaced (docs/swmr-file-growth-design.md, G4).
+    RetiredRun retired_[RETIRED_RUNS];
 
     // Cow (docs/cow-block-ids.md, B1): a block's ID is the base with atom 0
     // replaced by the counter. Store-wide: a snapshot takes them from the head.
@@ -275,14 +283,15 @@ public:
     void set_reclamation(SWMRReclamation value)  {reclamation_ = value;}
     bool is_queue_reclamation() const  {return reclamation_ == SWMRReclamation::QUEUE;}
 
-    uint64_t retired_counters_pos() const  {return retired_counters_pos_;}
-    uint64_t retired_counters_blocks() const  {return retired_counters_blocks_;}
-    uint64_t retired_counters_cp() const  {return retired_counters_cp_;}
-    bool has_retired_counters() const  {return retired_counters_blocks_ > 0;}
-    void set_retired_counters(uint64_t pos, uint64_t blocks, uint64_t cp)  {
-        retired_counters_pos_ = pos;
-        retired_counters_blocks_ = blocks;
-        retired_counters_cp_ = cp;
+    const RetiredRun& retired_run(size_t i) const  {return retired_[i];}
+    bool has_retired_counters() const  {
+        for (const auto& r: retired_) {
+            if (r.blocks > 0) return true;
+        }
+        return false;
+    }
+    void set_retired_run(size_t i, uint64_t pos, uint64_t blocks, uint64_t cp)  {
+        retired_[i] = RetiredRun{pos, blocks, cp};
     }
 
     uint64_t evc_queue_file_pos() const  {return evc_queue_file_pos_;}
@@ -406,9 +415,7 @@ public:
         evc_queue_file_pos_ = 0;
         evc_queue_size_ = 0;
 
-        retired_counters_pos_ = 0;
-        retired_counters_blocks_ = 0;
-        retired_counters_cp_ = 0;
+        for (auto& r: retired_) r = RetiredRun{0, 0, 0};
 
         block_id_base_ = UID256::make_random();
         next_block_id_ = 1;
@@ -475,9 +482,7 @@ public:
         evc_queue_file_pos_ = other.evc_queue_file_pos_;
         evc_queue_size_ = other.evc_queue_size_;
 
-        retired_counters_pos_ = other.retired_counters_pos_;
-        retired_counters_blocks_ = other.retired_counters_blocks_;
-        retired_counters_cp_ = other.retired_counters_cp_;
+        for (size_t i = 0; i < RETIRED_RUNS; i++) retired_[i] = other.retired_[i];
 
         block_id_base_ = other.block_id_base_;
         next_block_id_ = other.next_block_id_;

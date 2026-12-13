@@ -290,8 +290,9 @@ EnvironmentList Environment::entries_list() const {
 Environment Environment::create(const char* const* envp) {
     return Environment(std::make_shared<EnvironmentImpl>(envp));
 }
+uint32_t Application::busy(int cpu) const
+{
+    return reactors_[size_t(cpu)]->busy();
+}
 
-
-
-    
 }}

@@ -205,11 +205,12 @@ public final class JdbcStatement {
 
     public void close() throws SQLException {
         if (closed) return;
-        closed = true;
-        conn.statements.remove(this);
         if (current != null) current.close();
+        // Refused inside a COPY stream's call (55000): still open (review Q-R29).
         if (prepared != null) prepared.close();
         prepared = null;
+        closed = true;
+        conn.statements.remove(this);
     }
 
     public boolean isClosed() {

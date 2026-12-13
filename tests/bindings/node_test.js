@@ -195,6 +195,24 @@ async function main () {
   assert.throws(() => db.copyFrom('COPY cp TO STDOUT', ''), /copyFrom needs a COPY ... FROM STDIN/)
   assert.throws(() => db.copyTo('SELECT 1'), /copyTo needs a COPY ... TO STDOUT/)
   assert.strictEqual(db.prepare('SELECT count(*)::int AS n FROM cp').get().n, 6)
+  // Review Q-R29: empty chunks in a row (a recursion per chunk, a stack overflow).
+  function * empties () { for (let i = 0; i < 200000; i++) yield ''; yield '8\te\n' }
+  assert.deepStrictEqual(db.copyFrom('COPY cp FROM STDIN', empties()), { changes: 1, command: 'COPY 1' })
+  // close() and the running statement's close() inside the source: 55000, both
+  // kept open (the handle was dropped, never closed or finalized; 58030).
+  let closeErr
+  const st9 = db.prepare('COPY cp FROM STDIN')
+  let stErr, n9 = 0
+  st9._st.copyRun(() => {
+    if (n9++) return null
+    try { db.close() } catch (e) { closeErr = [e.code, db.open] }
+    try { st9._st.close() } catch (e) { stErr = e.code }
+    try { st9._st.copyRun(() => null, null) } catch (e) { stErr += ' ' + e.code }
+    return '9\tc\n'
+  }, null)
+  st9.close()
+  assert.deepStrictEqual([closeErr, stErr], [['55000', true], '55000 55000'])
+  assert.strictEqual(db.prepare("SELECT count(*)::int AS n FROM cp WHERE b IN ('e', 'c')").get().n, 2)
   ins.close()
   db.close()
   assert.throws(() => db.prepare('SELECT 1'), /not open/)

@@ -15,13 +15,14 @@
 // msqld: a Memoria SQL database served over PostgreSQL's protocol
 // (docs/msql-design.md, M3).
 //
-//   msqld [--db FILE] [--listen HOST:PORT] [--passwords FILE]
+//   msqld [--db FILE | --data DIR] [--store oltp|memory] [--listen HOST:PORT] [--passwords FILE]
 //         [--tls-cert FILE --tls-key FILE] [--lock-timeout MS] [--checkpoint-interval S]
 //   msqld --make-verifier        a password from stdin -> its SCRAM verifier
 //
 // It prints "msqld: listening on HOST:PORT" when it takes connections (PORT 0:
-// a free port, the line says which). SIGINT and SIGTERM end it, the database
-// written to its file.
+// a free port, the line says which). SIGINT and SIGTERM end it, the databases
+// written to their files. --data DIR: the directory's databases
+// (docs/msqld-databases-design.md), a client naming one at its connection.
 
 #include "server.hpp"
 
@@ -42,6 +43,17 @@ using namespace memoria;
 using namespace memoria::reactor;
 
 namespace {
+
+// Server::check_clients when its interval has passed (0: never).
+void check_clients_if_due(msqld::Server& server, std::chrono::steady_clock::time_point& last)
+{
+    const auto every = server.client_check();
+    if (every.count() == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < every) return;
+    last = now;
+    server.check_clients();
+}
 
 // SIGINT and SIGTERM: blocked in the threads main() starts (the reactors'),
 // so no system call of theirs is interrupted, and taken here. A thread
@@ -98,6 +110,20 @@ int serve()
 
     msqld::ServerOptions so;
     so.db = opts.count("db") ? opts["db"].as<std::string>() : std::string();
+    so.data = opts.count("data") ? opts["data"].as<std::string>() : std::string();
+    if (!so.db.empty() && !so.data.empty()) {
+        std::cerr << "msqld: --db FILE (one database) or --data DIR (a directory's), not both\n";
+        return 2;
+    }
+    // B-R1: a negative or overflowing budget was taken (-5 wrapped; 2^44 MiB
+    // shifted to 0, the default).
+    if (const int64_t mib = opts["cache-budget"].as<int64_t>(); mib < 0 || mib > (int64_t(1) << 30)) {
+        std::cerr << "msqld: --cache-budget is MiB from 0 (one database's caches) to 1073741824 (1 PiB), not " << mib << "\n";
+        return 2;
+    }
+    else {
+        so.cache_budget = uint64_t(mib) << 20;
+    }
     so.lock_timeout = std::chrono::milliseconds(opts["lock-timeout"].as<int64_t>());
     so.checkpoint_interval = std::chrono::seconds(opts["checkpoint-interval"].as<int64_t>());
 
@@ -140,11 +166,15 @@ int serve()
         so.tls = std::move(*ctx);
     }
 
-    auto db = so.db.empty() ? sql::Database::open() : sql::Database::open(so.db);
-    if (!db) {
-        std::cerr << "msqld: " << to_string(db.error()) << "\n";
-        return 1;
+    // A new file's store (docs/msqld-parallelism-design.md, P0): the OLTP
+    // store by default, each commit durable; an existing file is opened as
+    // the kind it is.
+    const std::string store = opts["store"].as<std::string>();
+    if (store != "oltp" && store != "memory") {
+        std::cerr << "msqld: --store oltp or memory, not " << store << "\n";
+        return 2;
     }
+    so.store = store == "oltp" ? sql::StoreKind::oltp : sql::StoreKind::memory;
     auto ip = parse_ipv4(U8StringView(host));
     if (!ip) {
         std::cerr << "msqld: not an IPv4 address: " << host << "\n";
@@ -161,7 +191,41 @@ int serve()
     }
     const uint16_t bound = listener->port();
 
-    msqld::Server server(std::move(*db), std::move(so));
+    const std::string domains = so.domains = opts["domains"].as<std::string>();
+    so.max_active = opts["max-active"].as<int>();
+    so.rebalance = opts["rebalance"].as<bool>();
+    if (const int64_t ms = opts["client-check-interval"].as<int64_t>(); ms >= 0) {
+        so.client_check = std::chrono::milliseconds(ms);
+    }
+    else {
+        std::cerr << "msqld: --client-check-interval " << ms << ": 0 (never) or more milliseconds\n";
+        return 2;
+    }
+    // P6: long statements let their thread's other sessions run.
+    if (const int64_t us = opts["statement-slice"].as<int64_t>(); us >= 0) {
+        sql::set_statement_slice(std::chrono::microseconds(us), [] {
+            engine().poll_io_soon();
+            fibers::this_fiber::yield();
+        });
+    }
+    else {
+        std::cerr << "msqld: --statement-slice " << us << ": 0 (never) or more microseconds\n";
+        return 2;
+    }
+    if (so.max_active < 0) {
+        std::cerr << "msqld: --max-active " << so.max_active << ": 0 (no cap) or more\n";
+        return 2;
+    }
+    msqld::Server server(std::move(so));
+    if (auto o = server.open(); !o) {
+        std::cerr << "msqld: " << to_string(o.error()) << "\n";
+        return 1;
+    }
+    // P3.4: the threads bound to their domains.
+    if (auto d = server.set_domains(domains); !d) {
+        std::cerr << "msqld: --domains " << domains << ": " << to_string(d.error()) << "\n";
+        return 2;
+    }
     bool closing = false;
 
     fibers::fiber acceptor([&] {
@@ -171,24 +235,62 @@ int serve()
                 if (data) (void)ServerSocketConnection::create(std::move(*data));   // closed with it
                 return;
             }
-            auto conn = ServerSocketConnection::create(std::move(*data));
-            if (!conn) continue;
-            auto tcp = http::TcpStream::accepted(std::move(*conn));
-            // A connection's fiber: the engine's recursion (parser, binder,
-            // planner) wants more than the default stack.
-            fibers::fiber(fibers::attributes{"msqld session", 8u << 20}, [&server, t = std::move(tcp)]() mutable {
-                server.serve(std::move(t));
-            }).detach();
+            // The connection's thread (P3.2): its socket made there.
+            auto conn_data = std::make_shared<SocketConnectionData>(std::move(*data));
+            const int cpu = server.place();
+            engine().run_at_async(cpu, [&server, conn_data, cpu] {
+                auto conn = ServerSocketConnection::create(std::move(*conn_data));
+                if (!conn) {
+                    server.unplace(cpu);
+                    return;
+                }
+                auto tcp = http::TcpStream::accepted(std::move(*conn));
+                // A connection's fiber: the engine's recursion (parser, binder,
+                // planner) wants more than the default stack.
+                fibers::fiber(fibers::attributes{"msqld session", 8u << 20}, [&server, t = std::move(tcp)]() mutable {
+                    server.serve(std::move(t));
+                }).detach();
+            });
         }
     });
 
-    const std::string db_name = opts.count("db") ? opts["db"].as<std::string>() : std::string("in memory");
-    std::printf("msqld: listening on %s:%u, database %s\n", host.c_str(), unsigned(bound), db_name.c_str());
+    // Each other thread's read contexts (P3.2): the heads its sessions no
+    // longer read let go while it idles (the writer reuses their blocks),
+    // the contexts closed at the stop.
+    std::atomic<bool> workers_stop{false};
+    std::atomic<int> workers{0};
+    if (server.parallel()) {
+        for (int cpu = 0; cpu < engine().cpu_num(); cpu++) {
+            if (cpu == server.home()) continue;
+            workers++;
+            engine().run_at_async(cpu, [&workers_stop, &workers, &server] {
+                fibers::fiber([&workers_stop, &workers, &server] {
+                    int n = 0;
+                    auto checked = std::chrono::steady_clock::now();
+                    while (!workers_stop.load()) {
+                        fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
+                        server.tick_epoch();
+                        if (++n % 10 == 0) sql::Database::release_thread_reads();
+                        check_clients_if_due(server, checked);
+                    }
+                    sql::Database::close_thread_reads();
+                    workers--;
+                }).detach();
+            });
+        }
+    }
+
+    const std::string db_name = opts.count("data") ? "databases of " + opts["data"].as<std::string>()
+                              : opts.count("db") ? "database " + opts["db"].as<std::string>() : std::string("database in memory");
+    std::printf("msqld: listening on %s:%u, %s\n", host.c_str(), unsigned(bound), db_name.c_str());
     std::fflush(stdout);
 
     auto last = std::chrono::steady_clock::now();
+    auto checked = last;
     while (!stop_signal_pending()) {
         fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
+        server.tick_epoch();
+        check_clients_if_due(server, checked);
         if (std::chrono::steady_clock::now() - last >= std::chrono::seconds(1)) {
             server.tick();
             last = std::chrono::steady_clock::now();
@@ -202,8 +304,21 @@ int serve()
     if (auto wake = ClientSocket::create(IPAddress(127, 0, 0, 1), bound); wake) (void)wake->close();
     acceptor.join();
     server.stop();
-    while (server.sessions() > 0) fibers::this_fiber::sleep_for(std::chrono::milliseconds(10));
+    // A statement cancelled ends with its FATAL; one that does not (a client
+    // not reading its rows) is cut.
+    const auto stopped = std::chrono::steady_clock::now();
+    bool cut = false;
+    while (server.sessions() > 0) {
+        fibers::this_fiber::sleep_for(std::chrono::milliseconds(10));
+        if (!cut && std::chrono::steady_clock::now() - stopped > std::chrono::seconds(2)) {
+            server.abort_all();
+            cut = true;
+        }
+    }
+    workers_stop = true;
+    while (workers.load() > 0) fibers::this_fiber::sleep_for(std::chrono::milliseconds(10));
     server.checkpoint_now();
+    server.close_all();
     return 0;
 }
 
@@ -235,6 +350,10 @@ int main(int argc, char** argv)
     boost::program_options::options_description options("msqld: a Memoria SQL database over PostgreSQL's protocol");
     options.add_options()
         ("db", boost::program_options::value<std::string>(), "the database file (made when missing); none: in memory")
+        ("data", boost::program_options::value<std::string>(),
+         "a directory of databases, NAME.mdb each (made when missing, with the database postgres); clients name one at their connection")
+        ("store", boost::program_options::value<std::string>()->default_value("oltp"),
+         "a new database file's store (CREATE DATABASE's too): oltp (each commit durable, no savepoints) or memory (written at checkpoints)")
         ("listen", boost::program_options::value<std::string>()->default_value("127.0.0.1:5433"), "HOST:PORT (IPv4; port 0: a free one)")
         ("passwords", boost::program_options::value<std::string>(), "a file of user:SCRAM-SHA-256$... lines; none: trust")
         ("trust", "trust (no passwords) on a non-loopback address")
@@ -242,6 +361,18 @@ int main(int argc, char** argv)
         ("tls-key", boost::program_options::value<std::string>(), "TLS: the private key (PEM)")
         ("lock-timeout", boost::program_options::value<int64_t>()->default_value(30000), "ms a statement waits for another session's transaction (a session's lock_timeout overrides)")
         ("checkpoint-interval", boost::program_options::value<int64_t>()->default_value(60), "s between writes of a changed database file")
+        ("statement-slice", boost::program_options::value<int64_t>()->default_value(500),
+         "us a statement runs before it lets the other sessions of its thread run (at its row polls); 0: never")
+        ("client-check-interval", boost::program_options::value<int64_t>()->default_value(1000),
+         "ms between looks whether the clients of running statements are still there (one gone: its statement cancelled); 0: never")
+        ("cache-budget", boost::program_options::value<int64_t>()->default_value(0),
+         "MiB the databases' caches share, divided by their reads from the device; 0: one database's caches (256 MiB, 512 MiB a domain, 32 MiB a thread)")
+        ("rebalance", boost::program_options::value<bool>()->default_value(false),
+         "a busy thread's sessions run their reads on the idlest thread (their sockets stay; a hop a message: measured slower for point reads)")
+        ("max-active", boost::program_options::value<int>()->default_value(0),
+         "statements a thread runs at once (the others wait for a place, in arrival order); 0: no cap")
+        ("domains", boost::program_options::value<std::string>()->default_value("numa"),
+         "the threads' domains: numa (a domain per memory node), l3 (a domain per L3 cache) or CORES@NODE; ... (e.g. 0-7,16-23@0; 8-15,24-31@0); thread i is on domain i mod their number"),
         ("make-verifier", "read a password from stdin, print its SCRAM verifier for --passwords");
 
     bool tls = false;

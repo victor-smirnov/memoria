@@ -265,6 +265,31 @@ struct Query {
     Pos pos{};
 };
 
+// A sequence's options as written (docs/sql-sequences-design.md, SQ1): CREATE
+// SEQUENCE's and ALTER SEQUENCE's, each in the order given; PostgreSQL's
+// DefElem list. `name` lower-cased: as, increment, minvalue, maxvalue, start,
+// cache, cycle, owned_by, restart; sequence_name (an identity's, SQ3).
+struct SeqOpt {
+    std::string name;
+    bool no{};                       // NO MINVALUE | MAXVALUE | CYCLE
+    bool has_value{};                // a number given (RESTART without one: none)
+    std::string value;               // its text, signed ("-5", "1.5")
+    TypeName type;                   // AS's
+    std::vector<std::string> names;  // OWNED BY's; SEQUENCE NAME's (SQ3: an identity's), its schema first when given
+    Pos pos{};
+};
+
+// A CREATE DATABASE option (docs/msqld-databases-design.md, D3), gram.y's
+// createdb_opt_item: `name` lower-cased ("connection_limit" for CONNECTION
+// LIMIT); its value's kind: 's' a string, 'n' a number, 'w' a word, 'd'
+// DEFAULT, 'b' TRUE | FALSE ("true", "false"), 0 none.
+struct DbOpt {
+    std::string name;
+    std::string value;
+    char kind{};
+    Pos pos{};
+};
+
 struct ColumnDef {
     std::string name;
     TypeName type;
@@ -272,6 +297,9 @@ struct ColumnDef {
     bool primary{};
     bool unique{};
     ExprP default_;
+    // SQ3: GENERATED ALWAYS ('a') | BY DEFAULT ('d') AS IDENTITY, its sequence's options.
+    char identity{};
+    std::vector<SeqOpt> identity_opts;
 };
 
 enum class SK: uint8_t {
@@ -303,6 +331,13 @@ enum class SK: uint8_t {
     notify,          // NOTIFY name [, 'payload']: name, values (the payload, or none)
     copy,            // COPY (docs/sql-copy-design.md): copy; a table's schema, name, cols, where;
                      // or inner, the statement whose rows COPY TO writes
+    create_sequence, // CREATE [TEMP] SEQUENCE [IF NOT EXISTS] name options: schema, name, temp, seq
+    alter_sequence,  // ALTER SEQUENCE [IF EXISTS] name options: schema, name, if_exists, seq
+    drop_sequence,   // DROP SEQUENCE: names, schemas, if_exists, cascade
+    // Databases (docs/msqld-databases-design.md, D3): a server's.
+    create_database, // CREATE DATABASE name [WITH] options: name, db_opts
+    drop_database,   // DROP DATABASE [IF EXISTS] name [(FORCE)]: name, if_exists, values (the options' words)
+    alter_database,  // ALTER DATABASE name RENAME TO target: name, target
 };
 
 // A COPY option, PostgreSQL's DefElem: its name lower-cased (the old syntax's as
@@ -349,10 +384,11 @@ struct TableLike {
     std::string schema, name;
     size_t at{};
     Pos pos{};                 // the source's name
-    uint32_t including{};      // LikeDefaults | LikeConstraints | LikeIndexes
+    uint32_t including{};      // LikeDefaults | LikeConstraints | LikeIndexes | LikeIdentity
     std::string bad_option;    // a word not of PostgreSQL's options
+    Pos bad_pos{};             // its position
 };
-inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4;
+inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4, LikeIdentity = 8;
 
 struct CheckDef {
     std::string name;
@@ -420,6 +456,15 @@ struct Stmt {
     std::vector<TypeName> types;         // PREPARE's parameters' types
     std::vector<ExprP> args;             // EXECUTE's parameters
     std::shared_ptr<CopyDef> copy;       // COPY's
+    std::vector<DbOpt> db_opts;   // CREATE DATABASE's
+    std::vector<SeqOpt> seq;      // CREATE | ALTER SEQUENCE's options; ALTER COLUMN's identity options (SET, RESTART)
+    ExprP default_;               // ALTER COLUMN c SET DEFAULT's (alter_op "default"; none: DROP DEFAULT)
+    bool restart_identity{};      // TRUNCATE ... RESTART IDENTITY
+    // SQ3: ALTER COLUMN's identity (alter_op "identity_add" | "identity_set" | "identity_drop"):
+    // ADD's and SET GENERATED's kind ('a', 'd'; none: not set); INSERT's OVERRIDING
+    // SYSTEM ('s') | USER ('u') VALUE.
+    char identity{};
+    char overriding{};
 };
 
 using StmtP = std::shared_ptr<Stmt>;

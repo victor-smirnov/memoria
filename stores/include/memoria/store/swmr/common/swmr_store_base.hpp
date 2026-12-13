@@ -28,6 +28,7 @@
 #include <memoria/store/swmr/common/swmr_store_history_tree.hpp>
 
 #include <memoria/store/swmr/common/lite_allocation_map.hpp>
+#include <memoria/store/swmr/common/oltp_reader_hub.hpp>
 
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
@@ -128,6 +129,13 @@ protected:
     // Inspection open (SWMRParams::inspect()): nothing may write to the
     // store's device; it is opened read-only.
     bool read_only_{false};
+    // An OLTP store's read context's (SWMRParams::read_context()).
+    bool read_context_{false};
+
+    // P3.1 (docs/msqld-parallelism-design.md): the read contexts of other
+    // threads; made at the first ask (reader_hub()). The writer publishes
+    // its consistency points there and keeps their announcements.
+    std::shared_ptr<OLTPReaderHub> reader_hub_;
     // The open's own walks (history, BlockMap, counters) validate what they
     // load even in an inspection (ST5 is about what is inspected after it):
     // a damaged node crashed the open.
@@ -274,6 +282,10 @@ public:
             LockGuard lock(history_mutex_);
             oldest = history_tree_.oldest_live_sequence();
         }
+        // The read contexts' snapshots (P3.1).
+        if (reader_hub_) {
+            oldest = std::min<SequenceID>(oldest, reader_hub_->oldest_announced());
+        }
 
         size_t entries = 0;
         for (auto& entry: evc_queue_)
@@ -323,6 +335,69 @@ public:
         }
         return entries;
     }
+
+    // P3.1: the store's side of its read contexts, made at the first ask
+    // with the last consistency point as the published head. The writer's
+    // thread.
+    std::shared_ptr<OLTPReaderHub> reader_hub(std::string path)
+    {
+        check_if_open();
+        if (MMA_UNLIKELY(!is_queue_mode() || read_only_)) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED,
+                "Read contexts are of a writable OLTP store (QUEUE reclamation)"));
+        }
+        if (!reader_hub_) {
+            LockGuard lock(history_mutex_);
+            auto cp = history_tree_.consistency_point1();
+            reader_hub_ = std::make_shared<OLTPReaderHub>(std::move(path), OLTPReaderHub::Head{
+                cp->sequence_id(), cp->superblock_ptr(), buffer_size()
+            });
+        }
+        return reader_hub_;
+    }
+
+    // A read context's store (an inspection open of a QUEUE store): the
+    // consistency point at `superblock_pos` becomes its head, as a commit
+    // attaches one. The heads before it go when no snapshot holds them.
+    void follow_consistency_point(uint64_t superblock_pos, uint64_t file_size)
+    {
+        check_if_open();
+        if (MMA_UNLIKELY(!read_only_ || !is_queue_mode())) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED,
+                "Only a read context's store (an inspection of an OLTP store) follows consistency points"));
+        }
+        follow_file_size(file_size);
+        LockGuard lock(history_mutex_);
+        auto head = history_tree_.head();
+        if (head && head->superblock_ptr() == superblock_pos) {
+            return;
+        }
+        auto sb = get_superblock(superblock_pos);
+        auto descr = history_tree_.new_snapshot_descriptor(superblock_pos, sb.get(), "main");
+        descr->set_parent(head.get());
+        history_tree_.prepare_eviction([](const auto&) {});
+        cleanup_eviction_queue();
+        history_tree_.attach_snapshot(descr, true);
+        history_tree_.forget_consistency_point2();
+    }
+
+    // The least sequence of a snapshot in use; OLTPReaderHub::NONE if none.
+    uint64_t oldest_in_use() const
+    {
+        LockGuard lock(history_mutex_);
+        uint64_t oldest = OLTPReaderHub::NONE;
+        history_tree_.for_each_in_use([&](SequenceID seq) { oldest = std::min<uint64_t>(oldest, seq); });
+        return oldest;
+    }
+
+    uint64_t head_sequence_id() const
+    {
+        LockGuard lock(history_mutex_);
+        return history_tree_.head_sequence();
+    }
+
+    // A read context's device grows with its writer's (P3.1).
+    virtual void follow_file_size(uint64_t) {}
 
     // The head's snapshot, with the store's internals.
     SWMRReadOnlySnapshotPtr open_head_snapshot()
@@ -1242,6 +1317,13 @@ public:
             if (is_queue_mode()) {
                 history_tree_.forget_consistency_point2();
             }
+            // A consistency point is durable (do_prepare()): the read
+            // contexts may open it (P3.1).
+            if (do_consistency_point && reader_hub_) {
+                reader_hub_->publish(OLTPReaderHub::Head{
+                    snapshot_descriptor->sequence_id(), snapshot_descriptor->superblock_ptr(), buffer_size()
+                });
+            }
 
             for (const auto& snapshot_id: snapshot->removing_snapshots())
             {
@@ -1371,9 +1453,12 @@ public:
         info.reclamation = sb->is_queue_reclamation() ? "QUEUE" : "COUNTERS";
         info.eviction_queue_pos = sb->evc_queue_file_pos();
         info.eviction_queue_size = sb->evc_queue_size();
-        info.retired_counters_pos = sb->retired_counters_pos();
-        info.retired_counters_blocks = sb->retired_counters_blocks();
-        info.retired_counters_cp = sb->retired_counters_cp();
+        info.retired_counters_pos = sb->retired_run(0).pos;
+        info.retired_counters_blocks = sb->retired_run(0).blocks;
+        info.retired_counters_cp = sb->retired_run(0).cp;
+        info.retired_counters2_pos = sb->retired_run(1).pos;
+        info.retired_counters2_blocks = sb->retired_run(1).blocks;
+        info.retired_counters2_cp = sb->retired_run(1).cp;
 
         const char* desc = sb->magic_buffer();
         size_t desc_len = 0;
@@ -2272,7 +2357,15 @@ protected:
             set_reclamation(SWMRReclamation::QUEUE);
             consistency_point1_ptr->set_branch("main");
             history_tree_.load_consistency_point(consistency_point1_ptr.get());
-            load_evictions(main_sb.get());
+            // The queue is the writer's: a read context's store frees
+            // nothing. Its chain is in the header slot's counters area,
+            // which a live writer's consistency point two after rewrites: a
+            // read context opened while the writer committed read it torn
+            // and failed with "a lost write" (found by the sequences' S1
+            // test, 8 reader threads). An inspection for checks loads it.
+            if (!read_context_) {
+                load_evictions(main_sb.get());
+            }
             needs_recovery_ = false;
 
             if (!read_only_) {

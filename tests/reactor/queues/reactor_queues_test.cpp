@@ -834,6 +834,37 @@ struct Scenario {
     void (*run)();
 };
 
+// P5a (docs/msqld-parallelism-design.md): a reactor's busy fraction rises
+// while its fibers work and falls when it idles; any thread reads it.
+void busy_fraction()
+{
+    std::string name = "busy fraction";
+    Watchdog watchdog(name, LIMIT);
+    engine().sleep_for(std::chrono::milliseconds(400));
+    const uint32_t idle0 = app().busy(1);
+    check(idle0 < 200, name + ": idle CPU 1 busy " + std::to_string(idle0) + " permille");
+    // A fiber of CPU 1 computes and yields for 500 ms.
+    std::atomic<bool> done{false};
+    engine().run_at_async(1, [&done] {
+        fibers::fiber([&done] {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            volatile uint64_t x = 0;
+            while (std::chrono::steady_clock::now() < end) {
+                for (int c = 0; c < 10000; c++) x = x + uint64_t(c);
+                fibers::this_fiber::yield();
+            }
+            done = true;
+        }).detach();
+    });
+    check(wait_flag(done), name + ": the busy fiber ended");
+    const uint32_t busy = app().busy(1);
+    check(busy > 800, name + ": CPU 1 busy " + std::to_string(busy) + " permille after 500 ms of work");
+    check(app().busy(2) < 200, name + ": CPU 2 (idle) busy " + std::to_string(app().busy(2)) + " permille");
+    engine().sleep_for(std::chrono::milliseconds(600));
+    const uint32_t after = app().busy(1);
+    check(after < 200, name + ": CPU 1 busy " + std::to_string(after) + " permille 600 ms after its work");
+}
+
 const Scenario scenarios[] = {
     {"pair", 3, pair_flood},
     {"fanin", 8, fan_in_flood},
@@ -846,6 +877,7 @@ const Scenario scenarios[] = {
     {"mixed", 6, mixed_senders},
     {"idle", 3, idle_sleep},
     {"undelivered", 1, undelivered_messages},
+    {"busy", 3, busy_fraction},
 };
 
 }

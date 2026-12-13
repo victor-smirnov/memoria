@@ -228,7 +228,7 @@ Invariants (C1-C7 of block_cache.hpp, and the store's use of them):
 
 ## A5. Header slots and consistency points
 
-Representation: two 4 KiB slots, each a copy of a snapshot superblock (format 6) with
+Representation: two 4 KiB slots, each a copy of a snapshot superblock (format 10) with
 `check_word` = FNV-1a of the 4096 bytes with the check word zero (`seal()`). The slot of CP
 c is c % 2. A slot is written only by `store_superblock()` (a FUA write, CHECKPOINT class)
 and zeroed only by `invalidate_header_slot()` (a FUA write of zeros).
@@ -268,13 +268,13 @@ without a CP writes nothing to the header and is lost by a crash (P2, ADR 0040 D
 
 ## A6. Snapshot superblock
 
-Representation (`SWMRSuperblock<Profile>`, ≤ 4 KiB, format 6): magic1/2, profile hash,
+Representation (`SWMRSuperblock<Profile>`, ≤ 4 KiB, format 10): magic1/2, profile hash,
 version, check word, `sequence_id`, `consistency_point_sequence_id`, `snapshot_id`,
 `file_size`, `superblock_file_pos`, `superblock_size`, the counters run
 (`global_block_counters_file_pos/size/blocks`), the roots (`history_root_id`,
 `directory_root_id`, `allocator_root_id`, `blockmap_root_id`), `store_status`
 (CLEAN/UNCLEAN), `reclamation`, the eviction queue (`evc_queue_file_pos/size`), the
-retired run (`retired_counters_pos/blocks/cp`), Cow's `block_id_base` and
+retired runs (`retired_counters_pos/blocks/cp`, `retired_counters2_pos/blocks/cp`), Cow's `block_id_base` and
 `next_block_id`, the pool (`AllocationPoolData<216>`), metadata (1536 bytes: the branch
 name in a tiny map).
 
@@ -447,11 +447,12 @@ Invariants:
 - **CR3 run size** The run holds one entry per block of the store, for both areas
   (`counters_run_blocks`); a growth past its capacity carves a new run sized for twice the
   new size from the start of the new range (FG4).
-- **CR4 retired run** A retired run stays allocated until the prepare of CP
-  `retired_counters_cp` (= next CP + 1 at the growth) frees it; a run carved in the same
-  snapshot with no CP since is freed at once instead of retired. While a run is retired, a
-  growth may move the run again only if the current run was carved since the last CP;
-  otherwise the step stays within the current run's capacity.
+- **CR4 retired runs** A retired run stays allocated until the prepare of CP
+  `retired_counters_cp` (= next CP + 1 at the growth) frees it; a run carved since the last
+  CP is freed at once instead of retired. Two slots: at most one run retired before the last
+  CP (cp = last + 1) and one since (cp = last + 2), so a growth may always move the run
+  (FG4, format 10). Only with both slots set (not reachable) does the step stay within the
+  current run's capacity.
 - **CN4 unclean open** An UNCLEAN header's counters are not read; they are rebuilt by
   walking every snapshot of the history.
 
@@ -1077,9 +1078,10 @@ Growth:
   `file_size`; device larger; the next growth's device grow is a no-op.
 - E14. One transaction grows 2 MiB → 180 MiB, moving the counters run twice before a CP →
   the second move frees the first new run at once (carved in this snapshot), check() clean.
-- E15. Growth while a retired run waits → the step stays within the current run's capacity
-  (unless the current run was carved since the last CP); the retired run is freed at the
-  prepare of CP `retired_counters_cp`, never earlier.
+- E15. Growth while a retired run waits, the current run read by a CP header → the current
+  run is retired into the second slot (cp = last + 2) and the run moves; each retired run is
+  freed at the prepare of its own CP, never earlier. Two bulk transactions with a CP between
+  them grow past the first new run's capacity (was OUT_OF_SPACE at format 9).
 - E16. Crash between CP c+1 (new run, area A) and CP c+2 → slot of c+1 opens with the new
   run; slot c (old run) would also be readable; the retired run is still allocated.
 - E17. Partition store at its partition's capacity → `grow()` past `capacity()` is
@@ -1188,7 +1190,7 @@ Devices and I/O:
 Damaged images:
 
 - E70. Both slots damaged → open fails, both slots' problems in the message (not a panic).
-- E71. Slot of format 5 → refused with the version named.
+- E71. Slot of an older format (9 or before) → refused with the version named.
 - E72. File truncated below CP1's `file_size` → `CORRUPT_DATA`.
 - E73. Superblock with an ID of no type, or metadata length 0 / huge / wrapping →
   `CORRUPT_DATA`.

@@ -67,7 +67,8 @@ MSQL_API int msql_open(const char* path, msql_db** db) MSQL_NOEXCEPT;
 
 /* A file database is written (a transaction open is rolled back first), then
  * the handle released; the engine lives on while its statements do. An error
- * of the write is returned, the handle released all the same. */
+ * of the write is returned (MSQL_ERROR), the handle released all the same.
+ * MSQL_MISUSE inside a COPY stream's call: refused, the handle kept (below). */
 MSQL_API int msql_close(msql_db* db) MSQL_NOEXCEPT;
 
 /* Every statement of the script, in order, their results dropped; stops at
@@ -166,7 +167,13 @@ MSQL_API const char* msql_notice(const msql_stmt* st, int i, char field) MSQL_NO
  * - Either returns MSQL_ERROR to end the statement, with *error a message
  *   (NULL: none; copied): 57014 "COPY from stdin failed: <message>" (a
  *   client's CopyFail), "COPY to stdout failed: <message>".
- * Without them such a COPY fails with 0A000. They stay for msql_reset's runs. */
+ * Without them such a COPY fails with 0A000. They stay for msql_reset's runs.
+ *
+ * Inside a stream's call the connection is busy: msql_exec, msql_prepare,
+ * msql_step, msql_reset, msql_checkpoint and msql_copy_streams are
+ * MSQL_ERROR with 55000 "another command is already in progress";
+ * msql_finalize and msql_close are MSQL_MISUSE with that error on the handle,
+ * which is not released (call them again after the step). */
 typedef int (*msql_copy_in_fn)(void* ctx, const char** data, size_t* len, const char** error);
 typedef int (*msql_copy_out_fn)(void* ctx, const char* data, size_t len, const char** error);
 MSQL_API int msql_copy_direction(const msql_stmt* st) MSQL_NOEXCEPT;

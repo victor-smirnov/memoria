@@ -69,6 +69,15 @@ Every 1024 ticks it reads the flag (one relaxed atomic load) and the clock. The 
 hot path is an increment and a predictable branch per row. A JIT fragment reads its input from
 an interpreted row source, and that source polls.
 
+A write ticks too (P-R4, docs/parallelism-review.md): UPDATE's and DELETE's rows read, found
+and written, INSERT's (ON CONFLICT's) rows checked and written, a batch of 1024 appended rows.
+A row written costs microseconds, not nanoseconds, so a write polls every 32 ticks
+(`Ctx::due_write`): at 1024 a long UPDATE ran 13 ms between two polls, past a statement
+slice (msqld's 500 us). Before, a write polled nowhere: statement_timeout and a cancel
+waited for its end. Its cost (build/release `msql -f`, callgrind, 200000 rows inserted,
+updated and deleted in memory): 86 368 183 242 instructions before, 84 361 407 564 after
+(the batches of 1024 rows cost less than one of 200000).
+
 Cost: build/release `sql_bench 100000 <query>` under callgrind (`--toggle-collect=*q_run*`,
 MEMORIA_SQL_JIT=off). The "before" build has the poll compiled out.
 

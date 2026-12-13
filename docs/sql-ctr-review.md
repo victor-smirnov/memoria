@@ -1182,3 +1182,866 @@ Open:
   xmloption, default_tablespace, ...); UPDATE of pg_settings; pg_settings' units, ranges
   and enumvals; ABORT, COMMIT AND CHAIN, PREPARE TRANSACTION's 55000; START TRANSACTION's
   tag BEGIN; DateStyle, IntervalStyle, bytea_output and the lc_ parameters have one value.
+
+
+## Q-R28: V7's types, records, ADTs, eqrel, choice, float sums (2026-12-11)
+
+Against Soufflé 2.5 and PostgreSQL 19: about 60 hand-written Datalog programs over records
+(nested, lists, nil, `_`, negation, aggregates, input facts with quoted symbols), ADTs
+(enumerations, nested branches, input), eqrel (mutual recursion, negation, symbols, floats,
+duplicate input) and choice-domain, each also through `--dbsp-check`; dldiff's seeds 200 to
+900 (no difference); lists and trees 20,000 deep; float sums against Python's math.fsum
+(20,000 values from subnormals to 1e300); about 250 SQL statements on records, row
+constructors and composite I/O through pgdiff. Reproduced and fixed
+(tests/pgdiff/inputs/review_q28.sql, tests/unit/datalog_test.cpp "records, review Q-R28" and
+"float sums do not depend on the order"):
+
+- `p(x), x = [_, 1]` (a pattern with `_` for a bound variable) was "'_' in a record that is
+  made, not read": a bound variable's pattern with `_` is read.
+- A quoted symbol in a record's or an ADT's text read the escaped quote as its end:
+  `["q\"r", 5]` in a facts file was "not a number". Soufflé's backslash takes the next
+  character. And the text the DBSP check carries between engines (`field_text`) wrote a
+  symbol with `,` or `)` bare: `$S(x,y)` was "not a T"; its symbols are quoted.
+- A list or a tree 20,000 deep overflowed the stack when written (`.output`) or read (facts):
+  format_field and parse_record recursed once a level. Both loop over a stack of the
+  records open (Soufflé takes them).
+- An exact float sum was inf when a running sum of doubles overflowed: `1e308 + 9e307 -
+  1e308` inf (exact 9e307), `1e308 + 1.7e308 - 1.7e308 - 1e308` inf (exact 0), the mean of
+  1e308 and 1.7e308 inf (1.35e308). The partials are long doubles, split into doubles for
+  the correctly rounded result (docs/sql-engine-design.md, 5.2.1).
+- `row(1,2) = null`, `t1 = row(1,'x'::text)` (a whole row), a VALUES column of records
+  compared with ROW(): "a row value is compared with a row value of as many items". A row
+  constructor against another value compares records, as record_eq; against records of
+  other shapes 42804 "cannot compare record types with different numbers of columns",
+  "cannot compare dissimilar column types X and Y at record column N" (where both shapes
+  are known).
+- `(1,2) = (select 1, 2)` (ROWCOMPARE_SUBLINK) was refused: the row's items compared with
+  the subquery's one row, any operator of the six; "subquery has too many/few columns";
+  another operator is its first pair's (`~`: "operator does not exist: integer ~ integer").
+  A scalar or ARRAY() subquery of two columns is "subquery must return only one column"
+  (it was IN's "subquery has too many columns").
+- CASE's column was always "case": PostgreSQL names it after its ELSE when that has a
+  strong name (a column, a function, a cast of one, a row, a subquery's column).
+- `create table t as select array[row(1,2)] a` stored a record[] column, and the store did
+  not open again (`type "record[]" does not exist`; in the session, a later failure lost
+  the table). A record or record[] column of a table, a temporary table or a view is 42P16
+  "column "a" has pseudo-type record[]" (a record column's was 0A000 "not supported yet").
+
+Equal to Soufflé in the reviewer's other programs: records in negations and aggregates,
+nil patterns, wide records, record equality and inequality, ADT branches' order and
+output, eqrel closures and their sizes, choice-domain sizes, float output, unsigned and
+number sums' wrap. Not compared: programs that crash Soufflé itself (an aggregate over a
+record pattern, `count : t($A(_))`: "variable not grounded"); mdatalog accepts what
+Soufflé's type checker refuses (`nil = nil`, `<` and max of an enumeration, `$C` without
+parentheses, mean of numbers). Equal to PostgreSQL: row comparisons with NULLs, IS [NOT]
+NULL and IS DISTINCT FROM of rows, IN of rows, records' text output and quoting, ordering,
+DISTINCT, GROUP BY and set operations of records, row_to_json and to_jsonb of records.
+
+Costs: the float sums' instructions are unchanged (1.02 G for 200,000 sums and means in
+100 groups, perf stat, before and after).
+
+Open:
+
+- A choice-domain relation's `.input` keeps one tuple a key; Soufflé loads every line of
+  the file (its functional dependency is checked only for derived tuples).
+- `row op ALL (subquery)` and `row op ANY (subquery)` other than `= ANY` and `<> ALL` (0A000).
+- Table row types are not types: `row(...)::t1`, `'(5,x)'::t1`, a column of type t1,
+  `UPDATE ... SET r.b`, `pg_typeof(t1)` (record); `row(t1.*)`, `(row(...)).*`.
+- Records of other field types are compared where PostgreSQL refuses: a ROW() with an
+  untyped literal against a whole row, CASE or UNION of rows of other types.
+- `alter table t add column r record[]` is "type does not exist" (PostgreSQL's pseudo-type
+  error); ALTER COLUMN TYPE is not parsed.
+- A record literal in a program nests to 200 levels (the parse's bound, M-R13).
+
+
+## Q-R29: the C API and the Python, Node and Java bindings (2026-12-11)
+
+Adversarial programs against libmsql (C) and each package: a COPY stream's callback that
+calls back into its statement, its connection or another connection (close, finalize,
+copy_streams, bind, a nested COPY); sources and sinks that give odd chunks or raise;
+a connection shared by threads; errors, notices and handles after a refusal. The
+packages' PostgreSQL side (psycopg, node-postgres, pgjdbc) was the reference where one
+exists. Reproduced and fixed (tests/capi/sql_capi_test.cpp, tests/bindings/python_test.py,
+node_test.js, BindingTest.java):
+
+- `msql_copy_streams` from the running statement's own stream replaced the callback
+  being called: `std::bad_function_call`, an abort (or a freed closure). It is 55000 like
+  the connection's other calls there.
+- `msql_finalize` and `msql_close` refused there returned MSQL_ERROR, the code of a close
+  whose file write failed and released the handle: a binding could not tell them apart.
+  They are MSQL_MISUSE with 55000 on the handle, which stays (capi.h, the design's COPY
+  paragraph).
+- A call refused inside a step's own stream left its 55000 on the statement after the
+  step succeeded: a successful step clears the statement's error.
+- Python: `stmt.close()` (or `copy_streams`) inside its COPY's reader freed the streams'
+  state under the running callback: a segfault. Refused, the state kept.
+- Python: `Connection.close()` inside a COPY stream marked the connection closed, lost its
+  handle (never closed) and said 58030: 55000, the connection open.
+- Python: one connection used from threads crashed the process (the module lets go of
+  the GIL in a step; two threads ran the engine at once, `shared_ptr` assertion). The
+  connection's native calls take an RLock (docs/sql-capi-design.md, Threads).
+- Python: a source's chunk that is not str or bytes went through `bytes()`: an int n sent
+  n zero bytes (22021). A TypeError, the cause of 57014.
+- Python: a notice handler's exception was raised after its statement had run (the
+  caller saw an error, the transaction left open); psycopg's: logged, the result kept.
+- Python: a stream's KeyboardInterrupt or SystemExit became an OperationalError (its
+  cause): raised as itself.
+- Node: a source's empty chunks recursed in the native reader, one frame each: 57014
+  "Maximum call stack size exceeded" after some ten thousand. A loop.
+- Node: `db.close()` inside a COPY source said 58030, dropped the handle and marked the
+  database closed; the running statement's `close()` there dropped it unfinalized, and
+  `bind()` there ignored the refused reset. 55000, everything kept.
+- Java: a COPY run from another connection's COPY stream on the same thread removed the
+  thread's COPY state when it ended: the outer stream's next upcall threw a
+  NullPointerException and the JVM exited. The outer state is put back.
+- Java: `Connection.close()` inside a stream closed the connection's statements, then the
+  handle (58030, `isClosed()` true): the database is closed first, refused with 55000
+  and nothing closed.
+- Java: one connection used from threads killed the JVM (the same assertion), and its
+  statements' IdentityHashMap set, torn, made `close()` throw
+  ConcurrentModificationException. `Native.Db` holds a monitor its statements share
+  around every native call; the set is concurrent.
+
+Equal or as designed in the reviewer's other cases: a COPY inside another database's COPY
+stream (C, Python, Node), a source or sink that throws (57014 with the cause; Java's
+IOException as itself, pgjdbc's), `throw 42` and `throw null` in Node, a Java source that
+reads past its buffer (57014, IndexOutOfBoundsException), invalid UTF-8 from a source
+(22021), a JavaScript lone surrogate (U+FFFD, as Buffer.from), statements and columns
+after the database's close (the engine lives on), `msql_prepare` with a length that cuts
+a statement, a NUL in a bound text (22021), more declared types than parameters.
+
+Not compared with pgdiff: the round's surface is the API, not SQL (no review_q29.sql).
+
+Open:
+
+- A write transaction begun on one thread and continued on another is refused by the
+  store (its writer is that thread's): Python's non-autocommit connection shared by
+  threads gets XX000 "can't be updated from this thread or fiber"; psycopg's runs.
+- A statement's finalize is refused while any statement of its connection is in a stream
+  (the C API cannot tell the running one cheaply); the bindings keep the handle.
+- bindings.*, drivers.*, msqld.msql_remote and values.matrix fail in a worktree
+  whose path makes PostgreSQL's socket path longer than 107 bytes; run.py with a short
+  WORK directory passes (bindings and drivers checked so).
+
+
+## Q-R30: F79–F84, LIKE, TABLE, defaults, datetime punctuation, COPY FREEZE (2026-12-11)
+
+Three probe files against PostgreSQL 19 through pgdiff (124 units of CREATE TABLE LIKE,
+TABLE name and defaults; 124 of dates', times' and intervals' texts; 93 of COPY FREEZE in
+transactions and savepoints). Reproduced and fixed (tests/pgdiff/inputs/review_q30.sql):
+
+- LIKE's unknown option (`including nothing`) was refused without its position: at the
+  option's word, PostgreSQL's LINE and caret.
+- LIKE ... INCLUDING INDEXES copied a CREATE UNIQUE INDEX as a UNIQUE constraint
+  (`t12_b_key`, in pg_constraint): an index, named as CREATE INDEX names it (`t12_b_idx`).
+- A typed constant default was converted at CREATE TABLE: `smallint default 100000` was
+  refused there; PostgreSQL's fails at the insert. ALTER TABLE ADD COLUMN still converts
+  it (PostgreSQL's missing value), on an empty table too.
+- A NULL default of a cast was dropped before its type's check: `int default null::text`
+  was taken (42804 in PostgreSQL).
+- A default's type error said "expression" and had no hint: "default expression" and
+  "You will need to rewrite or cast the expression." (the insert's message has the hint
+  too).
+- F81 took quotes, commas and parentheses as separators but not '@' and '_', nor '/' and
+  '.' between a date's fields: '@2022-07-04', '2022_07_04', '2022/07/04', '2022.07.04',
+  '2022#07#04' were refused. Undelimited YYYYMMDD and YYMMDD dates were refused.
+  '2022:07:04' is 22008 (an hour's field), as PostgreSQL's.
+- An interval's text took no punctuation: '(1 day)', '1 day,', '"1 day"', '1 day; 2 hours'
+  were refused.
+- COPY FREEZE into a CREATE TABLE AS's table in its transaction was refused (55000): the
+  table is created in the subtransaction.
+- COPY FREEZE with an open cursor was taken: 25000 "cannot perform COPY FREEZE because of
+  prior transaction activity" (copyfrom.c's ready portals).
+
+Equal to PostgreSQL in the reviewer's other cases: LIKE's column order between own
+columns, `like s, like s` (42701), INCLUDING ALL EXCLUDING DEFAULTS, temporary sources,
+LIKE of a later-altered source, TABLE in unions, CTEs, subqueries, EXISTS and INSERT,
+defaults with typmods (numeric, varchar, char), dates, arrays, booleans, 1/0 (at the
+insert), CHECK against a default, COPY's defaults, FREEZE after TRUNCATE, in savepoints
+(created before the savepoint: 55000), FREEZE false, FREEZE with COPY TO (22023), into a
+view.
+
+Open:
+
+- LIKE of a view, of a catalog table (pg_class); `WITH (fillfactor = ...)`;
+  `TABLE s *`, `TABLE ONLY (s)`.
+- ALTER TABLE ... ALTER COLUMN SET DEFAULT and TYPE are not parsed (FREEZE after a
+  rewrite cannot be compared).
+- Dates' and times' words and forms of DecodeDateTime: today, tomorrow, yesterday, now
+  as a date, allballs after a date, month and day names ('July 4, 2022'), AM/PM, Julian
+  days ('J2459765'), named and abbreviated zones (America/New_York, pst, GMT+5),
+  '2022--07-04'; timetz and daterange are not types.
+
+
+## Q-R31: the planner by query partitioning (2026-12-12)
+
+Series 4's first round. The reviewer ran about 200,000 random queries against msqld with
+and without indexes and against PostgreSQL 19. About 45,000 of them were TLP and NoREC
+partitions, over WHERE, HAVING, JOIN ON and aggregates. Another 17,000 queries exercised
+index nested loops, and about 400 cases were checked by hand. TLP, NoREC and aggregate
+partitioning never disagreed. Fixed (7), with tests `review_q31.sql` and msqld's
+`review_q31`:
+
+- More than 64 FROM items or joins: the binder's sets of units were `uint64_t` masks, and a
+  65th unit was undefined behaviour. The result was wrong counts and, run again, a SIGSEGV.
+  The masks are a `UnitSet` of any size now.
+- An outer reference inside a subquery above a LATERAL read the LATERAL's frame. For
+  example, `(select la.x from lb, lateral (select lb.y) s)` gave lb.y. The effects were
+  wrong values, false XX000 errors, garbage dates and a SIGSEGV. PK::lateral and PK::apply
+  now hand rows to their consumers with the enclosing frame on top of the correlation stack.
+- A chain of 2100 CTEs, plain, NOT MATERIALIZED or under EXPLAIN, overflowed the session's
+  fiber stack and aborted msqld. Binding a query and binding a CTE now check the stack's
+  depth (54001), not only expressions.
+- nullif's result was labelled with its first argument's type but held the value promoted
+  for `=`. `nullif(-1, 1.5)` was XX000, `nullif(3, 1.5) / 2` was 1, and nullif of a date
+  and a timestamp gave a garbage date. Its type and value are now those of `=`'s left
+  operand, as PostgreSQL's: numeric for (int, numeric). For a cross-type operator (the
+  integers, float4 and float8, date and the timestamps) the first argument is returned
+  unchanged.
+- max and min keep the later of equal values, as numeric_larger does: `max` of 3 and 3.000
+  is 3.000.
+- sum(float8) of -0 alone is -0: the state starts at the first value.
+- A constant other than an integer in ORDER BY, GROUP BY or DISTINCT ON was accepted.
+  `order by 'x'`, `order by 1.0`, `true` and `null` are now 42601 "non-integer constant
+  in ORDER BY".
+
+Found by the full suite during the round, fixed too: msql's password prompt (`-W`, and a
+server's request) turned the terminal's echo off after it printed the prompt, with
+TCSAFLUSH. An answer typed at once was echoed and then discarded, and msql waited for
+input (msqld.msql_remote failed under load). Echo now goes off before the prompt, as in
+psql's simple_prompt, and is restored with TCSANOW.
+
+Costs: none on a hot path. The unit sets are built once per FROM at bind time. The stack
+check is one comparison per bound query.
+
+Open:
+
+- `h1 a, h2 b LEFT JOIN LATERAL (select a.id) s ON true` is 0A000: a LATERAL inside an
+  outer join that refers to a FROM item outside the join. PostgreSQL takes it. It needs
+  the join planned as a LATERAL unit of its own.
+- Unique constraints are checked at the statement's end: `update t set u = u + 1` over
+  1, 2, 3 succeeds. That is the SQL standard's behaviour and PostgreSQL's DEFERRABLE one;
+  PostgreSQL's default checks each row (23505). A deviation, kept.
+- `LEFT JOIN ... USING (k)`, with k a date on one side and a timestamp on the other,
+  gives the left's date, not the common type: only a full join's USING columns are
+  computed.
+- Chained comparisons parse: `a <= b <> c` (PostgreSQL: 42601).
+- A LIMIT or OFFSET correlated to an outer query is 42P01.
+- Nesting limits are below PostgreSQL's (each a clean 54001): about 200 parentheses, 1307
+  UNION ALL arms, fewer than 2000 joins, 1000 nested NOTs.
+- Not implemented: expression indexes, an empty select list, `UPDATE ... FROM`,
+  `DELETE ... USING`, `WITH ... DELETE ... RETURNING`, row comparisons with `> ANY`,
+  `random()`, the `enable_*` settings (accepted, ignored).
+
+
+## Q-R32: msqld's wire protocol (2026-12-12)
+
+About 250 raw-protocol cases against msqld and PostgreSQL 19. They covered:
+
+- startup, framing and the extended protocol's state machine;
+- binary parameters and COPY;
+- disconnects, cancels and timeouts;
+- 500 sessions and notifications.
+
+Fixed (7), tested by msqld's `review_q32` and `scram_and_tls`:
+
+- **A second SSLRequest inside TLS segfaulted msqld before authentication.** The startup
+  loop took the TLS stream for a TCP one. SSLRequest and GSSENCRequest are now taken once
+  each, and neither after TLS, as in PostgreSQL's ProcessStartupPacket. Again, either is an
+  unknown protocol: 0A000 "unsupported frontend protocol 1234.5679".
+- **NegotiateProtocolVersion carried 0, not 0x30000 (3.0).** libpq 18 with
+  `max_protocol_version=3.2` refused the connection: "server requested downgrade to pre-3.0
+  protocol version".
+- **A portal went on returning rows in an aborted transaction, started or finished.** The
+  25P02 check is now made before every portal's Execute except a transaction's end.
+- **A portal survived ROLLBACK TO and read a table whose CREATE was undone.** ROLLBACK TO,
+  in a Query or a batch, now ends the session's other portals (34000 after).
+  PostgreSQL ends only the portals of the undone subtransactions. Savepoints are not
+  tracked per portal here, so this is stricter.
+- **CHECKPOINT committed a Query's or a batch's implicit transaction in the middle.** An
+  INSERT before a failing statement was kept. The engine defers a CHECKPOINT in a
+  transaction to the transaction's end; msqld no longer ends the transaction first.
+- **A resumed portal's CommandComplete counted the whole run.** It now counts that
+  Execute's rows (`SELECT 7` after 3 suspended). A finished portal's CommandComplete is
+  `SELECT 0`, not the first run's tag again.
+- **Memory held after large messages.** One 100 MB Bind left about 300 MB per idle session,
+  for three reasons, each fixed:
+  - FrameBuffer never released its capacity. It now starts over once read to its end,
+    and a buffer over 1 MB is freed.
+  - The unnamed statement kept its bound values past Sync. Its bindings are now cleared
+    at Sync, unless a portal runs it.
+  - pg_stat_activity.query kept the whole text. It is now cut to 1023 bytes at a
+    character's start, PostgreSQL's track_activity_query_size.
+
+  Probe: 4 sessions, each with one 100 MB Bind: RSS 74 → 76 MB after the batches (was
+  210 → 1407 MB).
+
+Costs: none on a hot path. The 25P02 check is one comparison per Execute. FrameBuffer::feed
+gains one comparison per read.
+
+Open:
+
+- **`SET lock_timeout` (or statement_timeout) does not bound the wait of a statement in the
+  same Query:** `set lock_timeout='1s'; select 2` waits the old timeout, because the
+  Query takes the lock before its first statement. The same holds for SET LOCAL in an
+  extended batch whose later statement takes the lock: the SET LOCAL is lost. Both come
+  from the database lock, which docs/msqld-parallelism-design.md (P1, P4) replaces.
+- **Portals and DROP TABLE / TRUNCATE:** both run while a portal over the table is open,
+  and the portal reads the dropped data (PostgreSQL: 55006). This was open for SQL
+  cursors since Q-R26.
+- **Lock-free portals:**
+  - SET and SHOW portals survive Sync (PostgreSQL: 34000);
+  - a SHOW portal ignores max_rows.
+- **Bind's result-format codes:**
+  - more than one code on a statement without rows is 08P01 (PostgreSQL takes it);
+  - an invalid code is refused at Bind, PostgreSQL's at Describe or Execute.
+- **Startup parameters are not checked as UTF-8:**
+  - user names are not cut to 63 bytes;
+  - a startup `session_authorization` overrides the authenticated user (with Q-R27's open
+    item).
+- **Parse:** an unknown type OID is taken (PostgreSQL: XX000); Close 'S' of an SQL
+  PREPARE's name does nothing.
+- **Aborted transactions:**
+  - a Query in an aborted transaction sends RowDescription before its 25P02;
+  - Parse and Bind there succeed.
+- **VACUUM** in a transaction block is accepted (PostgreSQL: 25001).
+- **Still open from Q-R9 and Q-R16** (the one thread; the parallelism design):
+  - CancelRequest waits for a running statement;
+  - a disconnected client's statement runs on;
+  - no startup timeout;
+  - a Parse holds the lock to Sync;
+  - a slow COPY OUT reader blocks the others.
+- **Not implemented:** protocol 3.2, `sslnegotiation=direct`, FunctionCall, pg_sleep. A
+  large Query's text parses slowly: about 275 ns per byte, against PostgreSQL's 10.
+
+
+## Q-R33: window functions and aggregates (2026-12-12)
+
+The reviewer compared about 6,500 random window queries, 4,000 random aggregate queries
+and 400 hand-written cases with PostgreSQL 19. The window queries varied the frame mode
+(ROWS, RANGE, GROUPS), every bound kind, the partition, NULLS FIRST/LAST and the key
+types. The aggregate queries covered DISTINCT, ORDER BY, FILTER, ROLLUP, CUBE and
+grouping sets. Fixed (6), tested by `review_q33.sql`:
+
+- **Variance of bigint values overflowed silently.** var_pop, var_samp, stddev and
+  variance of values near 2^63 were 0, or an arbitrary wrong number. The sum of squares
+  wrapped in 128 bits. It now spills to numeric when the 128-bit sum would overflow.
+- **RANGE frames over a bigint key in DESC order** with an offset past int8's range were
+  empty, or held the wrong rows. A bound past the range is now past the end (FOLLOWING) or
+  before the start (PRECEDING) in sort order; the key's direction was applied twice.
+- **RANGE frames with infinite offsets:**
+  - float8: the "every row" case of an infinite key moved against an infinite offset
+    took the NaN rows too. They sort past +Infinity and are now left out.
+  - numeric: the case was missing (Infinity minus Infinity was NaN: an empty frame). It
+    is now handled as float's.
+- **min and max of arrays reported anyarray** (pg_typeof `unknown[]`). Their type is now
+  the argument's array type.
+- **Float variances of Infinity and NaN, and float overflow,** now follow PostgreSQL's
+  float8_accum:
+  - an infinite or NaN input makes Sxx NaN (variance of Infinity and 1 was Infinity; of
+    one Infinity, 0);
+  - an overflow of finite inputs is 22003 (variance of 1e200 and -1e200 was Infinity);
+  - sum(float4) adds in float4, and an overflow is 22003, as float4pl's.
+- **ntile whose first row's count is NULL** gave NULL on every row. The count is now the
+  first row's that gives one, with NULL before it, as PostgreSQL's window_ntile.
+
+Costs: an integer variance's step gains an overflow check. The other changes are in
+window frames and one-time binding.
+
+Open:
+
+- Type resolution of unknown NULLs in windows:
+  - `lead(null, 1, i)` with an integer i is 42804 (PostgreSQL resolves integer);
+  - `first_value(null)` gives text NULLs (PostgreSQL: 42804).
+- **Error details.** The clause is wrong in messages for aggregates and windows in
+  UPDATE SET, LIMIT and OFFSET ("WHERE"). FILTER on a window aggregate is reported as "not
+  implemented for non-aggregate window functions". The SQLSTATE differs from PostgreSQL's
+  for each of these:
+  - windows in window definitions;
+  - FILTER with an aggregate;
+  - `lag(x)` without OVER, `count()`;
+  - `sum(generate_series(...))`;
+  - a ROWS offset over a column.
+- **Too lenient:** a bigint offset for lag, lead, ntile and nth_value; a float8 RANGE offset
+  over a numeric key; `lateral (select sum(t.x))` (Q-R6's outer aggregates); `count(all x)`
+  is a syntax error.
+- Frames whose start moves are quadratic (Q-R11's open item). At 100,000 rows,
+  `min() over (range current row .. unbounded following)` takes 91 s, against
+  PostgreSQL's 2 s.
+- **Not implemented:**
+  - named windows and window inheritance;
+  - EXCLUDE;
+  - IGNORE NULLS;
+  - FILTER over windows;
+  - string_agg as a window;
+  - RANGE with interval offsets;
+  - ordered-set and hypothetical-set aggregates;
+  - regr_*, corr, covar_*, any_value, bit_and/or/xor;
+  - avg and sum of interval;
+  - string_agg of bytea;
+  - HAVING without GROUP BY or aggregates;
+  - ORDER BY ... USING;
+  - multidimensional array_agg.
+
+
+## Q-R34: arithmetic and casts (2026-12-12)
+
+The reviewer compared about 57,000 statements with PostgreSQL 19:
+
+- 35,000 random typed expressions, 2 to 4 deep, over constants and columns;
+- 14,000 random numeric and float operations;
+- about 450 hand cases at the integer boundaries and on numeric's scales, typmods, NaN,
+  ±Infinity and exponent limits;
+- 380 text inputs, 1,815 float outputs across extra_float_digits, 800 width_bucket cases,
+  and the binary format.
+
+No wrong integer or numeric value was found. Numeric past 38 digits (open since Q-R1,
+lines above) matches PostgreSQL now, from factorial(1000) to 1e131071 and 131072-digit
+input. Fixed (5), tested by `review_q34.sql`:
+
+- NaN divided by zero was 22012. It is now NaN, as in float8_div, which raises only for
+  a dividend that is not NaN. This was the largest group of differences in the random runs.
+- A negative float base raised to NaN was 2201F. NaN arguments are now handled first, as
+  in dpow: the result is NaN, except for 1 ^ y and x ^ 0.
+- avg(float8) and avg(float4) never raised float8_accum's overflow: avg of 1e200 and 1
+  was 5e+199, PostgreSQL's 22003. avg's Sxx is now kept and checked, as Q-R33 did for the
+  variances.
+- `<<` and `>>` took an int8 shift count; they now take only int4's (42883).
+- The type name `dec` (gram.y's DEC) was missing.
+
+Costs: avg(float)'s step gains the Sxx update (a multiply-add and a division per row).
+
+Open:
+
+- A minus applied twice to a constant is typed by its literal, not by PostgreSQL's
+  doNegate folding. `-(-2147483648)` is 22003, where PostgreSQL gives a bigint.
+- Functions taken that PostgreSQL rejects:
+  - `round(float8, int)`, `trunc(float4, int)` and `div(float8, int)` (42883 in
+    PostgreSQL);
+  - `gcd(int2, int2)` and `generate_series(int2, int2)` (42725, ambiguous);
+  - `2^-1` (PostgreSQL lexes `^-` as one operator).
+- A literal's cast is evaluated at binding, before type errors and errors earlier in the
+  select list: `select 1/0, 1e300::float4` is 22003, where PostgreSQL gives 22012. This is
+  related to the open item on constant folding.
+- float `%` names the coerced types in its 42883 message.
+- float4 output differs from Ryu's shortest in tie cases (`44002766::float4` is
+  `4.400277e+07`, PostgreSQL's `4.4002768e+07`), in about 1 in 30 random outputs. This is
+  the float4 side of the open item on float8 output.
+- `numeric(-1)` gives 42601, where PostgreSQL gives 22023.
+- Not implemented:
+  - to_char and to_number for numbers;
+  - trigonometric and hyperbolic functions;
+  - random, random_normal and setseed;
+  - `@`, `|/` and `||/`;
+  - width_bucket over an array, and format();
+  - the money and bit types, int4range and numrange.
+
+
+## Q-R35: dates, times and intervals (2026-12-12)
+
+The reviewer compared about 18,000 cases with PostgreSQL 19 (C locale, TimeZone UTC
+unless a case set another). They covered:
+
+- to_char with 1,500 random patterns, and to_date / to_timestamp round trips;
+- to_char of instants in 19 zones;
+- 5,000 arithmetic and interval cases, and 3,000 interval × / ÷ float;
+- the 2,160-case extract matrix, input edges, typmods and the binary protocol.
+
+Fixed (8), tested by `review_q35.sql` and msqld's `review_q35`:
+
+- **An interval's field qualifier was read as a column alias.** `interval '1' year` was a
+  column named year holding 1 second. `INTERVAL 'x' fields`, `'x'::interval fields`,
+  `CAST(x AS interval fields)` and column types now take PostgreSQL's opt_interval:
+  YEAR, MONTH, DAY, HOUR, MINUTE, SECOND(p), YEAR TO MONTH, DAY TO HOUR | MINUTE |
+  SECOND(p), HOUR TO MINUTE | SECOND(p) and MINUTE TO SECOND(p).
+  - The typmod is PostgreSQL's: the range in the high half, the precision in the low;
+    a precision alone keeps its old encoding.
+  - A bare number is of the range's lowest field; MINUTE TO SECOND's `m:s` is minutes and
+    seconds.
+  - The value is truncated below the lowest field, as AdjustIntervalForTypmod does.
+  - format_type gives `interval day to second(3)`.
+  - YEAR, MONTH, DAY, HOUR, MINUTE and SECOND are keywords that are still names.
+- **now(), current_date, localtimestamp and transaction_timestamp() changed between a
+  transaction's statements.** They are now the transaction's clock: its first statement's.
+  PostgreSQL's is the transaction's start.
+- **The upper end of timestamp was not checked** by date::timestamp(tz), date + time or
+  make_timestamp. 294277-01-01 was taken; it is now 22008.
+- **justify_days, justify_hours and justify_interval wrapped silently** on overflow. They
+  now raise 22008 at each step, as PostgreSQL's interval_justify_*.
+- **A leap second was refused.** `:60` is now the next minute in a time, a timestamp and
+  an interval, as in PostgreSQL. With a fraction it is still 22008.
+- **to_char of a date shifted the day under a TimeZone west of UTC.** The date became
+  timestamptz at UTC's midnight, then printed in the zone. It is now formatted as a
+  timestamp.
+
+Costs: none on a hot path. The transaction's clock is read once per statement in a
+transaction.
+
+Open:
+
+- TimeZone, beyond to_char of a date (with Q-R13's "values written as UTC"):
+  - to_char, to_timestamp(text, fmt) and to_timestamp(float) use the session's zone;
+  - literals, casts, output, extract, date_trunc and make_timestamptz use UTC;
+  - so `to_timestamp('2020-03-08', 'YYYY-MM-DD') = timestamptz '2020-03-08'` is false
+    under America/Los_Angeles, and extract(hour) disagrees with to_char's HH24.
+- statement_timestamp() equals now() in a transaction (a statement's clock is not kept
+  apart).
+- julian outside `extract(... from date)`: `extract(julian from timestamp)` and
+  date_part('julian', ...) are 0A000.
+- Input forms refused:
+  - `'1/8/1999'` (M/D/Y with slashes);
+  - ISO basic `'19550718T122319'`;
+  - `'BC 11630521'`, `'1997.351'`;
+  - `'z 17:08:58'::time`;
+  - ISO's alternative interval format `'P0001-02-03T04:05:06'`, `'PT'`;
+  - `'- 1 day'`.
+- Interval input bounds:
+  - `'9223372036854775807 microseconds'` is refused;
+  - `'-2562047788:00:54.775808'` is taken;
+  - the infinity sentinels are taken as finite.
+- date_part('epoch', interval) rounds through numeric, where PostgreSQL sums in float8: the
+  last digits differ.
+- Accepted where PostgreSQL refuses:
+  - `'02:32:23+1560'::time`;
+  - `'2998-01-14-08'::date`;
+  - `timestamp '294276-12-31' - timestamp '4714-11-24 BC'` (PostgreSQL: 22008).
+- `date '5874897-01-01' > timestamp '294276-01-01'` is an error; PostgreSQL 13+ answers true.
+- Casts and operators between time and interval: `- time`, `time * 2`, assignments between
+  them, `date - time`.
+- SQLSTATEs and messages differ (22P03, 22015 or 22007 against 22008 or 22009) for:
+  - binary time out of range;
+  - `'178956971 years'`;
+  - `'+053015'`;
+  - make_timestamp's NaN and make_time's message;
+  - about 1,000 fuzzed invalid inputs.
+- Interval fields: HOUR TO MINUTE's `'1:2'` and similar forms are read as PostgreSQL's
+  bare forms only for a single number and MINUTE TO SECOND's `m:s`.
+- Not implemented:
+  - AT TIME ZONE and AT LOCAL;
+  - timezone(zone, ts), and the zone arguments of date_trunc, generate_series and
+    make_timestamptz;
+  - SET TIME ZONE INTERVAL;
+  - date_bin, isfinite, OVERLAPS, timeofday, pg_sleep, make_interval;
+  - current_time(p), localtimestamp(p) and the bare current_time;
+  - infinite intervals, and numeric ±Infinity from extract of infinite values;
+  - DateStyle other than ISO, MDY; IntervalStyle other than postgres; timetz;
+  - extract(week from interval).
+
+
+## Q-R36: text, bytea and string functions (2026-12-12)
+
+The reviewer compared about 27,000 statements with PostgreSQL 19 (C locale, UTF8):
+- random calls over ASCII, multibyte, combining-mark, empty and NULL strings, and over
+  table columns;
+- 4,100 bytea cases;
+- 3,000 indexed comparisons and LIKE prefixes at boundary code points;
+- about 400 hand-written cases.
+
+Fixed (5), tested by `review_q36.sql`:
+
+- **`E''` strings made invalid text.** `\x`, octal, `\u` and `\U` gave raw bytes:
+  - invalid UTF-8, NUL and lone surrogates were taken, stored in tables, and sent to
+    clients;
+  - a surrogate pair became CESU-8;
+  - a short `\u` was its letter.
+
+  Now as scan.l:
+  - a pair is combined;
+  - a short escape is 22025 with the hint;
+  - a lone surrogate, NUL or a code point past U+10FFFF is 42601, at the escape;
+  - bytes that are not UTF-8 are 22021 with the bytes named.
+- **btrim, ltrim and rtrim with a set cut multibyte characters apart.** They compared
+  bytes. Now they compare characters: `trim_chars`, shared with jsonpath's
+  `.ltrim()`/`.rtrim()`/`.btrim()`.
+- **quote_ident used this grammar's keywords.** About 90 words differed: user, any, char,
+  int, time, values, to and others were left bare; drop and explain were quoted. It now
+  quotes PostgreSQL 19's reserved, col_name and type_func_name keywords.
+- **Error messages printed one byte of a multibyte character.** This hit bytea's hex input
+  and decode's hex and base64. The invalid UTF-8 in the ErrorResponse broke a client's
+  decoder. They now print the whole character.
+- **`position(bytea IN bytea)` was 42883 naming strpos.** It now gives the byte position. The
+  SQL form's column is named position, as in PostgreSQL.
+
+Costs: none on a hot path. The literal check runs once per `E''` literal at parse time;
+trim with a set compares characters.
+
+Open:
+
+- `U&''` and `U&""` (UESCAPE) are not parsed: `u&'3'` is the `&` operator on a column u.
+- pg_get_keywords() lists this grammar's words, not PostgreSQL's. Its catcode is text, not
+  `"char"`.
+- The `"char"` type is bpchar(1).
+- base64 decode:
+  - data after `=` in a quantum is refused (PostgreSQL ignores it: `'YW=j'` is `\x61`);
+  - `'Y==='` has another message;
+  - missing padding is taken (known).
+- bigint arguments are accepted by substr, left, right, lpad, rpad, repeat, split_part,
+  chr and get_byte, where PostgreSQL has no such function (42883).
+- `to_hex(smallint)` is taken (PostgreSQL: 42725).
+- chr(-1) is 54000 (PostgreSQL: 22023); chr of a surrogate has another message.
+- max(varchar) is varchar (PostgreSQL: text).
+- `char 'abc'` is `'a'`.
+- `SET standard_conforming_strings = off` is 22023 (PostgreSQL: 0A000).
+- The zero-length identifier `""` is a plain syntax error.
+- Missing:
+  - format, translate, quote_literal, quote_nullable;
+  - overlay ... PLACING, bit_length, `^@`;
+  - unistr, normalize, is_normalized, casefold, parse_ident, to_bin, to_oct,
+    string_to_table;
+  - sha2 and crc32, and convert, convert_to and convert_from;
+  - get_bit, set_bit, set_byte, bit_count, and bytea's reverse and trim;
+  - `N''`, `B''`, `X''`;
+  - multidimensional ARRAY constructors.
+
+
+## Q-R37: DDL (2026-12-12)
+
+The reviewer compared about 1,200 statements in 39 scenarios with PostgreSQL 19, and ran
+two random-DDL fuzzers on both servers:
+- a single table: 22 seeds, about 8,000 steps;
+- tables, views, indexes and schemas: 13 seeds, about 5,500 statements.
+
+Both fuzzers mixed in savepoints, rollbacks and msqld restarts on the same file. The
+reviewer saw no data loss.
+
+Fixed (6), tested by `review_q37.sql`:
+
+- **Dropping the integer key of a clustered table broke its RIDs.** The rows kept the old
+  keys as heap RIDs:
+  - a key ≤ 0 failed the rebuild with XX000 "the rows' first RID is 1, not 0";
+  - INT64_MAX left every later insert failing with XX000 until a restart.
+
+  A clustered table's rows are now numbered from 1 in the new heap.
+- **Subqueries in some clauses were not a view's dependencies.** Affected: a window's
+  PARTITION BY, ORDER BY and frame offsets; an aggregate's FILTER and ORDER BY; DISTINCT
+  ON, ORDER BY, LIMIT and OFFSET; a FROM function's arguments; JSON_TABLE's. As a result:
+  - `DROP TABLE` was taken, leaving the view broken;
+  - CASCADE skipped the view;
+  - after `ALTER TABLE b RENAME`, the view read a new table named b.
+
+  They are walked now. This closes Q-R24's ORDER BY/LIMIT item.
+- **Generated names were not cut to 63 bytes.** Affected: `_pkey`, `_key`, `_check`, `_idx`.
+  Identifiers that are typed are cut to 63 bytes, so such an index could not be named.
+  Names are now made as by makeObjectName: the longer part is cut first, at a character's
+  start, and the number goes after the label (key1, idx1).
+- **CREATE VIEW took duplicate column names.** `select 1, 2` gave two `?column?` columns, and
+  later reads were 42702. This is now 42701.
+- **CREATE TABLE took conflicting declarations.** It now refuses them as PostgreSQL does:
+  - `null not null` and `primary key null` are 42601;
+  - two DEFAULTs are 42601;
+  - `primary key (a, a)` and `unique (a, a)` are 42701.
+
+  A key of the same columns as an earlier one is now one key:
+  `primary key (a), unique (a)` and `unique unique` made two.
+- **2BP01 lacked its DETAIL and HINT.** It now lists "view v depends on table t" in the
+  dependents' order, and adds "Use DROP ... CASCADE ...".
+
+Costs: none on a hot path.
+
+Open:
+
+- A named NOT NULL (`constraint nn not null`) is named `t_a_not_null`.
+- An ADD COLUMN CHECK over several columns is named `y_d_check`; PostgreSQL names it
+  `y_check`.
+- System column names (ctid, xmin) are taken as column names.
+- Unquoted non-ASCII identifiers are a syntax error.
+- INSERT, UPDATE and DELETE on a view are 42P01 "does not exist"; there are no updatable
+  views.
+- Messages:
+  - ADD COLUMN CHECK says "new row violates";
+  - an aggregate in DEFAULT is reported as "in VALUES";
+  - `DEFAULT a` is 42703 (PostgreSQL: 0A000);
+  - a missing schema is 42P01 or 42704 (3F000);
+  - a system catalog's ALTER or DROP is 42809 (42501);
+  - DROP IF EXISTS's notice qualifies the name;
+  - DROP SCHEMA's notices come in reverse order.
+- Catalog output:
+  - pg_get_constraintdef ignores pretty;
+  - pg_get_indexdef drops DESC;
+  - pg_get_viewdef's text differs;
+  - some defaults print differently, and a varchar DEFAULT NULL is not kept;
+  - index columns follow renames;
+  - pg_rewrite is empty;
+  - pg_depend, view_table_usage, view_column_usage and is_updatable/is_insertable_into
+    are missing;
+  - `::regclass` does not cut a long name.
+- PREPARE of an INSERT with more `$n` than columns is taken.
+- Missing:
+  - ALTER COLUMN, ADD/DROP/VALIDATE/RENAME CONSTRAINT, several actions in one ALTER,
+    ADD COLUMN with a key, ONLY, SET SCHEMA;
+  - foreign keys, generated, identity and serial columns, sequences, NULLS NOT DISTINCT,
+    DEFERRABLE;
+  - WITH CHECK OPTION, updatable views, ALTER VIEW RENAME COLUMN;
+  - expression, partial and INCLUDE indexes;
+  - named WINDOW clauses, random().
+
+
+## Q-R38: DML (2026-12-12)
+
+The reviewer compared about 400 hand-written statements with PostgreSQL 19, and ran two
+random workloads on both servers:
+- `fd.py`: 11 seeds, about 7,500 DML statements over primary-key, unique and secondary
+  indexes, with savepoints, rollbacks and reopens;
+- `fb.py`: 9 seeds, about 4,000 bulk upserts and deletes, with reopens after SIGKILL.
+
+Table contents, point reads, range reads and counts were compared after every step and
+agreed. The reviewer found no wrong data in the core DML. ON CONFLICT, RETURNING and
+UPDATE/DELETE agreed, including Halloween cases on index scans.
+
+Fixed (5), tested by `review_q38.sql` and msqld's `review_q38`:
+
+- **A prepared statement's result changed after DDL.**
+  - A prepared INSERT, UPDATE or DELETE ... RETURNING ran with the table's new columns
+    after ALTER TABLE. Its rows no longer matched its RowDescription (psql: "unexpected
+    field count"), and the row was written. Q-R16's check covered SELECT only.
+  - A column that kept its type but changed its name was not caught either.
+
+  Both are now 0A000 "cached plan must not change result type", before any write. The
+  names are compared too, as in equalTupleDescs. SQL PREPARE of a DML statement fixes its
+  RETURNING at prepare, as PostgreSQL's resultDesc does.
+- **The tags of DML portals did not count each Execute.**
+  - A RETURNING portal run over several Executes ended with the whole run's
+    `INSERT 0 5`; a finished one repeated it.
+  - A finished portal of no rows run again repeated its tag; PostgreSQL gives 55000
+    "portal cannot be run".
+
+  The tag's count is now the Execute's rows, any finished portal of rows gives 0, and the
+  no-rows case is 55000.
+- **CHECK and NOT NULL ran for every row before uniqueness.** `values (1,...), (2,-1,...)`
+  reported the second row's 23514 before the first row's 23505. Constraints are now checked
+  row by row, as in PostgreSQL: the rows before a failing CHECK get their key checks first.
+  This covers INSERT and ON CONFLICT.
+- **DML and TRUNCATE on a view or a catalog said 42P01 "does not exist".**
+  - A view's INSERT, UPDATE and DELETE are now 55000 "cannot insert into view" (no view is
+    updatable here); its TRUNCATE is 42809.
+  - A system catalog's is 42501 "permission denied: ... is a system catalog".
+- **ON CONFLICT ON CONSTRAINT took a CREATE UNIQUE INDEX's name.** It is now 42704, as in
+  PostgreSQL. A CHECK's name is 42809 "has no associated index".
+
+Costs: none on a hot path. A DML statement's RETURNING shape is compared once per run.
+SQL PREPARE of a DML statement binds it once more.
+
+Open:
+
+- RETURNING subqueries on the ON CONFLICT path see the statement's own writes (Q-R4's
+  item, now DO NOTHING and the inserted rows too). Computing RETURNING before the writes
+  needs the per-row decisions made first.
+- Simple views are not updatable.
+- Missing:
+  - MERGE;
+  - `RETURNING old.*/new.*` and `ON CONFLICT DO SELECT` (PostgreSQL 19);
+  - `SET (a, b) = ...` and `SET col = DEFAULT` in DO UPDATE;
+  - WHERE CURRENT OF;
+  - ONLY;
+  - TRUNCATE RESTART IDENTITY/CASCADE;
+  - OVERRIDING;
+  - tableoid, ctid, xmax;
+  - `row(t.*)`;
+  - writable CTEs, UPDATE FROM and DELETE USING (known).
+
+
+## Q-R39: crash consistency of msqld's store (2026-12-12)
+
+msqld keeps one memory store and writes it whole to `--db`:
+- at CHECKPOINT;
+- every `--checkpoint-interval` seconds, when no transaction holds the database;
+- when it stops.
+
+A write is a new file, fsynced, renamed over the old one, then the directory is fsynced.
+The reviewer's kill loops (kill.py) modelled every committed state and ran:
+- 1,500 iterations at interval 3600, 600 at 1, and 600 at 0, about 33,000 committed
+  transactions in all;
+- workloads of DML, DDL (tables, indexes, columns, views, renames), CHECKPOINT in and out
+  of blocks, and temporary tables in a second session;
+- kill -9 on a timer, 0–5 ms after COMMIT, 0–30 ms after CHECKPOINT, and in the middle of
+  transactions; about 85 kills fell inside a save.
+
+After each kill:
+- the file opened;
+- the recovered state was a committed one, at or after the last acknowledged checkpoint;
+- no transaction was partly visible;
+- scans, index lookups, ranges and counts matched the model;
+- the catalog matched the data;
+- no temporary schema was left.
+
+Damaged files were refused cleanly: 400 cut, flipped, zeroed or grown copies, 300 copies
+of the live file (all opened) and in-progress temporary files.
+
+Fixed (1), tested by the unit test "the files of saves a crash cut short are removed at the
+open":
+
+- **A save cut short by a crash left its temporary file for good.** `<db>.tmp.<pid>.<n>`
+  could be up to a whole database. The reviewer saw 3 to 17 of them pile up per database in
+  300 kills. Opening a database now removes the files of this form whose process is gone
+  (`kill(pid, 0)` is ESRCH). It keeps a live process's file and names of another form.
+
+Costs: one scan of the database's directory at open.
+
+Open:
+
+- A session idle in a transaction defers every timed checkpoint, without limit: no
+  idle-in-transaction timeout. kb/embedded-sql.md now says so; it said "every 60 s".
+- REINDEX, VACUUM and ANALYZE do not mark the database changed. No data is lost: REINDEX
+  rebuilds the same content.
+- Q-R15's items stand: a crafted file with a valid checksum, and no lock between two
+  processes on one file.
+
+
+## Q-R40: indexes and the planner's choices (2026-12-12)
+
+The reviewer compared three ways: msqld with an index, msqld without it, and PostgreSQL 19.
+- **72,000 single-table queries** over 120 random schemas of 15 types:
+  - each schema had 2 to 5 indexes: multi-column, DESC, built before or after the data;
+  - the values included boundaries, cross-type constants, IN with NULLs and duplicates,
+    BETWEEN, LIKE, NOT and OR;
+  - TLP partitions and ORDER BY/LIMIT/OFFSET in order were part of these.
+- **27,000 joins**, 9,058 of them on an inner index path, plus **30,000 correlated
+  subqueries**.
+- **17,754 DML and DDL steps**:
+  - upserts, updates of keys on clustered tables, savepoints;
+  - CREATE, DROP, RENAME and REINDEX of btree and GIN indexes, ADD and DROP COLUMN,
+    reopens;
+  - after each step, forced lookups and ranges were compared with a scan and with
+    PostgreSQL.
+- **Bulk tables** of up to 120,000 rows, over 11 seeds.
+- **About 850 hand cases**: GIN on jsonb and arrays, and each type's boundaries.
+
+No index path ever gave another result than the scan.
+
+Fixed (1), tested by `review_q40.sql`:
+
+- **An IN list of numbers against a real column missed values.** `k in (0.1, 2)` on a real
+  `k` gave only 2, with or without an index, and `not in` was wrong the same way. The
+  items' type was built pair by pair, and real with numeric made double: 0.1::real is not
+  0.1::double. PostgreSQL takes select_common_type of the operand and the items, which is
+  real. A list of two or more numbers now takes the highest of int2 < int4 < int8 <
+  numeric < real < double. A single item stays `=`, as in PostgreSQL.
+
+Costs: none at run time; binding only.
+
+Open:
+
+- A WHERE on the preserved side of an outer join is not pushed below the join:
+  - `a left join b ... where a.id = 8` scans a (81 ms at 200,000 rows against 0.2 ms);
+  - it evaluates the ON for every row, so `a.x + 1` can be 22003 where PostgreSQL never
+    computes it.
+
+  The outer join is one unit, bound before the WHERE (binder.cpp's from_clause). This is
+  the "no push-down" class.
+- Index paths not taken (performance):
+  - `id = 8 or id = 9` (the IN form is);
+  - `int_col = 8::bigint`;
+  - `is not distinct from`;
+  - min/max;
+  - a view, subquery, CTE or UNION ALL with an outer WHERE;
+  - EXISTS not decorrelated (a probe per row).
+- Smaller mismatches:
+  - `oid_col = -1` (PostgreSQL reads 4294967295);
+  - `int[]_col in ('{1}', '{}')` is 42846;
+  - `array['-0', 0, '-Infinity']::real[]` is 22P02;
+  - a date at its upper end compared with a timestamp is 22008.
+- Index DDL:
+  - `nulls first` is accepted and dropped, as DESC is in pg_get_indexdef;
+  - `collate "C"` is a syntax error.
+
+Series 4 (Q-R31..Q-R40) is complete.
