@@ -413,3 +413,55 @@ TEST_CASE("a failed mutation fails a memory store snapshot", "[failed_mutation]"
     CHECK(!r.has_value());
     CHECK(!store->master()->find(name));
 }
+
+// T-R10 (docs/session-store-review.md): the leaf walks of the allocation map
+// (setup_bits(), touch_bits()) call their listener between two leaves, where
+// the tree is whole and the walk finds its next leaf anew. The SWMR stores
+// refill their allocation pool there, which changes the map. The guard
+// against changes from within an operation (E-R12) refused that: msqld's
+// OLTP commit failed with CONFLICT ("changed by a function it called
+// mid-operation") when its pool ran short in the middle of a walk.
+TEST_CASE("the allocation map's leaf walks may change the map between leaves", "[failed_mutation]") {
+    using AlcMapT = AllocationMap;
+    using ALCMeta = AllocationMetadata<CoreApiProfile>;
+
+    for (bool touch: {false, true}) {
+        INFO("touch_bits " << touch);
+        auto store = create_memory_store();
+        auto r = store->write([&](auto& snp) {
+            auto map = create(snp, AlcMapT());
+            map->expand(1 << 20);
+
+            // Far apart: in different leaves.
+            std::vector<ALCMeta> allocations{ALCMeta::from_ln(0, 1, 0), ALCMeta::from_ln(900'000, 1, 0)};
+            // What a refill does between the leaves: other blocks set.
+            std::vector<ALCMeta> refill{ALCMeta::from_ln(500'000, 1, 0)};
+            size_t leaves = 0;
+            auto listener = [&] {
+                if (leaves++ == 0) {
+                    map->setup_bits(Span<ALCMeta>(refill.data(), refill.size()), true, []{});
+                }
+            };
+            std::string msg;
+            try {
+                if (touch) map->touch_bits(Span<ALCMeta>(allocations.data(), allocations.size()), listener);
+                else map->setup_bits(Span<ALCMeta>(allocations.data(), allocations.size()), true, listener);
+            }
+            catch (const std::exception& ex) {
+                msg = ex.what();
+            }
+            CHECK(msg == "");
+            CHECK(leaves == 2);
+            CHECK(!snp.is_failed());
+            const auto allocated = [&](int64_t at) {
+                auto s = map->get_allocation_status(0, at);
+                return s && s.value() != AllocationMapEntryStatus::FREE;
+            };
+            CHECK(allocated(500'000));
+            CHECK(allocated(0) == !touch);
+            CHECK(allocated(900'000) == !touch);
+
+        });
+        CHECK(r.has_value());
+    }
+}

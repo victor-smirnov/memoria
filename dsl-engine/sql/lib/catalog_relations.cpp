@@ -21,6 +21,7 @@
 #include "engine.hpp"
 #include "settings.hpp"
 #include "temporal_cells.hpp"
+#include <memoria/sql/parser.hpp>
 
 #include <unordered_map>
 #include <memoria/sql/array.hpp>
@@ -173,6 +174,63 @@ Cell int_array(TypeId elem, const std::vector<int64_t>& xs)
     ArrayBuilder b(elem);
     for (int64_t x: xs) b.push(Value::of_int(elem, x));
     return std::move(b).finish();
+}
+
+// A type's OID as pg_proc gives it: a table's row type's, void's, record's.
+int64_t fn_type_oid(Storage& st, SqlType t, uint64_t rowtype, bool is_void = false)
+{
+    if (is_void) return 2278;
+    if (rowtype) return int64_t(st.key_pg_oid(rowtype, 't'));
+    if (t.id == TypeId::record) return 2249;
+    return int64_t(pg_type_oid(t));
+}
+
+// F7: a polymorphic pseudo-type's OID (pg_type's).
+int64_t poly_oid(char pc)
+{
+    switch (pc) {
+        case 'e': return 2283;
+        case 'a': return 2277;
+        case 'n': return 2776;
+        case 'c': return 5077;
+        case 'A': return 5078;
+        case 'N': return 5079;
+        case '*': return 2276;
+        default: return 0;
+    }
+}
+
+// docs/sql-functions-design.md: a user function's pg_proc row.
+std::vector<Cell> pg_proc_row(Storage& st, const Function& f, Cell schema)
+{
+    std::vector<int64_t> in, all;
+    int64_t variadic = 0;
+    bool modes = false, names = false;
+    int ndef = 0;
+    ArrayBuilder mb(TypeId::text), nb(TypeId::text);
+    for (const auto& a: f.args) {
+        const int64_t t = a.poly ? poly_oid(a.poly) : fn_type_oid(st, a.type, a.rowtype);
+        all.push_back(t);
+        if (a.mode == 'v') {
+            // provariadic: the element type (anyarray's anyelement, "any"'s itself).
+            variadic = a.poly == 'a' ? 2283 : a.poly == 'A' ? 5077 : a.poly == '*' ? 2276 : int64_t(pg_type_oid(a.type.element()));
+        }
+        const bool input = a.mode != 't' && (a.mode != 'o' || f.kind == 'p');
+        if (input) in.push_back(t);
+        modes |= a.mode != 'i';
+        names |= !a.name.empty();
+        ndef += !a.def_sql.empty();
+        const char m[2] = {a.mode, 0};
+        mb.push(Value::of_text(TypeId::text, m));
+        nb.push(Value::of_text(TypeId::text, a.name));
+    }
+    const int64_t lang = f.language == "sql" ? 14 : f.language == "c" ? 13 : f.language == "internal" ? 12 : 13617;
+    return {int64_t(st.pg_oid(f.oid)), f.name, std::move(schema), RoleOid, lang, f.cost, f.rows, variadic,
+            std::string(1, f.kind), f.definer, f.leakproof, f.strict, f.setof, std::string(1, f.volatility), std::string(1, f.parallel),
+            int64_t(in.size()), int64_t(ndef),
+            f.trigger ? int64_t(2279) : f.ret_poly ? poly_oid(f.ret_poly) : fn_type_oid(st, f.ret, f.ret_rowtype, f.ret_void), int_array(TypeId::oid, in),
+            modes ? int_array(TypeId::oid, all) : Cell{}, modes ? Cell(std::move(mb).finish()) : Cell{},
+            names ? Cell(std::move(nb).finish()) : Cell{}, f.body_kind == 'r' || f.body_kind == 'a' ? std::string() : f.body, Cell{}};
 }
 
 std::string schema_text(const Storage::Contents& c, uint64_t oid)
@@ -408,7 +466,9 @@ std::string expr_sql(const ast::Expr& e)
                 }
                 default: return e.text;
             }
-        case EK::column: return e.qual.empty() ? sql_ident(e.text) : sql_ident(e.qual) + "." + sql_ident(e.text);
+        case EK::column:
+            if (e.star) return sql_ident(e.text) + ".*";
+            return e.qual.empty() ? sql_ident(e.text) : sql_ident(e.qual) + "." + sql_ident(e.text);
         case EK::param: return std::format("${}", e.param + 1);
         case EK::unary:
             if (e.op == "not") return "(NOT " + expr_sql(*e.args[0]) + ")";
@@ -560,6 +620,20 @@ struct ConstraintRow {
     std::vector<int64_t> attnums;
     std::vector<std::string> cols;
     std::string check;            // a CHECK's expression
+    // FK1: a foreign key's ('f'): the parent, its key's columns, the unique
+    // constraint's name and its index, the options, the definition.
+    struct Fk {
+        uint32_t parent_oid{};
+        std::string parent_schema, parent;
+        std::vector<int64_t> parent_attnums;
+        std::vector<std::string> parent_cols;
+        std::string unique_name;
+        bool unique_constraint{true};   // K-R3: false for a CREATE UNIQUE INDEX's key
+        char upd{'a'}, del{'a'}, match{'s'};
+        bool deferrable{}, deferred{}, validated{true}, enforced{true};
+        std::string def;
+    };
+    std::optional<Fk> fk;
 };
 
 bool reads_column(const ast::Expr& e, std::string_view col);
@@ -579,7 +653,8 @@ std::string default_sql(const ast::Expr& e, SqlType type)
 std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents& c)
 {
     std::vector<ConstraintRow> r;
-    for (const auto& ix: index_rows(st, c)) {
+    const auto indexes = index_rows(st, c);
+    for (const auto& ix: indexes) {
         if (!ix.constraint) continue;
         auto t = st.table(rel_key(ix.schema, ix.table));
         r.push_back(ConstraintRow{st.key_pg_oid(ix.table_rid, 'c', ix.name), ix.schema, ix.schema_name, ix.table, ix.name,
@@ -614,6 +689,55 @@ std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents&
                                       st.pg_oid(t->oid), 'n', 0, {int64_t(attnum_of(*t, i))}, {t->cols[i].name}, {}});
         }
     }
+    // FK1: the foreign keys; conindid the referenced key's index.
+    const size_t keys = r.size();
+    for (const auto& t: c.tables) {
+        for (const auto& f: t->fkeys) {
+            auto parent = f.parent == t->oid ? t : st.table_of_rid(f.parent);
+            if (!parent) continue;
+            ConstraintRow k{st.pg_oid(f.oid), t->schema, schema_text(c, t->schema), t->name, f.name, st.pg_oid(t->oid), 'f', 0, {}, {}, {}};
+            ConstraintRow::Fk x;
+            for (int16_t a: f.cols) {
+                const int i = column_at(*t, a);
+                k.attnums.push_back(a);
+                k.cols.push_back(i >= 0 ? t->cols[size_t(i)].name : std::string());
+            }
+            x.parent_oid = st.pg_oid(parent->oid);
+            x.parent_schema = schema_text(c, parent->schema);
+            x.parent = parent->name;
+            for (int16_t a: f.parent_cols) {
+                const int i = column_at(*parent, a);
+                x.parent_attnums.push_back(a);
+                x.parent_cols.push_back(i >= 0 ? parent->cols[size_t(i)].name : std::string());
+            }
+            if (auto tg = fk_target(st, *t, f)) {
+                x.unique_name = tg->key->name;
+                x.unique_constraint = false;
+                for (size_t j = 0; j < keys; j++) {
+                    if (r[j].table_oid == x.parent_oid && r[j].name == x.unique_name && (r[j].type == 'p' || r[j].type == 'u')) {
+                        k.index = r[j].index;
+                        x.unique_constraint = true;
+                    }
+                }
+                // A unique index that is no constraint: conindid its own (K-R3).
+                if (!x.unique_constraint) {
+                    for (const auto& ix: indexes) {
+                        if (ix.table_rid == parent->oid && ix.name == x.unique_name) k.index = ix.oid;
+                    }
+                }
+            }
+            x.upd = f.on_update;
+            x.del = f.on_delete;
+            x.match = f.match;
+            x.deferrable = f.deferrable;
+            x.deferred = f.deferred;
+            x.validated = f.validated;
+            x.enforced = f.enforced;
+            x.def = fk_definition(st, *t, f);
+            k.fk = std::move(x);
+            r.push_back(std::move(k));
+        }
+    }
     return r;
 }
 
@@ -629,6 +753,7 @@ bool reads_column(const ast::Expr& e, std::string_view col)
 std::string constraint_def(const ConstraintRow& k)
 {
     if (k.type == 'c') return "CHECK (" + k.check + ")";
+    if (k.fk) return k.fk->def;
     if (k.type == 'n') return "NOT NULL " + sql_ident(k.cols[0]);
     std::string r = k.type == 'p' ? "PRIMARY KEY (" : "UNIQUE (";
     for (size_t i = 0; i < k.cols.size(); i++) r += (i ? ", " : "") + sql_ident(k.cols[i]);
@@ -1054,22 +1179,23 @@ Expected<void> attach_catalog_relations(Storage& st)
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         auto row = [&](int64_t oid, const std::string& name, uint64_t schema, int64_t am, char kind, size_t natts,
-                       size_t checks, bool has_index, int64_t type) {
+                       size_t checks, bool has_index, int64_t type, bool has_triggers = false) {
             // PostgreSQL's statistics of a relation never analyzed: a table's
             // -1 rows and 0 pages, an index's 0 rows and 1 page (its metapage).
             const bool ix = kind == 'i';
             r.push_back({oid, name, pg(st, schema), type, int64_t(0), RoleOid, am, int64_t(0), int64_t(0), int64_t(ix ? 1 : 0),
                          ix ? 0.0 : -1.0, int64_t(0), int64_t(0), has_index, false,
                          std::string(Storage::is_temp_schema(st.schema_name(schema)) ? "t" : "p"), std::string(1, kind),
-                         int64_t(natts), int64_t(checks), false, false, false, false, false, true, std::string("d"), false,
+                         int64_t(natts), int64_t(checks), false, has_triggers, false, false, false, true, std::string("d"), false,
                          int64_t(0), Cell{}, Cell{}, Cell{}});
         };
         for (const auto& t: c.tables) {
-            row(pg(st, t->oid), t->name, t->schema, 2, 'r', std::max<size_t>(size_t(t->natts), t->cols.size()), t->checks.size(), has_indexes(*t, c), row_type(st, t->oid));
+            row(pg(st, t->oid), t->name, t->schema, 2, 'r', std::max<size_t>(size_t(t->natts), t->cols.size()), t->checks.size(), has_indexes(*t, c), row_type(st, t->oid),
+                !t->triggers.empty());
         }
         for (const auto* v: c.views) {
             auto cols = view_cols(st, *v);
-            row(pg(st, v->oid), v->name, v->schema, 0, 'v', cols ? cols->names.size() : 0, 0, false, row_type(st, v->oid));
+            row(pg(st, v->oid), v->name, v->schema, 0, 'v', cols ? cols->names.size() : 0, 0, false, row_type(st, v->oid), !v->triggers.empty());
         }
         for (const auto& ix: index_rows(st, c)) row(int64_t(ix.oid), ix.name, ix.schema, ix.gin ? 2742 : 403, 'i', ix.cols.size(), 0, false, 0);
         for (const auto& q: c.sequences) row(pg(st, q->oid), q->name, q->schema, 0, 'S', 3, 0, false, 0);
@@ -1150,6 +1276,13 @@ Expected<void> attach_catalog_relations(Storage& st)
         };
         for (const auto& t: c.tables) composite(t->oid, t->name, t->schema);
         for (const auto* v: c.views) composite(v->oid, v->name, v->schema);
+        // F7: the pseudo-types that are not values (void, trigger, the polymorphic ones).
+        for (const auto& p: pseudo_types()) {
+            r.push_back({int64_t(p.oid), std::string(p.name), int64_t(11), RoleOid, int64_t(p.oid == 2275 ? -2 : 4), true,
+                         std::string("p"), std::string("P"),
+                         false, true, std::string(","), int64_t(0), int64_t(0), int64_t(0), reg(0, ""), std::string("i"),
+                         std::string("p"), false, int64_t(0), int64_t(-1), int64_t(0), int64_t(0), Cell{}, Cell{}});
+        }
         for (const auto& f: Types) {
             const SqlType t{f.t};
             const auto in = pg_type_input(t);
@@ -1175,7 +1308,7 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"proparallel", CT::chr}, {"pronargs", CT::i2}, {"pronargdefaults", CT::i2}, {"prorettype", CT::oid},
                         {"proargtypes", CT::oidv}, {"proallargtypes", CT::oidv}, {"proargmodes", CT::textv},
                         {"proargnames", CT::textv}, {"prosrc", CT::text}, {"proacl", CT::textv}},
-                       [](Storage&, const Storage::Contents&) {
+                       [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& p: pg_procs()) {
             uint32_t ret = 0;
@@ -1186,6 +1319,10 @@ Expected<void> attach_catalog_relations(Storage& st)
             r.push_back({int64_t(p.oid), std::string(p.name), int64_t(11), RoleOid, int64_t(12), 1.0, 0.0, int64_t(0),
                          std::string("f"), false, false, true, false, std::string("s"), std::string("s"), int64_t(1),
                          int64_t(0), int64_t(ret), int_array(TypeId::oid, {2275}), Cell{}, Cell{}, Cell{}, std::string(p.name), Cell{}});
+        }
+        // User functions (docs/sql-functions-design.md).
+        for (const auto& f: c.functions) {
+            r.push_back(pg_proc_row(st, *f, pg(st, f->schema)));
         }
         return r;
     }));
@@ -1213,15 +1350,23 @@ Expected<void> attach_catalog_relations(Storage& st)
 
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_constraint",
                        {{"oid", CT::oid}, {"conname", CT::name}, {"connamespace", CT::oid}, {"contype", CT::chr},
-                        {"condeferrable", CT::boolean}, {"condeferred", CT::boolean}, {"convalidated", CT::boolean},
-                        {"conrelid", CT::oid}, {"contypid", CT::oid}, {"conindid", CT::oid}, {"conparentid", CT::oid},
+                        {"condeferrable", CT::boolean}, {"condeferred", CT::boolean}, {"conenforced", CT::boolean},
+                        {"convalidated", CT::boolean}, {"conrelid", CT::oid}, {"contypid", CT::oid}, {"conindid", CT::oid}, {"conparentid", CT::oid},
                         {"confrelid", CT::oid}, {"confupdtype", CT::chr}, {"confdeltype", CT::chr},
                         {"confmatchtype", CT::chr}, {"conislocal", CT::boolean}, {"coninhcount", CT::i2},
                         {"connoinherit", CT::boolean}, {"conkey", CT::i2v}, {"confkey", CT::i2v}, {"conbin", CT::text}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& k: constraint_rows(st, c)) {
-            r.push_back({int64_t(k.oid), k.name, pg(st, k.schema), std::string(1, k.type), false, false, true,
+            if (k.fk) {
+                const auto& f = *k.fk;
+                r.push_back({int64_t(k.oid), k.name, pg(st, k.schema), std::string(1, k.type), f.deferrable, f.deferred, f.enforced, f.validated,
+                             int64_t(k.table_oid), int64_t(0), int64_t(k.index), int64_t(0), int64_t(f.parent_oid), std::string(1, f.upd),
+                             std::string(1, f.del), std::string(1, f.match), true, int64_t(0), true,
+                             int_array(TypeId::int2, k.attnums), int_array(TypeId::int2, f.parent_attnums), Cell{}});
+                continue;
+            }
+            r.push_back({int64_t(k.oid), k.name, pg(st, k.schema), std::string(1, k.type), false, false, true, true,
                          int64_t(k.table_oid), int64_t(0), int64_t(k.index), int64_t(0), int64_t(0), std::string(" "),
                          std::string(" "), std::string(" "), true, int64_t(0), k.type == 'c',
                          k.attnums.empty() ? Cell{} : int_array(TypeId::int2, k.attnums), Cell{},
@@ -1331,7 +1476,30 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"tgconstrrelid", CT::oid}, {"tgconstrindid", CT::oid}, {"tgconstraint", CT::oid},
                         {"tgdeferrable", CT::boolean}, {"tginitdeferred", CT::boolean}, {"tgnargs", CT::i2}, {"tgattr", CT::i2v},
                         {"tgargs", CT::text}, {"tgqual", CT::text}, {"tgoldtable", CT::name}, {"tgnewtable", CT::name}},
-                       none));
+                       [pg](Storage& st, const Storage::Contents& c) {
+        // F5: the tables' triggers (tgtype: TRIGGER_TYPE_ROW 1, BEFORE 2,
+        // INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32; tgargs each ended by \000).
+        CRows r;
+        auto of = [&](uint64_t rel, const std::vector<Trigger>& list) {
+            for (const auto& tr: list) {
+                // (TRIGGER_TYPE_INSTEAD 64.)
+                int64_t type = (tr.row ? 1 : 0) | (tr.timing == 'b' ? 2 : 0) | (tr.timing == 'i' ? 64 : 0);
+                if (tr.events & ast::TrigInsert) type |= 4;
+                if (tr.events & ast::TrigDelete) type |= 8;
+                if (tr.events & ast::TrigUpdate) type |= 16;
+                if (tr.events & ast::TrigTruncate) type |= 32;
+                std::vector<int64_t> attr(tr.update_cols.begin(), tr.update_cols.end());
+                std::string args;
+                for (const auto& a: tr.args) args += a + "\\000";
+                r.push_back({pg(st, tr.oid), pg(st, rel), int64_t(0), tr.name, pg(st, tr.fn), type, std::string(1, tr.enabled), false,
+                             int64_t(0), int64_t(0), int64_t(0), false, false, int64_t(tr.args.size()), int_array(TypeId::int2, attr),
+                             std::move(args), tr.when.empty() ? Cell{} : Cell{tr.when}, Cell{}, Cell{}});
+            }
+        };
+        for (const auto& t: c.tables) of(t->oid, t->triggers);
+        for (const auto* v: c.views) of(v->oid, v->triggers);
+        return r;
+    }));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_inherits",
                        {{"inhrelid", CT::oid}, {"inhparent", CT::oid}, {"inhseqno", CT::i4}, {"inhdetachpending", CT::boolean}},
                        none));
@@ -1733,7 +1901,40 @@ Expected<void> attach_catalog_relations(Storage& st)
         CRows r;
         const auto db = database_name(st);
         for (const auto& k: constraint_rows(st, c)) {
+            // A foreign key's: the referenced columns (PostgreSQL's view).
+            if (k.fk) {
+                for (const auto& col: k.fk->parent_cols) r.push_back({db, k.fk->parent_schema, k.fk->parent, col, db, k.schema_name, k.name});
+                continue;
+            }
             for (const auto& col: k.cols) r.push_back({db, k.schema_name, k.table, col, db, k.schema_name, k.name});
+        }
+        return r;
+    }));
+
+    // FK1: the foreign keys, their unique keys and rules.
+    LOGOS_TRY_VOID(add(InformationSchemaOid, "referential_constraints",
+                       {{"constraint_catalog", CT::name}, {"constraint_schema", CT::name}, {"constraint_name", CT::name},
+                        {"unique_constraint_catalog", CT::name}, {"unique_constraint_schema", CT::name},
+                        {"unique_constraint_name", CT::name}, {"match_option", CT::text}, {"update_rule", CT::text},
+                        {"delete_rule", CT::text}},
+                       [](Storage& st, const Storage::Contents& c) {
+        CRows r;
+        const auto db = database_name(st);
+        auto rule = [](char a) {
+            switch (a) {
+                case 'r': return "RESTRICT";
+                case 'c': return "CASCADE";
+                case 'n': return "SET NULL";
+                case 'd': return "SET DEFAULT";
+                default: return "NO ACTION";
+            }
+        };
+        for (const auto& k: constraint_rows(st, c)) {
+            if (!k.fk) continue;
+            // A unique index that is no constraint: no unique constraint (the view's LEFT JOIN, K-R3).
+            const bool u = k.fk->unique_constraint;
+            r.push_back({db, k.schema_name, k.name, u ? Cell(db) : Cell(), u ? Cell(k.fk->parent_schema) : Cell(), u ? Cell(k.fk->unique_name) : Cell(),
+                         std::string(k.fk->match == 'f' ? "FULL" : "NONE"), std::string(rule(k.fk->upd)), std::string(rule(k.fk->del))});
         }
         return r;
     }));
@@ -1818,9 +2019,11 @@ Expected<void> attach_catalog_relations(Storage& st)
         const auto db = database_name(st);
         for (const auto& k: constraint_rows(st, c)) {
             // A NOT NULL constraint is a CHECK here, PostgreSQL's.
-            const char* type = k.type == 'p' ? "PRIMARY KEY" : k.type == 'u' ? "UNIQUE" : "CHECK";
-            r.push_back({db, k.schema_name, k.name, db, k.schema_name, k.table, std::string(type), std::string("NO"),
-                         std::string("NO"), std::string("YES"), k.type == 'c' || k.type == 'n' ? Cell{} : Cell{std::string("YES")}});
+            const char* type = k.type == 'p' ? "PRIMARY KEY" : k.type == 'u' ? "UNIQUE" : k.type == 'f' ? "FOREIGN KEY" : "CHECK";
+            const bool deferrable = k.fk && k.fk->deferrable, deferred = k.fk && k.fk->deferred;
+            r.push_back({db, k.schema_name, k.name, db, k.schema_name, k.table, std::string(type), std::string(deferrable ? "YES" : "NO"),
+                         std::string(deferred ? "YES" : "NO"), std::string(k.fk && !k.fk->enforced ? "NO" : "YES"),
+                         k.type == 'p' || k.type == 'u' ? Cell{std::string("YES")} : Cell{}});
         }
         return r;
     }));
@@ -1835,7 +2038,17 @@ Expected<void> attach_catalog_relations(Storage& st)
         for (const auto& k: constraint_rows(st, c)) {
             if (k.type == 'c' || k.type == 'n') continue;   // PostgreSQL's: the keys' columns
             for (size_t i = 0; i < k.cols.size(); i++) {
-                r.push_back({db, k.schema_name, k.name, db, k.schema_name, k.table, k.cols[i], int64_t(i + 1), Cell{}});
+                // A foreign key's: its column's referenced column's position in the unique key.
+                Cell pos;
+                if (k.fk) {
+                    for (const auto& u: constraint_rows(st, c)) {
+                        if (u.table_oid != k.fk->parent_oid || u.name != k.fk->unique_name) continue;
+                        for (size_t j = 0; j < u.cols.size(); j++) {
+                            if (u.cols[j] == k.fk->parent_cols[i]) pos = int64_t(j + 1);
+                        }
+                    }
+                }
+                r.push_back({db, k.schema_name, k.name, db, k.schema_name, k.table, k.cols[i], int64_t(i + 1), pos});
             }
         }
         return r;
@@ -1848,6 +2061,70 @@ Expected<void> attach_catalog_relations(Storage& st)
 std::string expr_text(const ast::Expr& e)
 {
     return expr_sql(e);
+}
+
+// F5: pg_get_triggerdef's (ruleutils.c's pg_get_triggerdef_worker): the
+// events INSERT, DELETE, UPDATE [OF cols], TRUNCATE; the table qualified (pretty:
+// when the search path does not find it), WHEN deparsed (pretty: its outer
+// parentheses dropped), the function by its name (qualified out of public),
+// its arguments as literals.
+std::string trigger_def(const Storage& st, const Table& t, const Trigger& tr, bool pretty)
+{
+    std::string r = "CREATE TRIGGER " + sql_ident(tr.name) + (tr.timing == 'b' ? " BEFORE" : tr.timing == 'a' ? " AFTER" : " INSTEAD OF");
+    bool first = true;
+    auto ev = [&](std::string_view w) {
+        r += first ? " " : " OR ";
+        r += w;
+        first = false;
+    };
+    if (tr.events & ast::TrigInsert) ev("INSERT");
+    if (tr.events & ast::TrigDelete) ev("DELETE");
+    if (tr.events & ast::TrigUpdate) {
+        ev("UPDATE");
+        for (size_t i = 0; i < tr.update_cols.size(); i++) {
+            const int c = column_at(t, tr.update_cols[i]);
+            r += (i ? ", " : " OF ") + (c >= 0 ? sql_ident(t.cols[size_t(c)].name) : std::string("?"));
+        }
+    }
+    if (tr.events & ast::TrigTruncate) ev("TRUNCATE");
+    const bool visible = st.resolve("", t.name) == rel_key(t.schema, t.name);
+    r += " ON " + (pretty && visible ? std::string() : sql_ident(st.schema_name(t.schema)) + ".") + sql_ident(t.name);
+    r += tr.row ? " FOR EACH ROW" : " FOR EACH STATEMENT";
+    if (!tr.when.empty()) {
+        std::string w = tr.when;
+        if (auto stmts = parse_sql("SELECT " + tr.when); stmts && stmts->size() == 1 && (*stmts)[0]->query
+            && (*stmts)[0]->query->items.size() == 1 && (*stmts)[0]->query->items[0].expr) {
+            w = expr_sql(*(*stmts)[0]->query->items[0].expr);
+            if (pretty && w.size() >= 2 && w.front() == '(' && w.back() == ')') {
+                // The outer pair only when it encloses the whole.
+                int depth = 0;
+                bool whole = true;
+                for (size_t i = 0; i < w.size() && whole; i++) {
+                    if (w[i] == '(') depth++;
+                    else if (w[i] == ')') depth--;
+                    if (depth == 0 && i + 1 < w.size()) whole = false;
+                }
+                if (whole) w = w.substr(1, w.size() - 2);
+            }
+        }
+        r += " WHEN (" + w + ")";
+    }
+    r += " EXECUTE FUNCTION ";
+    if (auto f = st.function(tr.fn)) {
+        const auto sch = st.schema_name(f->schema);
+        if (sch != "public" && sch != "pg_catalog") r += sql_ident(sch) + ".";
+        r += sql_ident(f->name);
+    }
+    r += "(";
+    for (size_t i = 0; i < tr.args.size(); i++) {
+        r += i ? ", '" : "'";
+        for (char c: tr.args[i]) {
+            if (c == '\'') r += '\'';
+            r += c;
+        }
+        r += "'";
+    }
+    return r + ")";
 }
 
 }

@@ -179,6 +179,8 @@ Expected<bool> run_external(const Plan& p, RowRef row, Ctx& ctx, const std::func
         LOGOS_TRY(bool more, catch_as_error([&]{ return cursor->next(batch); }));
         if (!more) break;
         for (uint32_t r = 0; r < batch.size(); r++) {
+            // A row's strings released after its sink (docs/sql-work-mem.md, W1).
+            const size_t mark = ctx.pool.mark();
             for (uint32_t c = 0; c < arity; c++) {
                 out[c] = value_of(batch.at(r, c), e.types[c], ctx.pool);
                 // An array's bytes from the relation are checked before
@@ -188,6 +190,7 @@ Expected<bool> run_external(const Plan& p, RowRef row, Ctx& ctx, const std::func
                 }
             }
             LOGOS_TRY(bool m, sink(out));
+            if (ctx.release_rows) ctx.pool.release(mark);
             if (!m) return false;
         }
     }

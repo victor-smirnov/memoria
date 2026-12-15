@@ -14,6 +14,8 @@
 
 #include <memoria/fibers/fiber.hpp>
 
+#include <pthread.h>
+
 namespace memoria::fibers {
 
 void fiber_base::misuse(const char* what) noexcept
@@ -64,6 +66,30 @@ void fiber_base::detach()
 
 
 namespace this_fiber {
+
+const void* stack_limit() noexcept
+{
+    if (Scheduler* scheduler = Scheduler::current_if_any()) {
+        if (const FiberContext* ctx = scheduler->running(); ctx && !ctx->is_main()) {
+            return ctx->stack().guard_end();
+        }
+    }
+    // The thread's own stack, its bounds asked once: the main thread's grows
+    // to its rlimit below the attribute's address (glibc reports the rlimit
+    // as its size).
+    thread_local const void* low = [] () -> const void* {
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+            return nullptr;
+        }
+        void* addr = nullptr;
+        size_t size = 0;
+        const bool ok = pthread_attr_getstack(&attr, &addr, &size) == 0;
+        pthread_attr_destroy(&attr);
+        return ok ? addr : nullptr;
+    }();
+    return low;
+}
 
 void sleep_until(std::chrono::steady_clock::time_point deadline)
 {

@@ -135,7 +135,10 @@ before it:
 | `SELECT *` of 1M / 3M rows | 68 / 314 MiB | 75 MiB (1M) |
 
 Findings:
-- **A statement's result is held whole in the server.** `SELECT *` of 3M rows took
+- **A statement's result is held whole in the server.** Fixed 2026-12-13 for Query and
+  Execute without a row limit (docs/sql-streaming-results.md: rows streamed; a client that
+  does not read now costs +0.1 MiB).
+  Before: `SELECT *` of 3M rows took
   +314 MiB with a fast client (psql to /dev/null) and the same with a client that does not
   read. A session's memory is the size of its result. PostgreSQL sends rows as they come and
   waits on the socket.

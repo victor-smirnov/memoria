@@ -20,6 +20,9 @@
 // node of a fresh tree, expects the check to name it, restores the field
 // and expects a clean check.
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/lsan_interface.h>
+#endif
 #include "test_fl_support.hpp"
 
 #include <memoria/profiles/common/container_operations.hpp>
@@ -474,8 +477,24 @@ struct RemoveAllEntries {
 
 }
 
+namespace {
+// Allocations of this thread while it lives are not leaks to LeakSanitizer.
+struct LsanDisabled {
+#if defined(__SANITIZE_ADDRESS__)
+    LsanDisabled() { __lsan_disable(); }
+    ~LsanDisabled() { __lsan_enable(); }
+#else
+    LsanDisabled() {}
+    ~LsanDisabled() {}
+#endif
+};
+}
+
 TEST_CASE("corrupt: a branch with no children", "[proto][corrupt]")
 {
+    // The branch's children can't be released: they are unreachable from it.
+    // The leak is the damage's (X-R10), LeakSanitizer is told.
+    LsanDisabled quiet;
     Fl f;
     f.grow(3);
     auto path = mutable_leaf_path(f);

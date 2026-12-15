@@ -30,9 +30,26 @@ Unexpected backward_refused()
 
 }
 
+int64_t cursor_needs(const Cursor& c, const ast::FetchDef& f)
+{
+    auto ahead = [&](int64_t k) { return k > INT64_MAX - c.pos ? INT64_MAX : c.pos + k; };
+    const auto& d = f.dir;
+    if (d == "next") return ahead(1);
+    if (d == "first") return 1;
+    if (d == "last") return INT64_MAX;
+    if (d == "absolute") return f.count < 0 ? INT64_MAX : f.count;
+    if (d == "relative") return f.count > 0 ? ahead(f.count) : c.pos;
+    if (d == "forward") return f.all ? INT64_MAX : f.count > 0 ? ahead(f.count) : c.pos;
+    if (d == "backward") {
+        if (f.all || f.count >= 0) return c.pos;
+        return f.count == INT64_MIN ? INT64_MAX : ahead(-f.count);   // forward
+    }
+    return c.pos;   // prior: back
+}
+
 Expected<std::vector<size_t>> cursor_fetch(Cursor& c, const ast::FetchDef& f)
 {
-    const int64_t n = int64_t(c.rows.size());
+    const int64_t n = c.base + int64_t(c.rows.size());
     std::vector<size_t> out;
     // The row at a position, if it is one.
     auto row_at = [&](int64_t p) {

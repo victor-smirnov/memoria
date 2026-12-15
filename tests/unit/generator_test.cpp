@@ -81,9 +81,9 @@ TEST_CASE("generator: the registry as plain data", "[generator]")
     CHECK(reg.kinds[0].name() == "memoria::Map");
     CHECK(reg.kinds[3].factory() == "BTFL");
 
-    // 19 core instances, then six rules for each CoW profile and none for
+    // 20 core instances, then six rules for each CoW profile and none for
     // NoCowProfile.
-    REQUIRE(reg.instances.size() == 31);
+    REQUIRE(reg.instances.size() == 32);
     CHECK(registry_error(reg, runtime(true)).empty());
     CHECK(registry_message(reg, true).empty());
 }
@@ -93,10 +93,10 @@ TEST_CASE("generator: rules are monomorphized per profile", "[generator]")
     const int cow = profile("CowProfile");
     const int lite = profile("CowLiteProfile");
 
-    // Instance 20 is CowProfile's block map, 26 CowLiteProfile's: one rule,
+    // Instance 21 is CowProfile's block map, 27 CowLiteProfile's: one rule,
     // two types.
-    const auto& a = reg.instances[runtime(20)];
-    const auto& b = reg.instances[runtime(26)];
+    const auto& a = reg.instances[runtime(21)];
+    const auto& b = reg.instances[runtime(27)];
     CHECK(a.profile == cow);
     CHECK(b.profile == lite);
     CHECK(a.source == 1);
@@ -109,18 +109,18 @@ TEST_CASE("generator: rules are monomorphized per profile", "[generator]")
     // The plain spelling of the rule agrees with the substituted type.
     CHECK(b.rule_instance() == b.type_name());
 
-    STATIC_CHECK(std::is_same_v<typename [: instance_type(20) :], Map<UID256, CowBlockID<UID256>>>);
-    STATIC_CHECK(std::is_same_v<typename [: instance_type(26) :], Map<UID256, CowBlockID<UID64>>>);
+    STATIC_CHECK(std::is_same_v<typename [: instance_type(21) :], Map<UID256, CowBlockID<UID256>>>);
+    STATIC_CHECK(std::is_same_v<typename [: instance_type(27) :], Map<UID256, CowBlockID<UID64>>>);
     // The directory of SWMR and OLTP (docs/merkle-design.md 2.3), last.
-    STATIC_CHECK(std::is_same_v<typename [: instance_type(24) :], Map<UID256, ChildRef<CowBlockID<UID256>>>>);
-    STATIC_CHECK(std::is_same_v<typename [: instance_type(30) :], Map<UID256, ChildRef<CowBlockID<UID64>>>>);
+    STATIC_CHECK(std::is_same_v<typename [: instance_type(25) :], Map<UID256, ChildRef<CowBlockID<UID256>>>>);
+    STATIC_CHECK(std::is_same_v<typename [: instance_type(31) :], Map<UID256, ChildRef<CowBlockID<UID64>>>>);
 
     // The snapshot history map names the API profile of the profile, so both
     // CoW profiles get the same type (they have the same API profile).
-    CHECK(reg.instances[21].type_name() ==
+    CHECK(reg.instances[22].type_name() ==
           "memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> >");
-    CHECK(reg.instances[21].type_name() == reg.instances[27].type_name());
-    STATIC_CHECK(std::is_same_v<typename [: instance_type(21) :], Map<UID256, SnapshotMetadataDT<CoreApiProfileDT>>>);
+    CHECK(reg.instances[22].type_name() == reg.instances[28].type_name());
+    STATIC_CHECK(std::is_same_v<typename [: instance_type(22) :], Map<UID256, SnapshotMetadataDT<CoreApiProfileDT>>>);
 }
 
 TEST_CASE("generator: rows and file names", "[generator]")
@@ -131,7 +131,7 @@ TEST_CASE("generator: rows and file names", "[generator]")
     CHECK(file_name(runtime(std::string_view("memoria::Sequence<2>")), "CowProfile") == "Sequence2_CowProfile_.cpp");
 
     auto rows = expand(reg, all_enabled());
-    REQUIRE(rows.size() == 69);
+    REQUIRE(rows.size() == 72);
     static constexpr std::size_t ct = expand_all(reg).size();
     CHECK(rows.size() == ct);
 
@@ -141,7 +141,7 @@ TEST_CASE("generator: rows and file names", "[generator]")
         "SetFixedArray16", "SetVarchar", "SetUUID", "VectorVarchar", "VectorUTinyInt", "MapVarcharVarchar",
         "MapBigIntVarchar", "MultimapVarcharVarchar", "MapBigIntBigInt", "MapUID256UID256", "MapUID256UID64",
         "MultimapBigIntUTinyInt", "MultimapUUIDUTinyInt", "MultimapUBigIntUBigInt", "MapBigIntWritDoc", "MapWritKeyWritDoc",
-        "SetWritKey", "MultimapWritKeyUBigInt", "MultimapRowIdUTinyInt",
+        "SetWritKey", "MultimapWritKeyUBigInt", "MultimapRowIdUTinyInt", "VectorUBigInt",
     };
     std::vector<std::string> expected;
     for (const auto& n: old_names) {
@@ -165,10 +165,10 @@ TEST_CASE("generator: rows and file names", "[generator]")
     auto enabled = all_enabled();
     enabled[static_cast<std::size_t>(profile("NoCowProfile"))] = false;
     auto some = expand(reg, enabled);
-    CHECK(some.size() == 50);
+    CHECK(some.size() == 52);
     CHECK(names(some).find("NoCowProfile") == std::string::npos);
     enabled[static_cast<std::size_t>(profile("CowLiteProfile"))] = false;
-    CHECK(expand(reg, enabled).size() == 25);
+    CHECK(expand(reg, enabled).size() == 26);
 
     CHECK(find_file(reg, rows, runtime(std::string_view("MapBigIntVarchar_CowProfile_"))) ==
           find_file(reg, rows, "MapBigIntVarchar_CowProfile_.cpp"));
@@ -242,26 +242,26 @@ TEST_CASE("generator: error messages", "[generator]")
 
     // A rule that makes the file of a core instance: CowLiteProfile's block
     // map, spelled as Map<UID256, UID256>.
-    insts[26].type_name_c = runtime("memoria::Map<memoria::UID256, memoria::UID256>");
+    insts[27].type_name_c = runtime("memoria::Map<memoria::UID256, memoria::UID256>");
     auto rows = expand_all(with(insts));
     CHECK(duplicate_file_error(with(insts), rows) ==
           "two instances make MapUID256UID256_CowLiteProfile_.cpp: core_instances[9], "
           "'memoria::Map<memoria::UID256, memoria::UID256>', and profile 'CowLiteProfile', service_containers[1], "
           "'memoria::Map<memoria::UID256, memoria::UID256>'");
-    insts[26] = reg.instances[26];
+    insts[27] = reg.instances[27];
     CHECK(duplicate_file_error(with(insts), expand_all(with(insts))).empty());
 
     // A type MBT sees only declared.
-    std::vector<Header> hs(insts[21].headers().begin(), insts[21].headers().end());
+    std::vector<Header> hs(insts[22].headers().begin(), insts[22].headers().end());
     REQUIRE(hs.size() == 4);
     hs[2].path_c = runtime("memoria/profiles/forward.hpp");
-    insts[21].headers_c = hs.data();
-    CHECK(header_error(with(insts), 21) ==
+    insts[22].headers_c = hs.data();
+    CHECK(header_error(with(insts), 22) ==
           "profile 'CowProfile', service_containers[2], 'memoria::Map<memoria::UID256, "
           "memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> >': declares memoria::SnapshotMetadataDT, "
           "an argument of memoria::Map only by a declaration in memoria/profiles/forward.hpp; the program that "
           "reads the registry (mbt/main.cpp, tests/unit/generator_test.cpp) must include the header that defines it");
-    insts[21] = reg.instances[21];
+    insts[22] = reg.instances[22];
 
     // A profile that is not in the registry, and a disabled one.
     CHECK(unknown_profile_error(reg, runtime(std::string_view("CowProfil"))) ==
@@ -275,12 +275,12 @@ TEST_CASE("generator: error messages", "[generator]")
           "(MEMORIA_DISABLED_PROFILES, mbt --disable NoCowProfile)");
 
     // A stale generated file.
-    CHECK(stale_message(20, "memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> >", 0, "CowProfile").empty());
-    CHECK(stale_message(20, "memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> >", 1, "CowProfile") ==
+    CHECK(stale_message(21, "memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> >", 0, "CowProfile").empty());
+    CHECK(stale_message(21, "memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> >", 1, "CowProfile") ==
           "this file was generated for profile 1, CowProfile, but the profile registry (memoria/profiles/all.hpp) has "
           "CowLiteProfile there; rerun CMake to regenerate the instantiation files");
-    CHECK(stale_message(20, "memoria::Map<memoria::UID256, memoria::UID256>", 0, "CowProfile") ==
-          "this file was generated for instance 20, memoria::Map<memoria::UID256, memoria::UID256>, but the "
+    CHECK(stale_message(21, "memoria::Map<memoria::UID256, memoria::UID256>", 0, "CowProfile") ==
+          "this file was generated for instance 21, memoria::Map<memoria::UID256, memoria::UID256>, but the "
           "registry (memoria/generator/registry.hpp) has memoria::Map<memoria::UID256, "
           "memoria::CowBlockID<memoria::UID256> > there; rerun CMake to regenerate the instantiation files");
 }
@@ -294,7 +294,7 @@ TEST_CASE("generator: explain", "[generator]")
     std::string text = explain(reg, rows[static_cast<std::size_t>(r)], true);
     CHECK(text.starts_with(
         "MapUID256CowBlockIDUID64_CowLiteProfile_.cpp\n"
-        "  instance 26: memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> >\n"
+        "  instance 27: memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> >\n"
         "  from: profile 'CowLiteProfile', service_containers[1] in the profile's description, "
         "the rule memoria::Map<memoria::UID256, block_id>\n"));
     CHECK(text.find("  file: stores/generated/MapUID256CowBlockIDUID64_CowLiteProfile_.cpp (group store, library Stores)\n")
@@ -356,7 +356,7 @@ TEST_CASE("generator: the initialization makes the calls the generated ctr_init.
     for (std::string line; std::getline(in, line);) {
         if (!line.empty() && line[0] != '#') expected.push_back(line);
     }
-    REQUIRE(expected.size() == 96);
+    REQUIRE(expected.size() == 100);
 
     auto registrations = [](const std::vector<std::string>& v) {
         std::vector<std::string> r;

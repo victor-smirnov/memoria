@@ -1,0 +1,2 @@
+# create_procedure.sql: the units known to differ from PostgreSQL (docs/sql-functions-design.md, F1).
+16    # pg_get_functiondef of an SQL-standard body: its text as written, not deparsed

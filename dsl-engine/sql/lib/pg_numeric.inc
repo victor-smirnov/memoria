@@ -356,7 +356,7 @@ set_var_from_str(const char *str, const char *cp,
 {
 	bool		have_dp = false;
 	int			i;
-	unsigned char *decdigits;
+	unsigned char *decdigits = NULL;   /* freed at the errors' exits too (X-R10: PostgreSQL's memory context did it) */
 	int			sign = NUMERIC_POS;
 	int			dweight = -1;
 	int			ddigits;
@@ -537,11 +537,15 @@ set_var_from_str(const char *str, const char *cp,
 	return true;
 
 out_of_range:
+	if (decdigits)
+		pfree(decdigits);
 	ereturn(escontext, false,
 			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 			 errmsg("value overflows numeric format")));
 
 invalid_syntax:
+	if (decdigits)
+		pfree(decdigits);
 	ereturn(escontext, false,
 			(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 			 errmsg("invalid input syntax for type %s: \"%s\"",

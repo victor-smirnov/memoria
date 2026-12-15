@@ -51,7 +51,7 @@ target_link_libraries(mdatalog PRIVATE MemoriaSql)
 # docs/msql-design.md.
 file(GLOB MSQL_SOURCES CONFIGURE_DEPENDS msql/*.cpp)
 add_executable(msql ${MSQL_SOURCES})
-target_link_libraries(msql PRIVATE MemoriaSql)
+target_link_libraries(msql PRIVATE MemoriaSqlEmbedded MemoriaSqlFunctions)
 
 # sqllogictest: SQLite's test format against the engine; with libpq, the
 # PostgreSQL oracle that writes the expectations (tests/sql/pg-oracle.sh).
@@ -69,7 +69,7 @@ function(memoria_msqld_target)
   if (TARGET MemoriaPgWire AND TARGET HttpLib)
     file(GLOB MSQLD_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/msqld/*.cpp)
     add_executable(msqld ${MSQLD_SOURCES})
-    target_link_libraries(msqld PRIVATE MemoriaSql MemoriaPgWire HttpLib)
+    target_link_libraries(msqld PRIVATE MemoriaSql MemoriaSqlFunctions MemoriaPgWire HttpLib)
     set_target_properties(msqld PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/dsl-engine)
   else()
     message(STATUS "msqld: not built (needs OpenSSL for pgwire and the HTTP library's streams)")

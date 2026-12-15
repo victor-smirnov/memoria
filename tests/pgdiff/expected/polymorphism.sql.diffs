@@ -1,0 +1,204 @@
+# polymorphism.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F7;
+# test/regress/sql/polymorphism.sql as it is).
+2     # geometric types: not in the engine
+9     # statistics: not in the engine
+13    # statistics: not in the engine
+15    # ranges and multiranges: not in the engine
+16    # ranges and multiranges: not in the engine
+17    # ranges and multiranges: not in the engine
+18    # ranges and multiranges: not in the engine
+22    # ranges and multiranges: not in the engine
+23    # ranges and multiranges: not in the engine
+24    # ranges and multiranges: not in the engine
+25    # ranges and multiranges: not in the engine
+26    # ranges and multiranges: not in the engine
+27    # ranges and multiranges: not in the engine
+28    # ranges and multiranges: not in the engine
+29    # ranges and multiranges: not in the engine
+30    # ranges and multiranges: not in the engine
+31    # ranges and multiranges: not in the engine
+32    # ranges and multiranges: not in the engine
+33    # ranges and multiranges: not in the engine
+34    # ranges and multiranges: not in the engine
+35    # ranges and multiranges: not in the engine
+36    # ranges and multiranges: not in the engine
+37    # ranges and multiranges: not in the engine
+40    # geometric types: not in the engine
+41    # geometric types: not in the engine
+44    # ranges and multiranges: not in the engine
+45    # ranges and multiranges: not in the engine
+46    # ranges and multiranges: not in the engine
+47    # ranges and multiranges: not in the engine
+48    # ranges and multiranges: not in the engine
+49    # ranges and multiranges: not in the engine
+50    # ranges and multiranges: not in the engine
+51    # ranges and multiranges: not in the engine
+52    # ranges and multiranges: not in the engine
+53    # ranges and multiranges: not in the engine
+54    # ranges and multiranges: not in the engine
+55    # ranges and multiranges: not in the engine
+56    # ranges and multiranges: not in the engine
+57    # ranges and multiranges: not in the engine
+58    # ranges and multiranges: not in the engine
+59    # ranges and multiranges: not in the engine
+60    # ranges and multiranges: not in the engine
+61    # ranges and multiranges: not in the engine
+62    # ranges and multiranges: not in the engine
+63    # ranges and multiranges: not in the engine
+64    # ranges and multiranges: not in the engine
+65    # ranges and multiranges: not in the engine
+66    # ranges and multiranges: not in the engine
+67    # ranges and multiranges: not in the engine
+77    # CREATE AGGREGATE: not in the engine
+78    # CREATE AGGREGATE: not in the engine
+79    # CREATE AGGREGATE: not in the engine
+80    # CREATE AGGREGATE: not in the engine
+81    # CREATE AGGREGATE: not in the engine
+82    # CREATE AGGREGATE: not in the engine
+83    # CREATE AGGREGATE: not in the engine
+84    # CREATE AGGREGATE: not in the engine
+85    # CREATE AGGREGATE: not in the engine
+86    # CREATE AGGREGATE: not in the engine
+87    # CREATE AGGREGATE: not in the engine
+88    # CREATE AGGREGATE: not in the engine
+89    # CREATE AGGREGATE: not in the engine
+90    # CREATE AGGREGATE: not in the engine
+91    # CREATE AGGREGATE: not in the engine
+92    # CREATE AGGREGATE: not in the engine
+93    # CREATE AGGREGATE: not in the engine
+94    # CREATE AGGREGATE: not in the engine
+95    # CREATE AGGREGATE: not in the engine
+96    # CREATE AGGREGATE: not in the engine
+97    # CREATE AGGREGATE: not in the engine
+98    # CREATE AGGREGATE: not in the engine
+99    # CREATE AGGREGATE: not in the engine
+100   # CREATE AGGREGATE: not in the engine
+101   # CREATE AGGREGATE: not in the engine
+102   # CREATE AGGREGATE: not in the engine
+103   # CREATE AGGREGATE: not in the engine
+104   # CREATE AGGREGATE: not in the engine
+105   # CREATE AGGREGATE: not in the engine
+106   # CREATE AGGREGATE: not in the engine
+107   # CREATE AGGREGATE: not in the engine
+108   # CREATE AGGREGATE: not in the engine
+109   # CREATE AGGREGATE: not in the engine
+110   # CREATE AGGREGATE: not in the engine
+111   # CREATE AGGREGATE: not in the engine
+112   # CREATE AGGREGATE: not in the engine
+113   # CREATE AGGREGATE: not in the engine
+114   # CREATE AGGREGATE: not in the engine
+115   # CREATE AGGREGATE: not in the engine
+116   # CREATE AGGREGATE: not in the engine
+117   # CREATE AGGREGATE: not in the engine
+118   # CREATE AGGREGATE: not in the engine
+119   # CREATE AGGREGATE: not in the engine
+120   # CREATE AGGREGATE: not in the engine
+121   # CREATE AGGREGATE: not in the engine
+122   # CREATE AGGREGATE: not in the engine
+123   # CREATE AGGREGATE: not in the engine
+124   # CREATE AGGREGATE: not in the engine
+125   # CREATE AGGREGATE: not in the engine
+126   # CREATE AGGREGATE: not in the engine
+127   # CREATE AGGREGATE: not in the engine
+128   # CREATE AGGREGATE: not in the engine
+129   # CREATE AGGREGATE: not in the engine
+130   # CREATE AGGREGATE: not in the engine
+131   # CREATE AGGREGATE: not in the engine
+132   # CREATE AGGREGATE: not in the engine
+133   # CREATE AGGREGATE: not in the engine
+134   # CREATE AGGREGATE: not in the engine
+135   # CREATE AGGREGATE: not in the engine
+136   # CREATE AGGREGATE: not in the engine
+137   # CREATE AGGREGATE: not in the engine
+147   # CREATE AGGREGATE: not in the engine
+148   # CREATE AGGREGATE: not in the engine
+149   # CREATE AGGREGATE: not in the engine
+150   # CREATE AGGREGATE: not in the engine
+151   # CREATE AGGREGATE: not in the engine
+152   # CREATE AGGREGATE: not in the engine
+153   # CREATE AGGREGATE: not in the engine
+154   # CREATE AGGREGATE: not in the engine
+155   # CREATE AGGREGATE: not in the engine
+156   # CREATE AGGREGATE: not in the engine
+157   # CREATE AGGREGATE: not in the engine
+158   # CREATE AGGREGATE: not in the engine
+159   # CREATE AGGREGATE: not in the engine
+160   # CREATE AGGREGATE: not in the engine
+161   # CREATE AGGREGATE: not in the engine
+162   # CREATE AGGREGATE: not in the engine
+163   # CREATE AGGREGATE: not in the engine
+164   # CREATE AGGREGATE: not in the engine
+165   # CREATE AGGREGATE: not in the engine
+166   # CREATE AGGREGATE: not in the engine
+167   # CREATE AGGREGATE: not in the engine
+168   # CREATE AGGREGATE: not in the engine
+169   # CREATE AGGREGATE: not in the engine
+170   # follows CREATE AGGREGATE (not in the engine)
+175   # CREATE AGGREGATE: not in the engine
+176   # follows CREATE AGGREGATE (not in the engine)
+177   # follows CREATE AGGREGATE (not in the engine)
+179   # CREATE AGGREGATE: not in the engine
+181   # CREATE AGGREGATE: not in the engine
+182   # CREATE AGGREGATE: not in the engine
+185   # CREATE AGGREGATE: not in the engine
+186   # CREATE AGGREGATE: not in the engine
+187   # follows CREATE AGGREGATE (not in the engine)
+188   # follows CREATE AGGREGATE (not in the engine)
+189   # CREATE AGGREGATE: not in the engine
+190   # CREATE AGGREGATE: not in the engine
+191   # statistics: not in the engine
+192   # statistics: not in the engine
+193   # array_in(text, regtype, int): not in the engine
+194   # array_in(text, regtype, int): not in the engine
+195   # ranges and multiranges: not in the engine
+197   # generate_subscripts: not in the engine
+198   # generate_subscripts: not in the engine
+199   # generate_subscripts: not in the engine
+201   # generate_subscripts: not in the engine
+202   # generate_subscripts: not in the engine
+203   # generate_subscripts: not in the engine
+205   # a user function named as a built-in one: the built-in is taken first
+206   # a user function named as a built-in one: the built-in is taken first
+274   # a default's text as written, not deparsed (F1 open)
+285   # (f(...)).*: not in the engine
+286   # (f(...)).*: not in the engine
+299   # generate_subscripts: not in the engine
+300   # VARIADIC of a named argument: not in the grammar
+301   # VARIADIC of a named argument: not in the grammar
+303   # VARIADIC of a named argument: not in the grammar
+305   # VARIADIC of a named argument: not in the grammar
+307   # VARIADIC of a named argument: not in the grammar
+308   # VARIADIC of a named argument: not in the grammar
+309   # PostgreSQL 19's HINT for a VARIADIC array passed by name (F7 open)
+310   # VARIADIC of a named argument: not in the grammar
+311   # follows: xleast's body calls generate_subscripts (not in the engine)
+313   # (f(...)).*: not in the engine
+321   # (f(...)).*: not in the engine
+380   # geometric types: not in the engine
+393   # geometric types: not in the engine
+396   # ranges and multiranges: not in the engine
+397   # ranges and multiranges: not in the engine
+398   # ranges and multiranges: not in the engine
+399   # the anycompatiblerange variant missing (no ranges): a FROM function's lookup gives no DETAIL
+400   # ranges and multiranges: not in the engine
+401   # ranges and multiranges: not in the engine
+402   # ranges and multiranges: not in the engine
+403   # ranges and multiranges: not in the engine
+404   # ranges and multiranges: not in the engine
+405   # ranges and multiranges: not in the engine
+406   # ranges and multiranges: not in the engine
+407   # ranges and multiranges: not in the engine
+408   # ranges and multiranges: not in the engine
+409   # ranges and multiranges: not in the engine
+410   # ranges and multiranges: not in the engine
+411   # the anycompatiblerange variant missing (no ranges): a FROM function's lookup gives no DETAIL
+412   # ranges and multiranges: not in the engine
+413   # ranges and multiranges: not in the engine
+414   # ranges and multiranges: not in the engine
+415   # ranges and multiranges: not in the engine
+416   # ranges and multiranges: not in the engine
+417   # ranges and multiranges: not in the engine
+418   # ranges and multiranges: not in the engine
+419   # ranges and multiranges: not in the engine
+427   # geometric types: not in the engine
+428   # geometric types: not in the engine

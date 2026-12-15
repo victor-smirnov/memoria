@@ -188,6 +188,28 @@ def main():
     check("SET and ParameterStatus", conn.info.parameter_status("application_name"), "psycopg test")
     check("SHOW", conn.execute("SHOW application_name").fetchone(), ("psycopg test",))
 
+    # Procedures with COMMIT and ROLLBACK (K-R8): over the protocol, an
+    # autocommit CALL commits its parts; in a driver's transaction a COMMIT
+    # is refused (2D000) and the transaction stays the driver's.
+    conn.execute("DROP TABLE IF EXISTS proc_rows")
+    conn.execute("CREATE TABLE proc_rows (a int)")
+    conn.execute("CREATE OR REPLACE PROCEDURE proc_commits() LANGUAGE plpgsql AS $$ "
+                 "BEGIN FOR i IN 1..4 LOOP INSERT INTO proc_rows VALUES (i); "
+                 "IF i % 2 = 0 THEN COMMIT; ELSE ROLLBACK; END IF; END LOOP; END $$")
+    conn.execute("CALL proc_commits()")
+    check("CALL's commits", conn.execute("SELECT a FROM proc_rows ORDER BY a").fetchall(), [(2,), (4,)])
+    check("idle after CALL", conn.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+    with psycopg.connect() as tx:
+        check("COMMIT in the driver's transaction", sqlstate_of(tx, "CALL proc_commits()"), "2D000")
+        tx.rollback()
+        tx.execute("INSERT INTO proc_rows VALUES (9)")
+        tx.commit()
+    check("the driver's transaction after", conn.execute("SELECT count(*) FROM proc_rows").fetchone(), (3,))
+    conn.execute("CREATE OR REPLACE PROCEDURE proc_fails() LANGUAGE plpgsql AS $$ "
+                 "BEGIN INSERT INTO proc_rows VALUES (10); COMMIT; INSERT INTO proc_rows VALUES (11); PERFORM 1 / 0; END $$")
+    check("an error after COMMIT", sqlstate_of(conn, "CALL proc_fails()"), "22012")
+    check("the committed part stays", conn.execute("SELECT a FROM proc_rows WHERE a >= 10").fetchall(), [(10,)])
+
     conn.close()
     if failures:
         print("%d failed (%s)" % (len(failures), SERVER))

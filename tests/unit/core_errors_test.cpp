@@ -15,6 +15,7 @@
 // The recoverable failures of core functions are Expected values
 // (docs/error-model.md, layer 1).
 
+#include <unistd.h>
 #include <memoria/core/tools/uid_256.hpp>
 #include <memoria/core/tools/uid_64.hpp>
 #include <memoria/core/tools/stream.hpp>
@@ -84,7 +85,7 @@ TEST_CASE("file streams keep their first failure", "[core_errors][stream]")
     CHECK_ERROR(FileInputStreamHandler::create("/nonexistent/dir/file.bin"), ErrorCode::IO);
     CHECK_ERROR(FileOutputStreamHandler::create("/nonexistent/dir/file.bin"), ErrorCode::IO);
 
-    auto path = std::filesystem::temp_directory_path() / "memoria-core-errors-stream.bin";
+    auto path = std::filesystem::temp_directory_path() / (std::string("memoria-core-errors-stream-") + std::to_string(::getpid()) + ".bin");
     {
         auto out = require_ok(FileOutputStreamHandler::create(path.c_str()));
         *out << int64_t{42} << int32_t{7};

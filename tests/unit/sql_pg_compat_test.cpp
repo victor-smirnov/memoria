@@ -371,17 +371,14 @@ TEST_CASE("sql pg compat: CREATE OR REPLACE VIEW", "[sql][pgcompat]")
     CHECK(error_of(db, "CREATE VIEW kv AS SELECT 1").first == "42P07");
 }
 
-TEST_CASE("sql pg compat: foreign keys are refused", "[sql][pgcompat]")
+// FK1, FK2 (docs/sql-foreign-keys-design.md): the forms parse and are taken.
+TEST_CASE("sql pg compat: foreign keys", "[sql][pgcompat]")
 {
     auto db = open_db();
     REQUIRE(db.exec("CREATE TABLE p(id int PRIMARY KEY)"));
-    for (const char* q: {"CREATE TABLE c(id int, pid int REFERENCES p(id) ON DELETE CASCADE)",
-                         "CREATE TABLE c(id int, pid int, FOREIGN KEY (pid) REFERENCES p)",
-                         "ALTER TABLE p ADD COLUMN q int REFERENCES p(id)"}) {
-        auto e = error_of(db, q);
-        CHECK(e.first == "0A000");
-        CHECK(has(e.second, "foreign keys (REFERENCES) are not supported yet"));
-    }
+    CHECK(db.exec("CREATE TABLE c0(id int, pid int REFERENCES p(id) ON DELETE CASCADE)"));
+    CHECK(db.exec("CREATE TABLE c(id int, pid int, FOREIGN KEY (pid) REFERENCES p)"));
+    CHECK(db.exec("ALTER TABLE p ADD COLUMN q int REFERENCES p(id)"));
     // A function named replace is not the keyword's.
     CHECK(one(db, "SELECT replace('aXb', 'X', '-')") == "a-b");
 }

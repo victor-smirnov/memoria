@@ -101,8 +101,9 @@ const char* msql_version(void);
   calls (the module lets go of the GIL in a step), Java's `Db` a monitor its statements
   share (JDBC's objects are used from threads); Node's objects are one isolate's. Both
   locks are reentrant, so a COPY stream's call on its own thread meets the engine's 55000,
-  not a deadlock. A write transaction stays its thread's: a transaction begun on one
-  thread and continued on another is refused by the store (its writer is that thread's).
+  not a deadlock. Since SS6e (docs/session-store-design.md 7.3.7) a database runs on
+  its home reactor: a transaction begun on one application thread may be continued on
+  another. A process forked after the reactors started gets `MSQL_MISUSE`.
 - **`msql_prepare`** takes the first statement of `sql` and sets `*tail` past it (SQLite's
   loop over a script); an empty rest gives `*st == NULL` and `MSQL_OK`. Positions of its
   errors are in `sql`.

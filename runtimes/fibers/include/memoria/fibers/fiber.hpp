@@ -366,6 +366,13 @@ inline void yield() {
     Scheduler::current().yield();
 }
 
+// The lowest address the code running now may use for its stack: a fiber's
+// stack's end above its guard page, else (a thread's own stack, no fiber)
+// the thread's stack's lowest address; null if the thread's is not known. A
+// recursion compares it with its frame's address to stop before it overflows
+// (the SQL engine's 54001).
+const void* stack_limit() noexcept;
+
 void sleep_until(std::chrono::steady_clock::time_point deadline);
 
 template <typename Clock, typename Duration>

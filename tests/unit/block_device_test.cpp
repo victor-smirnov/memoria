@@ -123,6 +123,18 @@ TEST_CASE("block device laws: ram", "[device]")
 }
 
 // FG5: a growth the memory can't take is OUT_OF_SPACE, the device as it was.
+// A request past the address space is the case tested: ASan's allocator
+// and TSan's fail it with null here, as malloc does, instead of aborting
+// (X-R10).
+extern "C" const char* __asan_default_options()
+{
+    return "allocator_may_return_null=1";
+}
+extern "C" const char* __tsan_default_options()
+{
+    return "allocator_may_return_null=1";
+}
+
 TEST_CASE("ram device: a growth past the memory fails", "[device]")
 {
     RamDevice dev(4 * B);

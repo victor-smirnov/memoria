@@ -16,6 +16,9 @@
 
 
 #pragma once
+
+#include <cstring>
+#include <type_traits>
 #include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
@@ -176,11 +179,19 @@ public:
     template <typename DT>
     void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const BatchDTBuffer<DT>& buffer)
     {
-        // data_src = buffer.template data<Dimension>(start);
-        //MemCpyBuffer(data_src, this->data() + idx, size);
-
-        for (size_t c = 0; c < size; c++) {
-            *(this->data() + idx + c) = buffer.get(c + start);
+        // The buffer's values are contiguous: at once when they are the
+        // leaf's (SS6, docs/session-store-design.md: a value at a time, the
+        // destination reloaded after each byte's store, was about 10
+        // instructions a byte of a Vector<UTinyInt>).
+        const auto src = buffer.span();
+        using V = std::remove_cvref_t<decltype(src[0])>;
+        if constexpr (std::is_same_v<V, T> && std::is_trivially_copyable_v<T>) {
+            if (size) std::memcpy(this->data().raw() + idx, src.data() + start, size * sizeof(T));
+        }
+        else {
+            for (size_t c = 0; c < size; c++) {
+                *(this->data() + idx + c) = src[c + start];
+            }
         }
     }
 

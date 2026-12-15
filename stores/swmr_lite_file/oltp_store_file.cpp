@@ -334,7 +334,7 @@ class OLTPReadContextImpl final: public IOLTPReadContext<ApiProfileT> {
 
     // To `head`: the positions the writer freed since the head followed
     // leave the cache first (one of them may hold a block of `head`).
-    void follow(const OLTPReaderHub::Head& head)
+    void follow(const OLTPReaderHub::Head& head, bool restart = false)
     {
         if (head.sequence == followed_) {
             return;
@@ -342,7 +342,12 @@ class OLTPReadContextImpl final: public IOLTPReadContext<ApiProfileT> {
         std::vector<OLTPReaderHub::Run> runs;
         hub_->for_each_freed(followed_, head.sequence, [&](const OLTPReaderHub::Run& r) { runs.push_back(r); });
         store_->discard_cached(runs);
-        store_->follow_consistency_point(head.superblock_pos, head.file_size);
+        if (restart) {
+            store_->restart_at_consistency_point(head.superblock_pos, head.file_size);
+        }
+        else {
+            store_->follow_consistency_point(head.superblock_pos, head.file_size);
+        }
         followed_ = head.sequence;
         slot_->followed.store(followed_, std::memory_order_seq_cst);
     }
@@ -366,7 +371,8 @@ public:
         slot_->followed.store(std::min(followed_, head.sequence), std::memory_order_seq_cst);
         domain_bound_ = params.domain_cache_size();
         take_domain();
-        follow(head);
+        // Not the published head (X-R10): the history starts at it.
+        follow(head, followed_ != head.sequence);
     }
 
     ~OLTPReadContextImpl() noexcept override

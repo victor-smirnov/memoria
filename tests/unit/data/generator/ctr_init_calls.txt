@@ -1,6 +1,7 @@
 # The calls of the two ctr_init.cpp files the libclang MBT generated, before step 4
 # of docs/metaprogramming-design.md, with class/struct/union, memoria:: and the space
 # in '> >' removed. tests/unit/generator_test.cpp compares the C++ initialization with them.
+# Vector<UBigInt> added since (docs/session-store-design.md, SS6).
 register_ctr_type_reflection<Set<FixedArray<16>>>();
 register_ctr_type_reflection<Set<Varchar>>();
 register_ctr_type_reflection<Set<UUID>>();
@@ -20,6 +21,7 @@ register_ctr_type_reflection<Map<WritKey, WritDoc>>();
 register_ctr_type_reflection<Set<WritKey>>();
 register_ctr_type_reflection<Multimap<WritKey, UBigInt>>();
 register_ctr_type_reflection<Multimap<RowId, UTinyInt>>();
+register_ctr_type_reflection<Vector<UBigInt>>();
 InitCtrMetadata<Set<FixedArray<16>>, CowLiteProfile>();
 InitCtrMetadata<Set<FixedArray<16>>, CowProfile>();
 InitCtrMetadata<Set<FixedArray<16>>, NoCowProfile>();
@@ -77,6 +79,9 @@ InitCtrMetadata<Multimap<WritKey, UBigInt>, NoCowProfile>();
 InitCtrMetadata<Multimap<RowId, UTinyInt>, CowLiteProfile>();
 InitCtrMetadata<Multimap<RowId, UTinyInt>, CowProfile>();
 InitCtrMetadata<Multimap<RowId, UTinyInt>, NoCowProfile>();
+InitCtrMetadata<Vector<UBigInt>, CowLiteProfile>();
+InitCtrMetadata<Vector<UBigInt>, CowProfile>();
+InitCtrMetadata<Vector<UBigInt>, NoCowProfile>();
 register_ctr_type_reflection<AllocationMap>();
 register_ctr_type_reflection<Map<UID256, CowBlockID<UID64>>>();
 register_ctr_type_reflection<Map<UID256, CowBlockID<UID256>>>();

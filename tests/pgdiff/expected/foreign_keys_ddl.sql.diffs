@@ -1,0 +1,7 @@
+# foreign_keys_ddl.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R3).
+14    # a NOT NULL constraint's name follows a renamed table and column (PostgreSQL keeps the first)
+15    # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
+16    # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
+17    # follows 16
+73    # follows 16: c_id_fkey still there
+74    # follows 16: c_id_fkey still there

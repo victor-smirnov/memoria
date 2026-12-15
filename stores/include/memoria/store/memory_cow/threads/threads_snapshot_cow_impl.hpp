@@ -172,6 +172,11 @@ public:
     // The writer's begin and end, write()'s (docs/write-transactions.md).
     void commit_writer(ConsistencyPoint cp) override { commit(cp); }
     void rollback_writer() override { rollback(); }
+    void adopt_writer() override
+    {
+        LockGuardT lock_guard(history_node_->snapshot_mutex());
+        if (history_node_->is_active()) history_node_->set_owner(store::ExecutionId::current());
+    }
     WritableSnapshotApiPtr branch_writer() override { return branch(); }
 
     void commit(ConsistencyPoint)

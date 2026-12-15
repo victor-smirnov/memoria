@@ -15,6 +15,7 @@
 #include "connection.hpp"
 
 #include <memoria/sql/database.hpp>
+#include <memoria/sql/embedded.hpp>
 #include <memoria/sql/parser.hpp>
 #include <memoria/sql/types.hpp>
 
@@ -37,14 +38,31 @@ RunError error_of(const Error& e, std::string_view text = {}, size_t offset = 0)
     return r;
 }
 
+// The database lives on its home reactor (docs/session-store-design.md,
+// 7.3.7, SS6e, E5): its calls run there, the shell's thread waiting; the
+// results, the COPY streams and the shell's output are the shell's thread's.
 class Embedded final: public Connection {
 public:
     // COPY's server files are the process's own: the user runs it
     // (docs/sql-copy-design.md).
-    Embedded(sql::Database db, std::string path): db_(std::move(db)), path_(std::move(path)) { db_.allow_server_files(true); }
+    Embedded(int home, std::optional<sql::Database> db, std::string path): home_(home), db_(std::move(db)), path_(std::move(path))
+    {
+        db_->allow_server_files(true);
+    }
+
+    ~Embedded() override
+    {
+        on_home([&] { db_.reset(); return 0; });
+    }
 
     std::optional<RunError> run(std::string_view text, const std::function<void (ResultSet&&)>& out) override
     {
+        return on_home([&] { return run_here(text, out); });
+    }
+
+    std::optional<RunError> run_here(std::string_view text, const std::function<void (ResultSet&&)>& out)
+    {
+        auto& db_ = *this->db_;
         auto stmts = sql::parse_sql(text);
         if (!stmts) {
             failed_if_in_txn();
@@ -62,7 +80,8 @@ public:
             if (st->copy_direction() == sql::CopyDir::in && copy_io.in) {
                 auto chunk = std::make_shared<std::string>();
                 st->copy_streams({.in = [this, chunk]() -> Expected<std::optional<std::string_view>> {
-                    auto c = copy_io.in();
+                    std::optional<std::string> c;
+                    on_caller([&] { c = copy_io.in(); });
                     if (!c) return std::optional<std::string_view>();
                     *chunk = std::move(*c);
                     return std::optional<std::string_view>(*chunk);
@@ -70,7 +89,7 @@ public:
             }
             if (st->copy_direction() == sql::CopyDir::out && copy_io.out) {
                 st->copy_streams({.in = {}, .out = [this](std::string_view b) -> Expected<void> {
-                    copy_io.out(b);
+                    on_caller([&] { copy_io.out(b); });
                     return {};
                 }});
             }
@@ -108,7 +127,7 @@ public:
             keep_notices(*st);
             const auto kind = s->kind;
             if (kind == sql::ast::SK::commit || kind == sql::ast::SK::rollback) failed_ = false;
-            out(std::move(rs));
+            on_caller([&] { out(std::move(rs)); });
         }
         return std::nullopt;
     }
@@ -116,14 +135,16 @@ public:
     std::vector<Notice> notices() override { return std::exchange(notices_, {}); }
     std::vector<Notification> notifications() override
     {
-        std::vector<Notification> r;
-        for (auto& n: db_.take_notifications()) r.push_back(Notification{n.pid, std::move(n.channel), std::move(n.payload)});
-        return r;
+        return on_home([&] {
+            std::vector<Notification> r;
+            for (auto& n: db_->take_notifications()) r.push_back(Notification{n.pid, std::move(n.channel), std::move(n.payload)});
+            return r;
+        });
     }
 
     char status() const override
     {
-        if (!db_.in_transaction()) return 'I';
+        if (!db_->in_transaction()) return 'I';
         return failed_ ? 'E' : 'T';
     }
 
@@ -144,21 +165,47 @@ public:
         if (path_.empty()) {
             return RunError{"ERROR", "0A000", "this database is in memory: it has no file to write", {}, {}};
         }
-        if (auto r = db_.checkpoint(); !r) return error_of(r.error());
-        return std::nullopt;
+        return on_home([&]() -> std::optional<RunError> {
+            if (auto r = db_->checkpoint(); !r) return error_of(r.error());
+            return std::nullopt;
+        });
     }
 
     std::optional<RunError> finish() override
     {
-        if (auto r = db_.close(); !r) return error_of(r.error());
-        return std::nullopt;
+        return on_home([&]() -> std::optional<RunError> {
+            if (auto r = db_->close(); !r) return error_of(r.error());
+            return std::nullopt;
+        });
     }
 
 private:
+    // `fn` on the home, the session's writers its fiber's (W3); in place
+    // where the reactors are gone (at exit).
+    template <typename Fn>
+    auto on_home(Fn&& fn) -> decltype(fn())
+    {
+        std::optional<decltype(fn())> r;
+        const bool ran = sql::embedded::run(home_, [&](sql::embedded::Call& c) {
+            call_ = &c;
+            if (db_) db_->adopt();
+            r.emplace(fn());
+            call_ = nullptr;
+        });
+        if (!ran) r.emplace(fn());
+        return std::move(*r);
+    }
+    // From a call on the home: `fn` on the shell's thread.
+    void on_caller(std::function_ref<void()> fn)
+    {
+        if (call_) call_->on_caller(fn);
+        else fn();
+    }
+
     void failed_if_in_txn()
     {
-        failed_ = db_.in_transaction();
-        db_.fail_transaction();
+        failed_ = db_->in_transaction();
+        db_->fail_transaction();
     }
     // The statement's notices (docs/sql-session-messages-design.md, S2), as a
     // server's would come.
@@ -166,7 +213,7 @@ private:
     {
         if (st.notices().empty()) return;
         // client_min_messages, as a server's: warning hides NOTICEs, error both.
-        auto level = db_.show("client_min_messages");
+        auto level = db_->show("client_min_messages");
         const std::string l = level ? *level : std::string("notice");
         for (const auto& n: st.notices()) {
             if (l == "error" || (l == "warning" && n.severity != "WARNING")) continue;
@@ -175,21 +222,27 @@ private:
     }
     std::vector<Notice> notices_;
 
-    sql::Database db_;
+    int home_;
+    std::optional<sql::Database> db_;
     std::string path_;
     bool failed_{};
+    sql::embedded::Call* call_{};
 };
 
 }
 
 std::unique_ptr<Connection> open_embedded(const std::string& path, std::optional<RunError>& err)
 {
-    auto db = path.empty() ? sql::Database::open() : sql::Database::open(path);
-    if (!db) {
-        err = error_of(db.error());
-        return nullptr;
-    }
-    return std::make_unique<Embedded>(std::move(*db), path);
+    const int home = sql::embedded::place();
+    std::optional<sql::Database> db;
+    auto open = [&] {
+        auto d = path.empty() ? sql::Database::open() : sql::Database::open(path);
+        if (!d) err = error_of(d.error());
+        else db.emplace(std::move(*d));
+    };
+    if (home < 0 || !sql::embedded::run(home, [&](auto&) { open(); })) open();
+    if (!db) return nullptr;
+    return std::make_unique<Embedded>(home, std::move(db), path);
 }
 
 }

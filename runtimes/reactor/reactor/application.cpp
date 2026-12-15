@@ -78,6 +78,28 @@ Application::Application(CommandLine&& cmd_line, char** argv, char** envp):
     threads_ = options_["threads"].as<uint32_t>();
 }
 
+Application::Application(const Settings& settings):
+    options_(),
+    descr_(),
+    smp_{},
+    reactors_(),
+    shutdown_hook_([](){engine().stop();}),
+    args_(),
+    env_(Environment::create(nullptr))
+{
+    application_ = this;
+    iopoll_timeout_ = settings.iopoll_timeout_ms;
+    idle_spin_ = settings.idle_spin_us;
+    threads_ = settings.threads;
+}
+
+void Application::stop()
+{
+    shutdown();
+    join();
+    smp_->free_batches_left();
+}
+
 namespace {
 
 // "4096", "512K", "16M", "2G", "1T" (binary multiples); nullopt otherwise.
@@ -235,7 +257,7 @@ bool Application::send_cpu_task(int cpu, memory::CpuTask task, void* arg) noexce
 }
 
 
-void Application::start_engines() {
+void Application::start_engines(bool main_own_thread) {
 
     if (!memory::heaps_started()) {
         if (auto memory = start_memory(); !memory) {
@@ -247,7 +269,7 @@ void Application::start_engines() {
 
     for (int c = 0; c < smp_->cpu_num(); c++)
     {
-        reactors_.push_back(std::make_shared<Reactor>(smp_, c, c > 0));
+        reactors_.push_back(std::make_shared<Reactor>(smp_, c, c > 0 || main_own_thread));
     }
 
     memory::set_cpu_task_sender(&Application::send_cpu_task);

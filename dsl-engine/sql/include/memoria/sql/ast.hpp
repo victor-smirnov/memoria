@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -259,6 +261,7 @@ struct Query {
 
     std::vector<OrderItem> order;
     ExprP limit, offset;
+    bool with_ties{};   // FETCH FIRST ... WITH TIES: the rows tied with the last given too (X-R4)
     std::vector<Cte> with;
     bool recursive{};
     bool locking{};   // FOR UPDATE | SHARE ...: had by the one transaction at a time; refused in a recursive query
@@ -324,6 +327,7 @@ enum class SK: uint8_t {
     close_cursor,    // CLOSE name | ALL: name (empty: ALL)
     maintenance,     // ANALYZE | VACUUM | REINDEX: object_kind ("analyze", ...), names and schemas
                      // (the relations checked; none: all)
+    set_constraints, // FK3: SET CONSTRAINTS ALL (object_kind "all") | names (names, schemas); target "deferred" | "immediate"
     set_transaction, // SET TRANSACTION modes: values ("setting=value"); or_replace: SET SESSION CHARACTERISTICS
     discard,         // DISCARD ALL | TEMP | PLANS | SEQUENCES: object_kind ("all", "temp", ...)
     listen,          // LISTEN name
@@ -338,6 +342,17 @@ enum class SK: uint8_t {
     create_database, // CREATE DATABASE name [WITH] options: name, db_opts
     drop_database,   // DROP DATABASE [IF EXISTS] name [(FORCE)]: name, if_exists, values (the options' words)
     alter_database,  // ALTER DATABASE name RENAME TO target: name, target
+    // Functions (docs/sql-functions-design.md, F1)
+    create_function, // CREATE [OR REPLACE] FUNCTION | PROCEDURE: schema, name, or_replace, fn
+    drop_function,   // DROP FUNCTION | PROCEDURE | ROUTINE: fn_refs, object_kind, if_exists, cascade
+    alter_function,  // ALTER FUNCTION ...: fn_refs[0], object_kind, alter_op ("rename", "schema", "owner",
+                     // "options"), target, fn (its options)
+    call,            // CALL f(args): call (an EK::func expression)
+    do_block,        // DO 'body' [LANGUAGE l]: fn (language, body)
+    // Triggers (docs/sql-functions-design.md, F5): the table's schema, name
+    create_trigger,  // CREATE [OR REPLACE] TRIGGER: trig, or_replace
+    drop_trigger,    // DROP TRIGGER [IF EXISTS] name ON table: column (the trigger), if_exists, cascade
+    alter_trigger,   // ALTER TRIGGER name ON table RENAME TO target: column, target
 };
 
 // A COPY option, PostgreSQL's DefElem: its name lower-cased (the old syntax's as
@@ -395,6 +410,109 @@ struct CheckDef {
     ExprP expr;
 };
 
+// FK1 (docs/sql-foreign-keys-design.md): a foreign key as written.
+struct FkDef {
+    std::string name;                     // empty: the default (<table>_<cols>_fkey)
+    std::vector<std::string> cols;        // the referencing columns (a column's REFERENCES: it)
+    std::string schema, table;            // the referenced table
+    std::vector<std::string> parent_cols; // empty: its primary key
+    char match{'s'};                      // 's' SIMPLE, 'f' FULL, 'p' PARTIAL
+    // PostgreSQL's confdeltype and confupdtype: 'a' NO ACTION, 'r' RESTRICT,
+    // 'c' CASCADE, 'n' SET NULL, 'd' SET DEFAULT.
+    char on_delete{'a'}, on_update{'a'};
+    std::vector<std::string> delete_set_cols;   // ON DELETE SET NULL | SET DEFAULT (cols)
+    bool update_set_cols{};                     // ON UPDATE SET ... (cols): refused
+    bool deferrable{}, deferred{};
+    bool not_deferrable{};                      // NOT DEFERRABLE written
+    bool not_valid{};                           // ALTER TABLE ADD ... NOT VALID
+    bool not_enforced{};                        // NOT ENFORCED (PostgreSQL 18): never checked
+    // ALTER CONSTRAINT: the attributes given (the others kept).
+    bool alter_deferrability{}, alter_enforceability{};
+    Pos pos{};
+};
+
+// A function's argument (docs/sql-functions-design.md): its mode ('i' IN, 'o'
+// OUT, 'b' INOUT, 'v' VARIADIC), name (empty: none), type, DEFAULT.
+struct FnArgDef {
+    char mode{'i'};
+    bool mode_given{};         // IN, OUT, INOUT, VARIADIC written
+    std::string name;
+    TypeName type;
+    std::string type_schema;   // a schema-qualified type's (a table's row type)
+    ExprP def;
+    std::string def_text;      // the DEFAULT as written
+    Pos pos{};
+    Pos type_pos{};
+};
+
+// CREATE FUNCTION | PROCEDURE's definition; ALTER FUNCTION's options.
+struct FnDef {
+    char kind{'f'};                       // 'f' function, 'p' procedure
+    std::vector<FnArgDef> args;
+    bool has_returns{};
+    bool setof{};
+    bool returns_table{};                 // RETURNS TABLE (cols): `table` its columns
+    TypeName ret;
+    std::string ret_schema;               // a schema-qualified result type's
+    std::vector<FnArgDef> table;
+    std::string language;                 // lower case; empty: not given
+    std::vector<std::string> as;          // AS 'body' | AS 'file', 'symbol'
+    Pos body_pos{};                       // the AS string's position
+    ExprP return_expr;                    // RETURN expr (an SQL-standard body)
+    std::string return_text;
+    std::vector<std::shared_ptr<struct Stmt>> atomic;   // BEGIN ATOMIC ... END
+    bool has_atomic{};
+    char volatility{};                    // 'i', 's', 'v'; 0: not given
+    std::optional<bool> strict, definer, leakproof;
+    std::string parallel;                 // "safe", "restricted", "unsafe"; empty: not given
+    std::optional<double> cost, rows;
+    // SET name = value | FROM CURRENT (value "\x01current"); RESET name | ALL (value nullopt)
+    std::vector<std::pair<std::string, std::optional<std::string>>> set;
+    bool window{};
+    std::string support;
+    std::string atomic_text;              // BEGIN ATOMIC's statements as written
+    Pos return_pos{}, atomic_pos{};       // RETURN's expression's, BEGIN ATOMIC's statements' start
+    std::set<std::string> seen;           // the options' kinds given (lowering's)
+    std::map<std::string, Pos> opt_pos;   // each option kind's first place (its errors')
+    Pos ret_pos{};                        // RETURNS' type's
+    bool redundant{};                     // an option given twice (42601 conflicting or redundant options)
+    Pos redundant_pos{};
+    Pos pos{};
+};
+
+// F5: CREATE TRIGGER as written.
+inline constexpr uint8_t TrigInsert = 1, TrigDelete = 2, TrigUpdate = 4, TrigTruncate = 8;
+struct TriggerDef {
+    std::string name;
+    char timing{'b'};                     // 'b' BEFORE, 'a' AFTER, 'i' INSTEAD OF
+    uint8_t events{};                     // TrigInsert | ...
+    std::vector<std::string> update_cols; // UPDATE OF
+    bool row{};                           // FOR EACH ROW (else STATEMENT)
+    ExprP when;                           // WHEN (cond)
+    std::string when_text;                // its text as written
+    std::string fn_schema, fn_name;       // EXECUTE FUNCTION's
+    std::vector<std::string> args;        // its arguments as strings
+    bool constraint{};                    // CONSTRAINT TRIGGER (refused)
+    bool referencing{};                   // REFERENCING (refused)
+    struct Ref {
+        bool old{};                       // OLD (else NEW)
+        bool table{};                     // TABLE (else ROW)
+        std::string name;
+    };
+    std::vector<Ref> refs;                // REFERENCING's items
+    bool from{};                          // FROM table (refused)
+    bool attrs{};                         // DEFERRABLE etc. given
+    Pos pos{}, when_pos{}, referencing_pos{};
+};
+
+// A function named by DROP or ALTER: its name, and its arguments' types when given.
+struct FnRef {
+    std::string schema, name;
+    bool has_args{};
+    std::vector<FnArgDef> args;
+    Pos pos{};
+};
+
 // INSERT's ON CONFLICT: the arbiter (columns, a constraint's name, or none:
 // every unique key), DO NOTHING or DO UPDATE SET ... WHERE (docs 6.6).
 struct OnConflict {
@@ -429,7 +547,11 @@ struct Stmt {
     Pos name_pos{};                // CREATE TABLE | VIEW's name
     char on_commit{};              // CREATE TEMP TABLE ... ON COMMIT: 'p' PRESERVE ROWS, 'd' DELETE ROWS, 'x' DROP
     bool local{};                  // SET LOCAL
-    bool references{};             // CREATE TABLE's foreign key (refused)
+    std::vector<FkDef> fkeys;      // CREATE TABLE's, ALTER TABLE ADD's foreign keys (FK1)
+    std::shared_ptr<FnDef> fn;     // CREATE FUNCTION's, ALTER FUNCTION's options, DO's
+    std::vector<FnRef> fn_refs;    // DROP FUNCTION's, ALTER FUNCTION's
+    std::shared_ptr<TriggerDef> trig;   // CREATE TRIGGER's (F5)
+    ExprP call;                    // CALL's
     std::string object_kind;       // rename's: "table", "view", "index"
     std::string target;            // rename's new name
     std::string alter_op;          // ALTER TABLE's: "add", "drop", "rename"

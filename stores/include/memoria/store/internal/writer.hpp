@@ -54,4 +54,10 @@ void commit(Ptr&& writer, ConsistencyPoint cp = ConsistencyPoint::AUTO) { Writer
 template <typename Ptr>
 void rollback(Ptr&& writer) { WriterAccess::rollback(writer); }
 
+// The writer's owner (W3) made the current fiber: its work goes on there
+// (the SQL engine's producer fibers, docs/session-store-design.md 7.3.2).
+// The fibers it moves between must not run its work at once.
+template <typename Ptr>
+void adopt(Ptr&& writer) { WriterAccess::adopt(writer); }
+
 }

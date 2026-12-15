@@ -599,7 +599,11 @@ def review_q9(port):
     a, b = Client(port), Client(port)
     # Deep nesting: 54001, the server and the session live.
     for q in ["select " + "(" * 1000 + "1" + ")" * 1000, "select " + "not " * 50000 + "true",
-              "select " + "1+" * 20000 + "1", "select " + "array[" * 3000 + "1" + "]" * 3000]:
+              "select " + "1+" * 20000 + "1", "select " + "array[" * 3000 + "1" + "]" * 3000,
+              # X-R10 (docs/system-review.md): nestings not counted before, each killed the server.
+              "select " + "case when true then " * 3000 + "1" + " end" * 3000,
+              "select " + "case when true then (" * 199 + "1" + ") end" * 199,
+              "select 1" + " union select 1" * 20000]:
         res, err = a.query(q)
         check(err is not None and err.code == "54001", "deep nesting refused: %s" % (err and err.fields))
     res, err = a.query("select 1")
@@ -770,8 +774,12 @@ def temp_tables(port):
     a_schema = rows_of(res)[0][0]
     res, err = b.query("SELECT v FROM %s.tt" % a_schema)
     check(err is not None and err.code == "0A000", "another session's temporary table not read: %s" % (err and err.fields))
-    res, err = b.query("SELECT pg_is_other_temp_schema(oid), pg_is_other_temp_schema(pg_my_temp_schema()) FROM pg_namespace WHERE nspname = '%s'" % a_schema)
-    check(rows_of(res) == [["t", "f"]], "pg_is_other_temp_schema: %s %s" % (rows_of(res), err and err.fields))
+    # The other session's schema is in its own store (docs/session-store-design.md,
+    # SS-2): not in this session's pg_namespace (PostgreSQL's lists it).
+    res, err = b.query("SELECT count(*) FROM pg_namespace WHERE nspname = '%s'" % a_schema)
+    check(rows_of(res) == [["0"]], "another session's temporary schema not seen: %s %s" % (rows_of(res), err and err.fields))
+    res, err = b.query("SELECT pg_is_other_temp_schema(pg_my_temp_schema())")
+    check(rows_of(res) == [["f"]], "pg_is_other_temp_schema: %s %s" % (rows_of(res), err and err.fields))
     res, err = b.query("SELECT count(*) FROM pg_class c WHERE relname = 'tt' AND pg_table_is_visible(c.oid)")
     check(rows_of(res) == [["1"]], "one tt visible: %s" % rows_of(res))
     res, err = b.query("CREATE TABLE %s.x(a int)" % a_schema)
@@ -1140,8 +1148,9 @@ def review_q32(port):
     tags = [r[2] for r in res if r[2] not in ("PARSE", "BIND")]
     check(err is None and tags == ["SUSPENDED", "SELECT 7", "SELECT 0"], "portal tags: %s" % tags)
     # ROLLBACK TO ends the portals: 34000 after.
-    c.query("SAVEPOINT s")
+    # (The table made before the savepoint: an OLTP store's ROLLBACK TO undoes rows, not DDL.)
     c.query("CREATE TABLE q32b AS SELECT * FROM generate_series(1, 100) a")
+    c.query("SAVEPOINT s")
     c.parse("SELECT a FROM q32b")
     c.bind(portal="r")
     c.execute("r", 2)
@@ -1424,7 +1433,7 @@ def notify(port):
     c.query("NOTIFY ch, 'gone'")
     c.query("ROLLBACK")
     c.query("BEGIN")
-    # An OLTP store has no savepoints (0A000, the block aborted: nothing kept).
+    # Savepoints on both stores (OLTP's an undo log since F4); 0A000 accepted for a store without.
     res, err = c.query("SAVEPOINT s")
     savepoints = err is None
     check(savepoints or err.fields.get("C") == "0A000", "SAVEPOINT: done or 0A000: %s" % (err and err.fields))
@@ -1682,8 +1691,13 @@ def oltp_durable(db):
         c.query("COMMIT")
         c.query("BEGIN")
         c.query("INSERT INTO od VALUES (4)")
+        # Savepoints by the undo log (F4); the block then killed with the server.
         res, err = c.query("SAVEPOINT s")
-        check(err is not None and err.fields.get("C") == "0A000", "OLTP: SAVEPOINT is 0A000: %s" % (err and err.fields))
+        check(err is None, "OLTP: SAVEPOINT: %s" % (err and err.fields))
+        c.query("INSERT INTO od VALUES (5)")
+        c.query("ROLLBACK TO s")
+        res, err = c.query("SELECT count(*) FROM od")
+        check(rows_of(res) == [["4"]], "OLTP: ROLLBACK TO undoes the rows after: %s %s" % (rows_of(res), err and err.fields))
         c.query("ROLLBACK")
     finally:
         s.p.kill()
@@ -3346,6 +3360,143 @@ def cache_budget(data):
         s.stop()
 
 
+def streaming(server):
+    """docs/sql-streaming-results.md: a query's rows go to the client as the
+    plan makes them. A client that does not read holds its query on the
+    socket, not its result in the server; the other sessions run meanwhile;
+    an error after rows comes after them (S4); a row limit still suspends."""
+    def rss():
+        for l in open("/proc/%d/status" % server.p.pid):
+            if l.startswith("VmRSS"):
+                return int(l.split()[1]) // 1024
+    c = Client(server.port)
+    c.query("DROP TABLE IF EXISTS stream_t")
+    c.query("CREATE TABLE stream_t(k int PRIMARY KEY, s text)")
+    c.query("INSERT INTO stream_t SELECT x, md5(x::text) || md5((x+1)::text) FROM generate_series(1, 400000) x")
+    slow = Client(server.port)
+    before = rss()
+    # 400,000 rows, about 32 MB of DataRows, not read; of no table (a read
+    # context on another thread would fill its caches: not the result).
+    slow.send(b"Q", b"SELECT x AS k, md5(x::text) || md5((x+1)::text) AS s FROM generate_series(1, 400000) x\0")
+    time.sleep(2)
+    grown = rss() - before
+    check(grown < 16, "a client not reading: the server grew by %d MiB (its result kept)" % grown)
+    res, err = c.query("SELECT count(*) FROM stream_t WHERE k < 100")
+    check(err is None and rows_of(res) == [["99"]], "another session meanwhile: %s %s" % (res, err))
+    # X-R2: COPY TO STDOUT streams too (it ran its query whole first).
+    copier = Client(server.port)
+    before = rss()
+    copier.send(b"Q", b"COPY (SELECT x, md5(x::text) || md5((x+1)::text) FROM generate_series(1, 400000) x) TO STDOUT\0")
+    time.sleep(2)
+    grown = rss() - before
+    check(grown < 16, "COPY TO a client not reading: the server grew by %d MiB" % grown)
+    copier.sock.close()
+    # X-R2: pg_terminate_backend ends a session blocked writing to a client
+    # that does not read (its cancel waited for a next row that never came).
+    blocked = Client(server.port)
+    res, err = blocked.query("SELECT pg_backend_pid()")
+    bpid = rows_of(res)[0][0]
+    blocked.send(b"Q", b"SELECT x, md5(x::text) || md5((x+1)::text) FROM generate_series(1, 400000) x\0")
+    time.sleep(1)
+    res, err = c.query("SELECT pg_terminate_backend(%s)" % bpid)
+    check(err is None and rows_of(res) == [["t"]], "terminate: %s %s" % (res, err))
+    gone = False
+    for _ in range(50):
+        res, err = c.query("SELECT count(*) FROM pg_stat_activity WHERE pid = %s" % bpid)
+        if rows_of(res) == [["0"]]:
+            gone = True
+            break
+        time.sleep(0.1)
+    check(gone, "a session blocked writing outlived pg_terminate_backend")
+    blocked.sock.close()
+    # The slow client reads it all, in order, the tag counting it.
+    res, err = slow.results()
+    check(err is None and len(rows_of(res)) == 400000 and res[-1][2] == "SELECT 400000", "the slow client's rows: %s" % (res[-1][2] if res else err))
+    check(rows_of(res)[:2] == [["1", "c4ca4238a0b923820dcc509a6f75849bc81e728d9d4c2f636f067f89cc14862c"],
+                               ["2", "c81e728d9d4c2f636f067f89cc14862ceccbc87e4b5ce2fe28308fd9f2a7baf3"]], "the first rows")
+    slow.terminate()
+    # S4: rows, then the error.
+    c.send(b"Q", b"SELECT 10 / (5 - x) FROM generate_series(1, 9) x\0")
+    kinds = []
+    while True:
+        t, b = c.recv()
+        kinds.append(t)
+        if t == b"Z":
+            break
+    check(kinds == [b"T", b"D", b"D", b"D", b"D", b"E", b"Z"], "an error after rows: %s" % kinds)
+    # A row limit (extended Execute): suspended as before, then run to its end streamed.
+    c.send(b"P", b"\0SELECT k FROM stream_t WHERE k <= 10 ORDER BY k\0\0\0")
+    c.send(b"B", b"\0\0" + struct.pack("!hhh", 0, 0, 0))
+    c.send(b"E", b"\0" + struct.pack("!i", 3))
+    c.send(b"E", b"\0" + struct.pack("!i", 0))
+    c.send(b"S")
+    res, err = c.results()
+    tags = [r[2] for r in res if r[2] not in ("PARSE", "BIND")]
+    check(err is None and tags == ["SUSPENDED", "SELECT 7"], "a row limit, then the rest: %s %s" % (tags, err))
+    check([r for x in res for r in x[1]] == [[str(i).encode()] for i in range(1, 11)], "the portal's rows: %s" % res)
+    c.query("DROP TABLE stream_t")
+    c.terminate()
+
+
+def top_n(server):
+    """docs/sql-top-n.md, T2: a sort under a LIMIT holds LIMIT + OFFSET rows,
+    not its input: the server's peak memory for 5 of 3M rows stays small
+    (the whole sort held about 80 MiB)."""
+    def status(key):
+        for l in open("/proc/%d/status" % server.p.pid):
+            if l.startswith(key):
+                return int(l.split()[1]) // 1024
+    c = Client(server.port)
+    c.query("SELECT 1")
+    with open("/proc/%d/clear_refs" % server.p.pid, "w") as f:
+        f.write("5")   # VmHWM from the current RSS
+    before = status("VmRSS")
+    # Integer keys: no strings made (a statement's computed strings are kept
+    # to its end, docs/sql-top-n.md "What it does not bound").
+    res, err = c.query("SELECT x, x % 1000003 FROM generate_series(1, 3000000) x ORDER BY x % 1000003 DESC, x LIMIT 3 OFFSET 2")
+    check(err is None and rows_of(res) == [["1000001", "1000001"], ["2000004", "1000001"], ["1000000", "1000000"]], "top-N's rows: %s %s" % (res, err))
+    grown = status("VmHWM") - before
+    check(grown < 24, "5 of 3M rows: the server's peak grew by %d MiB" % grown)
+    # docs/sql-work-mem.md, W1: a SELECT's computed strings released per row
+    # (they were kept to its end: +250 MiB).
+    with open("/proc/%d/clear_refs" % server.p.pid, "w") as f:
+        f.write("5")
+    before = status("VmRSS")
+    res, err = c.query("SELECT count(*), max(md5(x::text)) FROM (SELECT x, md5(x::text) AS m FROM generate_series(1, 2000000) x) s WHERE m > 'f'")
+    grown = status("VmHWM") - before
+    check(err is None and rows_of(res)[0][0] in ("125557", b"125557"), "W1's rows: %s %s" % (res, err))
+    check(grown < 24, "md5 of 2M rows: the server's peak grew by %d MiB" % grown)
+    # W3: a sort past work_mem (4MB) spills; the whole sort held about 260 MiB.
+    with open("/proc/%d/clear_refs" % server.p.pid, "w") as f:
+        f.write("5")
+    before = status("VmRSS")
+    res, err = c.query("SELECT x, md5(x::text) FROM generate_series(1, 3000000) x ORDER BY md5(x::text) LIMIT 2 OFFSET 2999990")
+    grown = status("VmHWM") - before
+    check(err is None and [r[0] for r in rows_of(res)] in (["1755283", "1367848"], [b"1755283", b"1367848"]), "W3's rows: %s %s" % (res, err))
+    # Bound 32: a thread's first spill begins its results store's writer
+    # there, about 24 MiB kept and reused by its later spills (SS6b,
+    # docs/writer-block-state.md: 36 MiB before the writer's state went by
+    # position); on a warm thread it grows 2 to 5 MiB.
+    check(grown < 32, "a sort of 3M rows: the server's peak grew by %d MiB" % grown)
+    # W4: GROUP BY past work_mem spills to partitions; in memory it held about 900 MiB.
+    with open("/proc/%d/clear_refs" % server.p.pid, "w") as f:
+        f.write("5")
+    before = status("VmRSS")
+    res, err = c.query("SELECT count(*), sum(c) FROM (SELECT x % 1000000 AS k, count(*) AS c, max(md5(x::text)) FROM generate_series(1, 2000000) x GROUP BY 1) s")
+    grown = status("VmHWM") - before
+    check(err is None and [str(v, "ascii") if isinstance(v, bytes) else v for v in rows_of(res)[0]] == ["1000000", "2000000"], "W4's rows: %s %s" % (res, err))
+    check(grown < 40, "1M groups: the server's peak grew by %d MiB" % grown)
+    # W5: a hash join whose inner side is past work_mem runs in batches; in memory about 235 MiB.
+    with open("/proc/%d/clear_refs" % server.p.pid, "w") as f:
+        f.write("5")
+    before = status("VmRSS")
+    res, err = c.query("SELECT count(*), max(b.m) FROM generate_series(1, 2000000) a(x) JOIN (SELECT x, md5(x::text) AS m FROM generate_series(1, 2000000) x) b ON a.x = b.x")
+    grown = status("VmHWM") - before
+    check(err is None and [str(v, "ascii") if isinstance(v, bytes) else v for v in rows_of(res)[0]] == ["2000000", "fffffe98d0963d27015c198262d97221"], "W5's rows: %s %s" % (res, err))
+    check(grown < 40, "a join of 2M rows: the server's peak grew by %d MiB" % grown)
+    c.terminate()
+
+
 def main():
     db = os.path.join(WORK, "test.mdb")
     for f in (db, db + ".tmp"):
@@ -3364,6 +3515,8 @@ def main():
         notify(s.port)
         stat_activity(s.port)
         copy(s.port)
+        streaming(s)
+        top_n(s)
         review_q21(s.port)
         review_q26(s.port)
         review_q27(s.port)

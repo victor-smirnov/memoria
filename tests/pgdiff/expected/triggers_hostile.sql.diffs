@@ -1,0 +1,2 @@
+# triggers_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R7).
+45    # TG_ARGV's lower bound: 0 in PostgreSQL, 1 in the engine's arrays (P1)

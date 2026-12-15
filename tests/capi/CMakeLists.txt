@@ -17,6 +17,23 @@
 
 add_executable(memoria_capi_tests sql_capi_test.cpp)
 target_link_libraries(memoria_capi_tests PRIVATE MemoriaSqlC Catch2::Catch2WithMain)
+# A sanitizer's runtime first in the program (Core's PUBLIC options do not
+# reach it: libmsql.so links Core privately; X-R8, ASan's "runtime does not
+# come first" failed the build of build/asan and build/tsan).
+foreach(san IN ITEMS ASAN USAN TSAN)
+  if (USE_${san})
+    string(TOLOWER ${san} kind)
+    if (kind STREQUAL "asan")
+      set(flag -fsanitize=address)
+    elseif (kind STREQUAL "usan")
+      set(flag -fsanitize=undefined)
+    else()
+      set(flag -fsanitize=thread)
+    endif()
+    target_compile_options(memoria_capi_tests PRIVATE ${flag})
+    target_link_options(memoria_capi_tests PRIVATE ${flag})
+  endif()
+endforeach()
 include(Catch)
 catch_discover_tests(memoria_capi_tests
   TEST_PREFIX "capi."

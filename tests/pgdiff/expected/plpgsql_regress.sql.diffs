@@ -1,0 +1,207 @@
+# plpgsql_regress.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# test/regress/sql/plpgsql.sql as it is).
+40    # COMMENT ON: not in the engine
+41    # COMMENT ON: not in the engine
+42    # COMMENT ON: not in the engine
+270   # differs: select * from PField_v1 where pfname = 'PF0_1' order by slotname;
+271   # differs: select * from PField_v1 where pfname = 'PF0_2' order by slotname;
+294   # RETURNS record with a column definition list (F1 open)
+295   # differs: SELECT * FROM test_ret_set_rec_dyn(1500) AS (a int, b int, c int);
+296   # differs: SELECT * FROM test_ret_set_rec_dyn(5) AS (a int, b numeric, c text);
+297   # RETURNS record with a column definition list (F1 open)
+298   # differs: SELECT * FROM test_ret_rec_dyn(1500) AS (a int, b int, c int);
+299   # differs: SELECT * FROM test_ret_rec_dyn(5) AS (a int, b numeric, c text);
+302   # geometric types: not in the engine
+309   # statistics: not in the engine
+313   # statistics: not in the engine
+315   # ranges and multiranges: not in the engine
+316   # ranges and multiranges: not in the engine
+317   # ranges and multiranges: not in the engine
+318   # ranges and multiranges: not in the engine
+322   # ranges and multiranges: not in the engine
+323   # ranges and multiranges: not in the engine
+324   # ranges and multiranges: not in the engine
+325   # ranges and multiranges: not in the engine
+326   # ranges and multiranges: not in the engine
+327   # ranges and multiranges: not in the engine
+328   # ranges and multiranges: not in the engine
+329   # ranges and multiranges: not in the engine
+332   # geometric types: not in the engine
+333   # geometric types: not in the engine
+339   # differs: select * from f1(42);
+342   # differs: select * from f1(42);
+345   # differs: select * from f1(42);
+358   # ranges and multiranges: not in the engine
+359   # ranges and multiranges: not in the engine
+360   # ranges and multiranges: not in the engine
+361   # ranges and multiranges: not in the engine
+432   # composite types and domains: not in the engine
+433   # RETURNS record with a column definition list (F1 open)
+434   # differs: select execute_into_test('eifoo');
+436   # differs: drop type eitype cascade;
+514   # extra_warnings for cursor arguments (F6 open)
+518   # differs: select shadowtest(1);
+562   # composite types and domains: not in the engine
+563   # composite types and domains: not in the engine
+564   # differs: select * from ret_query2(8);
+574   # WHERE CURRENT OF: not in the engine (F6 open)
+575   # follows 574
+576   # follows 574
+577   # WHERE CURRENT OF: not in the engine (F6 open)
+578   # follows 577
+579   # follows 577
+591   # differs: select * from returnqueryf();
+593   # differs: select * from returnqueryf();
+595   # differs: select * from returnqueryf();
+598   # composite types and domains: not in the engine
+599   # composite types and domains: not in the engine
+600   # differs: select compos();
+601   # composite types and domains: not in the engine
+602   # differs: select compos();
+603   # composite types and domains: not in the engine
+604   # differs: select compos();
+605   # composite types and domains: not in the engine
+606   # differs: select compos();
+607   # composite types and domains: not in the engine
+608   # differs: select compos();
+609   # differs: drop function compos();
+610   # RETURNS record with a column definition list (F1 open)
+611   # differs: select composrec();
+612   # RETURNS record with a column definition list (F1 open)
+613   # differs: select composrec();
+614   # differs: drop function composrec();
+615   # composite types and domains: not in the engine
+616   # differs: select * from compos();
+617   # differs: drop function compos();
+618   # composite types and domains: not in the engine
+619   # differs: select compos();
+620   # composite types and domains: not in the engine
+621   # differs: select * from compos();
+622   # differs: drop function compos();
+624   # composite types and domains: not in the engine
+626   # composite types and domains: not in the engine
+628   # differs: drop type compostype;
+663   # differs: set debug_parallel_query to on;
+664   # differs: explain (verbose, costs off) select error_trap_test();
+666   # differs: reset debug_parallel_query;
+673   # differs: select stacked_diagnostics_test();
+696   # differs: create or replace function rttest()
+697   # differs: select * from rttest();
+699   # differs: select * from rttest();
+709   # differs: SELECT nonsimple_expr_test();
+722   # differs: select error2('nonexistent.stuffs');
+729   # not in the engine
+731   # differs: select cast_invoker(20150717);
+732   # differs: select cast_invoker(20150718);
+734   # differs: select cast_invoker(20150717);
+735   # differs: select cast_invoker(20150718);
+736   # differs: savepoint s1;
+737   # differs: select cast_invoker(20150718);
+738   # differs: select cast_invoker(-1);
+739   # differs: rollback to savepoint s1;
+740   # differs: select cast_invoker(20150719);
+741   # differs: select cast_invoker(20150720);
+742   # differs: commit;
+744   # differs: drop function sql_to_date(integer) cascade;
+756   # differs: select strtest();
+767   # composite types and domains: not in the engine
+768   # differs: select * from conflict_test();
+769   # composite types and domains: not in the engine
+770   # differs: select * from conflict_test();
+771   # composite types and domains: not in the engine
+772   # differs: select * from conflict_test();
+776   # differs: create or replace function unreserved_test() returns int as $$
+777   # differs: select unreserved_test();
+778   # COMMENT ON: not in the engine
+780   # composite types and domains: not in the engine
+784   # array bounds and multidimensional arrays: not in the engine
+786   # polymorphic functions (F7)
+787   # polymorphic functions (F7)
+789   # polymorphic functions (F7)
+790   # array bounds and multidimensional arrays: not in the engine
+792   # ranges and multiranges: not in the engine
+793   # array bounds and multidimensional arrays: not in the engine
+794   # array bounds and multidimensional arrays: not in the engine
+795   # composite types and domains: not in the engine
+797   # composite types and domains: not in the engine
+798   # array bounds and multidimensional arrays: not in the engine
+800   # composite types and domains: not in the engine
+801   # array bounds and multidimensional arrays: not in the engine
+803   # composite types and domains: not in the engine
+804   # array bounds and multidimensional arrays: not in the engine
+806   # differs: drop type xy_tuple;
+809   # composite types and domains: not in the engine
+810   # composite types and domains: not in the engine
+811   # composite types and domains: not in the engine
+812   # composite types and domains: not in the engine
+813   # composite types and domains: not in the engine
+814   # composite types and domains: not in the engine
+815   # differs: select testoa(1,2,3);
+816   # differs: select testoa(1,2,3);
+817   # composite types and domains: not in the engine
+818   # composite types and domains: not in the engine
+820   # differs: drop function testoa(x1 int, x2 int, x3 int);
+824   # differs: explain (verbose, costs off)
+826   # differs: explain (verbose, costs off)
+828   # differs: explain (verbose, costs off)
+847   # composite types and domains: not in the engine
+848   # differs: select current_function('foo');
+849   # differs: drop function current_function(text);
+860   # composite types and domains: not in the engine
+861   # composite types and domains: not in the engine
+862   # composite types and domains: not in the engine
+864   # composite types and domains: not in the engine
+865   # composite types and domains: not in the engine
+866   # composite types and domains: not in the engine
+870   # transition tables (F5 open)
+871   # differs: INSERT INTO transition_table_base VALUES (1, 'One'), (2, 'Two');
+872   # differs: INSERT INTO transition_table_base VALUES (3, 'Three'), (4, 'Four');
+874   # transition tables (F5 open)
+875   # differs: UPDATE transition_table_base
+876   # not in the engine
+877   # not in the engine
+878   # not in the engine
+879   # differs: CREATE FUNCTION transition_table_level1_ri_parent_del_func()
+880   # transition tables (F5 open)
+882   # transition tables (F5 open)
+883   # differs: CREATE FUNCTION transition_table_level2_ri_child_insupd_func()
+884   # transition tables (F5 open)
+885   # transition tables (F5 open)
+886   # differs: INSERT INTO transition_table_level1 (level1_no)
+887   # differs: ANALYZE transition_table_level1;
+888   # differs: INSERT INTO transition_table_level2 (level2_no, parent_no)
+889   # differs: ANALYZE transition_table_level2;
+890   # differs: INSERT INTO transition_table_status (level, node_no, status)
+891   # differs: INSERT INTO transition_table_status (level, node_no, status)
+892   # differs: ANALYZE transition_table_status;
+893   # differs: INSERT INTO transition_table_level1(level1_no)
+894   # differs: ANALYZE transition_table_level1;
+896   # transition tables (F5 open)
+897   # differs: DELETE FROM transition_table_level2
+898   # differs: DROP TRIGGER transition_table_level2_bad_usage_trigger
+899   # differs: DELETE FROM transition_table_level1
+900   # differs: UPDATE transition_table_level1 SET level1_no = -1
+901   # differs: INSERT INTO transition_table_level2 (level2_no, parent_no)
+902   # differs: UPDATE transition_table_level2 SET parent_no = 2000
+903   # differs: DELETE FROM transition_table_level1
+904   # differs: DELETE FROM transition_table_level1
+905   # differs: SELECT count(*) FROM transition_table_level1;
+906   # differs: DELETE FROM transition_table_level2
+907   # differs: SELECT count(*) FROM transition_table_level2;
+911   # transition tables (F5 open)
+913   # transition tables (F5 open)
+914   # differs: ALTER TABLE alter_table_under_transition_tables
+915   # transition tables (F5 open)
+917   # differs: UPDATE alter_table_under_transition_tables
+921   # transition tables (F5 open)
+922   # differs: UPDATE multi_test SET i = i;
+925   # partitions and inheritance: not in the engine
+926   # partitions and inheritance: not in the engine
+927   # partitions and inheritance: not in the engine
+928   # partitions and inheritance: not in the engine
+929   # partitions and inheritance: not in the engine
+930   # partitions and inheritance: not in the engine
+931   # partitions and inheritance: not in the engine
+932   # partitions and inheritance: not in the engine
+933   # partitions and inheritance: not in the engine
+934   # differs: CREATE FUNCTION fx(x WSlot) RETURNS void AS $$

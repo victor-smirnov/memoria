@@ -48,9 +48,17 @@ public:
             const uint8_t b = uint8_t(bits >> (8 * i));
             update(&b, 1);
         }
-        std::string r;
+        // The digits by a table (a std::format a byte was a quarter to a third
+        // of `ORDER BY md5(...)`'s instructions).
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string r(32, '0');
+        size_t at = 0;
         for (uint32_t v: h_) {
-            for (int i = 0; i < 4; i++) r += std::format("{:02x}", (v >> (8 * i)) & 0xFF);
+            for (int i = 0; i < 4; i++) {
+                const uint32_t b = (v >> (8 * i)) & 0xFF;
+                r[at++] = digits[b >> 4];
+                r[at++] = digits[b & 15];
+            }
         }
         return r;
     }

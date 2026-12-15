@@ -1,4 +1,3 @@
-// Copyright 2026 Victor Smirnov
 // Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,18 +23,39 @@
 
 namespace memoria::sql {
 
-// Strings made while a statement runs (a concatenation, a cast's text).
+// Strings made while a statement runs (a concatenation, a cast's text): a
+// stack with marks (docs/sql-work-mem.md, W1). An operator that gives rows in
+// a loop marks before each row's sink and releases after it: what its
+// consumers made for the row goes; one that keeps a value copies it first.
 class TextPool {
 public:
     std::string_view keep(std::string s)
     {
+        n_++;
         return std::string_view(texts_.emplace_back(std::move(s)));
     }
-    void clear() noexcept { texts_.clear(); }
-    size_t size() const noexcept { return texts_.size(); }
+    void clear() noexcept
+    {
+        texts_.clear();
+        n_ = 0;
+    }
+    size_t size() const noexcept { return n_; }
+
+    // A count, not deque::size() (about 15 instructions): marked and released
+    // around every row a SELECT's operators give.
+    size_t mark() const noexcept { return n_; }
+    // The strings kept after mark m dropped.
+    void release(size_t m) noexcept
+    {
+        while (n_ > m) {
+            texts_.pop_back();
+            n_--;
+        }
+    }
 
 private:
     std::deque<std::string> texts_;
+    size_t n_{};
+};
 };
 
-}

@@ -3,7 +3,7 @@
   id: "embedded-sql",
   title: "SQL inside a process, with PostgreSQL's dialect and wire protocol",
   status: "works",
-  reviewed: "2026-12-13",
+  reviewed: "2026-12-15",
 
   problem: "Query and change tables with SQL from inside a program, as with SQLite, in PostgreSQL's dialect, and reach the same database from other processes with PostgreSQL's drivers.",
   forces: ["SQL in the process, no server to run", "PostgreSQL's dialect, types and errors", "the same program embedded and against a server", "Memoria containers read as tables", "Datalog and incremental queries over the same engine"],
@@ -20,7 +20,7 @@
       because: "the database file is written at CHECKPOINT and when the database closes (msqld: every 60 s by default), not at each commit; a crash loses the commits since" },
     { if: "the data do not fit in memory",
       instead: "SQLite or PostgreSQL; DuckDB for analytics",
-      because: "the database is a memory store, read whole at open; hash joins, groups and sorts keep their state in memory, with no spill to disk" },
+      because: "the database is a memory store, read whole at open (sorts, hash aggregates and hash joins past work_mem spill to the session's files, but the tables stay in memory)" },
     { if: "several transactions must write at the same time",
       instead: "PostgreSQL",
       because: "the engine runs one transaction at a time (msqld's connections take turns, as SQLite's)" },
@@ -44,15 +44,15 @@
   ],
 
   anchors: {
-    "sql.database.api": "2a7bfe995289ea08",
-    "sql.database.statement": "003749a27d1be1d6",
-    "sql.storage.end_statement": "94e6d46ec79fe317",
-    "sql.storage.savepoint": "456ed00845794dae",
+    "sql.database.api": "a311a96cac5d6bfe",
+    "sql.database.statement": "0b357c43fc3b4e03",
+    "sql.storage.end_statement": "330a504dd693b114",
+    "sql.storage.savepoint": "8a4847cc077aafa6",
     "sql.capi.header": "2df28bffd4ca1b20",
     "docs.msql.transaction_lock": "db6db0127c876bc4"
   },
-  stamped_at: "79dbca850",
-  docs: ["docs/sql-engine-design.md", "docs/sql-tables-design.md", "docs/msql-design.md", "docs/sql-capi-design.md", "docs/sql-pg-compat-design.md"],
+  stamped_at: "b39372a08",
+  docs: ["docs/sql-engine-design.md", "docs/sql-tables-design.md", "docs/msql-design.md", "docs/sql-capi-design.md", "docs/sql-pg-compat-design.md", "docs/session-store-design.md"],
   examples: ["kb/examples/embedded-sql/orders.cpp"],
   related: ["versioned-kv", "store-introspection"]
 }
@@ -66,8 +66,17 @@ types, error codes and catalog are PostgreSQL's, so a program can move between t
 engine and a server by its connection string. Its tables are Memoria containers: heaps and
 indexes are B+trees of the memory copy-on-write store, and a transaction is a branch of it.
 A file can instead be an OLTP store (`Database::open(path, StoreKind::oltp)`; an existing
-file opens as the kind it is): each commit is durable, the file is the store, there are no
-savepoints (`SAVEPOINT` is `0A000`).
+file opens as the kind it is): each commit is durable, the file is the store; its savepoints
+are an undo log of the rows written after them (`ROLLBACK TO` writes each row back, about
+1.3 times its write; DDL after a savepoint makes its `ROLLBACK TO` `0A000`). A session's temporary tables are in a store of its own,
+a file in TMPDIR (msqld's `--temp-dir`) removed when the session ends; they are never in the
+database's file, and `ROLLBACK TO` a savepoint made before a temporary table was written is
+`0A000` (docs/session-store-design.md). What sorts, hash aggregates, DISTINCT, set
+operations, windows and hash joins spill past `work_mem` goes to the session's results store
+of the thread the statement runs on (a file in the same directory; a server runs a session
+on several threads, and a store is used on its own thread only, SS7): a `Vector<UBigInt>`
+an operator's partition or run, removed with it (`Database::spills_alive()` is 0 between
+statements).
 
 ## How
 
@@ -93,6 +102,15 @@ SQL's `PREPARE` / `EXECUTE` / `DEALLOCATE` work too: the session's prepared stat
 name, beside the `Statement`s a program holds. A parameter left unbound reads NULL; `exec`
 (no values come with it) refuses a statement reading `$n` with `42P02`, and a program
 running text it did not write the same way calls `Statement::require_no_params()`.
+`step()` takes a query's rows from a fiber of the session's thread that makes them a batch
+(256 rows) at a time, so memory is a batch's whatever the result's size
+(docs/session-store-design.md 7.3.3). Another statement of the session drains a query read
+in part first (SS-L8): its remaining rows are kept (past work_mem in a table of the session's
+results store, a file in the temporary directory), so a loop that runs a statement per row
+of another holds the outer result there. A SCROLL cursor's rows given go the same way. `Statement::stream(sink)`
+gives the rows as the plan makes them, keeps none and costs about 1150 fewer instructions a
+row. A sink that blocks holds a `Statement::Suspension`, and msqld
+streams this way (docs/sql-streaming-results.md).
 A `Statement` is re-planned after DDL to the table's new columns; a named `PREPARE`'s, or
 one after `Statement::fix_result_shape()` (a server whose client holds the columns'
 description), fails with `0A000` when its result's types change.
@@ -135,7 +153,9 @@ reads the committed snapshot; a transaction writes a branch of the store, begun 
 first write; `COMMIT` makes it the master, `ROLLBACK` drops it. `SAVEPOINT` commits
 the branch and branches it again, so `ROLLBACK TO` undoes everything after it, DDL
 included, without an undo log; the cost is a copy of each tree path written after a
-savepoint. A failed statement aborts the transaction (`25P02` until `ROLLBACK` or
+savepoint (that is the memory store's; an OLTP store's is the undo log above). PL/pgSQL's
+`EXCEPTION` blocks are savepoints of the same kind (docs/sql-functions-design.md, F4). A
+failed statement aborts the transaction (`25P02` until `ROLLBACK` or
 `ROLLBACK TO`), as in PostgreSQL; a caller that parses statements itself reports its
 errors with `Database::fail_transaction()`. `SET` is undone by `ROLLBACK` and `ROLLBACK TO`.
 `Database::session()` opens another session of the same database, used from the same
@@ -148,6 +168,11 @@ calls `Database::release_thread_reads()` when idle and `close_thread_reads()` be
 A session's snapshot kept between statements is its thread's: before a statement of the
 session runs on another thread, and after, `release_view()` lets it go on the thread that
 read it (one let go elsewhere aborts with a message).
+A session's work is its fiber's: a program that runs its calls in fibers of their own
+calls `Database::adopt()` (or `Statement::adopt()`) first, as the C API and msql's local
+mode do: they run a database on a home reactor of `sql::embedded`, a call per fiber, the
+caller's thread waiting (docs/session-store-design.md 7.3.8); the C API's `step` takes 256
+rows a call.
 It sees the others' commits at its next statement outside a transaction; a transaction
 block that only read commits nothing. One writer at a time: a transaction that writes holds
 the database from its first write to its end, another session's write waits (`lock_timeout`:

@@ -71,3 +71,33 @@ INSERT INTO tt_again VALUES (7);
 DISCARD ALL;
 SELECT * FROM tt_again;
 DROP TABLE tt_p;
+-- Two-phase commit (none: PostgreSQL's max_prepared_transactions = 0). A
+-- transaction that used a temporary table is refused for that first; either
+-- way the transaction ends (docs/session-store-design.md, SS5).
+CREATE TEMP TABLE tt_2pc (a int);
+BEGIN;
+SELECT a FROM tt_2pc;
+PREPARE TRANSACTION 'tt_read';
+SELECT 1;
+BEGIN;
+INSERT INTO tt_2pc VALUES (1);
+PREPARE TRANSACTION 'tt_write';
+SELECT count(*) FROM tt_2pc;
+BEGIN;
+SELECT 1;
+PREPARE TRANSACTION 'tt_none';
+PREPARE TRANSACTION 'tt_outside';
+COMMIT PREPARED 'tt_none';
+ROLLBACK PREPARED 'tt_none';
+BEGIN;
+COMMIT PREPARED 'tt_none';
+ROLLBACK;
+BEGIN;
+SELECT 1/0;
+PREPARE TRANSACTION 'tt_aborted';
+SELECT 2;
+SELECT 1 AS prepared;
+-- temp_buffers is fixed once the session's temporary tables were used.
+SET temp_buffers = 100;
+SHOW temp_buffers;
+DROP TABLE tt_2pc;

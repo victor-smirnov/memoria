@@ -188,6 +188,9 @@ struct FileDeviceOptions {
     // A partition: `create` over one that holds a file system's signature is
     // refused unless this is set.
     bool overwrite{false};
+    // No barriers (SWMRParams::no_sync): barrier() does nothing, FUA is a
+    // plain write, a new file's directory is not synced. A file only.
+    bool no_sync{false};
 };
 
 // A file through pread, pwrite, fdatasync (the barrier) and fallocate (grow);
@@ -264,6 +267,7 @@ private:
     bool read_only_{};
     bool native_fua_{};
     bool block_{};
+    bool no_sync_{};
 };
 
 // Whether `path` names a block device (a partition): the stores take one

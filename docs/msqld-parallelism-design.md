@@ -4,7 +4,7 @@ Status: draft, 2026-12-12. Decided by the user (2026-12-11): an explicit balance
 onto worker threads; long statements yield cooperatively; the writer on a dedicated worker,
 reached through a queue; admission control; NOTIFY, pg_stat_activity, cancel and the cache work
 across workers. Decided by the user (2026-12-12): msqld moves from the memory store to
-SWMRStore / OLTPStore (section P0), no savepoints there for now; the block cache is one per
+SWMRStore / OLTPStore (section P0), no savepoints there for now (since 2026-12-15 they are an undo log, docs/sql-functions-design.md F4); the block cache is one per
 NUMA node, branch blocks replicated across nodes, tasks bound to nodes dynamically (P3, Q1).
 Proposed here, not yet decided: everything marked
 **(proposed)**.
@@ -743,6 +743,11 @@ the writer, durability).
     132813 with 4, 136407 with 16 (32 clients: 139367). A point query touches a few blocks
     and rarely suspends, so the concurrency does not evict; no cap by default, the option
     stays for long reads.
+  - Connections (X-R7, docs/system-review.md): `--max-connections N` (default 100, as
+    PostgreSQL's `max_connections`; `SHOW max_connections`). A connection past N is
+    refused at its startup with 53300 "sorry, too many clients already", before it
+    authenticates, so the server does not run out of descriptors. Each session holds a
+    socket, and each thread's read context holds a file per database.
   - `pg_catalog.msql_workers(cpu, domain, home, sessions, busy, running, queued)`.
   - **Found on the way (P3.2's):** a NOTIFY from another thread whose wake ran while the
     listener was busy after its ReadyForQuery (before it read again) waited for the

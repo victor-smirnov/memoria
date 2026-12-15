@@ -523,6 +523,11 @@ TEST_CASE("oltp read context: bounds changed under readers and inside a write (b
             std::lock_guard lk(fm);
             if (!failure.empty()) break;
         }
+        // The highest version a reader may see: this one's commit is
+        // published to the hub inside write(), before it returns (a reader
+        // saw it before `written` was raised after: "a version not written",
+        // once under a full ctest's load).
+        written = v;
         value_or_throw(store->write([&](auto& snp) {
             snp.set_consistency_point(ConsistencyPoint::YES);
             auto map = find<MapT>(snp, id);
@@ -534,7 +539,6 @@ TEST_CASE("oltp read context: bounds changed under readers and inside a write (b
                 }
             }
         }));
-        written = v;
         store->set_cache_bounds(OLTPCacheBounds{.writer = sizes[rng() % 5] + (1 << 20),
                                                 .domain = sizes[rng() % 5] + 4096, .reader = sizes[rng() % 5] + 4096});
         const int64_t r0 = reads.load();

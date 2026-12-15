@@ -95,6 +95,13 @@ public:
 
     ~HistoryTree()
     {
+        release_all();
+    }
+
+    // Lets every descriptor go: each one is deleted when its last holder
+    // releases it (an attached one never is). Under the history mutex.
+    void release_all()
+    {
         for (const auto& entry: snapshots_) {
             entry.second->set_new();
         }
@@ -105,6 +112,23 @@ public:
         for (const auto& entry: snapshots_) {
             entry.second->detach_from_tree();
         }
+    }
+
+    // X-R10: a read context's store opened at a consistency point that is
+    // not the published one (the writer's next, written but not yet
+    // published, or one rolled back) starts again at the published one.
+    // Attached after the other, it made two descriptors of one snapshot
+    // when the context later followed it: the map kept one, the other one's
+    // last holder found it attached and it was never deleted. No reader
+    // holds a snapshot yet.
+    void restart_at(CDescrPtr consistency_point)
+    {
+        release_all();
+        eviction_queue_.clear();
+        snapshots_.clear();
+        branch_heads_.clear();
+        root_ = head_ = consistency_point1_ = consistency_point2_ = CDescrPtr{};
+        load_consistency_point(std::move(consistency_point));
     }
 
     template <typename... Args>

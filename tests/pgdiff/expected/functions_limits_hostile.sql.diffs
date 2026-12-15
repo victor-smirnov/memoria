@@ -1,0 +1,2 @@
+# functions_limits_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R10).
+32    # statement_timeout in a PL/pgSQL loop: the engine notices it at the LOOP statement, PostgreSQL in the assignment's expression

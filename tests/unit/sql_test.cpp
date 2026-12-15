@@ -1188,9 +1188,13 @@ TEST_CASE("sql: a database in an OLTP store (P0)", "[sql][oltp]")
         // A rolled back block leaves nothing; a committed one is the file's.
         exec(db, "BEGIN; INSERT INTO t VALUES (3, 'c'); DELETE FROM t WHERE x = 1; ROLLBACK");
         exec(db, "BEGIN; UPDATE t SET s = 'bb' WHERE x = 2; INSERT INTO t VALUES (4, 'd'); COMMIT");
-        // No savepoints: 0A000, the block aborted.
-        exec(db, "BEGIN; INSERT INTO t VALUES (5, 'e')");
-        CHECK(error_of(db, "SAVEPOINT s").first == "0A000");
+        // Savepoints by the undo log (F4): the rows after one undone; DDL
+        // after one makes its ROLLBACK TO 0A000, the block aborted.
+        exec(db, "BEGIN; INSERT INTO t VALUES (5, 'e'); SAVEPOINT s; INSERT INTO t VALUES (50, 'x'); DELETE FROM t WHERE x = 2");
+        exec(db, "ROLLBACK TO s");
+        CHECK(rows(db, "SELECT count(*), sum(x) FROM t") == std::vector<std::string>{"4|12"});
+        exec(db, "SAVEPOINT u; CREATE TABLE z(a int)");
+        CHECK(error_of(db, "ROLLBACK TO u").first == "0A000");
         CHECK(error_of(db, "SELECT 1").first == "25P02");
         exec(db, "ROLLBACK");
         // A block that read first writes on the head.

@@ -87,8 +87,8 @@ Database open_kind(const TempFile& f, StoreKind kind)
 
 void laws(Database& db)
 {
-    // An OLTP store has no savepoints (the memory store's tests run on one
-    // too: ctest's oltp.sql).
+    // Savepoints: both stores have them (an OLTP store's since F4); the
+    // probe stays for a store without.
     exec(db, "BEGIN");
     const bool savepoints = bool(db.exec("SAVEPOINT probe"));
     exec(db, "ROLLBACK");

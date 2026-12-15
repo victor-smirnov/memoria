@@ -26,11 +26,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <memoria/sql/dense_key.hpp>
 #include <memoria/sql/inspect.hpp>
 #include <memoria/sql/dense_row.hpp>
 #include <memoria/store/internal/writer.hpp>
 #include "temporal_cells.hpp"
+#include "settings.hpp"
 
 #include <memoria/sql/parser.hpp>
 
@@ -48,6 +50,9 @@
 #include <memoria/api/map/map_writ.hpp>
 #include <memoria/api/multimap/multimap_api.hpp>
 #include <memoria/api/set/set_api.hpp>
+#include <memoria/api/vector/vector_api.hpp>
+#include <memoria/api/common/frame.hpp>
+#include "spill.hpp"
 #include <memoria/api/store/memory_store_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/fibers/condition_variable.hpp>
@@ -124,6 +129,12 @@ struct ObjDoc {
     // (pairs, flat): Sequence::owner, defaults (SQ2).
     std::vector<uint64_t> owner;
     std::vector<uint64_t> defaults;
+    // FK1: a foreign key's definition (fk_ints()): its options, then the
+    // child's and the parent's attnums, then ON DELETE SET's.
+    std::vector<uint64_t> fk;
+    // F5: a trigger's (trigger_ints()): timing, events, row, enabled, n, n attnums
+    // (UPDATE OF); its WHEN and arguments are its SQL's (read at the load).
+    std::vector<uint64_t> trig;
     // A relation's keys' PostgreSQL OIDs (its row type, constraints,
     // defaults: Catalog::key_oids): (kind, OID) pairs, flat, and their names,
     // each "<length>:<name>".
@@ -195,6 +206,24 @@ int Table::find(std::string_view col) const noexcept
 
 namespace {
 thread_local const char* stack_top = nullptr;
+thread_local const char* stack_low = nullptr;   // the stack's end plus StackReserve; null: unknown
+// What stack_too_deep() compares with, one thread-local read on the hot path
+// (X-R10: a second one, stack_low, cost 28 instructions a row of a probe in
+// libmsql's dynamic TLS): the higher of stack_top - MaxStackDepth and
+// stack_low; null outside a statement.
+thread_local const char* stack_floor = nullptr;
+
+void set_stack_bounds(const char* top, const char* low) noexcept
+{
+    stack_top = top;
+    stack_low = low;
+    if (!top) {
+        stack_floor = nullptr;
+        return;
+    }
+    const char* floor = uintptr_t(top) > MaxStackDepth ? top - MaxStackDepth : nullptr;
+    stack_floor = low && low > floor ? low : floor;
+}
 // The thread's statement lock (P4) and the fiber holding it: a fiber that
 // does not hold it waits at its outermost anchor (another fiber's statement
 // may be suspended inside the store, its anchor still set).
@@ -207,9 +236,24 @@ bool holds_statement_lock() noexcept
     return statement_held && statement_owner == fibers::this_fiber::get_id();
 }
 
+// The thread's lock, freed when the thread ends (X-R8: it was left, 32 bytes
+// a thread, so a program of short-lived threads calling the C API leaked
+// without bound). Made at the thread's first statement, after its fiber
+// scheduler: destroyed before it.
+struct StatementLockOwner {
+    ~StatementLockOwner()
+    {
+        delete statement_lock;
+        statement_lock = nullptr;
+    }
+};
+
 fibers::mutex& the_statement_lock()
 {
-    if (!statement_lock) statement_lock = new fibers::mutex();   // the thread's, for its life
+    if (!statement_lock) {
+        thread_local StatementLockOwner owner;
+        statement_lock = new fibers::mutex();
+    }
     return *statement_lock;
 }
 }
@@ -223,24 +267,29 @@ StackAnchor::StackAnchor() noexcept
         locked_ = true;
     }
     prev_ = stack_top;
-    if (!stack_top) stack_top = static_cast<const char*>(__builtin_frame_address(0));
+    prev_low_ = stack_low;
+    if (!stack_top) {
+        const auto* top = static_cast<const char*>(__builtin_frame_address(0));
+        const auto* end = static_cast<const char*>(fibers::this_fiber::stack_limit());
+        set_stack_bounds(top, !end ? nullptr : size_t(top - end) > StackReserve ? end + StackReserve : top);
+    }
 }
 
 StackAnchor::~StackAnchor() noexcept
 {
-    stack_top = prev_;
+    set_stack_bounds(prev_, prev_low_);
     if (locked_) {
         statement_held = false;
         the_statement_lock().unlock();
     }
 }
 
-StackSuspend::StackSuspend() noexcept: saved_(stack_top), locked_(holds_statement_lock())
+StackSuspend::StackSuspend() noexcept: saved_(stack_top), saved_low_(stack_low), locked_(holds_statement_lock())
 {
     std::tie(session_, storage_) = session_scope_state();
     float_digits_ = extra_float_digits();
     regex_ = pgre_raw::suspend_regex_state();
-    stack_top = nullptr;
+    set_stack_bounds(nullptr, nullptr);
     if (locked_) {
         statement_held = false;
         the_statement_lock().unlock();
@@ -254,7 +303,7 @@ StackSuspend::~StackSuspend() noexcept
         statement_owner = fibers::this_fiber::get_id();
         statement_held = true;
     }
-    stack_top = saved_;
+    set_stack_bounds(saved_, saved_low_);   // another fiber's statement set its own meanwhile
     set_session_scope_state(session_, storage_);
     set_extra_float_digits(float_digits_);
     pgre_raw::resume_regex_state(std::move(regex_));
@@ -263,21 +312,49 @@ StackSuspend::~StackSuspend() noexcept
 bool stack_too_deep() noexcept
 {
     const char* here = static_cast<const char*>(__builtin_frame_address(0));
-    return stack_top && here < stack_top && size_t(stack_top - here) > MaxStackDepth;
+    // Below the floor; a frame on another fiber's stack above this one's is
+    // not checked, as before (here > stack_top).
+    return uintptr_t(here) < uintptr_t(stack_floor);
+}
+
+// Bytes of stack left above the reserve; SIZE_MAX outside a statement or
+// where the stack's end is not known.
+static size_t stack_left() noexcept
+{
+    const char* here = static_cast<const char*>(__builtin_frame_address(0));
+    if (!stack_top || !stack_low || here > stack_top) return SIZE_MAX;
+    return here > stack_low ? size_t(here - stack_low) : 0;
 }
 
 Unexpected stack_depth_error()
 {
-    return sql_error_detail("54001", "stack depth limit exceeded",
-                            std::format("The statement nests deeper than {} kB of stack.", MaxStackDepth / 1024));
+    // PostgreSQL's check_stack_depth's message (K-R7).
+    return sql_error_detail_hint("54001", "stack depth limit exceeded", "",
+                                 std::format("Increase the configuration parameter \"max_stack_depth\" (currently {}kB), after ensuring "
+                                             "the platform's stack depth limit is adequate.", MaxStackDepth / 1024));
 }
+
+// A statement's stack while it is parsed (X-R10, measured with ulimit -s on
+// msql, the deepest constructs: a parenthesis 24 kB a level, CASE ... END 49
+// kB a level of three, the rest about 60 kB; build/asan 111 kB, 224 kB and
+// 190 kB; a subquery 129 kB), with a margin.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr size_t ParseBaseStack = size_t(256) << 10;
+constexpr size_t ParseLevelStack = size_t(160) << 10;
+#else
+constexpr size_t ParseBaseStack = size_t(96) << 10;
+constexpr size_t ParseLevelStack = size_t(32) << 10;
+#endif
 
 Expected<void> check_nesting(std::string_view src)
 {
     // The parser's recursion: a level a parenthesis, a bracket, a prefix
     // operator (NOT, unary + - ~) not followed yet by its operand.
     constexpr int MaxNesting = 200;
-    int depth = 0, prefix = 0, worst = 0;
+    // X-R10: CASE ... END nests without a parenthesis (3000 of them killed
+    // the server), a level of two: the parser's frames for one are twice a
+    // parenthesis' (measured, docs/system-review.md X-R10).
+    int depth = 0, prefix = 0, worst = 0, cases = 0;
     bool operand_next = true;   // an operator now is a prefix one
     const size_t n = src.size();
     for (size_t i = 0; i < n;) {
@@ -348,6 +425,20 @@ Expected<void> check_nesting(std::string_view src)
             std::string w(src.substr(i, j - i));
             for (auto& ch: w) ch = char(std::tolower(uint8_t(ch)));
             i = j;
+            if (w == "case") {
+                depth += 2;
+                cases++;
+                worst = std::max(worst, depth + prefix);
+                operand_next = true;
+                continue;
+            }
+            if (w == "end" && cases > 0) {
+                depth = std::max(0, depth - 2);
+                cases--;
+                operand_next = false;
+                prefix = 0;
+                continue;
+            }
             if (w == "not" && operand_next) {
                 prefix++;
                 worst = std::max(worst, depth + prefix);
@@ -377,13 +468,23 @@ Expected<void> check_nesting(std::string_view src)
             continue;
         }
         if (!std::isspace(uint8_t(c))) operand_next = true;
-        if (c == ';') { depth = 0; prefix = 0; }
+        if (c == ';') { depth = 0; prefix = 0; cases = 0; }
         i++;
         if (worst > MaxNesting) break;
     }
     if (worst > MaxNesting) {
         return sql_error_detail("54001", "stack depth limit exceeded",
                                 std::format("The statement nests deeper than {} levels.", MaxNesting));
+    }
+    // The parser's recursion checks no stack (a generated parser): a level's
+    // frames, measured on the deepest construct (CASE, per level of two), and
+    // the stack left decide before it starts. A fiber's 8 MiB take about 200
+    // levels; a thread's of 1 MiB about 30, and fail with this, not a crash.
+    const size_t need = ParseBaseStack + size_t(worst) * ParseLevelStack;
+    if (const size_t left = stack_left(); need > left) {
+        return sql_error_detail("54001", "stack depth limit exceeded",
+                                std::format("The statement nests {} levels: its parse needs about {} kB of stack, {} kB are left.",
+                                            worst, need / 1024, left / 1024));
     }
     return {};
 }
@@ -398,6 +499,8 @@ Unexpected sql_error(std::string_view state, std::string message)
 constexpr std::string_view DetailMark = "\nDETAIL:  ";
 constexpr std::string_view HintMark = "\nHINT:  ";
 constexpr std::string_view ContextMark = "\nCONTEXT:  ";
+// "N:text": the internal query and its position (before the CONTEXT).
+constexpr std::string_view QueryMark = "\nQUERY:  ";
 
 Unexpected sql_error_detail(std::string_view state, std::string message, std::string_view detail)
 {
@@ -469,7 +572,7 @@ std::string sql_field(const Error& e, std::string_view mark)
     const auto f = text.find(mark);
     if (f == std::string::npos || f > t.at) return {};
     size_t end = t.at;
-    for (auto m: {DetailMark, HintMark, ContextMark}) {
+    for (auto m: {DetailMark, HintMark, QueryMark, ContextMark}) {
         if (const auto n = text.find(m, f + mark.size()); n != std::string::npos && n < end) end = n;
     }
     return text.substr(f + mark.size(), end - f - mark.size());
@@ -483,7 +586,7 @@ std::string sql_message(const Error& e)
     const auto t = sql_tail(text);
     if (t.at != std::string::npos) {
         text.resize(t.at);
-        for (auto m: {DetailMark, HintMark, ContextMark}) {
+        for (auto m: {DetailMark, HintMark, QueryMark, ContextMark}) {
             if (const auto d = text.find(m); d != std::string::npos) text.resize(d);
         }
     }
@@ -494,10 +597,36 @@ std::string sql_detail(const Error& e) { return sql_field(e, DetailMark); }
 std::string sql_hint(const Error& e) { return sql_field(e, HintMark); }
 std::string sql_context(const Error& e) { return sql_field(e, ContextMark); }
 
+std::string sql_internal_query(const Error& e)
+{
+    const std::string f = sql_field(e, QueryMark);
+    const auto c = f.find(':');
+    return c == std::string::npos ? std::string() : f.substr(c + 1);
+}
+
+int sql_internal_position(const Error& e)
+{
+    const std::string f = sql_field(e, QueryMark);
+    return f.empty() ? 0 : std::atoi(f.c_str());
+}
+
+bool has_sqlstate(const Error& e)
+{
+    return sql_tail(to_string(e)).at != std::string::npos;
+}
+
 std::string sqlstate(const Error& e)
 {
     const auto t = sql_tail(to_string(e));
-    return t.at == std::string::npos ? std::string("XX000") : t.state;
+    if (t.at != std::string::npos) return t.state;
+    // A store's error (X-R7: a full disk at a commit was XX000): its code's
+    // PostgreSQL class, as errcode_for_file_access and the checksums' have it.
+    switch (error_code(e)) {
+        case ErrorCode::OUT_OF_SPACE: return "53100";   // disk_full
+        case ErrorCode::IO: return "58030";             // io_error
+        case ErrorCode::CORRUPT_DATA: return "XX001";   // data_corrupted
+        default: return "XX000";
+    }
 }
 
 int sql_position(const Error& e)
@@ -515,11 +644,33 @@ int pg_error_position(const Error& e, std::string_view text, size_t offset)
     return chars;
 }
 
+namespace {
+
+Error error_of_fields(const Error& e, std::string_view query_field, std::string_view context, std::string_view tail)
+{
+    const std::string detail = sql_detail(e), hint = sql_hint(e);
+    return make_error(ErrorCode::INVALID_ARGUMENT, "{}{}{}{}{}{}{}{}{}{}", sql_message(e), detail.empty() ? "" : DetailMark, detail,
+                      hint.empty() ? "" : HintMark, hint, query_field.empty() ? "" : QueryMark, query_field,
+                      context.empty() ? "" : ContextMark, context, tail);
+}
+
+}
+
 Error with_context(Error&& e, std::string_view context)
 {
     const std::string own = sql_context(e);
     const std::string all = own.empty() ? std::string(context) : own + "\n" + std::string(context);
-    return std::move(sql_error_fields(sqlstate(e), sql_message(e), sql_detail(e), sql_hint(e), all).error());
+    return error_of_fields(e, sql_field(e, QueryMark), all, std::format(" (SQLSTATE {})", sqlstate(e)));
+}
+
+Error with_query(Error&& e, std::string_view query, int shift)
+{
+    const int p = sql_position(e);
+    if (p <= 0 || !sql_field(e, QueryMark).empty()) return std::move(e);
+    const size_t end = std::min(query.size(), size_t(std::max(0, p - 1 - shift)));
+    int chars = 1;
+    for (size_t i = 0; i < end; i++) chars += (uint8_t(query[i]) & 0xC0) != 0x80;
+    return error_of_fields(e, std::format("{}:{}", chars, query), sql_context(e), std::format(" (SQLSTATE {} at none)", sqlstate(e)));
 }
 
 Error with_position(Error&& e, uint32_t pos)
@@ -527,6 +678,14 @@ Error with_position(Error&& e, uint32_t pos)
     const std::string text = to_string(e);
     const auto t = sql_tail(text);
     if (t.at == std::string::npos || t.position || t.unplaced) return std::move(e);
+    return make_error(error_code(e), "{} (SQLSTATE {} at {})", text.substr(0, t.at), t.state, pos);
+}
+
+Error repositioned(Error&& e, uint32_t pos)
+{
+    const std::string text = to_string(e);
+    const auto t = sql_tail(text);
+    if (t.at == std::string::npos) return std::move(e);
     return make_error(error_code(e), "{} (SQLSTATE {} at {})", text.substr(0, t.at), t.state, pos);
 }
 
@@ -552,6 +711,7 @@ struct Catalog {
     std::map<std::string, View, std::less<>> views;
     std::map<std::string, uint64_t, std::less<>> schemas;   // name: OID
     std::map<std::string, std::shared_ptr<const Sequence>, std::less<>> sequences;
+    std::map<uint64_t, std::shared_ptr<const Function>> functions;   // by RID (docs/sql-functions-design.md)
     uint64_t next_ctr{FirstCtr};
     // PostgreSQL's OIDs: the objects' (their documents'); their keys' (row
     // types, constraints, defaults: given at the commit that made them,
@@ -569,6 +729,333 @@ struct Catalog {
     // number, and its next write failed with 40001).
     uint64_t generation{};
 };
+
+// ---- a session's store (docs/session-store-design.md, SS-1, SS-2)
+
+// The numbers of a session's temporary relations: their objects' RIDs and
+// their containers' are from here on (a database's never reach it), so a
+// number says which store has it.
+constexpr uint64_t TempBase = uint64_t(1) << 48;
+constexpr bool temp_id(uint64_t n) noexcept { return n >= TempBase; }
+
+namespace {
+
+std::mutex temp_dir_mutex;
+std::string temp_dir_set;
+
+std::string session_dir()
+{
+    std::lock_guard lk(temp_dir_mutex);
+    if (!temp_dir_set.empty()) return temp_dir_set;
+    const char* d = std::getenv("TMPDIR");
+    return d && *d ? d : "/tmp";
+}
+
+constexpr std::string_view SessionFilePrefix = "msql-session-";
+
+// A session store's file of a process: its pid, else none.
+std::optional<pid_t> session_file_pid(std::string_view name)
+{
+    if (!name.starts_with(SessionFilePrefix) || !name.ends_with(".mma")) return std::nullopt;
+    name.remove_prefix(SessionFilePrefix.size());
+    const auto dash = name.find('-');
+    if (dash == 0 || dash == std::string_view::npos) return std::nullopt;
+    pid_t pid = 0;
+    for (char c: name.substr(0, dash)) {
+        if (c < '0' || c > '9' || pid > 100000000) return std::nullopt;
+        pid = pid * 10 + (c - '0');
+    }
+    return pid;
+}
+
+}
+
+// A session's own OLTP store (SS-1): made at its first temporary relation,
+// in the sessions' directory, never durable (no consistency point: its
+// blocks reach the file only when its cache evicts them), its file removed
+// when the session ends. Only its session uses it.
+struct SessionStore {
+    SharedPtr<IOLTPStore<P>> store;
+    std::string path;
+    // The transaction's writer, from its first temporary write; the last
+    // commit read, from its first temporary read.
+    SharedPtr<ISWMRStoreWritableSnapshot<P>> writer;
+    SharedPtr<ISWMRStoreReadOnlySnapshot<P>> view;
+    // The catalog's containers of the snapshot read (the writer's, else the view's).
+    CtrSharedPtr<ICtrApi<Objects, P>> objects;
+    CtrSharedPtr<ICtrApi<Names, P>> names;
+    CtrSharedPtr<ICtrApi<Depends, P>> depends;
+    bool found_on_writer{};
+    // The next container's number; the session's PostgreSQL OIDs (a range
+    // of 2^20 above 2^31, the database's counter far below it). Not rolled
+    // back: a number is not given twice.
+    uint64_t next_ctr{TempBase + 4};
+    uint32_t pg_first{}, pg_end{}, next_pg{};
+    // The temporary writes made (statements' calls): a savepoint's ROLLBACK
+    // TO past one is refused (SS-2).
+    uint64_t writes{};
+    // The committed temporary part of the catalog: the session's relations,
+    // their schema, their OIDs (none: no relation).
+    std::shared_ptr<const Catalog> committed;
+
+    ~SessionStore()
+    {
+        objects.reset();
+        names.reset();
+        depends.reset();
+        auto r = catch_as_error([&]{
+            if (writer && writer->is_active()) store::internal::rollback(writer);
+            writer.reset();
+            view.reset();
+            if (store) store->close();
+            store.reset();
+        });
+        (void)r;
+        if (!path.empty()) ::unlink(path.c_str());
+    }
+};
+
+void Storage::set_temp_dir(std::string dir)
+{
+    std::lock_guard lk(temp_dir_mutex);
+    temp_dir_set = std::move(dir);
+}
+
+namespace {
+
+using SpillWords = Vector<UBigInt>;
+
+// SS6d (docs/session-store-design.md 7.3.4): a session's store of the rows
+// that outlive their statement (a cursor's, a drained query's), one a
+// thread; its writer begun once, never committed. SS7 (8.3): the spills of
+// the statements run on its thread too (a store is used on the thread that
+// made it only; a session runs on several, P3.2).
+struct ResultsStore {
+    SharedPtr<IOLTPStore<P>> store;
+    std::string path;
+    SharedPtr<ISWMRStoreWritableSnapshot<P>> writer;
+    std::thread::id thread;
+    uint64_t next_ctr{16};
+    uint64_t alive{};
+    // The spills alive (SS-L6: none at a statement's end) and made.
+    uint64_t spills{};
+    uint64_t spills_made{};
+
+    ~ResultsStore()
+    {
+        auto r = catch_as_error([&]{
+            if (writer && writer->is_active()) store::internal::rollback(writer);
+            writer.reset();
+            if (store) store->close();
+            store.reset();
+        });
+        (void)r;
+        if (!path.empty()) ::unlink(path.c_str());
+    }
+};
+
+// T-R3 (docs/session-store-review.md): a write to a results store that
+// failed (a full disk; its writer then can only be rolled back, and the
+// store is retired, Impl::results_store()): the user's terms, the store's
+// error as the detail.
+Unexpected results_write_error(const ResultsStore& s, const Error& e)
+{
+    return sql_error_detail_hint(sqlstate(e),
+        std::format("could not write to the session's store \"{}\"", s.path),
+        to_string(e),
+        "The spills of operators past work_mem and the rows cursors keep are written there: free space in its "
+        "directory (msqld's --temp-dir, else TMPDIR), or raise work_mem.");
+}
+
+class HeapTable final: public RowTable {
+public:
+    HeapTable(ResultsStore& s, uint64_t n, CtrSharedPtr<ICtrApi<Multimap<RowId, UTinyInt>, P>> ctr):
+        s_(&s), n_(n), ctr_(std::move(ctr))
+    {
+        s_->alive++;
+    }
+
+    ~HeapTable() override
+    {
+        ctr_.reset();
+        auto r = catch_as_error([&]{
+            if (s_->writer && s_->writer->is_active()) {
+                memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(s_->writer)->drop_ctr(ctr_id(n_));
+            }
+        });
+        (void)r;
+        s_->alive--;
+    }
+
+    Expected<void> append(size_t n, const std::function<std::span<const uint8_t> (size_t)>& row_at) override
+    {
+        if (n == 0) return {};
+        size_t i = 0;
+        auto r = catch_as_error([&]{
+            return ctr_->append_rows([&](auto& buff) {
+                for (size_t k = 0; k < 256 && i < n; k++, i++) {
+                    const auto b = row_at(i);
+                    buff.add_row(Span<const uint8_t>(b.data(), b.size()));
+                }
+                return i == n;
+            });
+        });
+        if (!r) return results_write_error(*s_, r.error());
+        const uint64_t rid = *r;
+        if (size_ == 0) first_ = rid;
+        size_ += n;
+        return {};
+    }
+
+    Expected<void> read(uint64_t i, std::string& out) override
+    {
+        out.clear();
+        return catch_as_error([&]{
+            ctr_->read(first_ + i, [&](Span<const uint8_t> b) { out.append(reinterpret_cast<const char*>(b.data()), b.size()); });
+        });
+    }
+
+    Expected<void> scan(uint64_t from, uint64_t n, const std::function<void (std::span<const uint8_t>)>& fn) override
+    {
+        if (n == 0) return {};
+        uint64_t left = n;
+        return catch_as_error([&]{
+            ctr_->scan(first_ + from, [&](auto, Span<const uint8_t> b) {
+                fn(std::span<const uint8_t>(b.data(), b.size()));
+                return --left > 0;
+            });
+        });
+    }
+
+    uint64_t size() const noexcept override { return size_; }
+
+private:
+    ResultsStore* s_;
+    uint64_t n_;
+    CtrSharedPtr<ICtrApi<Multimap<RowId, UTinyInt>, P>> ctr_;
+    uint64_t first_{}, size_{};
+};
+
+// SS6 (docs/session-store-design.md): a spill's Vector<UBigInt>; SS7 (8.3):
+// in the writer of the results store of the thread the statement runs on
+// (never committed), dropped with the spill (SS-L6).
+class SpillVector final: public SpillCtr {
+public:
+    SpillVector(ResultsStore& s, uint64_t n, CtrSharedPtr<ICtrApi<SpillWords, P>> ctr):
+        s_(&s), n_(n), ctr_(std::move(ctr))
+    {
+        s_->spills++;
+        s_->spills_made++;
+    }
+
+    ~SpillVector() override
+    {
+        ctr_.reset();
+        auto r = catch_as_error([&]{
+            if (s_->writer && s_->writer->is_active()) {
+                memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(s_->writer)->drop_ctr(ctr_id(n_));
+            }
+        });
+        (void)r;
+        s_->spills--;
+    }
+
+    Expected<void> append(std::span<const uint64_t> words) override
+    {
+        auto r = catch_as_error([&]{
+            ctr_->append(Span<const uint64_t>(words.data(), words.size()));
+        });
+        if (!r) return results_write_error(*s_, r.error());
+        return {};
+    }
+
+    class Reader final: public Cursor {
+    public:
+        Reader(CtrSharedPtr<ICtrApi<SpillWords, P>> ctr, uint64_t at): ctr_(std::move(ctr)), at_(at) {}
+
+        Expected<bool> next(std::span<const uint64_t>& piece) override
+        {
+            return catch_as_error([&]() -> bool {
+                size_t skip = 0;
+                if (!started_) {
+                    started_ = true;
+                    if (at_ >= uint64_t(ctr_->size())) return false;
+                    chunk_ = ctr_->seek_entry(int64_t(at_));
+                    if (!chunk_) return false;
+                    skip = chunk_->entry_offset_in_chunk();
+                }
+                else {
+                    if (!chunk_) return false;
+                    chunk_ = chunk_->next_chunk();
+                    if (!chunk_) return false;
+                }
+                frame_ = Frame<SpillWords>::make(Frame<SpillWords>::request_all(), [&](FrameRequest r, FrameABI& abi) {
+                    chunk_->export_frame(r, abi);
+                });
+                const auto values = frame_.template column<"value">();
+                const size_t len = size_t(values.end() - values.begin());
+                const uint64_t* p = len ? &*values.begin() : nullptr;
+                piece = std::span<const uint64_t>(p + skip, len - skip);
+                return true;
+            });
+        }
+
+    private:
+        CtrSharedPtr<ICtrApi<SpillWords, P>> ctr_;
+        uint64_t at_;
+        bool started_{};
+        IterSharedPtr<CollectionChunk<UBigInt, P>> chunk_;
+        Frame<SpillWords> frame_;
+    };
+
+    Expected<std::unique_ptr<Cursor>> read_from(uint64_t word) override
+    {
+        return std::unique_ptr<Cursor>(std::make_unique<Reader>(ctr_, word));
+    }
+
+private:
+    ResultsStore* s_;
+    uint64_t n_;
+    CtrSharedPtr<ICtrApi<SpillWords, P>> ctr_;
+};
+
+}
+
+std::string Storage::temp_dir()
+{
+    return session_dir();
+}
+
+// A session's files are its stores', each flock()ed by its store while open.
+// T-R8 (docs/session-store-review.md): a file is removed when its lock is
+// free (no process has its store open) and either its pid is not alive here
+// or it is older than DeadFileAge. Its pid alone was trusted: a process of
+// another pid namespace sharing the directory looked dead (its live file was
+// removed), and a dead process's pid taken by another kept its files.
+// The age keeps a store's file between its creation and its lock.
+size_t Storage::remove_dead_session_files(const std::string& dir)
+{
+    constexpr int64_t DeadFileAge = 10;   // seconds
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& e: std::filesystem::directory_iterator(dir, ec)) {
+        const auto name = e.path().filename().string();
+        const auto pid = session_file_pid(name);
+        if (!pid || *pid == ::getpid()) continue;
+        const int fd = ::open(e.path().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {   // open by a live store
+            ::close(fd);
+            continue;
+        }
+        struct stat st{};
+        const bool old = ::fstat(fd, &st) == 0 && int64_t(::time(nullptr)) - int64_t(st.st_mtime) > DeadFileAge;
+        const bool alive = ::kill(*pid, 0) == 0 || errno == EPERM;
+        if ((old || !alive) && ::unlink(e.path().c_str()) == 0) n++;
+        ::close(fd);
+    }
+    return n;
+}
 
 struct Storage::Shared {
     IMemoryStorePtr<P> store;
@@ -599,6 +1086,10 @@ struct Storage::Shared {
     // the store freed their blocks twice).
     // The branches on the master last branched from are counted apart (a
     // statement's branch and its end: no map's lookup).
+    // X-R10: under branches_mutex. A memory database's sessions may be of
+    // threads (the others wait as threads, P0): TSan found two threads'
+    // statements ending at once.
+    std::mutex branches_mutex;
     ApiProfileSnapshotID<P> head{};
     uint32_t head_branches{};
     std::map<ApiProfileSnapshotID<P>, uint32_t> branches_on;   // the older masters'
@@ -606,6 +1097,7 @@ struct Storage::Shared {
 
     void add_branch(const ApiProfileSnapshotID<P>& id)
     {
+        std::lock_guard lk(branches_mutex);
         if (id == head) {
             head_branches++;
             return;
@@ -626,20 +1118,40 @@ struct Storage::Shared {
         return it == branches_on.end() ? 0 : it->second;
     }
 
+    // `old`, the master a commit replaced, branched from as `id`: dropped
+    // now, or when another session's branch on it ends.
+    void drop_replaced(const ApiProfileSnapshotID<P>& id, SnpSharedPtr<IMemorySnapshot<P>> old)
+    {
+        {
+            std::lock_guard lk(branches_mutex);
+            if (branches(id) > 1) {
+                to_drop[id] = std::move(old);
+                return;
+            }
+        }
+        old->drop();
+    }
+
     // A branch on `id` ended: the old master dropped when it was the last.
     void end_branch(const ApiProfileSnapshotID<P>& id)
     {
-        if (id == head) {
-            if (head_branches) head_branches--;
-            if (head_branches || to_drop.empty()) return;
+        SnpSharedPtr<IMemorySnapshot<P>> old;
+        {
+            std::lock_guard lk(branches_mutex);
+            if (id == head) {
+                if (head_branches) head_branches--;
+                if (head_branches || to_drop.empty()) return;
+            }
+            else if (auto it = branches_on.find(id); it != branches_on.end()) {
+                if (--it->second) return;
+                branches_on.erase(it);
+            }
+            if (auto d = to_drop.find(id); d != to_drop.end()) {
+                old = std::move(d->second);
+                to_drop.erase(d);
+            }
         }
-        else if (auto it = branches_on.find(id); it != branches_on.end()) {
-            if (--it->second) return;
-            branches_on.erase(it);
-        }
-        if (auto d = to_drop.find(id); d != to_drop.end()) {
-            auto old = std::move(d->second);
-            to_drop.erase(d);
+        if (old) {
             auto r = catch_as_error([&]{ old->drop(); });
             (void)r;
         }
@@ -704,7 +1216,7 @@ struct Storage::Shared {
             if (oltp_temp) ::unlink(path.c_str());
         }
     }
-    uint32_t since_pack{};    // statements since the store's history was packed
+    std::atomic<uint32_t> since_pack{};    // statements since the store's history was packed (sessions of threads)
 
     // The published catalog (docs/msqld-parallelism-design.md, P2): an
     // immutable version, shared; a commit that changed the catalog publishes
@@ -810,6 +1322,13 @@ struct Storage::Impl {
         // A transaction left open: its writer rolled back, its snapshots released.
         if (open()) drop_branch();
         release_writer();
+        // The session store's handles before the store (its TempSchema may go first).
+        heaps.clear();
+        clustereds.clear();
+        index_ctrs.clear();
+        read_before.ctrs.clear();
+        read_before.tviews.clear();
+        tdrop(true);
     }
     // The session's interrupt (Database::interrupt()): a wait for the writer
     // ends with 57014 at its request.
@@ -1069,7 +1588,18 @@ struct Storage::Impl {
     // A version of the catalog and a head that go together: the head is
     // read between two reads of the published version, none of them while
     // a commit that changed the catalog is being published.
-    std::shared_ptr<const Catalog> remote_pair()
+    // A thread's reads not opened (X-R7: a file not opened at the process's
+    // limit of descriptors threw from a session's fiber and the server
+    // terminated): the statement's error, PostgreSQL's 53000 for EMFILE.
+    static Error reads_not_opened(const Error& e)
+    {
+        const std::string why = to_string(e);
+        const bool limit = why.find("Too many open files") != std::string::npos;
+        return std::move(sql_error_fields(limit ? "53000" : "58030", "could not open the database's file for this thread's reads",
+                                          why, limit ? "Raise the server's limit of open files (ulimit -n)." : "", "").error());
+    }
+
+    Expected<std::shared_ptr<const Catalog>> remote_pair()
     {
         for (;;) {
             // A catalog's commit in progress (its flush among it): the thread's
@@ -1082,9 +1612,13 @@ struct Storage::Impl {
             }
             // Taken after the wait: another statement of the thread may have
             // changed the thread's readers meanwhile.
-            auto r = thread_reader(sh->hub);
+            auto rr = catch_as_error([&]{ return thread_reader(sh->hub); });
+            if (!rr) return std::unexpected(reads_not_opened(rr.error()));
+            auto r = std::move(*rr);
             auto c = sh->catalog.load();
-            auto h = thread_head(*r, *sh->hub);
+            auto hh = catch_as_error([&]{ return thread_head(*r, *sh->hub); });
+            if (!hh) return std::unexpected(reads_not_opened(hh.error()));
+            auto h = std::move(*hh);
             if (!sh->catalog_changing.load(std::memory_order_seq_cst) && sh->catalog.load() == c) {
                 check_head_thread();
                 pending_head = std::move(h);
@@ -1124,8 +1658,14 @@ struct Storage::Impl {
     bool open() const noexcept { return snp || view || owriter || oview; }
     // A container's blocks: the snapshot read's (the OLTP store's writer is
     // not inspected: its committed head is).
-    InspectCursorPtr<InspectBlockInfo<P>> inspect_blocks(const CtrID& c)
+    InspectCursorPtr<InspectBlockInfo<P>> inspect_blocks(const CtrID& c, bool tmp = false)
     {
+        if (tmp) {
+            // The session store's last commit.
+            auto* s = ts();
+            auto ro = s->view ? s->view : s->store->open();
+            return ro->inspect_blocks(Optional<CtrID>{c});
+        }
         if (is_oltp()) {
             auto ro = oview ? oview : sh->oltp->open();
             return ro->inspect_blocks(Optional<CtrID>{c});
@@ -1150,13 +1690,18 @@ struct Storage::Impl {
     // copied, its tables shared until one is changed (wtable).
     std::shared_ptr<const Catalog> cat_ = std::make_shared<const Catalog>();
     std::shared_ptr<Catalog> draft_;
+    // The published version taken (SS-2): cat_ is it with the session's
+    // temporary part, or it.
+    std::shared_ptr<const Catalog> pub_ = cat_;
     const Catalog& cat() const noexcept { return draft_ ? *draft_ : *cat_; }
     Catalog& wcat()
     {
         if (!draft_) draft_ = std::make_shared<Catalog>(*cat_);
         catalog_touched = true;
+        catalog_writes++;
         return *draft_;
     }
+    uint64_t catalog_writes{};   // DDL's changes of the draft (F4: an OLTP savepoint's check)
     // The draft's table under `key`, its own (copied when the version's).
     std::shared_ptr<Table> wtable(std::string_view key)
     {
@@ -1192,6 +1737,9 @@ struct Storage::Impl {
     uint64_t seen_generation{};
     // The transaction block wrote (a statement that may change the store).
     bool txn_wrote{};
+    // The transaction read or wrote a temporary object (PostgreSQL's
+    // XACT_FLAGS_ACCESSEDTEMPNAMESPACE: PREPARE TRANSACTION refuses it).
+    bool temp_touched{};
     // The master the transaction branched from (another session's commit
     // may have replaced it, and dropped it).
     ApiProfileSnapshotID<P> base{};
@@ -1277,6 +1825,9 @@ struct Storage::Impl {
         for (auto& [rid, c]: seq_cache) {
             if (!c.changed) continue;
             const auto row = seq_row(c.last, c.called);
+            if (temp_id(c.ctr)) {
+                LOGOS_TRY_VOID(twriter());   // a temporary sequence's (SS-2)
+            }
             LOGOS_TRY(auto* h, heap(c.ctr));
             LOGOS_TRY(bool there, catch_as_error([&]{
                 return h->update(SeqRid, Span<const uint8_t>(row.data(), row.size()));
@@ -1329,8 +1880,19 @@ struct Storage::Impl {
         // The database's thread publishes the versions: none between.
         draft_->generation = sh->generation.load() + 1;
         seen_generation = draft_->generation;
+        // The session's temporary part kept by the session, not published (SS-2).
+        std::shared_ptr<const Catalog> pub = draft_;
+        if (auto* s = ts()) {
+            s->committed = temp_part(*draft_);
+            if (s->committed) {
+                auto c = std::make_shared<Catalog>(*draft_);
+                strip_temp(*c);
+                pub = std::move(c);
+            }
+        }
         cat_ = std::move(draft_);
-        sh->catalog.store(cat_);
+        pub_ = pub;
+        sh->catalog.store(std::move(pub));
         sh->generation.store(seen_generation);
         committed_version = version;
         catalog_touched = false;
@@ -1338,12 +1900,24 @@ struct Storage::Impl {
 
     bool catalog_changed(uint64_t version) const { return catalog_touched || version != committed_version; }
 
+    // A commit that changed the session's temporary relations only (SS-2):
+    // its catalog kept by the session, the published version as it was.
+    void keep_temp(uint64_t version)
+    {
+        if (!draft_) return;
+        if (auto* s = ts()) s->committed = temp_part(*draft_);
+        cat_ = std::move(draft_);
+        committed_version = version;
+        catalog_touched = false;
+    }
+
     // The published version taken (a rollback, a refresh).
     void restore_committed()
     {
         draft_.reset();
-        cat_ = sh->catalog.load();
-        seen_generation = cat_ ? cat_->generation : 0;
+        pub_ = sh->catalog.load();
+        cat_ = with_temp(pub_);
+        seen_generation = pub_ ? pub_->generation : 0;
         catalog_touched = false;
     }
 
@@ -1351,6 +1925,358 @@ struct Storage::Impl {
     // it was when the transaction began and at its savepoints.
     std::vector<std::string> path{"$user", "public"};
     std::shared_ptr<TempSchema> temp;   // the session's temporary schema
+    // SS6d: the session's results stores, by thread (a server runs its
+    // statements on two); before the temporary schema goes, as its tables.
+    std::map<std::thread::id, std::unique_ptr<ResultsStore>> results;
+    // T-R3: the failed ones, by thread, until nothing of them is alive
+    // (closed on their thread, as the others).
+    std::multimap<std::thread::id, std::unique_ptr<ResultsStore>> retired;
+
+    void prune_retired() noexcept
+    {
+        auto [b, e] = retired.equal_range(std::this_thread::get_id());
+        for (auto it = b; it != e;) {
+            if (it->second->alive || it->second->spills) ++it;
+            else it = retired.erase(it);
+        }
+    }
+
+    // ---- the session's store (docs/session-store-design.md, SS-1, SS-2)
+
+    SessionStore* ts() const noexcept { return temp ? temp->store.get() : nullptr; }
+
+    // temp_buffers (PostgreSQL's, in 8kB blocks): the session's stores' cache
+    // (8MB by default, at least 1MB).
+    uint64_t temp_cache() const
+    {
+        uint64_t cache = uint64_t(8) << 20;
+        if (settings) {
+            if (auto it = settings->find("temp_buffers"); it != settings->end()) {
+                if (auto b = setting_integer("temp_buffers", it->second); b && *b > 0) cache = uint64_t(*b) * 8192;
+            }
+        }
+        return std::max<uint64_t>(cache, uint64_t(1) << 20);
+    }
+
+    // The results store of this thread (SS6d, SS7), made when it has none.
+    // One whose writer failed (T-R3: a full disk) is retired: what of it is
+    // alive keeps it until it ends, and a new one is made.
+    // The files a crashed process left in `dir`: removed once a process, at
+    // its first session store or results store there (T-R8: a process that
+    // only spilled did not remove them).
+    static void sweep_once(const std::string& dir)
+    {
+        static std::mutex m;
+        static std::set<std::string> cleaned;
+        std::lock_guard lk(m);
+        if (cleaned.insert(dir).second) (void)Storage::remove_dead_session_files(dir);
+    }
+
+    Expected<ResultsStore*> results_store()
+    {
+        prune_retired();
+        if (auto it = results.find(std::this_thread::get_id()); it != results.end()) {
+            if (!it->second->writer || !it->second->writer->is_failed()) return it->second.get();
+            retired.emplace(it->first, std::move(it->second));
+            results.erase(it);
+            prune_retired();
+        }
+        auto s = std::make_unique<ResultsStore>();
+        const std::string dir = session_dir();
+        sweep_once(dir);
+        static std::atomic<uint64_t> files{0};
+        s->path = std::format("{}/{}{}-{}.results.mma", dir, SessionFilePrefix, ::getpid(), files++);
+        s->thread = std::this_thread::get_id();
+        if (::access(dir.c_str(), W_OK | X_OK) != 0) {
+            // X-R1, SS6: where, and what decides it.
+            const int err = errno;
+            return sql_error_detail_hint(err == ENOSPC || err == EDQUOT ? "53100" : "58030",
+                                         std::format("could not create the session's store in \"{}\": {}", dir, std::strerror(err)),
+                                         "The spills of operators past work_mem, the rows a cursor keeps for going back or past its transaction, and a query's rows read later are kept there.",
+                                         "msqld's --temp-dir names its directory, else TMPDIR (/tmp when unset).");
+        }
+        const uint64_t cache = temp_cache();
+        LOGOS_TRY_VOID(catch_as_error([&]{
+            SWMRParams params(4);
+            params.cache_size(cache);
+            params.no_sync();   // nothing of it is durable (SS-L5)
+            s->store = create_oltp_store(U8String(s->path), params);
+            s->store->set_async(false);
+            s->writer = store::internal::begin(*s->store);
+        }));
+        auto* made = s.get();
+        results.emplace(std::this_thread::get_id(), std::move(s));   // none on an error (the sums read every entry)
+        return made;
+    }
+
+    // The session's store, made when it has none (its first temporary relation).
+    Expected<SessionStore*> session_store()
+    {
+        if (!temp) temp = std::make_shared<TempSchema>();
+        if (temp->store) return temp->store.get();
+        auto s = std::make_shared<SessionStore>();
+        const std::string dir = session_dir();
+        sweep_once(dir);
+        static std::atomic<uint64_t> files{0};
+        static std::atomic<uint32_t> ranges{0};
+        s->path = std::format("{}/{}{}-{}.mma", dir, SessionFilePrefix, ::getpid(), files++);
+        const uint64_t cache = temp_cache();
+        if (::access(dir.c_str(), W_OK | X_OK) != 0) {
+            // X-R1, SS6: where, and what decides it.
+            const int err = errno;
+            return sql_error_detail_hint(err == ENOSPC || err == EDQUOT ? "53100" : "58030",
+                                         std::format("could not create the session's store in \"{}\": {}", dir, std::strerror(err)),
+                                         "The session's temporary relations are kept there.",
+                                         "msqld's --temp-dir names its directory, else TMPDIR (/tmp when unset).");
+        }
+        s->pg_first = 0x80000000u + ((ranges++ % 2047) << 20);
+        s->pg_end = s->pg_first + (1u << 20);
+        s->next_pg = s->pg_first;
+        LOGOS_TRY_VOID(catch_as_error([&]{
+            SWMRParams params(4);
+            params.cache_size(cache);
+            params.no_sync();   // SS-L5: no fdatasync, no FUA
+            s->store = create_oltp_store(U8String(s->path), params);
+            s->store->set_async(false);
+            auto w = store::internal::begin(*s->store);
+            auto ws = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(w);
+            memoria::create(ws, Objects(), ctr_id(ObjectsCtr));
+            memoria::create(ws, Names(WritKey::of<Varchar>(), WritDoc()), ctr_id(NamesCtr));
+            memoria::create(ws, Depends(), ctr_id(DependsCtr));
+            store::internal::commit(w, ConsistencyPoint::NO);
+        }));
+        temp->store = std::move(s);
+        return temp->store.get();
+    }
+
+    // The session store's catalog containers found on its snapshot read.
+    void find_tcatalog(SessionStore& s)
+    {
+        SnpSharedPtr<IROStoreSnapshotCtrOps<P>> r;
+        if (s.writer) r = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<P>>(s.writer);
+        else r = memoria_static_pointer_cast<IROStoreSnapshotCtrOps<P>>(s.view);
+        s.objects = find<Objects>(r, ctr_id(ObjectsCtr));
+        s.names = find<Names>(r, ctr_id(NamesCtr));
+        s.depends = find<Depends>(r, ctr_id(DependsCtr));
+        s.found_on_writer = bool(s.writer);
+    }
+
+    // What the temporary containers are found on: the session store's
+    // writer, else its last commit (opened at the first read).
+    SnpSharedPtr<IROStoreSnapshotCtrOps<P>> treader()
+    {
+        auto* s = ts();
+        if (!s) throw_error(std::move(make_error(ErrorCode::CORRUPT_DATA, "a temporary container of no session store").error()));
+        if (s->writer) return memoria_static_pointer_cast<IROStoreSnapshotCtrOps<P>>(s->writer);
+        if (!s->view) {
+            s->view = s->store->open();
+            find_tcatalog(*s);
+        }
+        return memoria_static_pointer_cast<IROStoreSnapshotCtrOps<P>>(s->view);
+    }
+
+    // A container's snapshot by its number (errors thrown).
+    SnpSharedPtr<IROStoreSnapshotCtrOps<P>> reader_of(uint64_t n)
+    {
+        if (MMA_UNLIKELY(temp_id(n))) {
+            temp_touched = true;
+            return treader();
+        }
+        return reader();
+    }
+    SnpSharedPtr<IROStoreWritableSnapshotCtrOps<P>> wsnp_of(uint64_t n)
+    {
+        if (temp_id(n)) return memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(ts()->writer);
+        return wsnp();
+    }
+    uint64_t new_ctr(bool tmp)
+    {
+        if (tmp) return ts()->next_ctr++;
+        return wcat().next_ctr++;
+    }
+
+    // The session store's writer begun (from the transaction's first
+    // temporary write to its end): what was read keeps reading the view,
+    // as writer()'s.
+    Expected<void> twriter()
+    {
+        LOGOS_TRY(auto* s, session_store());
+        s->writes++;
+        temp_touched = true;
+        return tbegin(*s);
+    }
+
+    // The writer begun, no write counted (a spill's, SS6).
+    Expected<void> tbegin(SessionStore& st)
+    {
+        SessionStore* s = &st;
+        if (s->writer) return {};
+        return catch_as_error([&]{
+            s->writer = store::internal::begin(*s->store);
+            for (auto it = heaps.begin(); it != heaps.end();) {
+                if (!temp_id(it->first)) { ++it; continue; }
+                read_before.ctrs.push_back(it->second.ctr);
+                it = heaps.erase(it);
+            }
+            for (auto it = clustereds.begin(); it != clustereds.end();) {
+                if (!temp_id(it->first)) { ++it; continue; }
+                read_before.ctrs.push_back(it->second);
+                it = clustereds.erase(it);
+            }
+            for (auto it = index_ctrs.begin(); it != index_ctrs.end();) {
+                if (!temp_id(it->first)) { ++it; continue; }
+                read_before.ctrs.push_back(it->second);
+                it = index_ctrs.erase(it);
+            }
+            if (s->view) read_before.tviews.push_back(std::move(s->view));
+            find_tcatalog(*s);
+        });
+    }
+
+    // A write's writer: the session store's for a temporary relation's
+    // (`tmp`), else the database's.
+    Expected<void> write_on(bool tmp)
+    {
+        if (tmp) return twriter();
+        return writer();
+    }
+
+    bool twriting() const noexcept { return ts() && ts()->writer; }
+
+    // The session store's transaction committed (no consistency point: no IO).
+    Expected<void> tcommit()
+    {
+        auto* s = ts();
+        if (!s || !s->writer) return {};
+        return catch_as_error([&]{
+            s->objects.reset();
+            s->names.reset();
+            s->depends.reset();
+            store::internal::commit(s->writer, ConsistencyPoint::NO);
+            s->writer.reset();
+            s->view.reset();
+        });
+    }
+
+    // The session store's snapshots let go: its writer rolled back at the
+    // transaction's end (`txn_end`), its view always.
+    void tdrop(bool txn_end)
+    {
+        auto* s = ts();
+        if (!s) return;
+        if (txn_end && s->writer) {
+            s->objects.reset();
+            s->names.reset();
+            s->depends.reset();
+            auto r = catch_as_error([&]{
+                if (s->writer->is_active()) store::internal::rollback(s->writer);
+            });
+            (void)r;
+            s->writer.reset();
+        }
+        if (!s->writer) {
+            s->objects.reset();
+            s->names.reset();
+            s->depends.reset();
+            s->view.reset();
+        }
+    }
+
+    // A catalog object's containers and its RID there, by its RID: the
+    // session store's for a temporary one (its RIDs there from 1).
+    struct ObjCtrs {
+        ICtrApi<Objects, P>* objects;
+        ICtrApi<Names, P>* names;
+        ICtrApi<Depends, P>* depends;
+        uint64_t rid;
+    };
+    Expected<ObjCtrs> objs(uint64_t rid)
+    {
+        if (!temp_id(rid)) return ObjCtrs{objects.get(), names.get(), depends.get(), rid};
+        auto* s = ts();
+        if (!s) return make_error(ErrorCode::CORRUPT_DATA, "a temporary object {} of no session store", rid);
+        LOGOS_TRY_VOID(catch_as_error([&]{
+            (void)treader();
+            if (!s->objects || s->found_on_writer != bool(s->writer)) find_tcatalog(*s);
+        }));
+        return ObjCtrs{s->objects.get(), s->names.get(), s->depends.get(), rid - TempBase};
+    }
+    Expected<void> obj_update(uint64_t rid, Span<const uint8_t> bytes)
+    {
+        LOGOS_TRY(auto c, objs(rid));
+        return catch_as_error([&]{ c.objects->update(c.rid, bytes); });
+    }
+
+    // ---- the catalog's temporary part (SS-2): the session's relations, in
+    // its catalog only, never published.
+    static bool temp_entries(const Catalog& c)
+    {
+        return std::ranges::any_of(c.schemas, [](const auto& kv) { return temp_id(kv.second); });
+    }
+    static std::shared_ptr<const Catalog> temp_part(const Catalog& c)
+    {
+        if (!temp_entries(c)) return nullptr;
+        auto r = std::make_shared<Catalog>();
+        for (const auto& [k, o]: c.schemas) if (temp_id(o)) r->schemas.emplace(k, o);
+        for (const auto& [k, t]: c.tables) if (temp_id(t->oid)) r->tables.emplace(k, t);
+        for (const auto& [k, x]: c.indexes) if (temp_id(x.oid)) r->indexes.emplace(k, x);
+        for (const auto& [k, v]: c.views) if (temp_id(v.oid)) r->views.emplace(k, v);
+        for (const auto& [k, q]: c.sequences) if (temp_id(q->oid)) r->sequences.emplace(k, q);
+        for (const auto& [rid, pg]: c.pg_of) {
+            if (!temp_id(rid)) continue;
+            r->pg_of.emplace(rid, pg);
+            r->rid_of.emplace(pg, rid);
+        }
+        for (const auto& [k, pg]: c.key_oids) {
+            if (!temp_id(std::get<0>(k))) continue;
+            r->key_oids.emplace(k, pg);
+            r->key_oid_set.insert(pg);
+        }
+        return r;
+    }
+    static void strip_temp(Catalog& c)
+    {
+        std::erase_if(c.schemas, [](const auto& kv) { return temp_id(kv.second); });
+        std::erase_if(c.tables, [](const auto& kv) { return temp_id(kv.second->oid); });
+        std::erase_if(c.indexes, [](const auto& kv) { return temp_id(kv.second.oid); });
+        std::erase_if(c.views, [](const auto& kv) { return temp_id(kv.second.oid); });
+        std::erase_if(c.sequences, [](const auto& kv) { return temp_id(kv.second->oid); });
+        for (auto it = c.pg_of.begin(); it != c.pg_of.end();) {
+            if (!temp_id(it->first)) { ++it; continue; }
+            c.rid_of.erase(it->second);
+            it = c.pg_of.erase(it);
+        }
+        for (auto it = c.key_oids.begin(); it != c.key_oids.end();) {
+            if (!temp_id(std::get<0>(it->first))) { ++it; continue; }
+            c.key_oid_set.erase(it->second);
+            it = c.key_oids.erase(it);
+        }
+    }
+    static void add_part(Catalog& c, const Catalog& part)
+    {
+        for (const auto& [k, o]: part.schemas) c.schemas.insert_or_assign(k, o);
+        for (const auto& [k, t]: part.tables) c.tables.insert_or_assign(k, t);
+        for (const auto& [k, x]: part.indexes) c.indexes.insert_or_assign(k, x);
+        for (const auto& [k, v]: part.views) c.views.insert_or_assign(k, v);
+        for (const auto& [k, q]: part.sequences) c.sequences.insert_or_assign(k, q);
+        for (const auto& [rid, pg]: part.pg_of) {
+            c.pg_of[rid] = pg;
+            c.rid_of[pg] = rid;
+        }
+        for (const auto& [k, pg]: part.key_oids) {
+            c.key_oids[k] = pg;
+            c.key_oid_set.insert(pg);
+        }
+    }
+    // A published version with the session's committed temporary part.
+    std::shared_ptr<const Catalog> with_temp(std::shared_ptr<const Catalog> pub) const
+    {
+        auto* s = ts();
+        if (!s || !s->committed || !pub) return pub;
+        auto c = std::make_shared<Catalog>(*pub);
+        add_part(*c, *s->committed);
+        return c;
+    }
     uint32_t& next_temp{sh->next_temp};
     std::vector<std::string> txn_path;
     const std::map<std::string, std::string>* settings{};
@@ -1363,6 +2289,7 @@ struct Storage::Impl {
         return "memoria";
     }
     std::vector<std::vector<std::string>> sp_paths;
+    std::vector<uint64_t> sp_twrites;   // the session store's writes at each savepoint (SS-2)
 
     // The schemas searched: pg_catalog first unless the path names it, then
     // the path's that exist ("$user": the schema of the user's name).
@@ -1418,7 +2345,8 @@ struct Storage::Impl {
             if (!pending_head) {
                 // No refresh before (a transaction's view dropped): a head of
                 // the session's catalog version, or none.
-                if (remote_pair() != cat_ || draft_) {
+                LOGOS_TRY(auto c, remote_pair());
+                if (c != pub_ || draft_) {
                     pending_head.reset();
                     return sql_error("40001", "could not serialize access due to a concurrent change of the catalog");
                 }
@@ -1515,6 +2443,7 @@ struct Storage::Impl {
     struct ReadBefore {
         SnpSharedPtr<IMemorySnapshot<P>> view;
         SharedPtr<ISWMRStoreReadOnlySnapshot<P>> oview;
+        std::vector<SharedPtr<ISWMRStoreReadOnlySnapshot<P>>> tviews;   // the session store's
         ApiProfileSnapshotID<P> base{};
         std::vector<CtrSharedPtr<CtrReferenceable<P>>> ctrs;
     } read_before;
@@ -1527,6 +2456,7 @@ struct Storage::Impl {
         clustereds.clear();
         index_ctrs.clear();
         reset_catalog();
+        tdrop(txn_end);
         if (is_oltp()) {
             if (owriter) {
                 // Not committed: rolled back (an ended writer's handle only dropped).
@@ -1561,18 +2491,100 @@ struct Storage::Impl {
         // until it is packed (store() packs it): every 64 statements here
         // (Q-R16: an in-memory database slowed by every statement, read-only
         // ones too, 0.07 ms to 6 ms a `select 1` after 500000).
-        if (++since_pack >= 64) {
-            since_pack = 0;
+        if (since_pack.fetch_add(1, std::memory_order_relaxed) + 1 == 64) {
+            since_pack.store(0, std::memory_order_relaxed);
             auto r = catch_as_error([&]{ store->pack(); });
             (void)r;
         }
     }
-    uint32_t& since_pack{sh->since_pack};
+    std::atomic<uint32_t>& since_pack{sh->since_pack};
 
     // The transaction's savepoints, and every snapshot it committed on its way
     // (marks): dropped when it ends, none of them a master.
     std::vector<std::pair<std::string, decltype(snp)>> savepoints;
     std::vector<decltype(snp)> marks;
+
+    // OLTP's savepoints (F4): the undo log's length and the catalog's version
+    // at each; the log of the rows written while one is open.
+    struct OltpSavepoint {
+        std::string name;
+        size_t mark{};
+        uint64_t version{};    // catalog_writes
+        uint64_t twrites{};
+        // The sequences' states (S2: a rollback to the savepoint gives the
+        // values back); not flushed on OLTP, so a state read later is as here.
+        std::unordered_map<uint64_t, SeqCached> seqs;
+        bool seq_changed{};
+    };
+    // Logged before the write, `done` after it: a write that failed half way
+    // (an index key refused after others were added) is repaired key by key.
+    struct Undo {
+        char op{};             // 'i' inserted (rid, nrow), 'u' updated (rid the new RID, rid2 the old; row the old, nrow the new), 'd' deleted (rid, row)
+        bool done{};
+        std::string key;       // the table's
+        int64_t rid{};
+        int64_t rid2{};
+        Row row, nrow;
+    };
+    std::vector<OltpSavepoint> osp;
+    std::vector<Undo> undo;
+    std::unique_ptr<TextPool> undo_pool;
+    bool undoing{};
+
+    bool logging(const Table& t) const noexcept { return !osp.empty() && !undoing && !temp_id(t.oid); }
+
+    // The entry's index (to mark it done).
+    size_t log(char op, const Table& t, int64_t rid, int64_t rid2, const Row* row, const Row* nrow)
+    {
+        if (!undo_pool) undo_pool = std::make_unique<TextPool>();
+        Undo u{op, false, rel_key(t.schema, t.name), rid, rid2, {}, {}};
+        auto copy = [&](const Row* from, Row& to) {
+            if (!from) return;
+            to.reserve(from->size());
+            for (const auto& v: *from) to.push_back(own(v, *undo_pool));
+        };
+        copy(row, u.row);
+        copy(nrow, u.nrow);
+        undo.push_back(std::move(u));
+        return undo.size() - 1;
+    }
+
+    void drop_undo()
+    {
+        osp.clear();
+        undo.clear();
+        undo_pool.reset();
+    }
+
+    // A logged write that failed before its row was written: the keys it may
+    // have added removed, the ones it may have removed added back.
+    Expected<void> repair(const Table& t, const Undo& u)
+    {
+        Row vals;
+        auto keys = [&](const Row& row, std::span<const int> cols) {
+            vals.resize(cols.size());
+            for (size_t c = 0; c < cols.size(); c++) vals[c] = row[size_t(cols[c])];
+        };
+        for (const auto& [ctr, cols]: index_cols(t)) {
+            if (u.op == 'i' || u.op == 'u') {
+                keys(u.nrow, cols);
+                LOGOS_TRY_VOID(index_remove(ctr, vals, u.rid));
+            }
+            if (u.op == 'u' || u.op == 'd') {
+                keys(u.row, cols);
+                LOGOS_TRY_VOID(index_add(ctr, vals, u.op == 'u' ? u.rid2 : u.rid));
+            }
+        }
+        for (const auto& g: gin_cols(t)) {
+            if (u.op == 'i' || u.op == 'u') {
+                LOGOS_TRY_VOID(gin_remove(g, u.nrow[size_t(g.col)], u.rid));
+            }
+            if (u.op == 'u' || u.op == 'd') {
+                LOGOS_TRY_VOID(gin_add(g, u.row[size_t(g.col)], u.op == 'u' ? u.rid2 : u.rid));
+            }
+        }
+        return {};
+    }
 
     // The current branch's containers found again.
     Expected<void> reopen()
@@ -1599,7 +2611,7 @@ struct Storage::Impl {
         if (it != clustereds.end()) {
             return it->second.get();
         }
-        LOGOS_TRY(auto h, catch_as_error([&]{ return find<Clustered>(reader(), ctr_id(n)); }));
+        LOGOS_TRY(auto h, catch_as_error([&]{ return find<Clustered>(reader_of(n), ctr_id(n)); }));
         auto* r = h.get();
         clustereds.emplace(n, std::move(h));
         return r;
@@ -1694,12 +2706,12 @@ struct Storage::Impl {
     Expected<ICtrApi<Heap, P>*> large_heap(Table& t)
     {
         if (const uint64_t l = large_of(t)) return heap(l);
-        const uint64_t c = wcat().next_ctr++;
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(wsnp(), Heap(), ctr_id(c)); }));
+        const uint64_t c = new_ctr(temp_id(t.schema));
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(wsnp_of(c), Heap(), ctr_id(c)); }));
         LOGOS_TRY(auto o, object(t.oid));
         o.containers.push_back(c);
         LOGOS_TRY(auto bytes, encode(o));
-        LOGOS_TRY_VOID(catch_as_error([&]{ objects->update(t.oid, bytes); }));
+        LOGOS_TRY_VOID(obj_update(t.oid, bytes));
         // The catalog's table changed in the draft (a version's is not);
         // one not in it (a temporary table) is the session's own.
         const auto k = rel_key(t.schema, t.name);
@@ -1777,7 +2789,7 @@ struct Storage::Impl {
         if (it != heaps.end()) {
             return it->second.ctr.get();
         }
-        LOGOS_TRY(auto h, catch_as_error([&]{ return find<Heap>(reader(), ctr_id(n)); }));
+        LOGOS_TRY(auto h, catch_as_error([&]{ return find<Heap>(reader_of(n), ctr_id(n)); }));
         auto* r = h.get();
         heaps.emplace(n, HeapRef{std::move(h), 0});
         return r;
@@ -1809,7 +2821,7 @@ struct Storage::Impl {
         if (it != index_ctrs.end()) {
             return it->second.get();
         }
-        LOGOS_TRY(auto h, catch_as_error([&]{ return find<IndexCtr>(reader(), ctr_id(n)); }));
+        LOGOS_TRY(auto h, catch_as_error([&]{ return find<IndexCtr>(reader_of(n), ctr_id(n)); }));
         auto* r = h.get();
         index_ctrs.emplace(n, std::move(h));
         return r;
@@ -2164,6 +3176,14 @@ struct Storage::Impl {
             LOGOS_TRY(auto a, int_array(arena, o.defaults));
             LOGOS_TRY_VOID(map->put("defaults", a, arena));
         }
+        if (!o.fk.empty()) {
+            LOGOS_TRY(auto a, int_array(arena, o.fk));
+            LOGOS_TRY_VOID(map->put("fk", a, arena));
+        }
+        if (!o.trig.empty()) {
+            LOGOS_TRY(auto a, int_array(arena, o.trig));
+            LOGOS_TRY_VOID(map->put("trig", a, arena));
+        }
         if (o.next_oid) {
             LOGOS_TRY(auto no, detail::dt_make_int(arena, int64_t(o.next_oid)));
             LOGOS_TRY_VOID(map->put("nextoid", no, arena));
@@ -2230,6 +3250,8 @@ struct Storage::Impl {
         o.pg_oid = uint32_t(num("pgoid"));   // none in a store made before P-d
         o.owner = nums("owner");
         o.defaults = nums("defaults");
+        o.fk = nums("fk");
+        o.trig = nums("trig");
         o.keys = nums("keys");
         o.key_names = str("keynames");
         o.next_oid = num("nextoid");
@@ -2258,6 +3280,9 @@ struct Storage::Impl {
         if (kind == "schema") return 'n';
         if (kind == "tablespace") return 't';
         if (kind == "database") return 'd';
+        if (kind == "fkey") return 'c';   // FK1: named "<table's RID>:<name>" (a table's constraints)
+        if (kind == "trigger") return 'g';   // F5: named "<table's RID>:<name>" (a table's triggers)
+        if (kind == "function") return 'p';   // named by its identity (function_identity)
         return 'r';
     }
 
@@ -2269,31 +3294,166 @@ struct Storage::Impl {
 
     // An object made: its document (its OID the RID given), its name, the
     // reverse entries of its references.
-    Expected<uint64_t> add_object(const ObjDoc& made)
+    // A temporary relation's (its schema the session's) and the session's
+    // temporary schema are the session store's (SS-2), their RIDs past TempBase.
+    Expected<uint64_t> add_object(const ObjDoc& made, bool tmp = false)
     {
         ObjDoc o = made;
+        tmp = tmp || temp_id(o.schema);
         if (!o.pg_oid) {
-            LOGOS_TRY(o.pg_oid, alloc_pg_oid());
+            LOGOS_TRY(o.pg_oid, alloc_pg_oid(tmp));
         }
         LOGOS_TRY(auto bytes, encode(o));
-        LOGOS_TRY(uint64_t oid, catch_as_error([&]{ return objects->append(bytes); }));
+        LOGOS_TRY(auto c, objs(tmp ? TempBase : 0));
+        LOGOS_TRY(uint64_t oid, catch_as_error([&]{ return c.objects->append(bytes); }));
+        if (tmp) oid += TempBase;
         name_pg_oid(oid, o.pg_oid);
         LOGOS_TRY(auto nd, name_doc(oid, o.kind));
         LOGOS_TRY(auto img, key(name_key(o.schema, name_class(o.kind), o.name)));
-        LOGOS_TRY(auto r, writ_upsert(*names, img.view(), nd));
+        LOGOS_TRY(auto r, writ_upsert(*c.names, img.view(), nd));
         (void)r;
         for (uint64_t ref: o.refs) {
             LOGOS_TRY(auto k, dep_key(ref, oid));
-            LOGOS_TRY_VOID(catch_as_error([&]{ depends->upsert(k); }));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->upsert(k); }));
         }
         return oid;
+    }
+
+    // FK1: a foreign key's document fields: (match, on_delete, on_update,
+    // deferrable, deferred, validated (bit 0; bit 1: NOT ENFORCED), n, the child's n attnums, the parent's
+    // n, m, ON DELETE SET's m attnums).
+    static std::vector<uint64_t> fk_ints(const ForeignKey& fk)
+    {
+        std::vector<uint64_t> r{uint64_t(fk.match), uint64_t(fk.on_delete), uint64_t(fk.on_update),
+                                fk.deferrable, fk.deferred, uint64_t(fk.validated) | (fk.enforced ? 0u : 2u), fk.cols.size()};
+        for (int16_t c: fk.cols) r.push_back(uint64_t(c));
+        for (int16_t c: fk.parent_cols) r.push_back(uint64_t(c));
+        r.push_back(fk.delete_set_cols.size());
+        for (int16_t c: fk.delete_set_cols) r.push_back(uint64_t(c));
+        return r;
+    }
+
+    static std::vector<uint64_t> trigger_ints(const Trigger& tr)
+    {
+        std::vector<uint64_t> r{uint64_t(tr.timing), tr.events, tr.row, uint64_t(tr.enabled), tr.update_cols.size()};
+        for (int16_t c: tr.update_cols) r.push_back(uint64_t(c));
+        return r;
+    }
+
+    ObjDoc trigger_doc(uint64_t schema, uint64_t rel, const Trigger& tr, std::string sql)
+    {
+        ObjDoc o{.kind = "trigger", .name = std::format("{}:{}", rel, tr.name), .schema = schema,
+                 .tablespace = DefaultTablespaceOid, .refs = {schema, rel, tr.fn}, .sql = std::move(sql)};
+        o.trig = trigger_ints(tr);
+        return o;
+    }
+
+    // The triggers of the table or view `key`, to be written; its schema and OID.
+    std::vector<Trigger>* wtriggers(std::string_view key, uint64_t& schema, uint64_t& rel)
+    {
+        if (cat().tables.contains(key)) {
+            auto t = wtable(key);
+            schema = t->schema;
+            rel = t->oid;
+            return &t->triggers;
+        }
+        auto v = wcat().views.find(key);
+        if (v == wcat().views.end()) return nullptr;
+        schema = v->second.schema;
+        rel = v->second.oid;
+        return &v->second.triggers;
+    }
+
+    // A trigger's document onto its table (a load): its WHEN and arguments
+    // from its CREATE TRIGGER.
+    Expected<void> attach_trigger(uint64_t oid, const ObjDoc& o)
+    {
+        auto bad = [&] { return make_error(ErrorCode::CORRUPT_DATA, "trigger {}: its document", o.name); };
+        if (o.refs.size() < 3 || o.trig.size() < 5 || o.trig.size() != 5 + o.trig[4]) return bad();
+        auto t = wtable_of_rid(o.refs[1]);
+        View* view = nullptr;
+        if (!t) {
+            for (auto& [k, v]: wcat().views) {
+                if (v.oid == o.refs[1]) view = &v;
+            }
+        }
+        if (!t && !view) return make_error(ErrorCode::CORRUPT_DATA, "trigger {}: its relation", o.name);
+        Trigger tr;
+        tr.oid = oid;
+        const auto colon = o.name.find(':');
+        tr.name = colon == std::string::npos ? o.name : o.name.substr(colon + 1);
+        tr.fn = o.refs[2];
+        tr.timing = char(o.trig[0]);
+        tr.events = uint8_t(o.trig[1]);
+        tr.row = o.trig[2];
+        tr.enabled = char(o.trig[3]);
+        for (size_t i = 0; i < o.trig[4]; i++) {
+            tr.update_cols.push_back(int16_t(o.trig[5 + i]));
+            if (t && column_at(*t, tr.update_cols.back()) < 0) return bad();
+        }
+        LOGOS_TRY(auto stmts, parse_sql(o.sql));
+        if (stmts.size() != 1 || stmts[0]->kind != ast::SK::create_trigger || !stmts[0]->trig) return bad();
+        tr.when = stmts[0]->trig->when_text;
+        tr.args = stmts[0]->trig->args;
+        auto& trs = t ? t->triggers : view->triggers;
+        auto at = std::ranges::lower_bound(trs, tr.name, {}, &Trigger::name);
+        trs.insert(at, std::move(tr));
+        return {};
+    }
+
+    std::shared_ptr<Table> wtable_of_rid(uint64_t rid)
+    {
+        for (auto& [k, t]: wcat().tables) {
+            if (t->oid == rid) return wtable(k);
+        }
+        return nullptr;
+    }
+
+    // A foreign key's document onto its table (a load).
+    Expected<void> attach_fkey(uint64_t oid, const ObjDoc& o)
+    {
+        auto bad = [&] { return make_error(ErrorCode::CORRUPT_DATA, "foreign key {}: its document", o.name); };
+        if (o.refs.size() < 3 || o.fk.size() < 8) return bad();
+        auto t = wtable_of_rid(o.refs[1]);
+        std::shared_ptr<const Table> parent;
+        for (const auto& [k, x]: wcat().tables) {
+            if (x->oid == o.refs[2]) parent = x;
+        }
+        if (!t || !parent) return make_error(ErrorCode::CORRUPT_DATA, "foreign key {}: its tables", o.name);
+        if (parent->oid == t->oid) parent = t;
+        ForeignKey fk;
+        fk.oid = oid;
+        const auto colon = o.name.find(':');
+        fk.name = colon == std::string::npos ? o.name : o.name.substr(colon + 1);
+        fk.parent = o.refs[2];
+        fk.match = char(o.fk[0]);
+        fk.on_delete = char(o.fk[1]);
+        fk.on_update = char(o.fk[2]);
+        fk.deferrable = o.fk[3];
+        fk.deferred = o.fk[4];
+        fk.validated = o.fk[5] & 1;
+        fk.enforced = !(o.fk[5] & 2);
+        const size_t n = o.fk[6];
+        if (o.fk.size() < 8 + 2 * n) return bad();
+        for (size_t i = 0; i < n; i++) {
+            fk.cols.push_back(int16_t(o.fk[7 + i]));
+            fk.parent_cols.push_back(int16_t(o.fk[7 + n + i]));
+            if (column_at(*t, fk.cols.back()) < 0 || column_at(*parent, fk.parent_cols.back()) < 0) return bad();
+        }
+        const size_t m = o.fk[7 + 2 * n];
+        if (o.fk.size() != 8 + 2 * n + m) return bad();
+        for (size_t i = 0; i < m; i++) fk.delete_set_cols.push_back(int16_t(o.fk[8 + 2 * n + i]));
+        fk.sql = o.sql;
+        t->fkeys.push_back(std::move(fk));
+        return {};
     }
 
     Expected<ObjDoc> object(uint64_t oid)
     {
         std::vector<uint8_t> bytes;
+        LOGOS_TRY(auto c, objs(oid));
         LOGOS_TRY(bool found, catch_as_error([&]{
-            return objects->read(oid, [&](std::span<const uint8_t> row) { bytes.assign(row.begin(), row.end()); });
+            return c.objects->read(c.rid, [&](std::span<const uint8_t> row) { bytes.assign(row.begin(), row.end()); });
         }));
         if (!found) {
             return make_error(ErrorCode::CORRUPT_DATA, "no catalog object of OID {}", oid);
@@ -2305,13 +3465,14 @@ struct Storage::Impl {
     Expected<void> remove_object(uint64_t oid)
     {
         LOGOS_TRY(auto o, object(oid));
+        LOGOS_TRY(auto c, objs(oid));
         for (uint64_t ref: o.refs) {
             LOGOS_TRY(auto k, dep_key(ref, oid));
-            LOGOS_TRY_VOID(catch_as_error([&]{ depends->remove(k); }));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->remove(k); }));
         }
         LOGOS_TRY(auto img, key(name_key(o.schema, name_class(o.kind), o.name)));
-        LOGOS_TRY_VOID(catch_as_error([&]{ names->remove_key(img.view()); }));
-        LOGOS_TRY_VOID(catch_as_error([&]{ objects->remove(oid); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.names->remove_key(img.view()); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.objects->remove(c.rid); }));
         if (auto it = wcat().pg_of.find(oid); it != wcat().pg_of.end()) {
             wcat().rid_of.erase(it->second);
             wcat().pg_of.erase(it);
@@ -2393,7 +3554,7 @@ struct Storage::Impl {
             }
             for (const auto& k: want) {
                 if (next.contains(k)) continue;
-                LOGOS_TRY(uint32_t pg, alloc_pg_oid());
+                LOGOS_TRY(uint32_t pg, alloc_pg_oid(temp_id(rid)));
                 c.key_oid_set.insert(pg);
                 next.emplace(k, pg);
             }
@@ -2407,7 +3568,7 @@ struct Storage::Impl {
                 o.key_names += std::format("{}:{}", k.second.size(), k.second);
             }
             LOGOS_TRY(auto bytes, encode(o));
-            return catch_as_error([&]{ objects->update(rid, bytes); });
+            return obj_update(rid, bytes);
         };
         for (const auto& [k, t]: c.tables) {
             LOGOS_TRY_VOID(one(t->oid, t.get()));
@@ -2420,8 +3581,12 @@ struct Storage::Impl {
             c.key_oid_set.erase(it->second);
             it = c.key_oids.erase(it);
         }
-        // The OID counter (S-R9): the database object's (RID 1).
-        if (c.next_pg != c.written_next_pg) {
+        // The OID counter (S-R9): the database object's (RID 1), when the
+        // database is written (T-R1: a statement of temporary relations only
+        // has no writer of it; their OIDs are the session's range, not the
+        // counter, and a catalog read again after a ROLLBACK has a counter
+        // the object of a new database does not keep yet).
+        if (c.next_pg != c.written_next_pg && writing()) {
             LOGOS_TRY(auto o, object(1));
             o.next_oid = c.next_pg;
             LOGOS_TRY(auto bytes, encode(o));
@@ -2431,9 +3596,19 @@ struct Storage::Impl {
         return {};
     }
 
-    Expected<uint32_t> alloc_pg_oid()
+    Expected<uint32_t> alloc_pg_oid(bool tmp = false)
     {
         std::lock_guard lock(key_mutex);
+        if (tmp) {
+            // The session's range (SS-2): the database's counter is far below it.
+            auto* s = ts();
+            for (uint32_t tries = 0; s && tries < s->pg_end - s->pg_first; tries++) {
+                const uint32_t o = s->next_pg;
+                s->next_pg = s->next_pg + 1 == s->pg_end ? s->pg_first : s->next_pg + 1;
+                if (!wcat().rid_of.contains(o) && !key_of.contains(o) && !wcat().key_oid_set.contains(o)) return o;
+            }
+            return sql_error("54000", "no OID is free for the session's temporary objects");
+        }
         for (uint64_t tries = 0; tries < (uint64_t(1) << 32); tries++) {
             const uint32_t o = wcat().next_pg;
             wcat().next_pg = wcat().next_pg == UINT32_MAX ? FirstNormalOid : wcat().next_pg + 1;
@@ -2485,9 +3660,9 @@ Expected<std::unique_ptr<Storage>> Storage::create(std::string oltp_path, bool o
             m.store = create_memory_store();
             m.snp = store::internal::branch(*m.store->master());
         }
-        memoria::create(m.wsnp(), Objects(), ctr_id(ObjectsCtr));
+        memoria::create(m.wsnp_of(ObjectsCtr), Objects(), ctr_id(ObjectsCtr));
         memoria::create(m.wsnp(), Names(WritKey::of<Varchar>(), WritDoc()), ctr_id(NamesCtr));
-        memoria::create(m.wsnp(), Depends(), ctr_id(DependsCtr));
+        memoria::create(m.wsnp_of(DependsCtr), Depends(), ctr_id(DependsCtr));
         m.find_catalog();
     }));
 
@@ -2842,8 +4017,21 @@ Expected<void> Storage::Impl::load()
         name_pg_oid(oid, pg);
     }
 
+    std::vector<std::pair<uint64_t, const ObjDoc*>> fkey_docs, function_docs, trigger_docs;
     for (auto& [oid, o]: objs) {
         saw_containers(o);
+        if (o.kind == "fkey") {
+            fkey_docs.emplace_back(oid, &o);
+            continue;
+        }
+        if (o.kind == "function") {
+            function_docs.emplace_back(oid, &o);
+            continue;
+        }
+        if (o.kind == "trigger") {
+            trigger_docs.emplace_back(oid, &o);
+            continue;
+        }
         if (o.kind == "schema") {
             wcat().schemas.emplace(o.name, oid);
         }
@@ -2953,6 +4141,32 @@ Expected<void> Storage::Impl::load()
             wcat().views.emplace(rel_key(v.schema, v.name), std::move(v));
         }
     }
+    // FK1: the foreign keys, on their tables (by RID: renames keep them).
+    for (const auto& [oid, o]: fkey_docs) {
+        LOGOS_TRY_VOID(attach_fkey(oid, *o));
+    }
+    for (const auto& [oid, o]: trigger_docs) {
+        LOGOS_TRY_VOID(attach_trigger(oid, *o));
+    }
+    // Functions: their SQL's row types are their tables' (qualified).
+    for (const auto& [oid, o]: function_docs) {
+        LOGOS_TRY(auto f, function_of_sql(o->sql, [&](std::string_view schema, std::string_view name) -> std::optional<RowTypeRef> {
+            auto sit = wcat().schemas.find(schema);
+            if (sit == wcat().schemas.end()) return std::nullopt;
+            auto t = wcat().tables.find(rel_key(sit->second, name));
+            if (t == wcat().tables.end()) return std::nullopt;
+            return RowTypeRef{t->second, std::string(schema)};
+        }));
+        f->schema = o->schema;
+        f->oid = oid;
+        f->sql = o->sql;
+        // Its body's objects: the document's references past its schema and row types.
+        const auto rts = f->rowtypes();
+        for (uint64_t r: o->refs) {
+            if (r != o->schema && std::ranges::find(rts, r) == rts.end()) f->refs.push_back(r);
+        }
+        wcat().functions[oid] = std::move(f);
+    }
     // The defaults nextval of a sequence, with its name now (SQ2: the
     // table's SQL has `serial`, or the name the sequence had then).
     for (const auto& [k, q]: wcat().sequences) {
@@ -2973,8 +4187,8 @@ Expected<void> Storage::begin_statement(bool write)
         if (write) {
             LOGOS_TRY_VOID(m.acquire_writer());
         }
-        refresh();
-        auto r = m.open_view();
+        auto rf = refresh();
+        auto r = rf ? m.open_view() : Expected<void>(std::unexpected(std::move(rf.error())));
         if (!r) {
             m.release_writer();
             return r;
@@ -3022,18 +4236,19 @@ std::optional<store::DomainCacheStats> Storage::domain_cache_stats(int key) cons
     return impl_->sh->hub->domain_stats(key);
 }
 
-bool Storage::refresh()
+Expected<bool> Storage::refresh()
 {
     auto& m = *impl_;
     if (!m.on_home()) {
         // P3.2: the catalog version and the head together.
         if (m.open() || explicit_) return false;
-        auto c = m.remote_pair();
-        if (c == m.cat_ && !m.draft_) return false;
+        LOGOS_TRY(auto c, m.remote_pair());
+        if (c == m.pub_ && !m.draft_) return false;
         m.draft_.reset();
-        m.cat_ = std::move(c);
+        m.pub_ = std::move(c);
+        m.cat_ = m.with_temp(m.pub_);
         m.catalog_touched = false;
-        m.seen_generation = m.cat_->generation;
+        m.seen_generation = m.pub_->generation;
         version_++;
         m.committed_version = version_;
         return true;
@@ -3046,6 +4261,10 @@ bool Storage::refresh()
 }
 
 bool Storage::oltp() const noexcept { return impl_->is_oltp(); }
+
+bool Storage::temp_touched() const noexcept { return impl_->temp_touched; }
+
+bool Storage::session_store_made() const noexcept { return impl_->temp && impl_->temp->store; }
 
 uint32_t Storage::database_oid() const noexcept
 {
@@ -3063,7 +4282,7 @@ Expected<void> Storage::set_database_oid(uint32_t oid)
         LOGOS_TRY(auto o, m.object(DatabaseOid));
         o.datoid = oid;
         LOGOS_TRY(auto bytes, Impl::encode(o));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(DatabaseOid, bytes); }));
+        LOGOS_TRY_VOID(m.obj_update(DatabaseOid, bytes));
         m.wcat().database_oid = oid;
         version_++;
         return {};
@@ -3107,19 +4326,20 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
         // relations' keys' OIDs now, the ones its later reads and its commit
         // see (S-R10: given at the commit, a read before saw others).
         auto& m = *impl_;
-        if (ok && m.writing() && m.catalog_changed(version_) && m.keys_version != version_) {
+        if (ok && (m.writing() || m.twriting()) && m.catalog_changed(version_) && m.keys_version != version_) {
             LOGOS_TRY_VOID(m.assign_keys());
             m.keys_version = version_;
         }
         return {};
     }
     auto& m = *impl_;
+    m.drop_undo();
     if (!m.open()) {
         return {};
     }
     // A sequence's state changed: the transaction writes (S2).
     wrote = wrote || m.seq_changed;
-    if (!wrote || !m.writing()) {
+    if (!wrote || !(m.writing() || m.twriting())) {
         m.seq_drop_cache();
         aborted_ = false;
         // The savepoints' snapshots too (P1 step 3: a block that only read
@@ -3147,6 +4367,25 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
         }
     }
     m.seq_drop_cache();
+    if (!m.writing()) {
+        // The session's temporary relations only (SS-2): the session store's
+        // commit; the database's catalog is not published again.
+        auto r = ok ? m.tcommit() : Expected<void>{};
+        m.drop_branch();
+        m.drop_marks();
+        if (ok && r) {
+            if (m.catalog_changed(version_)) m.keep_temp(version_);
+            return {};
+        }
+        if (m.catalog_changed(version_)) {
+            version_++;
+            m.restore_committed();
+            m.committed_version = version_;
+        }
+        if (!r) return r;
+        if (seq_error) return std::unexpected(std::move(*seq_error));
+        return {};
+    }
     if (ok && m.is_oltp()) {
         // The OLTP store's commit (P4): one that changed the catalog is a
         // consistency point at once; one of rows only is made without, and
@@ -3163,6 +4402,8 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
         auto r = catch_as_error([&]{
             store::internal::commit(m.owriter, catalog ? ConsistencyPoint::YES : ConsistencyPoint::NO);
         });
+        // The session store's after the database's (SS-2).
+        if (r) r = m.tcommit();
         uint64_t seq = 0;
         if (r) {
             seq = ++m.sh->commits;
@@ -3182,7 +4423,10 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
             LOGOS_TRY_VOID(m.open_view());
             auto l = m.load();
             m.drop_branch();
-            if (l) m.keep_committed(version_);
+            if (l) {
+                if (auto* s = m.ts(); s && s->committed) Impl::add_part(m.wcat(), *s->committed);
+                m.keep_committed(version_);
+            }
             return r;
         }
         if (catalog) {
@@ -3218,10 +4462,10 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
             m.drop_marks();
             if (before && before->has_parent()) {
                 // Another session's branch on it: dropped when that ends.
-                if (m.sh->branches(m.base) > 1) m.sh->to_drop[m.base] = before;
-                else before->drop();
+                m.sh->drop_replaced(m.base, std::move(before));
             }
         });
+        if (r) r = m.tcommit();
         m.drop_branch();
         if (!r) {
             // The store's state after a failed commit: read again.
@@ -3229,7 +4473,10 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
             LOGOS_TRY_VOID(m.open_view());
             auto l = m.load();
             m.drop_branch();
-            if (l) m.keep_committed(version_);
+            if (l) {
+                if (auto* s = m.ts(); s && s->committed) Impl::add_part(m.wcat(), *s->committed);
+                m.keep_committed(version_);
+            }
             return r;
         }
         if (m.catalog_changed(version_)) m.keep_committed(version_);
@@ -3247,16 +4494,20 @@ Expected<void> Storage::end_statement(bool ok, bool wrote)
 }
 
 // kb-anchor: sql.storage.savepoint
-Expected<void> Storage::savepoint(std::string_view name)
+Expected<void> Storage::savepoint(std::string_view name, bool internal)
 {
-    if (!explicit_) {
+    if (!explicit_ && !internal) {
         return sql_error("25P01", "SAVEPOINT can only be used in transaction blocks");
     }
     auto& m = *impl_;
     if (m.is_oltp()) {
-        // The OLTP store has one linear branch: no snapshot to go back to
-        // (docs/msqld-parallelism-design.md, P0).
-        return sql_error("0A000", "savepoints are not supported by this database's store (OLTP)");
+        // One linear branch, no snapshot to go back to: an undo log of the
+        // rows written from here (F4, docs/sql-functions-design.md 6).
+        m.osp.push_back(Impl::OltpSavepoint{std::string(name), m.undo.size(), m.catalog_writes, m.ts() ? m.ts()->writes : 0,
+                                            m.seq_cache, m.seq_changed});
+        m.sp_paths.resize(m.osp.size() - 1);
+        m.sp_paths.push_back(m.path);
+        return {};
     }
     LOGOS_TRY_VOID(m.writer());
     // The states changed so far are the savepoint's (a rollback to it keeps them).
@@ -3268,23 +4519,37 @@ Expected<void> Storage::savepoint(std::string_view name)
         m.savepoints.emplace_back(std::string(name), mark);
         m.sp_paths.resize(m.savepoints.size() - 1);
         m.sp_paths.push_back(m.path);
+        m.sp_twrites.resize(m.savepoints.size() - 1);
+        m.sp_twrites.push_back(m.ts() ? m.ts()->writes : 0);
         m.snp = store::internal::branch(*mark);
     }));
     return m.reopen();
 }
 
-Expected<void> Storage::rollback_to(std::string_view name)
+Expected<void> Storage::rollback_to(std::string_view name, bool internal)
 {
-    if (!explicit_) {
+    if (!explicit_ && !internal) {
         return sql_error("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
     }
     auto& m = *impl_;
+    if (m.is_oltp()) return oltp_rollback_to(name);
     auto it = std::find_if(m.savepoints.rbegin(), m.savepoints.rend(), [&](const auto& s) { return s.first == name; });
     if (it == m.savepoints.rend()) {
         return sql_error("3B001", std::format("savepoint \"{}\" does not exist", name));
     }
+    // The session store has no savepoints (SS-2): a temporary relation
+    // written since this one can not go back to it.
+    const size_t at = size_t(std::distance(m.savepoints.begin(), it.base())) - 1;
+    if (m.ts() && at < m.sp_twrites.size() && m.sp_twrites[at] != m.ts()->writes) {
+        return sql_error_detail("0A000", "rolling back temporary relations to a savepoint is not supported",
+            "A temporary relation was written after the savepoint; temporary relations are kept in the "
+            "session's store, which has no savepoints.");
+    }
+    // The temporary part as it is (none of it is after the savepoint).
+    auto tpart = m.ts() ? Impl::temp_part(m.cat()) : nullptr;
     // The savepoint stays; the later ones go (their snapshots are marks).
     m.savepoints.erase(it.base(), m.savepoints.end());
+    m.sp_twrites.resize(m.savepoints.size());
     m.seq_drop_cache();   // the rows are as the savepoint's snapshot
     m.sp_paths.resize(m.savepoints.size());
     m.path = m.sp_paths.back();
@@ -3296,21 +4561,102 @@ Expected<void> Storage::rollback_to(std::string_view name)
     LOGOS_TRY_VOID(m.reopen());
     version_++;
     aborted_ = false;
-    return m.load();
+    LOGOS_TRY_VOID(m.load());
+    if (tpart) Impl::add_part(m.wcat(), *tpart);
+    return {};
 }
 
-Expected<void> Storage::release(std::string_view name)
+// OLTP's ROLLBACK TO (F4): the undo log applied backwards to the savepoint's
+// mark; a heap row deleted comes back under a new RID, the entries before
+// mapped to it.
+Expected<void> Storage::oltp_rollback_to(std::string_view name)
 {
-    if (!explicit_) {
+    auto& m = *impl_;
+    auto it = std::find_if(m.osp.rbegin(), m.osp.rend(), [&](const auto& s) { return s.name == name; });
+    if (it == m.osp.rend()) {
+        return sql_error("3B001", std::format("savepoint \"{}\" does not exist", name));
+    }
+    auto& sp = *it;
+    if (sp.version != m.catalog_writes) {
+        return sql_error_detail("0A000", "rolling back DDL to a savepoint is not supported by this database's store (OLTP)",
+                                "The catalog was changed after the savepoint; an OLTP store keeps the rows' inverses, not the catalog's.");
+    }
+    if (m.ts() && sp.twrites != m.ts()->writes) {
+        return sql_error_detail("0A000", "rolling back temporary relations to a savepoint is not supported",
+            "A temporary relation was written after the savepoint; temporary relations are kept in the "
+            "session's store, which has no savepoints.");
+    }
+    const size_t mark = sp.mark;
+    m.undoing = true;
+    struct Done { Impl& m; ~Done() { m.undoing = false; } } done{m};
+    std::map<std::pair<std::string, int64_t>, int64_t> moved;
+    auto at = [&](const std::string& key, int64_t rid) {
+        auto f = moved.find({key, rid});
+        return f == moved.end() ? rid : f->second;
+    };
+    while (m.undo.size() > mark) {
+        Impl::Undo u = std::move(m.undo.back());
+        m.undo.pop_back();
+        auto t = table(u.key);
+        if (!t) return make_error(ErrorCode::INVALID_ARGUMENT, "ROLLBACK TO: table {} is gone", u.key);
+        const int64_t rid = at(u.key, u.rid);
+        if (!u.done) {
+            // A write that failed half way: its index keys put back one by one
+            // (adding a key is idempotent, removing a missing one does nothing);
+            // the row itself was not written.
+            LOGOS_TRY_VOID(m.repair(*t, u));
+            continue;
+        }
+        if (u.op == 'i') {
+            LOGOS_TRY_VOID(remove(*t, rid, u.nrow));
+        }
+        else if (u.op == 'u') {
+            LOGOS_TRY(const int64_t back, put(*t, rid, u.row, &u.nrow));
+            if (back != u.rid2) moved[{u.key, u.rid2}] = back;
+        }
+        else {
+            LOGOS_TRY(const int64_t back, put(*t, std::nullopt, u.row, nullptr));
+            if (back != u.rid) moved[{u.key, u.rid}] = back;
+        }
+    }
+    m.seq_cache = sp.seqs;
+    m.seq_changed = sp.seq_changed;
+    // The savepoint stays; the later ones go.
+    m.osp.erase(it.base(), m.osp.end());
+    m.sp_paths.resize(m.osp.size());
+    if (m.path != m.sp_paths.back()) {
+        m.path = m.sp_paths.back();
+        rebind();
+    }
+    // The failed statement's writes undone with the rest: the block goes on.
+    aborted_ = false;
+    return {};
+}
+
+Expected<void> Storage::release(std::string_view name, bool internal)
+{
+    if (!explicit_ && !internal) {
         return sql_error("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks");
     }
     auto& m = *impl_;
+    if (m.is_oltp()) {
+        auto it = std::find_if(m.osp.rbegin(), m.osp.rend(), [&](const auto& s) { return s.name == name; });
+        if (it == m.osp.rend()) {
+            return sql_error("3B001", std::format("savepoint \"{}\" does not exist", name));
+        }
+        m.osp.erase(std::prev(it.base()), m.osp.end());
+        m.sp_paths.resize(m.osp.size());
+        // No savepoint left: the rows' inverses are not needed.
+        if (m.osp.empty()) m.drop_undo();
+        return {};
+    }
     auto it = std::find_if(m.savepoints.rbegin(), m.savepoints.rend(), [&](const auto& s) { return s.first == name; });
     if (it == m.savepoints.rend()) {
         return sql_error("3B001", std::format("savepoint \"{}\" does not exist", name));
     }
     m.savepoints.erase(std::prev(it.base()), m.savepoints.end());
     m.sp_paths.resize(m.savepoints.size());
+    m.sp_twrites.resize(m.savepoints.size());
     return {};
 }
 
@@ -3323,8 +4669,11 @@ Expected<void> Storage::begin()
     LOGOS_TRY_VOID(begin_statement());
     explicit_ = true;
     impl_->txn_wrote = false;
+    impl_->temp_touched = false;
     impl_->txn_path = impl_->path;
     impl_->sp_paths.clear();
+    impl_->sp_twrites.clear();
+    impl_->drop_undo();
     return {};
 }
 
@@ -3393,7 +4742,116 @@ Storage::Contents Storage::contents() const
     for (const auto& [k, ix]: impl_->cat().indexes) c.indexes.push_back(&ix);
     for (const auto& [k, e]: impl_->externals) c.externals.emplace_back(key_schema(k), e);
     for (const auto& [k, q]: impl_->cat().sequences) c.sequences.push_back(q);
+    for (const auto& [k, f]: impl_->cat().functions) c.functions.push_back(f);
     return c;
+}
+
+// ---- functions (docs/sql-functions-design.md, F1)
+
+std::vector<FunctionP> Storage::functions(uint64_t schema, std::string_view name) const
+{
+    std::vector<FunctionP> r;
+    for (const auto& [k, f]: impl_->cat().functions) {
+        if ((name.empty() || f->name == name) && (!schema || f->schema == schema)) r.push_back(f);
+    }
+    return r;
+}
+
+FunctionP Storage::function(uint64_t rid) const
+{
+    auto it = impl_->cat().functions.find(rid);
+    return it == impl_->cat().functions.end() ? nullptr : it->second;
+}
+
+FunctionP Storage::function_of_pg_oid(uint32_t oid) const
+{
+    auto rid = rid_of_pg_oid(oid);
+    return rid ? function(*rid) : nullptr;
+}
+
+Expected<void> Storage::create_function(std::shared_ptr<Function> f)
+{
+    auto& m = *impl_;
+    ObjDoc o{.kind = "function", .name = function_identity(*f), .schema = f->schema, .tablespace = 0,
+             .refs = {f->schema}, .containers = {}, .sql = f->sql};
+    // Its row types' tables, its body's objects: dropped with CASCADE only (pg_depend's).
+    for (uint64_t t: f->rowtypes()) o.refs.push_back(t);
+    for (uint64_t t: f->refs) {
+        if (std::ranges::find(o.refs, t) == o.refs.end()) o.refs.push_back(t);
+    }
+    // One of a temporary object's: temporary itself, in the session's store
+    // (PostgreSQL's "effectively temporary"), gone with the session.
+    const bool tmp = std::ranges::any_of(o.refs, [](uint64_t r) { return temp_id(r); });
+    LOGOS_TRY_VOID(m.write_on(tmp));
+    LOGOS_TRY(f->oid, m.add_object(o, tmp));
+    m.wcat().functions[f->oid] = std::move(f);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::replace_function(std::shared_ptr<Function> f)
+{
+    auto& m = *impl_;
+    auto it = m.wcat().functions.find(f->oid);
+    if (it == m.wcat().functions.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no function {}", f->oid);
+    if (!temp_id(f->oid) && (std::ranges::any_of(f->refs, [](uint64_t r) { return temp_id(r); })
+                             || std::ranges::any_of(f->rowtypes(), [](uint64_t r) { return temp_id(r); }))) {
+        return sql_error("0A000", std::format("function \"{}\" cannot be replaced by one that depends on temporary objects", f->name));
+    }
+    LOGOS_TRY_VOID(m.write_on(temp_id(f->oid)));
+    LOGOS_TRY(auto o, m.object(f->oid));
+    const auto identity = function_identity(*f);
+    std::vector<uint64_t> refs{f->schema};
+    for (uint64_t t: f->rowtypes()) refs.push_back(t);
+    for (uint64_t t: f->refs) {
+        if (std::ranges::find(refs, t) == refs.end()) refs.push_back(t);
+    }
+    if (o.name != identity || o.schema != f->schema || o.refs != refs) {
+        // A rename, a schema's change: its name's entry moved.
+        LOGOS_TRY(auto c, m.objs(f->oid));
+        LOGOS_TRY(auto old_key, Impl::key(name_key(o.schema, 'p', o.name)));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.names->remove_key(old_key.view()); }));
+        for (uint64_t ref: o.refs) {
+            LOGOS_TRY(auto k, m.dep_key(ref, f->oid));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->remove(k); }));
+        }
+        o.name = identity;
+        o.schema = f->schema;
+        o.refs = {f->schema};
+        for (uint64_t t: f->rowtypes()) o.refs.push_back(t);
+        for (uint64_t t: f->refs) {
+            if (std::ranges::find(o.refs, t) == o.refs.end()) o.refs.push_back(t);
+        }
+        LOGOS_TRY(auto nd, m.name_doc(f->oid, o.kind));
+        LOGOS_TRY(auto img, Impl::key(name_key(o.schema, 'p', o.name)));
+        LOGOS_TRY(auto r, writ_upsert(*c.names, img.view(), nd));
+        (void)r;
+        for (uint64_t ref: o.refs) {
+            LOGOS_TRY(auto k, m.dep_key(ref, f->oid));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->upsert(k); }));
+        }
+    }
+    o.sql = f->sql;
+    LOGOS_TRY(auto bytes, Impl::encode(o));
+    LOGOS_TRY_VOID(m.obj_update(f->oid, bytes));
+    it->second = std::move(f);
+    version_++;
+    return {};
+}
+
+bool Storage::is_temp_id(uint64_t rid) noexcept
+{
+    return temp_id(rid);
+}
+
+Expected<void> Storage::drop_function(uint64_t rid)
+{
+    auto& m = *impl_;
+    LOGOS_TRY_VOID(m.write_on(temp_id(rid)));
+    LOGOS_TRY_VOID(m.remove_object(rid));
+    m.wcat().functions.erase(rid);
+    version_++;
+    return {};
 }
 
 // ---- sequences (docs/sql-sequences-design.md, SQ1)
@@ -3416,10 +4874,11 @@ std::shared_ptr<const Sequence> Storage::sequence_of_pg_oid(uint32_t oid) const
 
 Expected<void> Storage::create_sequence(std::shared_ptr<Sequence> q)
 {
-    LOGOS_TRY_VOID(writing());
     auto& m = *impl_;
-    q->ctr = m.wcat().next_ctr++;
-    LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), Heap(), ctr_id(q->ctr)); }));
+    const bool tmp = temp_id(q->schema);
+    LOGOS_TRY_VOID(m.write_on(tmp));
+    q->ctr = m.new_ctr(tmp);
+    LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(q->ctr), Heap(), ctr_id(q->ctr)); }));
     LOGOS_TRY(auto* h, m.heap(q->ctr));
     const auto row = Impl::seq_row(q->start, false);
     LOGOS_TRY(uint64_t rid, catch_as_error([&]{ return h->append(Span<const uint8_t>(row.data(), row.size())); }));
@@ -3437,14 +4896,14 @@ Expected<void> Storage::create_sequence(std::shared_ptr<Sequence> q)
 
 Expected<void> Storage::redefine_sequence(std::string_view key, std::shared_ptr<Sequence> q)
 {
-    LOGOS_TRY_VOID(writing());
     auto& m = *impl_;
     auto it = m.wcat().sequences.find(key);
     if (it == m.wcat().sequences.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no sequence {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
     LOGOS_TRY(auto o, m.object(it->second->oid));
     o.sql = q->sql;
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(q->oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(q->oid, bytes));
     it->second = std::move(q);
     version_++;
     return {};
@@ -3453,10 +4912,10 @@ Expected<void> Storage::redefine_sequence(std::string_view key, std::shared_ptr<
 Expected<void> Storage::relink_sequence(std::string_view key, uint64_t owner, int16_t owner_col,
                                         std::vector<std::pair<uint64_t, int16_t>> defaults, bool identity)
 {
-    LOGOS_TRY_VOID(writing());
     auto& m = *impl_;
     auto it = m.wcat().sequences.find(key);
     if (it == m.wcat().sequences.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no sequence {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
     auto q = std::make_shared<Sequence>(*it->second);
     q->owner = owner;
     q->owner_col = owner ? owner_col : int16_t(0);
@@ -3467,7 +4926,7 @@ Expected<void> Storage::relink_sequence(std::string_view key, uint64_t owner, in
     o.defaults.clear();
     for (const auto& [t, c]: q->defaults) o.defaults.insert(o.defaults.end(), {t, uint64_t(c)});
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(q->oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(q->oid, bytes));
     it->second = std::move(q);
     version_++;
     return {};
@@ -3483,16 +4942,16 @@ std::shared_ptr<const Table> Storage::table_of_rid(uint64_t oid) const
 
 Expected<void> Storage::drop_sequence(std::string_view key)
 {
-    LOGOS_TRY_VOID(writing());
     auto& m = *impl_;
     auto it = m.wcat().sequences.find(key);
     if (it == m.wcat().sequences.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no sequence {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
     const uint64_t c = it->second->ctr;
     // Its state in the transaction's cache goes with it (S-R2: the commit
     // wrote it to the dropped heap: XX000).
     m.seq_cache.erase(it->second->oid);
     m.heaps.erase(c);
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(c)); }));
+    LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(c)->drop_ctr(ctr_id(c)); }));
     LOGOS_TRY_VOID(m.remove_object(it->second->oid));
     m.wcat().sequences.erase(it);
     version_++;
@@ -3654,19 +5113,20 @@ const Index* Storage::index(std::string_view name) const
 
 Expected<void> Storage::create_table(std::shared_ptr<Table> t)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    const bool tmp = temp_id(t->schema);
+    LOGOS_TRY_VOID(m.write_on(tmp));   // a write's statement began the database's writer; else here
     if (t->uniques.size() > MaxUniqueKeys) {
         return sql_error("54011", std::format("tables can have at most {} unique keys", MaxUniqueKeys));
     }
-    t->ctr = m.wcat().next_ctr++;
+    t->ctr = m.new_ctr(tmp);
     t->size_hint = 1;
     t->cluster = cluster_column(*t);
     if (t->cluster >= 0) {
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), Clustered(), ctr_id(t->ctr)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(t->ctr), Clustered(), ctr_id(t->ctr)); }));
     }
     else {
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), Heap(), ctr_id(t->ctr)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(t->ctr), Heap(), ctr_id(t->ctr)); }));
     }
     ObjDoc o{.kind = "table", .name = t->name, .schema = t->schema, .tablespace = DefaultTablespaceOid,
              .refs = {t->schema, DefaultTablespaceOid}, .containers = {t->ctr}, .sql = t->sql};
@@ -3676,8 +5136,8 @@ Expected<void> Storage::create_table(std::shared_ptr<Table> t)
             t->uniques[k].ctr = t->ctr;   // the table is its primary key's index
         }
         else if (indexable(*t, t->uniques[k].cols)) {
-            t->uniques[k].ctr = m.wcat().next_ctr++;
-            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), IndexCtr(), ctr_id(t->uniques[k].ctr)); }));
+            t->uniques[k].ctr = m.new_ctr(tmp);
+            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(t->uniques[k].ctr), IndexCtr(), ctr_id(t->uniques[k].ctr)); }));
         }
         o.containers.push_back(t->uniques[k].ctr);
     }
@@ -3689,16 +5149,16 @@ Expected<void> Storage::create_table(std::shared_ptr<Table> t)
 
 Expected<void> Storage::drop_table(std::string_view name)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     auto it = m.wcat().tables.find(name);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
     // Its indexes first: they refer to it.
     for (auto ix = m.wcat().indexes.begin(); ix != m.wcat().indexes.end();) {
         if (ix->second.table == name) {
             if (ix->second.ctr) {
                 m.index_ctrs.erase(ix->second.ctr);
                 const uint64_t ic = ix->second.ctr;
-                LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(ic)); }));
+                LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(ic)->drop_ctr(ctr_id(ic)); }));
             }
             LOGOS_TRY_VOID(m.remove_object(ix->second.oid));
             ix = m.wcat().indexes.erase(ix);
@@ -3706,6 +5166,14 @@ Expected<void> Storage::drop_table(std::string_view name)
         else {
             ++ix;
         }
+    }
+    // FK1: its foreign keys' objects (the engine dropped those referencing it).
+    for (const auto& fk: it->second->fkeys) {
+        LOGOS_TRY_VOID(m.remove_object(fk.oid));
+    }
+    // F5: its triggers'.
+    for (const auto& tr: it->second->triggers) {
+        LOGOS_TRY_VOID(m.remove_object(tr.oid));
     }
     LOGOS_TRY(auto o, m.object(it->second->oid));
     std::vector<uint64_t> dropped;
@@ -3715,7 +5183,7 @@ Expected<void> Storage::drop_table(std::string_view name)
         m.heaps.erase(c);
         m.clustereds.erase(c);
         m.index_ctrs.erase(c);
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(c)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(c)->drop_ctr(ctr_id(c)); }));
     }
     LOGOS_TRY_VOID(m.remove_object(it->second->oid));
     m.wcat().tables.erase(it);
@@ -3738,13 +5206,13 @@ std::string index_sql(const Index& ix, const Table& t, std::string_view schema)
 
 Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    LOGOS_TRY_VOID(m.write_on(temp_id(nt->oid)));
     auto it = m.wcat().tables.find(key);
     LOGOS_TRY(auto o, m.object(nt->oid));
     o.sql = nt->sql;
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(nt->oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(nt->oid, bytes));
     // Its indexes' SQL names its columns: written again (a column renamed).
     const std::string schema = schema_name(nt->schema);
     for (auto& [ik, ix]: m.wcat().indexes) {
@@ -3753,7 +5221,7 @@ Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt
         LOGOS_TRY(auto io, m.object(ix.oid));
         io.sql = ix.sql;
         LOGOS_TRY(auto ib, Impl::encode(io));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(ix.oid, ib); }));
+        LOGOS_TRY_VOID(m.obj_update(ix.oid, ib));
     }
     it->second = std::move(nt);
     version_++;
@@ -3764,8 +5232,9 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
                                 const std::function<void (size_t, Row&)>& row_at,
                                 std::span<const int64_t> rids)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    const bool tmp = temp_id(nt->oid);
+    LOGOS_TRY_VOID(m.write_on(tmp));
     const std::string k(key);
     auto old = m.wcat().tables.find(k)->second;
     // A heap's next RID, kept over the rebuild (T2: RIDs are not given again).
@@ -3799,7 +5268,7 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
         if (i->second.ctr) {
             const uint64_t ic = i->second.ctr;
             m.index_ctrs.erase(ic);
-            LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(ic)); }));
+            LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(ic)->drop_ctr(ctr_id(ic)); }));
         }
         m.wcat().indexes.erase(i);
     }
@@ -3812,20 +5281,20 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
         m.heaps.erase(c);
         m.clustereds.erase(c);
         m.index_ctrs.erase(c);
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(c)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(c)->drop_ctr(ctr_id(c)); }));
     }
 
     // The new definition's containers, as CREATE TABLE's (its own keys only).
     std::erase_if(nt->uniques, [&](const UniqueKey& u) { return std::ranges::find(ix_names, u.name) != ix_names.end(); });
-    nt->ctr = m.wcat().next_ctr++;
+    nt->ctr = m.new_ctr(tmp);
     nt->size_hint = 1;
     nt->large = 0;
     nt->cluster = cluster_column(*nt);
     if (nt->cluster >= 0) {
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), Clustered(), ctr_id(nt->ctr)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(nt->ctr), Clustered(), ctr_id(nt->ctr)); }));
     }
     else {
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), Heap(), ctr_id(nt->ctr)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(nt->ctr), Heap(), ctr_id(nt->ctr)); }));
     }
     o.containers = {nt->ctr};
     for (size_t u = 0; u < nt->uniques.size(); u++) {
@@ -3834,14 +5303,14 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
             nt->uniques[u].ctr = nt->ctr;
         }
         else if (indexable(*nt, nt->uniques[u].cols)) {
-            nt->uniques[u].ctr = m.wcat().next_ctr++;
-            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), IndexCtr(), ctr_id(nt->uniques[u].ctr)); }));
+            nt->uniques[u].ctr = m.new_ctr(tmp);
+            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(nt->uniques[u].ctr), IndexCtr(), ctr_id(nt->uniques[u].ctr)); }));
         }
         o.containers.push_back(nt->uniques[u].ctr);
     }
     o.sql = nt->sql;
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(nt->oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(nt->oid, bytes));
     m.wcat().tables[k] = nt;
     m.clustereds.clear();
     version_++;
@@ -3878,8 +5347,8 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
         ix.sql = index_sql(ix, *nt, schema);
         ix.ctr = 0;
         if (indexable(*nt, ix.cols)) {
-            ix.ctr = m.wcat().next_ctr++;
-            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), IndexCtr(), ctr_id(ix.ctr)); }));
+            ix.ctr = m.new_ctr(tmp);
+            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(ix.ctr), IndexCtr(), ctr_id(ix.ctr)); }));
             LOGOS_TRY(auto rows, read(*nt));
             LOGOS_TRY_VOID(m.index_fill(ix, *nt, rows));
         }
@@ -3887,7 +5356,7 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
         io.sql = ix.sql;
         io.containers = {ix.ctr};
         LOGOS_TRY(auto ib, Impl::encode(io));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(ix.oid, ib); }));
+        LOGOS_TRY_VOID(m.obj_update(ix.oid, ib));
         if (ix.unique) nt->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr});
         m.wcat().indexes.emplace(rel_key(ix.schema, ix.name), std::move(ix));
     }
@@ -3897,8 +5366,8 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
 
 Expected<void> Storage::truncate(Table& t)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    LOGOS_TRY_VOID(m.write_on(temp_id(t.oid)));
     std::vector<uint64_t> ixs;
     for (const auto& u: t.uniques) {
         if (u.ctr && u.ctr != t.ctr) ixs.push_back(u.ctr);
@@ -3925,8 +5394,8 @@ Expected<void> Storage::truncate(Table& t)
     for (uint64_t c: ixs) {
         m.index_ctrs.erase(c);
         LOGOS_TRY_VOID(catch_as_error([&]{
-            m.wsnp()->drop_ctr(ctr_id(c));
-            memoria::create(m.wsnp(), IndexCtr(), ctr_id(c));
+            m.wsnp_of(c)->drop_ctr(ctr_id(c));
+            memoria::create(m.wsnp_of(c), IndexCtr(), ctr_id(c));
         }));
     }
     version_++;
@@ -3935,13 +5404,17 @@ Expected<void> Storage::truncate(Table& t)
 
 Expected<void> Storage::create_index(Index ix)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    const bool tmp = [&] {
+        auto it = m.cat().tables.find(ix.table);
+        return it != m.cat().tables.end() && temp_id(it->second->oid);
+    }();
+    LOGOS_TRY_VOID(m.write_on(tmp));
     auto t = m.wtable(ix.table);   // its unique keys change: the draft's own
     if (indexable(*t, ix.cols)) {
         // The container, filled from the rows there.
-        ix.ctr = m.wcat().next_ctr++;
-        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp(), IndexCtr(), ctr_id(ix.ctr)); }));
+        ix.ctr = m.new_ctr(tmp);
+        LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(ix.ctr), IndexCtr(), ctr_id(ix.ctr)); }));
         // The rows read first: the scan does not run under writes. Their keys
         // sorted, one batch (C7).
         LOGOS_TRY(auto rows, read(*t));
@@ -3961,9 +5434,9 @@ Expected<void> Storage::create_index(Index ix)
 
 Expected<void> Storage::drop_index(std::string_view name)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     auto it = m.wcat().indexes.find(name);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second.oid)));
     if (it->second.unique) {
         auto& u = m.wtable(it->second.table)->uniques;
         std::erase_if(u, [&](const UniqueKey& k) { return k.name == it->second.name; });
@@ -3971,10 +5444,113 @@ Expected<void> Storage::drop_index(std::string_view name)
     if (it->second.ctr) {
         const uint64_t ic = it->second.ctr;
         m.index_ctrs.erase(ic);
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp()->drop_ctr(ctr_id(ic)); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(ic)->drop_ctr(ctr_id(ic)); }));
     }
     LOGOS_TRY_VOID(m.remove_object(it->second.oid));
     m.wcat().indexes.erase(it);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::create_fkey(std::string_view key, ForeignKey fk)
+{
+    auto& m = *impl_;
+    auto it = m.cat().tables.find(key);
+    if (it == m.cat().tables.end()) return make_error(ErrorCode::NOT_FOUND, "no table {}", key);
+    const bool tmp = temp_id(it->second->oid);
+    LOGOS_TRY_VOID(m.write_on(tmp));
+    auto t = m.wtable(key);
+    ObjDoc o{.kind = "fkey", .name = std::format("{}:{}", t->oid, fk.name), .schema = t->schema,
+             .tablespace = DefaultTablespaceOid, .refs = {t->schema, t->oid, fk.parent}, .sql = fk.sql};
+    o.fk = Impl::fk_ints(fk);
+    LOGOS_TRY(fk.oid, m.add_object(o));
+    t->fkeys.push_back(std::move(fk));
+    version_++;
+    return {};
+}
+
+// The relation's OID before it is written (its write_on's).
+static std::optional<uint64_t> relation_rid(const auto& cat, std::string_view key)
+{
+    if (auto it = cat.tables.find(key); it != cat.tables.end()) return it->second->oid;
+    if (auto it = cat.views.find(key); it != cat.views.end()) return it->second.oid;
+    return std::nullopt;
+}
+
+Expected<void> Storage::create_trigger(std::string_view key, Trigger tr, std::string sql)
+{
+    auto& m = *impl_;
+    const auto rid = relation_rid(m.cat(), key);
+    if (!rid) return make_error(ErrorCode::NOT_FOUND, "no relation {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(*rid)));
+    uint64_t schema = 0, rel = 0;
+    auto* trs = m.wtriggers(key, schema, rel);
+    LOGOS_TRY(tr.oid, m.add_object(m.trigger_doc(schema, rel, tr, std::move(sql))));
+    auto at = std::ranges::lower_bound(*trs, tr.name, {}, &Trigger::name);
+    trs->insert(at, std::move(tr));
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::drop_trigger(std::string_view key, std::string_view name)
+{
+    auto& m = *impl_;
+    const auto rid = relation_rid(m.cat(), key);
+    if (!rid) return make_error(ErrorCode::NOT_FOUND, "no relation {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(*rid)));
+    uint64_t schema = 0, rel = 0;
+    auto* trs = m.wtriggers(key, schema, rel);
+    auto f = std::ranges::find(*trs, name, &Trigger::name);
+    if (f == trs->end()) return make_error(ErrorCode::NOT_FOUND, "no trigger {} of {}", name, key);
+    LOGOS_TRY_VOID(m.remove_object(f->oid));
+    trs->erase(f);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::replace_trigger(std::string_view key, std::string_view name, Trigger tr, std::string sql)
+{
+    auto& m = *impl_;
+    const auto rid = relation_rid(m.cat(), key);
+    if (!rid) return make_error(ErrorCode::NOT_FOUND, "no relation {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(*rid)));
+    uint64_t schema = 0, rel = 0;
+    auto* trs = m.wtriggers(key, schema, rel);
+    auto f = std::ranges::find(*trs, name, &Trigger::name);
+    if (f == trs->end()) return make_error(ErrorCode::NOT_FOUND, "no trigger {} of {}", name, key);
+    ObjDoc o = m.trigger_doc(schema, rel, tr, std::move(sql));
+    o.pg_oid = pg_oid(f->oid);
+    LOGOS_TRY_VOID(m.remove_object(f->oid));
+    trs->erase(f);
+    LOGOS_TRY(tr.oid, m.add_object(o));
+    auto at = std::ranges::lower_bound(*trs, tr.name, {}, &Trigger::name);
+    trs->insert(at, std::move(tr));
+    version_++;
+    return {};
+}
+
+std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> Storage::referencing(uint64_t parent) const
+{
+    std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> r;
+    for (const auto& [k, t]: impl_->cat().tables) {
+        for (const auto& fk: t->fkeys) {
+            if (fk.parent == parent) r.emplace_back(t, &fk);
+        }
+    }
+    return r;
+}
+
+Expected<void> Storage::drop_fkey(std::string_view key, std::string_view name)
+{
+    auto& m = *impl_;
+    auto it = m.cat().tables.find(key);
+    if (it == m.cat().tables.end()) return make_error(ErrorCode::NOT_FOUND, "no table {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
+    auto t = m.wtable(key);
+    auto f = std::ranges::find(t->fkeys, name, &ForeignKey::name);
+    if (f == t->fkeys.end()) return make_error(ErrorCode::NOT_FOUND, "no foreign key {} of {}", name, key);
+    LOGOS_TRY_VOID(m.remove_object(f->oid));
+    t->fkeys.erase(f);
     version_++;
     return {};
 }
@@ -3990,7 +5566,16 @@ Expected<std::vector<std::pair<std::string, uint64_t>>> Storage::dependents(std:
         return r;
     }
     const Value key = Value::of_int(TypeId::int8, int64_t(oid));
-    LOGOS_TRY(auto refs, m.ids(*m.depends, std::span<const Value>(&key, 1)));
+    std::vector<int64_t> refs;
+    if (!temp_id(oid)) {
+        LOGOS_TRY(refs, m.ids(*m.depends, std::span<const Value>(&key, 1)));
+    }
+    // The session's temporary views may read it (SS-2: their entries are the session store's).
+    if (m.ts()) {
+        LOGOS_TRY(auto oc, m.objs(TempBase));
+        LOGOS_TRY(auto more, m.ids(*oc.depends, std::span<const Value>(&key, 1)));
+        refs.insert(refs.end(), more.begin(), more.end());
+    }
     for (int64_t ref: refs) {
         for (const auto& [n, v]: m.cat().views) {
             if (v.oid == uint64_t(ref)) r.emplace_back(n, v.oid);
@@ -4123,6 +5708,19 @@ Expected<std::string> rewrite_view_refs(const std::string& sql, Fn&& fn)
 
 }
 
+std::vector<std::pair<std::string, std::string>> query_relations(const ast::Query& q)
+{
+    std::vector<const ast::TableRef*> refs;
+    std::vector<std::string> ctes;
+    table_refs_of(q, refs, ctes);
+    std::vector<std::pair<std::string, std::string>> r;
+    for (const auto* t: refs) {
+        if (t->schema.empty() && std::find(ctes.begin(), ctes.end(), t->name) != ctes.end()) continue;
+        r.emplace_back(t->schema, t->name);
+    }
+    return r;
+}
+
 std::string rel_key(uint64_t schema, std::string_view name)
 {
     return std::format("{}/{}", schema, name);
@@ -4238,9 +5836,11 @@ Expected<uint64_t> Storage::creation_schema(std::string_view schema) const
 
 Expected<void> Storage::create_schema(std::string_view name)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
-    LOGOS_TRY(auto oid, m.add_object(ObjDoc{.kind = "schema", .name = std::string(name), .refs = {DatabaseOid}}));
+    // The session's temporary schema is the session store's (SS-2).
+    const bool tmp = m.temp && name == m.temp->name;
+    LOGOS_TRY_VOID(m.write_on(tmp));
+    LOGOS_TRY(auto oid, m.add_object(ObjDoc{.kind = "schema", .name = std::string(name), .refs = {DatabaseOid}}, tmp));
     m.wcat().schemas.emplace(std::string(name), oid);
     version_++;
     return {};
@@ -4248,9 +5848,9 @@ Expected<void> Storage::create_schema(std::string_view name)
 
 Expected<void> Storage::drop_schema(std::string_view name)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     auto it = m.wcat().schemas.find(name);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second)));
     LOGOS_TRY_VOID(m.remove_object(it->second));
     m.wcat().schemas.erase(it);
     version_++;
@@ -4281,7 +5881,7 @@ Expected<int64_t> Storage::relation_size(std::string_view key, RelPart part)
     int64_t bytes = 0;
     for (uint64_t c: ctrs) {
         LOGOS_TRY_VOID(catch_as_error([&]{
-            auto cur = m.inspect_blocks(ctr_id(c));
+            auto cur = m.inspect_blocks(ctr_id(c), temp_id(c));
             InspectBlockInfo<P> blk;
             while (cur->next(blk)) bytes += int64_t(blk.size);
         }));
@@ -4338,9 +5938,29 @@ const std::shared_ptr<TempSchema>& Storage::temp() const noexcept
 
 void Storage::set_temp(std::shared_ptr<TempSchema> t)
 {
-    if (t == impl_->temp) return;
-    impl_->temp = std::move(t);
+    auto& m = *impl_;
+    if (t == m.temp) return;
+    // The session store's snapshots let go, its catalog part taken off
+    // (SS-2); outside a transaction (a server's sessions swap between them).
+    if (!explicit_) {
+        if (m.open()) m.drop_branch();
+        m.tdrop(true);
+    }
+    m.temp = std::move(t);
+    const bool clean = version_ == m.committed_version;
+    if (!explicit_ && !m.draft_) m.restore_committed();
     version_++;
+    if (clean) m.committed_version = version_;
+}
+
+bool Storage::temporary(std::string_view key) const
+{
+    const auto& c = impl_->cat();
+    if (auto t = c.tables.find(key); t != c.tables.end()) return temp_id(t->second->oid);
+    if (auto v = c.views.find(key); v != c.views.end()) return temp_id(v->second.oid);
+    if (auto i = c.indexes.find(key); i != c.indexes.end()) return temp_id(i->second.oid);
+    if (auto q = c.sequences.find(key); q != c.sequences.end()) return temp_id(q->second->oid);
+    return false;
 }
 
 bool Storage::other_temp(std::string_view schema) const noexcept
@@ -4367,7 +5987,6 @@ Expected<std::optional<std::pair<std::string, std::string>>> Storage::temp_relat
 
 Expected<uint64_t> Storage::temp_creation_schema()
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     if (!m.temp) m.temp = std::make_shared<TempSchema>();
     if (!m.temp->name.empty()) {
@@ -4385,7 +6004,6 @@ Expected<uint64_t> Storage::temp_creation_schema()
 
 Expected<void> Storage::rename(std::string_view key, std::string_view to)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     uint64_t oid = 0, schema = 0;
     if (auto t = m.wcat().tables.find(key); t != m.wcat().tables.end()) oid = t->second->oid, schema = t->second->schema;
@@ -4395,6 +6013,7 @@ Expected<void> Storage::rename(std::string_view key, std::string_view to)
     if (!oid) {
         return make_error(ErrorCode::INVALID_ARGUMENT, "no relation {}", key);
     }
+    LOGOS_TRY_VOID(m.write_on(temp_id(oid)));
     const std::string from_key(key);
     const std::string dest(to);
     const std::string dest_key = rel_key(schema, dest);
@@ -4404,15 +6023,16 @@ Expected<void> Storage::rename(std::string_view key, std::string_view to)
     // Its document and its name.
     LOGOS_TRY(auto o, m.object(oid));
     const std::string from = o.name;
+    LOGOS_TRY(auto oc, m.objs(oid));
     LOGOS_TRY(auto old_key, Impl::key(name_key(o.schema, Impl::name_class(o.kind), o.name)));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.names->remove_key(old_key.view()); }));
+    LOGOS_TRY_VOID(catch_as_error([&]{ oc.names->remove_key(old_key.view()); }));
     o.name = dest;
     LOGOS_TRY(auto nd, m.name_doc(oid, o.kind));
     LOGOS_TRY(auto new_key, Impl::key(name_key(o.schema, Impl::name_class(o.kind), o.name)));
-    LOGOS_TRY(auto r, writ_upsert(*m.names, new_key.view(), nd));
+    LOGOS_TRY(auto r, writ_upsert(*oc.names, new_key.view(), nd));
     (void)r;
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(oid, bytes));
 
     // The engine's catalog.
     if (auto t = m.wcat().tables.find(from_key); t != m.wcat().tables.end()) {
@@ -4458,10 +6078,11 @@ Expected<void> Storage::rename(std::string_view key, std::string_view to)
             if (r.schema != schema_text || r.name != from) return std::nullopt;
             return quote_ident(schema_text) + "." + quote_ident(dest) + (r.alias.empty() ? " " + quote_ident(from) : std::string());
         }));
+        LOGOS_TRY_VOID(m.write_on(temp_id(v.oid)));
         LOGOS_TRY(auto vo, m.object(v.oid));
         vo.sql = sql;
         LOGOS_TRY(auto vb, Impl::encode(vo));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(v.oid, vb); }));
+        LOGOS_TRY_VOID(m.obj_update(v.oid, vb));
         LOGOS_TRY(auto stmts, parse_sql(sql));
         v.sql = sql;
         v.query = stmts[0]->query;
@@ -4472,8 +6093,8 @@ Expected<void> Storage::rename(std::string_view key, std::string_view to)
 
 Expected<void> Storage::create_view(View v)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    LOGOS_TRY_VOID(m.write_on(temp_id(v.schema)));
     ObjDoc o{.kind = "view", .name = v.name, .schema = v.schema, .refs = {v.schema}};
     // Its references qualified: it reads what they name now, whatever the
     // search path later (PostgreSQL's views refer by OID).
@@ -4497,15 +6118,16 @@ Expected<void> Storage::create_view(View v)
 
 Expected<void> Storage::replace_view(std::string_view key, View v)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     auto it = m.wcat().views.find(key);
     if (it == m.wcat().views.end()) return sql_error("42P01", std::format("relation \"{}\" does not exist", v.name));
     const uint64_t oid = it->second.oid;
+    LOGOS_TRY_VOID(m.write_on(temp_id(oid)));
     LOGOS_TRY(auto o, m.object(oid));
+    LOGOS_TRY(auto oc, m.objs(oid));
     for (uint64_t ref: o.refs) {
         LOGOS_TRY(auto k, m.dep_key(ref, oid));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.depends->remove(k); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ oc.depends->remove(k); }));
     }
     o.refs = {v.schema};
     LOGOS_TRY(auto sql, rewrite_view_refs(v.sql, [&](const ast::TableRef& r) -> std::optional<std::string> {
@@ -4520,10 +6142,10 @@ Expected<void> Storage::replace_view(std::string_view key, View v)
     LOGOS_TRY(auto stmts, parse_sql(sql));
     o.sql = sql;
     LOGOS_TRY(auto bytes, Impl::encode(o));
-    LOGOS_TRY_VOID(catch_as_error([&]{ m.objects->update(oid, bytes); }));
+    LOGOS_TRY_VOID(m.obj_update(oid, bytes));
     for (uint64_t ref: o.refs) {
         LOGOS_TRY(auto k, m.dep_key(ref, oid));
-        LOGOS_TRY_VOID(catch_as_error([&]{ m.depends->upsert(k); }));
+        LOGOS_TRY_VOID(catch_as_error([&]{ oc.depends->upsert(k); }));
     }
     View& w = it->second;
     w.cols = std::move(v.cols);
@@ -4535,9 +6157,12 @@ Expected<void> Storage::replace_view(std::string_view key, View v)
 
 Expected<void> Storage::drop_view(std::string_view key)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
     auto it = m.wcat().views.find(key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second.oid)));
+    for (const auto& tr: it->second.triggers) {
+        LOGOS_TRY_VOID(m.remove_object(tr.oid));   // F5
+    }
     LOGOS_TRY_VOID(m.remove_object(it->second.oid));
     m.wcat().views.erase(it);
     version_++;
@@ -4686,8 +6311,10 @@ Expected<int64_t> Storage::update(Table& t, int64_t rid, const Row& row, const R
 // A row written: a new one (no rid) or one replaced; the indexes follow. Its RID.
 Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& row, const Row* old)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    // A statement's writer: the database's began with it, else here; a
+    // temporary table's the session store's (SS-2).
+    LOGOS_TRY_VOID(m.write_on(temp_id(t.oid)));
     // The row's RID after: a heap's next or the same; a clustered table's key.
     int64_t new_rid = 0;
     if (t.cluster >= 0) {
@@ -4700,6 +6327,10 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
         LOGOS_TRY(new_rid, m.next_rid(t.ctr));
     }
     const bool moved = old && *rid != new_rid;
+    // F4: the inverse, while a savepoint is open on OLTP; done once written.
+    std::optional<size_t> logged;
+    if (m.logging(t)) logged = old ? m.log('u', t, new_rid, *rid, old, &row) : m.log('i', t, new_rid, 0, nullptr, &row);
+    auto done = [&] { if (logged) m.undo[*logged].done = true; };
     Row nvals, ovals;
     for (const auto& [ctr, cols]: m.index_cols(t)) {
         nvals.resize(cols.size());
@@ -4745,6 +6376,7 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
         }));
         LOGOS_TRY_VOID(m.drop_moved(t, old_moved));
         if (!old) t.size_hint++;
+        done();
         return new_rid;
     }
     LOGOS_TRY(auto* h, m.heap(t.ctr));
@@ -4760,6 +6392,7 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
             return make_error(ErrorCode::INVALID_ARGUMENT, "table {}: no row {} to update", t.name, *rid);
         }
         LOGOS_TRY_VOID(m.drop_moved(t, old_moved));
+        done();
         return *rid;
     }
     // A new row: the heap gives its RID, the one the indexes were given.
@@ -4769,13 +6402,26 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
     }
     m.rids_given(t.ctr, new_rid + 1);
     t.size_hint = new_rid + 1;
+    done();
     return new_rid;
 }
 
 Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void (size_t, Row&)>& row_at)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    // A statement's writer: the database's began with it, else here; a
+    // temporary table's the session store's (SS-2).
+    LOGOS_TRY_VOID(m.write_on(temp_id(t.oid)));
+    // Under an OLTP savepoint (F4): a row at a time, each logged.
+    if (m.logging(t)) {
+        Row r(t.cols.size());
+        for (size_t i = 0; i < n; i++) {
+            row_at(i, r);
+            LOGOS_TRY(const int64_t id, insert(t, r));
+            (void)id;
+        }
+        return {};
+    }
     // Rows with large values: a row at a time (their values go to another
     // container while the row's is written).
     {
@@ -4981,8 +6627,13 @@ Expected<std::vector<int64_t>> Storage::lookup(uint64_t ctr, std::span<const Val
 
 Expected<void> Storage::remove(const Table& t, int64_t rowid, const Row& old)
 {
-    LOGOS_TRY_VOID(writing());   // a write's statement began the writer; else here
     auto& m = *impl_;
+    // A statement's writer: the database's began with it, else here; a
+    // temporary table's the session store's (SS-2).
+    LOGOS_TRY_VOID(m.write_on(temp_id(t.oid)));
+    std::optional<size_t> logged;
+    if (m.logging(t)) logged = m.log('d', t, rowid, 0, &old, nullptr);
+    auto done = [&] { if (logged) m.undo[*logged].done = true; };
     Row vals;
     for (const auto& [ctr, cols]: m.index_cols(t)) {
         vals.resize(cols.size());
@@ -4997,10 +6648,12 @@ Expected<void> Storage::remove(const Table& t, int64_t rowid, const Row& old)
         LOGOS_TRY(auto* c, m.clustered(t.ctr));
         LOGOS_TRY(bool there, catch_as_error([&]{ return c->remove(rowid); }));
         if (there) t.size_hint--;
+        done();
         return m.drop_moved(t, moved);
     }
     LOGOS_TRY(auto* h, m.heap(t.ctr));
     LOGOS_TRY_VOID(catch_as_error([&]{ (void)h->remove(uint64_t(rowid)); }));
+    done();
     return m.drop_moved(t, moved);
 }
 
@@ -5117,6 +6770,87 @@ Expected<void> Inspection::rows(uint64_t oid, const std::function<bool (int64_t 
         json += "}";
         return fn(rid, json);
     }, nullptr, from);
+}
+
+
+Expected<std::unique_ptr<SpillCtr>> Storage::create_spill()
+{
+    auto& m = *impl_;
+    LOGOS_TRY(auto* s, m.results_store());
+    const uint64_t n = s->next_ctr++;
+    LOGOS_TRY(auto ctr, catch_as_error([&]{
+        auto ws = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(s->writer);
+        return memoria::create(ws, SpillWords(), ctr_id(n));
+    }));
+    return std::unique_ptr<SpillCtr>(std::make_unique<SpillVector>(*s, n, std::move(ctr)));
+}
+
+uint64_t Storage::spills_alive() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& [t, s]: impl_->results) n += s->spills;
+    for (const auto& [t, s]: impl_->retired) n += s->spills;
+    return n;
+}
+
+Expected<std::unique_ptr<RowTable>> Storage::create_row_table()
+{
+    auto& m = *impl_;
+    LOGOS_TRY(auto* sp, m.results_store());
+    auto& s = *sp;
+    const uint64_t n = s.next_ctr++;
+    LOGOS_TRY(auto ctr, catch_as_error([&]{
+        auto ws = memoria_static_pointer_cast<IROStoreWritableSnapshotCtrOps<P>>(s.writer);
+        return memoria::create(ws, Multimap<RowId, UTinyInt>(), ctr_id(n));
+    }));
+    return std::unique_ptr<RowTable>(std::make_unique<HeapTable>(s, n, std::move(ctr)));
+}
+
+void Storage::close_thread_results() noexcept
+{
+    auto& m = *impl_;
+    m.prune_retired();
+    auto it = m.results.find(std::this_thread::get_id());
+    if (it == m.results.end() || it->second->alive || it->second->spills) return;
+    m.results.erase(it);
+}
+
+uint64_t Storage::row_tables_alive() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& [t, s]: impl_->results) n += s->alive;
+    for (const auto& [t, s]: impl_->retired) n += s->alive;
+    return n;
+}
+
+void Storage::adopt_writers() noexcept
+{
+    auto& m = *impl_;
+    // The branch's writer held by this session: its fiber now this one (a
+    // session of the same fiber waiting for it is a deadlock, 40P01).
+    if (m.holds_writer && m.sh->fiber_waits) {
+        std::lock_guard lk(m.sh->fiber_mutex);
+        if (auto it = m.sh->writers.find(m.the_branch); it != m.sh->writers.end() && it->second.owner == &m) {
+            it->second.fiber = fibers::this_fiber::get_id();
+        }
+    }
+    auto r = catch_as_error([&]{
+        if (m.owriter && m.owriter->is_active()) store::internal::adopt(m.owriter);
+        if (m.snp) store::internal::adopt(m.snp);
+        if (auto* s = m.ts(); s && s->writer && s->writer->is_active()) store::internal::adopt(s->writer);
+        if (auto it = m.results.find(std::this_thread::get_id()); it != m.results.end() && it->second->writer) {
+            store::internal::adopt(it->second->writer);
+        }
+    });
+    (void)r;
+}
+
+uint64_t Storage::spills_made() const noexcept
+{
+    uint64_t n = 0;
+    for (const auto& [t, s]: impl_->results) n += s->spills_made;
+    for (const auto& [t, s]: impl_->retired) n += s->spills_made;
+    return n;
 }
 
 }

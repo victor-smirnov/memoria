@@ -111,6 +111,8 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
         return SqlType{TypeId::numeric, numeric_mod(m1, m2 == INT32_MIN ? 0 : m2)};
     }
     if (n == "text") return SqlType{TypeId::text};
+    // F6: a cursor's name (PostgreSQL's refcursor, text here).
+    if (n == "refcursor") return SqlType{TypeId::text};
     if (n == "date") return SqlType{TypeId::date};
     if (n == "time" || n == "time without time zone") return SqlType{TypeId::time, m1};
     if (n == "timestamp" || n == "timestamp without time zone") return SqlType{TypeId::timestamp, m1};
@@ -348,6 +350,33 @@ PgProc pg_type_input(SqlType t) noexcept
         if (i.t == t.id) return i.proc;
     }
     return PgProc{0, ""};
+}
+
+std::span<const PseudoType> pseudo_types() noexcept
+{
+    static constexpr PseudoType ps[] = {
+        {2276, "any", "\"any\""}, {2277, "anyarray", "anyarray"}, {2278, "void", "void"}, {2279, "trigger", "trigger"},
+        {2283, "anyelement", "anyelement"}, {2776, "anynonarray", "anynonarray"}, {5077, "anycompatible", "anycompatible"},
+        {5078, "anycompatiblearray", "anycompatiblearray"}, {5079, "anycompatiblenonarray", "anycompatiblenonarray"},
+        {2275, "cstring", "cstring"}, {2281, "internal", "internal"},
+    };
+    return ps;
+}
+
+std::string_view pseudo_type_name(uint32_t oid) noexcept
+{
+    for (const auto& p: pseudo_types()) {
+        if (p.oid == oid) return p.shown;
+    }
+    return {};
+}
+
+uint32_t pseudo_type_oid(std::string_view name) noexcept
+{
+    for (const auto& p: pseudo_types()) {
+        if (p.name == name || p.shown == name) return p.oid;
+    }
+    return 0;
 }
 
 std::optional<SqlType> type_of_oid(uint32_t oid) noexcept

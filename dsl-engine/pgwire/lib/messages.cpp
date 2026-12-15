@@ -149,7 +149,7 @@ void FrameBuffer::compact()
     }
 }
 
-std::optional<Frame> FrameBuffer::next(size_t max_len, std::string_view types)
+std::optional<Frame> FrameBuffer::next(size_t max_len, std::string_view types, bool frontend)
 {
     if (!error_.empty() || buffered() < 1) return std::nullopt;
     // A type not expected now: refused before its body is read (Q-R9: an
@@ -161,8 +161,9 @@ std::optional<Frame> FrameBuffer::next(size_t max_len, std::string_view types)
     if (buffered() < 5) return std::nullopt;
     Reader r(std::string_view(buf_).substr(at_ + 1, 4));
     const auto len = uint32_t(r.i32());
+    if (frontend && !is_large_message(buf_[at_])) max_len = std::min(max_len, MaxSmallMessage);
     if (len < 4 || len > max_len) {
-        error_ = "a message's length out of bounds: " + std::to_string(len);
+        error_ = "a message's length out of bounds: " + std::to_string(int32_t(len));
         return std::nullopt;
     }
     if (buffered() < 1 + size_t(len)) return std::nullopt;
@@ -178,7 +179,7 @@ std::optional<Frame> FrameBuffer::next_untyped()
     Reader r(std::string_view(buf_).substr(at_, 4));
     const auto len = uint32_t(r.i32());
     if (len < 8 || len > 10000) {
-        error_ = "a startup message's length out of bounds: " + std::to_string(len);
+        error_ = "a startup message's length out of bounds: " + std::to_string(int32_t(len));
         return std::nullopt;
     }
     if (buffered() < len) return std::nullopt;

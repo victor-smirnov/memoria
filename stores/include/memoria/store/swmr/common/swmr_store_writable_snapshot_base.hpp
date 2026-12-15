@@ -20,6 +20,7 @@
 #include <memoria/store/swmr/common/swmr_store_snapshot_base.hpp>
 #include <memoria/store/swmr/common/allocation_pool.hpp>
 #include <memoria/store/swmr/common/swmr_store_counters.hpp>
+#include <memoria/store/swmr/common/per_block.hpp>
 
 #include <memoria/core/flat_map/flat_hash_map.hpp>
 
@@ -251,7 +252,8 @@ protected:
         // content_moved_from(): its children went to another node.
         bool moved{};
     };
-    ska::flat_hash_map<BlockID, QueueRefs> queue_refs_;
+    // By position in CowLite (docs/writer-block-state.md).
+    PerBlock<BlockID, QueueRefs> queue_refs_;
 
     // The committed blocks this snapshot no longer reaches, for the eviction
     // queue under its sequence id, and the number of the queue's first
@@ -1556,6 +1558,7 @@ public:
     void commit_writer(ConsistencyPoint cp) override { commit(cp); }
     void prepare_writer(ConsistencyPoint cp) override { prepare(cp); }
     void rollback_writer() override { rollback(); }
+    void adopt_writer() override { adopt_writer_lock(); }
 
     void prepare(ConsistencyPoint cp)
     {
@@ -1620,10 +1623,10 @@ protected:
         const BlockType* block = ptr_cast<const BlockType>(bytes.data());
         if (!written_.empty()) {
             auto ii = written_.find(block_id);
-            if (ii != written_.end() && MMA_UNLIKELY(block->seal() != ii->second.seal)) {
+            if (ii && MMA_UNLIKELY(block->seal() != ii->seal)) {
                 return make_error(ErrorCode::CORRUPT_DATA,
                     "block {} is not the block this snapshot wrote: its seal is {}, the written one's {}",
-                    block_id, block->seal().to_string(), ii->second.seal.to_string());
+                    block_id, block->seal().to_string(), ii->seal.to_string());
             }
         }
         // The block asked for, also without a write record (M-R12: another
@@ -1639,12 +1642,13 @@ protected:
 
 private:
     struct WrittenSeal {
-        Hash128 seal;
-        bool complete;
+        Hash128 seal{};
+        bool complete{};
     };
 
     // W1-W3: the seals of this snapshot's blocks the cache wrote, until M1.
-    ska::flat_hash_map<BlockID, WrittenSeal> written_;
+    // By position in CowLite (docs/writer-block-state.md).
+    PerBlock<BlockID, WrittenSeal> written_;
     uint64_t m2_rereads_{};
 
     void start_recording() noexcept { store_->set_seal_recorder(this); }
@@ -1669,10 +1673,10 @@ private:
         if (!block_resident(block_id))
         {
             auto ii = written_.find(block_id);
-            if (ii != written_.end())
+            if (ii)
             {
-                if (ii->second.complete) {
-                    return ii->second.seal;
+                if (ii->complete) {
+                    return ii->seal;
                 }
                 m2_rereads_++;
             }
@@ -1706,8 +1710,8 @@ private:
         // Its writes skip the sealer now (W1 makes no record): a record of
         // an earlier write (M2, the controller's) is brought up to date.
         if (!written_.empty()) {
-            if (auto ii = written_.find(block_id); ii != written_.end()) {
-                ii->second = WrittenSeal{node->seal(), true};
+            if (auto ii = written_.find(block_id)) {
+                *ii = WrittenSeal{node->seal(), true};
             }
         }
         return node->seal();
@@ -1756,9 +1760,9 @@ private:
         if (!block_resident(block_id))
         {
             auto ii = written_.find(block_id);
-            if (ii != written_.end() && MMA_UNLIKELY(ii->second.seal != expected || !ii->second.complete)) {
+            if (ii && MMA_UNLIKELY(ii->seal != expected || !ii->complete)) {
                 panic("M1: block {} was written with the seal {} (complete: {}), its reference has the hash {}",
-                      block_id, ii->second.seal.to_string(), ii->second.complete, expected.to_string());
+                      block_id, ii->seal.to_string(), ii->complete, expected.to_string());
             }
             return;
         }
@@ -2669,6 +2673,14 @@ public:
     void remove_block(const BlockID& id)
     {
         auto block_alc = resolve_block_allocation(id);
+
+        // SS6b (docs/session-store-design.md 7.3.1): a removed block is read
+        // and sealed no more, so its write record goes (a writer that lives
+        // long and frees what it wrote, a session store's spills, kept one
+        // for every block it ever wrote).
+        if (!written_.empty()) {
+            written_.erase(id);
+        }
 
         if (MMA_UNLIKELY((bool)removing_blocks_consumer_fn_)) {
             removing_blocks_consumer_fn_(id, block_alc);

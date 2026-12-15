@@ -298,7 +298,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
                         return ii->iter_populate_leaf(leaf_alc, set_bits, leaf_base);
                     }));
 
-                    on_leaf();
+                    self.ctr_reentry_point(on_leaf);
                     return {};
                 }));
             }
@@ -317,7 +317,7 @@ struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
                 LOGOS_TRY_VOID(self.store().with_no_reentry_expected(self.name(), [&]() -> Expected<void> {
                     return ii->iter_clone_path();
                 }));
-                on_leaf();
+                self.ctr_reentry_point(on_leaf);
                 return {};
             }));
 

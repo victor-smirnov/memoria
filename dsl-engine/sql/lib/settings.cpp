@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -52,7 +53,9 @@ constexpr std::array<std::string_view, 4> Isolation{"serializable", "repeatable 
 constexpr std::array<std::string_view, 9> MessageLevels{"debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"};
 constexpr std::array<std::string_view, 3> Exclusion{"partition", "on", "off"};
 constexpr std::array<std::string_view, 3> PlanCacheModes{"auto", "force_generic_plan", "force_custom_plan"};
+constexpr std::array<std::string_view, 3> VariableConflicts{"error", "use_variable", "use_column"};
 constexpr std::array<std::string_view, 2> Compressions{"pglz", "lz4"};
+constexpr std::array<std::string_view, 3> ReplicationRoles{"origin", "replica", "local"};
 constexpr std::array<std::string_view, 5> SyncCommit{"local", "remote_write", "remote_apply", "on", "off"};
 constexpr double IntMax = 2147483647.0;
 constexpr double DblMax = 1.79769313486231570815e+308;
@@ -67,6 +70,7 @@ using U = ParamDef::Unit;
 constexpr std::array Params{
     ParamDef{"application_name", "", K::any, true},
     ParamDef{"bytea_output", "hex", K::one_of, false, Hex},
+    ParamDef{"check_function_bodies", "on", K::boolean, false},
     ParamDef{"client_encoding", "UTF8", K::one_of, true, Utf8},
     ParamDef{"client_min_messages", "notice", K::enumeration, false, MessageLevels},
     ParamDef{"constraint_exclusion", "partition", K::enumeration, false, Exclusion},
@@ -123,6 +127,7 @@ constexpr std::array Params{
     ParamDef{"lc_time", "C", K::one_of, false, C},
     ParamDef{"lock_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
     ParamDef{"maintenance_work_mem", "64MB", K::integer, false, {}, U::kB, 1024, IntMax},
+    ParamDef{"max_connections", "100", K::fixed, false},   // msqld's --max-connections (X-R7)
     ParamDef{"max_identifier_length", "63", K::fixed, false},
     ParamDef{"max_parallel_maintenance_workers", "2", K::integer, false, {}, U::none, 0, 1024},
     ParamDef{"max_parallel_workers", "8", K::integer, false, {}, U::none, 0, 1024},
@@ -133,6 +138,12 @@ constexpr std::array Params{
     ParamDef{"parallel_setup_cost", "1000", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"parallel_tuple_cost", "0.1", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"plan_cache_mode", "auto", K::enumeration, false, PlanCacheModes},
+    // PL/pgSQL's (docs/sql-functions-design.md, 4): read when a function is compiled.
+    ParamDef{"plpgsql.check_asserts", "on", K::boolean, false},
+    ParamDef{"plpgsql.extra_errors", "none", K::any, false},
+    ParamDef{"plpgsql.extra_warnings", "none", K::any, false},
+    ParamDef{"plpgsql.print_strict_params", "off", K::boolean, false},
+    ParamDef{"plpgsql.variable_conflict", "error", K::enumeration, false, VariableConflicts},
     ParamDef{"random_page_cost", "4", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"restrict_nonsystem_relation_kind", "", K::any, false},
     ParamDef{"row_security", "on", K::boolean, false},
@@ -142,6 +153,8 @@ constexpr std::array Params{
     ParamDef{"server_version", "17.0 (Memoria SQL)", K::fixed, true},
     ParamDef{"server_version_num", "170000", K::fixed, false},
     ParamDef{"session_authorization", "memoria", K::any, true},
+    // F5: which triggers fire (pg_trigger.tgenabled 'O' and 'A' at origin and local, 'R' and 'A' at replica).
+    ParamDef{"session_replication_role", "origin", K::enumeration, false, ReplicationRoles},
     ParamDef{"standard_conforming_strings", "on", K::one_of, true, On},
     ParamDef{"statement_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
     ParamDef{"synchronous_commit", "on", K::enumeration, false, SyncCommit},
@@ -262,6 +275,27 @@ std::span<const ParamDef> params()
     return Params;
 }
 
+namespace {
+std::map<std::string, std::string, std::less<>>& server_defaults()
+{
+    static std::map<std::string, std::string, std::less<>> m;
+    return m;
+}
+}
+
+std::string_view param_default(const ParamDef& p)
+{
+    const auto& m = server_defaults();
+    if (m.empty()) return p.value;
+    auto it = m.find(p.name);
+    return it != m.end() ? std::string_view(it->second) : p.value;
+}
+
+void set_server_default(std::string_view name, std::string value)
+{
+    if (const ParamDef* p = find_param(name)) server_defaults()[std::string(p->name)] = std::move(value);
+}
+
 const ParamDef* find_param(std::string_view name)
 {
     for (const auto& p: Params) {
@@ -282,6 +316,14 @@ std::string clean_application_name(std::string_view value)
     }
     if (r.size() > 63) r.resize(63);
     return r;
+}
+
+std::optional<int64_t> setting_integer(std::string_view name, std::string_view text)
+{
+    const ParamDef* p = find_param(name);
+    if (!p || p->kind != K::integer) return std::nullopt;
+    std::string_view hint;
+    return parse_int(*p, text, hint);
 }
 
 Expected<std::string> check_setting(const ParamDef& p, std::string_view value)

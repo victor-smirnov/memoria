@@ -262,10 +262,14 @@ public:
     }
     bool closing() const noexcept { return closing_; }
 
-    // The server stopping: PostgreSQL's FATAL to a session idle or waiting.
+    // The server stopping: PostgreSQL's FATAL to a session idle. One waiting
+    // or running is cancelled by the caller after this; its statement's error
+    // becomes the FATAL (error(): stopping_ or terminating_), written by its
+    // own fiber (X-R3: written here, on the session's thread, while its
+    // statement ran on another, two threads wrote its output).
     void goodbye()
     {
-        if (idle || waiting || entry.waiting()) fatal("57P01", "terminating connection due to administrator command");
+        if (idle) fatal("57P01", "terminating connection due to administrator command");
     }
     // pg_terminate_backend (P-R10): the stop's goodbye to this session alone,
     // on its thread. Idle: the FATAL now; running or waiting: its statement
@@ -279,7 +283,11 @@ public:
             cancel_requested = true;
             wake_waiters();
         }
-        if (closing_) abort();
+        // Blocked writing to a client that does not read (a streamed result,
+        // docs/sql-streaming-results.md): its cancel is seen at the next row,
+        // which never comes; the connection closed, the write fails and the
+        // session ends (X-R2; PostgreSQL's ProcessClientWriteInterrupt).
+        if (closing_ || writing_) abort();
     }
 
     int32_t pid{}, key{};
@@ -313,6 +321,7 @@ public:
     }
     std::atomic<bool> idle{};   // reading the client's next bytes: nothing of ours being written
     std::atomic<bool> terminating_{};   // pg_terminate_backend's (P-R10)
+    bool writing_{};                     // in flush()'s write (X-R2), on the session's thread
     int cpu() const noexcept { return cpu_; }
     // A copy of the session's settings made at the startup: its entry in the
     // registry of sessions (notifications, pg_stat_activity), shared with
@@ -341,6 +350,11 @@ private:
         bool started{}, done{};
         std::shared_ptr<Prep> origin;     // the session's statement it was bound of
         bool suspended{};                 // a PortalSuspended sent: CommandComplete counts the last Execute's rows
+        // Its statement reset when the portal goes (Close, a Bind over it, the
+        // transaction's or the batch's end): a suspended portal's query is a
+        // suspended fiber (docs/session-store-design.md 7.3.3), drained by the
+        // session's next statement unless stopped.
+        std::shared_ptr<void> ends;
     };
 
     // I/O
@@ -403,13 +417,15 @@ private:
     // blocking its statement on a client that does not read, and the session
     // could end under that write): one at a time, the session's end waits for it.
     void notifier();
-    bool notify_wanted_{}, notifier_running_{}, ending_{};
+    bool notify_wanted_{}, notifier_running_{};
+    std::atomic<bool> ending_{};   // read by check_client() on the server's thread (X-R3)
     // Its notifications received, as NotificationResponses into `out`.
     void put_notifications(std::string& out);
     fibers::mutex write_mutex_;   // the socket's writes: the session's and notify_idle's
     // A step of the statement; its notices sent before its error (PostgreSQL's:
     // a NOTICE raised before the ERROR reaches the client first).
     Expected<bool> step(sql::Statement& st);
+    Expected<int64_t> stream_rows(sql::Statement& st, const std::vector<int16_t>& formats);
     Expected<void> data_row(const sql::Statement& st, const std::vector<int16_t>& formats);
     bool returns_rows(const Prep& p) const { return !p.empty && p.st && p.st->column_count() > 0; }
 
@@ -477,7 +493,7 @@ private:
     bool ignore_till_sync_{};  // an extended batch failed: its messages to Sync dropped
     // A FATAL sent: nothing more goes out, the session ends (Q-R21: an ERROR
     // and ReadyForQuery followed it).
-    bool closing_{};
+    std::atomic<bool> closing_{};   // read by check_client() on the server's thread (X-R3)
     bool extended_{};          // an extended batch since the last Sync
     // The parameters the client was told (ParameterStatus): any change sent
     // before the next ReadyForQuery (Q-R27: only a SET's and a DISCARD's were,
@@ -517,7 +533,13 @@ auto Session::at(int cpu, Fn&& fn) -> decltype(fn())
     // another, or read there, used fiber primitives of another scheduler:
     // abort). Not in a transaction (all of it on the home thread) nor with a
     // portal open (its rows read from it; it ends on the thread that opened it).
-    auto let_go = [&] { if (db_ && !portal_open()) db_->release_view(); };
+    auto let_go = [&] {
+        if (!db_) return;
+        // SS6c: a suspended query's fiber is this thread's: settled here (an
+        // open portal's drained, its rows read here later).
+        db_->settle_rows(portal_open());
+        if (!portal_open()) db_->release_view();
+    };
     let_go();
     return reactor::engine().run_at(cpu, [&]() -> R {
         auto& slot = fibers_[size_t(cpu)];
@@ -644,6 +666,11 @@ Expected<void> Session::flush()
     if (out_.empty()) return {};
     if (reactor::engine().cpu() != cpu_) return io([&] { return flush(); });
     std::lock_guard lk(write_mutex_);
+    struct Writing {
+        bool& on;
+        explicit Writing(bool& o): on(o) { on = true; }
+        ~Writing() { on = false; }
+    } writing{writing_};
     LOGOS_TRY_VOID(io_->write(reinterpret_cast<const uint8_t*>(out_.data()), out_.size()));
     out_.clear();
     return io_->flush();
@@ -654,7 +681,7 @@ constexpr size_t AuthMessageMax = 65535;
 Expected<std::optional<pgwire::Frame>> Session::next(bool untyped, size_t max_len, std::string_view types)
 {
     while (true) {
-        auto f = untyped ? in_.next_untyped() : in_.next(max_len, types);
+        auto f = untyped ? in_.next_untyped() : in_.next(max_len, types, true);   // a client's: its per-type limits (X-R6)
         if (f) return f;
         if (!in_.error().empty()) {
             fatal("08P01", in_.error());
@@ -691,6 +718,10 @@ void Session::error(const Error& e)
     auto n = pgwire::error_fields("ERROR", sql::sqlstate(e), sql::sql_message(e));
     if (auto d = sql::sql_detail(e); !d.empty()) n.set('D', std::move(d));
     if (auto h = sql::sql_hint(e); !h.empty()) n.set('H', std::move(h));
+    if (auto q = sql::sql_internal_query(e); !q.empty()) {
+        n.set('p', std::to_string(sql::sql_internal_position(e)));
+        n.set('q', std::move(q));
+    }
     if (auto c = sql::sql_context(e); !c.empty()) n.set('W', std::move(c));
     // PostgreSQL's routine of a re-planned statement whose result changed:
     // the drivers (pgjdbc, asyncpg) prepare their cached statement again on
@@ -795,6 +826,8 @@ bool Session::runs_here(const pgwire::Frame& f)
             // nextval and setval write (docs/sql-sequences-design.md, W): by
             // the text, before it is bound, or a view's that calls them.
             if (stmts->size() == 1 && (calls_sequence_write(text) || db_->views_write_sequences())) return false;
+            // A user function that may write (docs/sql-functions-design.md, F-L10).
+            if (stmts->size() == 1 && db_->calls_writing_function(text)) return false;
             parsed_ = std::move(*stmts);
             return true;
         }
@@ -869,23 +902,24 @@ void Session::run()
     }
     // A transaction left open is rolled back (on the database's thread).
     if (held && db_->in_transaction()) (void)at_home([&] { return db_->exec("ROLLBACK"); });
-    // The session's temporary relations go with it (docs/sql-temp-tables-design.md):
-    // the lock waited for as long as it takes. A server stopping leaves them to
-    // the next open of its file.
-    if (db_ && db_->settings().has_temp()) {
-        while (!held && !srv_.stopping_) {
-            if (at_home([&] { return srv_.acquire(*this); })) break;
-        }
-        if (held) {
-            if (auto r = at_home([&] { return db_->exec("DISCARD TEMP"); }); !r) {
-                std::fprintf(stderr, "msqld: a session's temporary relations not dropped: %s\n", to_string(r.error()).c_str());
-            }
-            host_->dirty = true;
-        }
-    }
+    // The session's temporary relations go with its store (docs/session-store-design.md,
+    // SS-1): no lock, nothing of the database written.
+    if (db_ && db_->settings().has_temp()) at_home([&] { db_->drop_session_store(); return 0; });
     if (held) at_home([&] { srv_.release(*this); return 0; });
     portals_.clear();
     preps_.clear();
+    // SS7 (docs/session-store-design.md 8.3): the results stores of the
+    // threads its statements ran on, closed each on its thread, but the one
+    // of the thread the session ends on (an OLTP store's: its own; a memory
+    // store's: the home one), which goes with it.
+    if (db_) {
+        const int last = host_->shared ? cpu_ : host_->home;
+        for (int cpu = 0; cpu < int(fibers_.size()); cpu++) {
+            if (cpu == last) continue;
+            if (cpu != cpu_ && cpu != host_->home && !fibers_[size_t(cpu)]) continue;
+            at(cpu, [&] { db_->close_thread_results(); return 0; });
+        }
+    }
     if (db_ && !host_->shared) at_home([&] { db_.reset(); return 0; });
     end_home();
     if (io_) {
@@ -942,6 +976,13 @@ Expected<bool> Session::startup()
         }
         if ((st->code >> 16) != 3) {
             fatal("0A000", std::format("unsupported frontend protocol {}.{}: server supports 3.0 to 3.0", st->code >> 16, st->code & 0xFFFF));
+            return false;
+        }
+        // PostgreSQL's canAcceptConnections (X-R7): past max_connections a
+        // connection is refused before it authenticates (sessions starting
+        // counted: each holds its socket).
+        if (srv_.sessions() > size_t(srv_.options_.max_connections)) {
+            fatal("53300", "sorry, too many clients already");
             return false;
         }
 
@@ -1212,6 +1253,28 @@ Expected<bool> Session::step(sql::Statement& st)
     return r;
 }
 
+// docs/sql-streaming-results.md: each row encoded as the plan makes it,
+// flushed every 64 KiB; the flush waits on the socket with the statement
+// suspended (S6), so a slow client slows its query, not the server's memory.
+Expected<int64_t> Session::stream_rows(sql::Statement& st, const std::vector<int16_t>& formats)
+{
+    int64_t sent = 0;
+    auto r = st.stream([&]() -> Expected<void> {
+        LOGOS_TRY_VOID(data_row(st, formats));
+        sent++;
+        if (out_.size() > 65536) {
+            sql::Statement::Suspension suspended;
+            return flush();
+        }
+        return {};
+    });
+    if (!r) {
+        send_notices(st);
+        return std::unexpected(std::move(r.error()));
+    }
+    return sent;
+}
+
 void Session::send_notices(const sql::Statement& st)
 {
     if (st.notices().empty()) return;
@@ -1219,10 +1282,24 @@ void Session::send_notices(const sql::Statement& st)
     std::string level = "notice";
     if (auto v = db_->show("client_min_messages")) level = *v;
     for (auto& c: level) c = char(std::tolower(uint8_t(c)));
+    // A message's rank against the level's (INFO always sent, PostgreSQL's).
+    auto rank = [](std::string_view l) {
+        return l.starts_with("debug") ? 1 : l == "log" ? 2 : l == "notice" ? 3 : l == "warning" ? 4 : 5;
+    };
+    const int min = rank(level);
     for (const auto& n: st.notices()) {
-        const bool warning = n.severity == "WARNING";
-        if (level == "error" || (level == "warning" && !warning)) continue;
+        std::string sev = n.severity;
+        for (auto& c: sev) c = char(std::tolower(uint8_t(c)));
+        if (sev != "info" && rank(sev) < min) continue;
         auto f = pgwire::error_fields(n.severity, n.sqlstate, n.message, n.detail);
+        if (!n.hint.empty()) f.set('H', n.hint);
+        if (n.position > 0 && !err_text_.empty()) {
+            // As an error's (sql::pg_error_position): characters to the place.
+            const size_t end = std::min(err_text_.size(), err_offset_ + size_t(n.position - 1));
+            int chars = 1;
+            for (size_t i = 0; i < end; i++) chars += (uint8_t(err_text_[i]) & 0xC0) != 0x80;
+            f.set('P', std::to_string(chars));
+        }
         if (!n.context.empty()) f.set('W', n.context);
         pgwire::notice_response(out_, f);
     }
@@ -1380,11 +1457,7 @@ Expected<void> Session::simple_query(std::string_view text)
                     LOGOS_TRY(auto st, db_->prepare(s->text));
                     LOGOS_TRY_VOID(st.require_no_params());
                     if (st.column_count() > 0) row_description(st, {});
-                    while (true) {
-                        LOGOS_TRY(bool more, step(st));
-                        if (!more) break;
-                        LOGOS_TRY_VOID(data_row(st, {}));
-                    }
+                    LOGOS_TRY_VOID(stream_rows(st, {}).transform([](int64_t) {}));
                     send_notices(st);
                     pgwire::command_complete(out_, st.tag());
                     after_statement(s->kind, &before);
@@ -1421,14 +1494,7 @@ Expected<void> Session::simple_query(std::string_view text)
             LOGOS_TRY_VOID(copy_start(st));
             const bool rows = st.column_count() > 0;
             if (rows) row_description(st, {});
-            while (true) {
-                LOGOS_TRY(bool more, step(st));
-                if (!more) break;
-                LOGOS_TRY_VOID(data_row(st, {}));
-                if (out_.size() > 65536) {
-                    LOGOS_TRY_VOID(flush());
-                }
-            }
+            LOGOS_TRY_VOID(stream_rows(st, {}).transform([](int64_t) {}));
             send_notices(st);
             copy_end(st);
             pgwire::command_complete(out_, st.tag());
@@ -1568,7 +1634,8 @@ Expected<void> Session::bind(std::string_view body)
             LOGOS_TRY_VOID(st.bind(int(i + 1), x));
         }
     }
-    portals_[m->portal] = Portal{run, m->result_formats, false, false, prep};
+    portals_[m->portal] = Portal{run, m->result_formats, false, false, prep, false,
+                                 std::shared_ptr<void>(nullptr, [run](void*) { if (run->st) run->st->reset(); })};
     pgwire::bind_complete(out_);
     return {};
 }
@@ -1653,11 +1720,7 @@ Expected<void> Session::execute(std::string_view body)
             } off{*db_};
             auto& st = *p.st;
             auto before = db_->reported();
-            while (true) {
-                LOGOS_TRY(bool more, step(st));
-                if (!more) break;
-                LOGOS_TRY_VOID(data_row(st, portal.formats));
-            }
+            LOGOS_TRY_VOID(stream_rows(st, portal.formats).transform([](int64_t) {}));
             portal.done = true;
             send_notices(st);
             pgwire::command_complete(out_, st.tag());
@@ -1704,7 +1767,13 @@ Expected<void> Session::execute(std::string_view body)
     }
     const bool rows = st.column_count() > 0;
     int32_t sent = 0;
-    while (true) {
+    // No row limit: streamed (rows not kept; a portal suspended before: the
+    // rows left). A limit: the rows kept, the portal suspended at it.
+    if (m->max_rows <= 0) {
+        LOGOS_TRY(const int64_t n, stream_rows(st, portal.formats));
+        sent = int32_t(n);
+    }
+    else while (true) {
         if (rows && m->max_rows > 0 && sent == m->max_rows) {
             pgwire::portal_suspended(out_);
             portal.suspended = true;

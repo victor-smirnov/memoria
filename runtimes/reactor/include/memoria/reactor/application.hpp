@@ -125,6 +125,16 @@ public:
         Application(CommandLine(descr, argc, argv), argv, envp)
     {}
 
+    // An application without a command line, for a library that runs its
+    // reactors inside a host process (docs/session-store-design.md, SS6e:
+    // the SQL engine's embedded entry points). One a process, as any.
+    struct Settings {
+        uint32_t threads{1};
+        int64_t idle_spin_us{200};
+        uint64_t iopoll_timeout_ms{20};
+    };
+    explicit Application(const Settings& settings);
+
 private:
     struct CommandLine {
         options_description descr;
@@ -159,6 +169,9 @@ public:
     Application& operator=(Application&&) = delete;
 
     uint32_t threads() const {return threads_;}
+
+    // The process's application, if one was made; nullptr otherwise.
+    static Application* current() noexcept { return application_; }
     void set_threads(int threads) {
         threads_ = threads;
     }
@@ -181,7 +194,14 @@ public:
     // start; start_engines() calls it if nobody did.
     [[nodiscard]] Expected<void> start_memory();
 
-    void start_engines();
+    // Starts the reactors. With `main_own_thread`, reactor 0 has its own
+    // thread too (a host process's main thread is the host's): run() is not
+    // used then, and stop() ends them.
+    void start_engines(bool main_own_thread = false);
+
+    // The reactors started with main_own_thread stopped and joined; from a
+    // thread that is not one of them.
+    void stop();
 
 
     const std::vector<U8String>& args() const { return args_; }

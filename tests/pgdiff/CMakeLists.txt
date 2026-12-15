@@ -24,6 +24,15 @@ endif()
 find_program(PGDIFF_PYTHON python3)
 find_program(PGDIFF_PSQL psql)
 file(GLOB PGDIFF_PGBINS /usr/lib/postgresql/*/bin/initdb)
+
+# T-R7 (docs/session-store-review.md): generated queries of the spilling
+# operators, msql at work_mem 64kB against 1GB; long runs by hand
+# (tests/sqldiff/spilldiff.py --msql PATH --seeds A:B).
+if (PGDIFF_PYTHON AND TARGET msql)
+  add_test(NAME spilldiff
+    COMMAND ${PGDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/../sqldiff/spilldiff.py --msql $<TARGET_FILE:msql> --seeds 1:3)
+  set_tests_properties(spilldiff PROPERTIES LABELS "sqldiff;work-mem" TIMEOUT 900)
+endif()
 if (NOT PGDIFF_PYTHON OR NOT PGDIFF_PSQL OR NOT PGDIFF_PGBINS)
   message(STATUS "pgdiff: not run (it needs python3, psql and PostgreSQL's initdb)")
   return()

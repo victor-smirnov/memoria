@@ -183,6 +183,13 @@ CowProfile Multimap<RowId, UTinyInt>
   branch[0]       0x77ff2365cddb21ed
   leaf  [0]       0x3a3993bc4465d422
 
+CowProfile Vector<UBigInt>
+  container       0x4c10bc840d712c0c
+  metadata        0xec9397d669993bdc
+  node base       0x02ad0c7181f725ea
+  branch[0]       0x23cfe991aa56aa16
+  leaf  [0]       0x446a77e9a136b3d1
+
 CowProfile AllocationMap
   container       0x00141eeac6e921a2
   metadata        0xec9397d669993bdc
@@ -363,6 +370,13 @@ CowLiteProfile Multimap<RowId, UTinyInt>
   node base       0x80b13e41adbc0105
   branch[0]       0x67150059cd630a37
   leaf  [0]       0x0c9e68d0ce69a8bb
+
+CowLiteProfile Vector<UBigInt>
+  container       0x4c10bc840d712c0c
+  metadata        0xec9397d669993bdc
+  node base       0x80b13e41adbc0105
+  branch[0]       0x96bc3c9804dd40e7
+  leaf  [0]       0x542e1185177537c4
 
 CowLiteProfile AllocationMap
   container       0x00141eeac6e921a2
@@ -545,6 +559,13 @@ NoCowProfile Multimap<RowId, UTinyInt>
   branch[0]       0xe26aa37001b2e534
   leaf  [0]       0x8a47b119cf720052
 
+NoCowProfile Vector<UBigInt>
+  container       0x4c10bc840d712c0c
+  metadata        0xec9397d669993bdc
+  node base       0x133c2d8e16b59cb0
+  branch[0]       0x8221a2dac1f5dc2e
+  leaf  [0]       0x9aa26764235a23b7
+
 Registry CowProfile
   0x00141eeac6e921a2 memoria::AllocationMap
     block 0x010726a64bd74609
@@ -576,6 +597,9 @@ Registry CowProfile
   0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
     block 0x0e1d30c726930a8c
     block 0xc8fb6b49a33dcd30
+  0x4c10bc840d712c0c memoria::Vector<memoria::UBigInt>
+    block 0x23cfe991aa56aa16
+    block 0x446a77e9a136b3d1
   0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
     block 0x80c8dab0c93ff188
     block 0xa6eb2fa01ee2de16
@@ -650,6 +674,9 @@ Registry CowLiteProfile
   0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
     block 0x0fb8579ac471423b
     block 0xf98ee966d683d647
+  0x4c10bc840d712c0c memoria::Vector<memoria::UBigInt>
+    block 0x542e1185177537c4
+    block 0x96bc3c9804dd40e7
   0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
     block 0x04f55231511ba8dd
     block 0x111408cf7d56d1c9
@@ -715,6 +742,9 @@ Registry NoCowProfile
   0x4ad275d7caee776b memoria::Map<memoria::BigInt, memoria::Varchar>
     block 0x9304a3754955319e
     block 0xf659c4f27191eb07
+  0x4c10bc840d712c0c memoria::Vector<memoria::UBigInt>
+    block 0x8221a2dac1f5dc2e
+    block 0x9aa26764235a23b7
   0x4ee958337120e4b3 memoria::Vector<memoria::UTinyInt>
     block 0x4fc8d418239e33e4
     block 0xf534b650daa9176f

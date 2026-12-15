@@ -330,10 +330,13 @@ Expected<std::unique_ptr<FileDevice>> FileDevice::open(const std::filesystem::pa
 
     std::unique_ptr<FileDevice> dev(new FileDevice(path, fd, 0, direct, options.read_only));
     const char* fua_env = std::getenv("MEMORIA_DEVICE_FUA");
-    dev->native_fua_ = options.native_fua || (fua_env && std::string_view(fua_env) == "native");
+    dev->no_sync_ = options.no_sync;
+    dev->native_fua_ = !options.no_sync && (options.native_fua || (fua_env && std::string_view(fua_env) == "native"));
 
     if (options.create) {
         LOGOS_TRY_VOID(dev->grow(options.initial_size));
+    }
+    if (options.create && !options.no_sync) {
         // The new file's name survives a crash after the first barrier.
         auto dir = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
         int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -545,7 +548,7 @@ Expected<void> FileDevice::writev(uint64_t pos, std::span<const std::span<const 
     for (size_t c = 0; c < segments.size(); c++) {
         iov[c] = {const_cast<uint8_t*>(segments[c].data()), segments[c].size()};
     }
-    const int flags = fua ? RWF_DSYNC : 0;
+    const int flags = fua && !no_sync_ ? RWF_DSYNC : 0;
     size_t done = 0, first = 0;
     while (done < total) {
         const int count = static_cast<int>(std::min<size_t>(iov.size() - first, IOV_MAX));
@@ -565,7 +568,7 @@ Expected<void> FileDevice::writev(uint64_t pos, std::span<const std::span<const 
 
 Expected<void> FileDevice::barrier()
 {
-    if (read_only_) {
+    if (read_only_ || no_sync_) {
         return {};
     }
     while (::fdatasync(fd_) != 0) {

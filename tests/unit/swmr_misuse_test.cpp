@@ -17,6 +17,7 @@
 // in the user's terms or does what it says; none crashes, and the store goes
 // on: later commits, a clean check, a reopen.
 
+#include <unistd.h>
 #include <memoria/store/internal/writer.hpp>
 #include <memoria/api/map/map_api.hpp>
 #include <memoria/api/store/swmr_store_api.hpp>
@@ -567,7 +568,7 @@ TEST_CASE("file stores: wrong files and second opens fail with errors", "[store]
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-files";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-files-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
 
@@ -715,7 +716,7 @@ TEST_CASE("file stores bound by max_file_size: refused, committed, removed", "[s
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-bound";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-bound-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
 
@@ -850,7 +851,7 @@ TEST_CASE("file stores: dropped and failed opens leave no file locked", "[store]
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-locks";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-locks-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
 
@@ -905,7 +906,7 @@ TEST_CASE("file stores: a truncated file does not open", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-truncated";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-truncated-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
 
@@ -956,7 +957,7 @@ TEST_CASE("file stores: a size below one allocation step is rounded up", "[store
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-small";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-small-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -990,7 +991,7 @@ TEST_CASE("file stores fill up to max_file_size", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-fill";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-fill-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -1042,7 +1043,7 @@ TEST_CASE("file stores: a huge max_file_size is no bound", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-huge";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-huge-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -1743,7 +1744,7 @@ TEST_CASE("a refused writer commits with dead-ID sweeps due", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-sweep";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-sweep-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     ::setenv("MEMORIA_COW_DEAD_IDS_MIN", "1", 1);
@@ -2089,7 +2090,7 @@ TEST_CASE("OLTP copy_to(): the copy's first consistency point keeps its header",
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-copy";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-copy-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path src = dir / "store", copy = dir / "copy";
@@ -2930,7 +2931,7 @@ TEST_CASE("growth up to a small max_file_size", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-bound-small";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-bound-small-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -2981,7 +2982,7 @@ TEST_CASE("OLTP copy_to() that fails leaves nothing", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-copy-fail";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-copy-fail-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path src = dir / "store", copy = dir / "copy";
@@ -3046,7 +3047,7 @@ TEST_CASE("OLTP copy_to(compaction) within the cache bound", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-copy-bound";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-copy-bound-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path src = dir / "store", copy = dir / "copy";
@@ -3081,7 +3082,7 @@ TEST_CASE("create() with file_size above max_file_size", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-create-bound";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-create-bound-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -3327,7 +3328,7 @@ TEST_CASE("error codes of misuse, round 7", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-codes7";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-codes7-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     {
@@ -3413,7 +3414,7 @@ TEST_CASE("open_oltp_store() of a counters store changes nothing", "[store][swmr
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-oltp-refused";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-oltp-refused-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path p = dir / "lite";
@@ -3563,7 +3564,7 @@ TEST_CASE("a full store and a container's larger new nodes", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-big-nodes";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-big-nodes-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (bool lite: {false, true})
@@ -4021,7 +4022,7 @@ TEST_CASE("a Cow store with QUEUE reclamation", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-misuse-cow-queue";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-misuse-cow-queue-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     std::string res = outcome_of([&] {

@@ -161,6 +161,17 @@ std::span<const PgProc> pg_procs() noexcept;
 PgProc pg_type_input(SqlType t) noexcept;
 // A type of the engine by PostgreSQL's OID (an array's too).
 std::optional<SqlType> type_of_oid(uint32_t oid) noexcept;
+// PostgreSQL's pseudo-types that are not values here (void, trigger, the
+// polymorphic ones, F7): their pg_type rows, names by OID and OIDs by name
+// (0 / empty: not one of them).
+struct PseudoType {
+    uint32_t oid;
+    std::string_view name;      // pg_type's typname
+    std::string_view shown;     // format_type's
+};
+std::span<const PseudoType> pseudo_types() noexcept;
+std::string_view pseudo_type_name(uint32_t oid) noexcept;
+uint32_t pseudo_type_oid(std::string_view name) noexcept;
 
 // The type both sides of an arithmetic or a comparison take (PostgreSQL's
 // numeric promotion: int2 < int4 < int8 < numeric < float4 < float8; an

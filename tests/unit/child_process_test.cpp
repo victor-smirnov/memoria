@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unistd.h>
 #include <memoria/core/tools/child_process.hpp>
 
 #include "expected_checks.hpp"
@@ -104,7 +105,7 @@ TEST_CASE("ChildProcess captures stdout and stderr through pipes", "[child_proce
 
 TEST_CASE("ChildProcess redirects output to a file", "[child_process]")
 {
-    auto path = std::filesystem::temp_directory_path() / "memoria-child-process-test.txt";
+    auto path = std::filesystem::temp_directory_path() / (std::string("memoria-child-process-test-") + std::to_string(::getpid()) + ".txt");
     std::filesystem::remove(path);
 
     auto child = run_shell("echo to-file", {.std_out = stdio::File{path}});

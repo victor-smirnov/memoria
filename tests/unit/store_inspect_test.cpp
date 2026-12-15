@@ -915,7 +915,7 @@ TEST_CASE("M-R9: a snapshot's memory_stat() leaves the store's mutexes free", "[
     auto store = create_memory_store();
     auto snp = store->master();
     (void)snp->memory_stat();
-    bool done = false;
+    std::atomic<bool> done{false};   // X-R10: a plain bool raced (TSan)
     std::thread other([&] {
         (void)store->branch_names();
         (void)store->master();

@@ -253,18 +253,15 @@ public:
         values_.push_back(value);
     }
 
+    // At once (SS6: a push_back a value, a Vector<UTinyInt>'s bytes).
     template <typename T>
     void append(Span<const T> value) {
-        for (auto& vv: value) {
-            values_.push_back(vv);
-        }
+        values_.insert(values_.end(), value.begin(), value.end());
     }
 
     template <typename T>
     void append(const std::vector<T>& value) {
-        for (auto& vv: value) {
-            values_.push_back(vv);
-        }
+        values_.insert(values_.end(), value.begin(), value.end());
     }
 
     // A leaf's column slice: at once (it was a push_back a value, 10

@@ -1,0 +1,4 @@
+# plpgsql_simple.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_simple.sql as it is).
+11    # \c: the database's name
+15    # SQL functions are not inlined (F1 open)

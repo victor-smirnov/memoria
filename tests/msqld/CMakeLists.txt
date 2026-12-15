@@ -15,6 +15,11 @@
 # msqld (docs/msql-design.md, M-c), label `msqld`:
 #  - msqld.protocol: a client of the protocol in Python, message by message;
 #  - msqld.protocol_threads: the same, msqld on four threads (P3.2);
+#  - msqld.stress: mixed load with cancels and terminates (X-R3);
+#  - msqld.crash: SIGKILL under writers and DDL, recovery checked (X-R5);
+#  - msqld.fuzz: malformed clients, binary parameters of every type (X-R6);
+#  - msqld.resources: descriptors, max_connections, file size limits (X-R7);
+#  - msqld.session_store: sessions' stores' files, crash cleanup, no barriers;
 #  - msqld.msql_remote: msql's remote connections (msql_remote_test.py);
 #  - msqld.psql: psql against msqld on tests/msql/formats.sql, its output
 #    compared with PostgreSQL's (tests/msql/formats.expected), when psql is here.
@@ -33,6 +38,31 @@ if (MSQLD_PYTHON)
   add_test(NAME msqld.protocol_threads
     COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol_threads)
   set_tests_properties(msqld.protocol_threads PROPERTIES LABELS msqld TIMEOUT 300 ENVIRONMENT "MSQLD_ARGS=--threads 4")
+  # Mixed load: spills, streams, cancels and terminates on six threads
+  # (docs/system-review.md, X-R3); on build/tsan, no data race.
+  add_test(NAME msqld.stress
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/stress_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/stress 20)
+  set_tests_properties(msqld.stress PROPERTIES LABELS msqld TIMEOUT 600)
+  # SIGKILL under writers and DDL, restarted: acknowledged commits kept
+  # (docs/system-review.md, X-R5).
+  add_test(NAME msqld.crash
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/crash_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/crash 6)
+  set_tests_properties(msqld.crash PROPERTIES LABELS msqld TIMEOUT 600)
+  # Malformed clients and binary parameters (docs/system-review.md, X-R6).
+  add_test(NAME msqld.fuzz
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/fuzz 80)
+  set_tests_properties(msqld.fuzz PROPERTIES LABELS msqld TIMEOUT 900)
+  # At the process's limits: descriptors, max_connections, file size
+  # (docs/system-review.md, X-R7).
+  add_test(NAME msqld.resources
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/resources_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/resources)
+  set_tests_properties(msqld.resources PROPERTIES LABELS msqld TIMEOUT 600)
+  # Sessions' stores: their files, a crash's left removed at the restart, no
+  # barrier on them (docs/session-store-design.md, SS-L1, SS-L5).
+  add_test(NAME msqld.session_store
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/session_store_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/session_store
+            $<TARGET_FILE:msql>)
+  set_tests_properties(msqld.session_store PROPERTIES LABELS msqld TIMEOUT 300)
 endif()
 find_program(MSQLD_PSQL psql)
 if (MSQLD_PYTHON)

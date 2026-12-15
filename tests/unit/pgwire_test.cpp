@@ -286,6 +286,38 @@ TEST_CASE("pgwire: malformed messages are refused", "[pgwire]")
     CHECK(!big.next());
     CHECK(!big.error().empty());
 
+    // X-R6: PostgreSQL's per-type limits. A Sync, Describe, Terminate, ... of
+    // more than 10000 bytes and anything of 1 GiB are refused before their
+    // body; a query of 10001 bytes waits for its body.
+    for (char t: std::string("SHDCEXcf")) {
+        FrameBuffer small;
+        small.feed(std::string(1, t) + std::string("\0\0\x27\x11", 4));   // 10001
+        CHECK(!small.next(MaxMessage, {}, true));
+        CHECK(!small.error().empty());
+        FrameBuffer backend;   // a backend's DataRow ('D'), CommandComplete, ... of any size
+        backend.feed(std::string(1, t) + std::string("\0\0\x27\x11", 4));
+        CHECK(!backend.next());
+        CHECK(backend.error().empty());
+        FrameBuffer ok;
+        ok.feed(std::string(1, t) + std::string("\0\0\x27\x10", 4));      // 10000
+        CHECK(!ok.next(MaxMessage, {}, true));
+        CHECK(ok.error().empty());
+    }
+    for (char t: std::string("QPBFd")) {
+        FrameBuffer large;
+        large.feed(std::string(1, t) + std::string("\0\0\x27\x11", 4));
+        CHECK(!large.next(MaxMessage, {}, true));
+        CHECK(large.error().empty());
+        FrameBuffer gib;
+        gib.feed(std::string(1, t) + std::string("\x40\0\0\0", 4));
+        CHECK(!gib.next());
+        CHECK(!gib.error().empty());
+    }
+    FrameBuffer negative;
+    negative.feed(std::string("Q\xff\xff\xff\xff", 5));
+    CHECK(!negative.next());
+    CHECK(negative.error() == "a message's length out of bounds: -1");
+
     CHECK(!decode_parse(std::string("s1\0SELECT 1", 11)));          // no zero after the query
     CHECK(!decode_bind(std::string("\0\0\0\0\0\x01\0\0\0\x09x\0\0", 14)));   // a value past the end
     CHECK(!decode_describe(std::string("X\0", 2)));

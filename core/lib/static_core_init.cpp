@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,12 +19,17 @@
 
 namespace memoria {
 
+// Once per process, the other callers waiting (X-R10: InitMemoriaExplicit()).
 void InitMemoriaCoreExplicit() {
-    InitCoreLDDatatypes();
-    InitCoreDatatypes();
-    InitSimpleNumericDatatypes();
+    static const bool done = [] {
+        InitCoreLDDatatypes();
+        InitCoreDatatypes();
+        InitSimpleNumericDatatypes();
 
-    InitTypeReflections();
+        InitTypeReflections();
+        return true;
+    }();
+    (void)done;
 }
 
 }

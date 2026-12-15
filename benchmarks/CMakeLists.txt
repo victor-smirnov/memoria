@@ -54,6 +54,11 @@ target_link_libraries(swmr_io_bench PRIVATE AppInit Stores Containers)
 target_sources(swmr_io_bench PRIVATE swmr_io_bench.cpp)
 set_target_properties(swmr_io_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
 
+add_executable(session_spill_bench)
+target_link_libraries(session_spill_bench PRIVATE AppInit Stores Containers)
+target_sources(session_spill_bench PRIVATE session_spill_bench.cpp)
+set_target_properties(session_spill_bench PROPERTIES COMPILE_FLAGS "${MEMORIA_COMPILE_FLAGS}")
+
 add_executable(io_queue_bench)
 target_link_libraries(io_queue_bench PRIVATE Stores)
 target_sources(io_queue_bench PRIVATE io_queue_bench.cpp)

@@ -38,15 +38,23 @@
 #include <optional>
 #include <memory>
 #include <span>
+#include <format>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace memoria::sql {
+namespace plpgsql {
+struct Function;
+}
+struct ParamScope;
+struct NativeFunction;
 
 // An error with PostgreSQL's SQLSTATE: "<message> (SQLSTATE <state>)".
 Unexpected sql_error(std::string_view state, std::string message);
+// It carries one (an SQL error), not only a store's error code.
+bool has_sqlstate(const Error& e);
 
 // A regular expression the engine compiles (ECMAScript's, cached): 2201B with
 // pg_regerror's text when it does not.
@@ -63,9 +71,38 @@ Expected<SqlType> type_named(const ast::TypeName& t);
 // An anchor at each entry (prepare, exec, step) marks the stack's top; a
 // recursion (the binder's, eval's) past MaxStackDepth below it is 54001. An
 // anchor inside another keeps the outer one's top.
+// Statements run on fibers: a deep stack is not an option (K-R10). A deeper
+// recursion of user functions than this allows wants the calls' frames in a
+// structure of their own (docs/fk-functions-review.md, K-R10), not more stack.
 constexpr size_t MaxStackDepth = size_t(2) << 20;
+// X-R10: and never closer than this to the stack's real end (the fiber's,
+// the thread's: a C API caller's thread may have less than MaxStackDepth),
+// what a frame of the deepest check's callees needs.
+constexpr size_t StackReserve = size_t(256) << 10;
+// Calls of user functions nested in a statement (a net under the stack's
+// check: a recursion whose frames are off eval's checks still stops).
+constexpr int MaxFnDepth = 4000;
 class Session;
 class Storage;
+class SpillCtr;
+class SpillFile;
+class RowCodec;
+
+// SS6d (docs/session-store-design.md 7.3.4): rows by number (0, 1, ...) in a
+// heap table of the session's results store, whose writer is never
+// committed; dropped with this object. Used on the thread that made it.
+class RowTable {
+public:
+    virtual ~RowTable() = default;
+    // `n` rows appended after the others, row_at(i) giving the i-th's bytes.
+    virtual Expected<void> append(size_t n, const std::function<std::span<const uint8_t> (size_t)>& row_at) = 0;
+    // The bytes of row `i` into `out`.
+    virtual Expected<void> read(uint64_t i, std::string& out) = 0;
+    // Rows [from, from + n) in order, each's bytes to `fn` (valid during the call):
+    // one walk, where read() descends the tree for each.
+    virtual Expected<void> scan(uint64_t from, uint64_t n, const std::function<void (std::span<const uint8_t>)>& fn) = 0;
+    virtual uint64_t size() const noexcept = 0;
+};
 class StackAnchor {
 public:
     StackAnchor() noexcept;
@@ -74,6 +111,7 @@ public:
     StackAnchor& operator=(const StackAnchor&) = delete;
 private:
     const char* prev_{};
+    const char* prev_low_{};
     bool locked_{};
 };
 // Around a call out of the statement that may switch fibers (COPY's streams
@@ -107,6 +145,7 @@ public:
     StackSuspend& operator=(const StackSuspend&) = delete;
 private:
     const char* saved_;
+    const char* saved_low_;
     const Session* session_;
     Storage* storage_;
     int float_digits_;
@@ -124,9 +163,15 @@ Expected<void> check_nesting(std::string_view source);
 Unexpected sql_error_at(std::string_view state, std::string message, uint32_t pos);
 // The SQL error with the position, unless it has one or is not an SQL error.
 Error with_position(Error&& e, uint32_t pos);
+// The SQL error at the position, its own replaced.
+Error repositioned(Error&& e, uint32_t pos);
 // The error with a CONTEXT line added after its own (PostgreSQL's error context
 // stack, innermost first); its position dropped.
 Error with_context(Error&& e, std::string_view context);
+// A nested statement's error placed in its text (`shift` bytes before the
+// position's start): the text as its internal query, the position as its
+// internal position, no position of the outer statement. None placed: as it is.
+Error with_query(Error&& e, std::string_view query, int shift = 0);
 // An error PostgreSQL reports with no position (a function's, run while the
 // plan is made: a cast of a constant): with_position adds none to it.
 Error unplaced(Error&& e);
@@ -162,6 +207,8 @@ inline constexpr uint64_t PgCatalogOid = 3;
 inline constexpr uint64_t PublicOid = 4;
 inline constexpr uint64_t InformationSchemaOid = 5;
 std::string rel_key(uint64_t schema, std::string_view name);
+// The relations a query names (schema, name; CTEs' names not), storage.cpp.
+std::vector<std::pair<std::string, std::string>> query_relations(const ast::Query& q);
 uint64_t key_schema(std::string_view key) noexcept;
 
 // A table's row estimate (P2): a published table is shared by the sessions
@@ -184,6 +231,51 @@ private:
     mutable std::atomic<int64_t> v_;
 };
 
+// FK1 (docs/sql-foreign-keys-design.md): a foreign key of a table, a
+// catalog object of its own ("fkey"): the tables by OID, the columns by
+// attnum, so that renames keep it.
+struct ForeignKey {
+    std::string name;
+    uint64_t oid{};                    // its object in the catalog
+    // Columns by attnum (attnum_of(), column_at()): a column dropped before
+    // them moves them, not their attnums.
+    std::vector<int16_t> cols;         // the child's
+    uint64_t parent{};                 // the parent table's OID (the catalog's RID)
+    std::vector<int16_t> parent_cols;  // the parent's, a unique key's
+    char match{'s'};                   // 's' SIMPLE, 'f' FULL
+    char on_delete{'a'}, on_update{'a'};   // 'a' NO ACTION, 'r' RESTRICT, 'c' CASCADE, 'n' SET NULL, 'd' SET DEFAULT
+    std::vector<int16_t> delete_set_cols;  // ON DELETE SET NULL | DEFAULT (cols); empty: all of `cols`
+    bool deferrable{}, deferred{};
+    bool validated{true};
+    bool enforced{true};               // NOT ENFORCED (PostgreSQL 18): never checked, no actions
+    std::string sql;                   // its ALTER TABLE ... ADD CONSTRAINT as made (names then)
+};
+
+// F5 (docs/sql-functions-design.md 7): a trigger, an object of its own
+// (kind "trigger", named "<table's RID>:<name>").
+struct Function;
+struct TriggerWhen {
+    std::shared_ptr<const Function> fn;
+};
+struct Trigger {
+    std::string name;
+    uint64_t oid{};                    // its object in the catalog
+    uint64_t fn{};                     // its function's RID
+    char timing{'b'};                  // 'b' BEFORE, 'a' AFTER
+    uint8_t events{};                  // ast::TrigInsert | TrigDelete | TrigUpdate | TrigTruncate
+    bool row{};                        // FOR EACH ROW
+    std::vector<int16_t> update_cols;  // UPDATE OF's columns by attnum
+    std::string when;                  // WHEN's condition as written; empty: none
+    std::vector<std::string> args;     // the function's arguments (TG_ARGV)
+    char enabled{'O'};                 // pg_trigger's tgenabled: 'O', 'D', 'A', 'R'
+    // WHEN's condition compiled (a PL/pgSQL expression over NEW and OLD), made
+    // at its first firing; shared by the catalog's copies.
+    std::shared_ptr<TriggerWhen> when_fn = std::make_shared<TriggerWhen>();
+    // Fires in the session: 'O' and 'A' at session_replication_role origin
+    // and local, 'R' and 'A' at replica.
+    bool fires(bool replica) const noexcept { return enabled == 'A' || enabled == (replica ? 'R' : 'O'); }
+};
+
 struct Table {
     std::string name;
     uint64_t schema{};                 // its schema's OID
@@ -194,6 +286,8 @@ struct Table {
         ast::ExprP expr;              // over the table's row, bound per statement
     };
     std::vector<Check> checks;        // CHECK constraints (docs 6.6)
+    std::vector<ForeignKey> fkeys;     // FK1: its foreign keys (objects of their own)
+    std::vector<Trigger> triggers;     // F5: its triggers, by name
     uint64_t ctr{};                    // the heap's container number
     uint64_t oid{};                    // its object in the catalog (T7)
     RowEstimate size_hint{1};          // the planner's estimate of the rows, plus 1 (a heap's next RID at the load, counted since; the sessions' together, P2); never a RID (P1)
@@ -220,6 +314,23 @@ inline void number_columns(Table& t) noexcept
 inline int16_t attnum_of(const Table& t, size_t i) noexcept
 {
     return t.cols[i].attnum ? t.cols[i].attnum : int16_t(i + 1);
+}
+
+// The column of an attnum; -1: none (dropped).
+inline int column_at(const Table& t, int16_t attnum) noexcept
+{
+    for (size_t i = 0; i < t.cols.size(); i++) {
+        if (attnum_of(t, i) == attnum) return int(i);
+    }
+    return -1;
+}
+
+// FK1: a foreign key's columns of the table (`parent`: the parent's).
+inline std::vector<int> fk_columns(const Table& t, const ForeignKey& fk, bool parent = false)
+{
+    std::vector<int> r;
+    for (int16_t a: parent ? fk.parent_cols : fk.cols) r.push_back(column_at(t, a));
+    return r;
 }
 
 struct Index {
@@ -255,6 +366,7 @@ struct View {
     ast::QueryP query;
     std::string sql;                 // its relations qualified by their schemas (T-c3)
     uint64_t oid{};                  // its object in the catalog (T7)
+    std::vector<Trigger> triggers;   // F5: INSTEAD OF and statement triggers, by name
 };
 
 // A sequence's definition (docs/sql-sequences-design.md, SQ1): the catalog's,
@@ -322,13 +434,13 @@ enum class Fn: uint8_t {
     abs, length, lower, upper, substr, coalesce, nullif, round, trunc, sign, greatest, least,
     replace, position, ltrim, rtrim, btrim, char_length, regex, regex_i, ceil, floor, sqrt, power, exp, ln, mod_fn,
     // Q6 (6.5, R6)
-    concat_fn, concat_ws, split_part, left, right, repeat, reverse, starts_with, lpad, rpad, initcap,
+    concat_fn, concat_ws, format_fn, quote_literal, quote_nullable, split_part, left, right, repeat, reverse, starts_with, lpad, rpad, initcap,
     md5, to_hex, div_int, log, log_base, pi, chr, ascii, cbrt, degrees, radians, gcd, lcm,
     // J0 (docs/sql-numeric-design.md): numeric's own
     scale, min_scale, trim_scale, factorial, width_bucket,
     // R5 (6.5): dates, times, intervals, bytes
     date_pli, date_mii, date_mi, ts_pl_iv, ts_mi_iv, ts_mi, date_pl_time, time_pl_iv, time_mi_iv, time_mi,
-    iv_pl, iv_mi, iv_mul, iv_div, iv_neg, extract, date_part, date_trunc, now_fn, make_date, make_time,
+    iv_pl, iv_mi, iv_mul, iv_div, iv_neg, extract, date_part, date_trunc, now_fn, stmt_now, make_date, make_time,
     make_timestamp, to_timestamp, to_timestamp_fmt, to_date_fmt, to_char_fn, age, justify_days, justify_hours, justify_interval,
     bytea_concat, octet_length, encode, decode, get_byte, bytea_substr,
     // T-d: a relation's bytes in the store (args: its name, the part: RelPart)
@@ -345,7 +457,7 @@ enum class Fn: uint8_t {
     // P4: a value to a reg type (the result's), its name or OID looked up
     reg_in, to_reg, quote_ident,
     // P4: the catalog's functions
-    format_type, pg_get_indexdef, table_is_visible, type_is_visible, pg_get_constraintdef, function_result,
+    format_type, pg_get_indexdef, table_is_visible, type_is_visible, pg_get_constraintdef, pg_get_triggerdef, function_result,
     get_userbyid, get_viewdef, encoding_to_char, function_args, size_pretty, object_visible,
     // P2: ROW(args...) (its shape the type's mod); args[0]'s field args[1] (an int4 constant)
     record_ctor, record_field,
@@ -361,6 +473,7 @@ enum class Fn: uint8_t {
     // pg_notify(channel, payload); pg_listening_channels()'s array (unnested)
     notify, listening_channels,
     backend_pid,   // pg_backend_pid()
+    trigger_depth, // pg_trigger_depth() (F5)
     sleep,         // pg_sleep(float8) (P-R10)
     cancel_backend, terminate_backend,   // pg_cancel_backend(pid), pg_terminate_backend(pid[, timeout]) (P-R10)
     // Sequences (docs/sql-sequences-design.md, SQ1): args[0] the sequence's
@@ -373,6 +486,9 @@ enum class Fn: uint8_t {
     regex_substring,     // substring(text, text): textregexsubstr (R3)
     similar_to_escape,   // similar_to_escape(pattern[, escape]): SIMILAR TO's ARE
     similar_escape,      // similar_escape(pattern, escape): the old one, NULL escape the default
+    user,                // a user-defined function (docs/sql-functions-design.md): BExpr::ufn
+    functiondef,         // pg_get_functiondef(oid)
+    random,              // random(): [0, 1), volatile
 };
 
 // Fn::session_fact's first argument.
@@ -447,6 +563,185 @@ struct JsonExprSpec {
     std::string key;                  // the above as text (BExpr::key's)
 };
 
+// docs/sql-functions-design.md: a user-defined function or procedure, as
+// the catalog has it (made again from `sql` at a load).
+struct Function {
+    struct Arg {
+        std::string name;              // empty: none
+        char mode{'i'};                // 'i' IN, 'o' OUT, 'b' INOUT, 'v' VARIADIC
+        SqlType type;
+        std::string type_name;         // as PostgreSQL names it (format_type)
+        std::string def_sql;           // its DEFAULT's text; empty: none
+        uint64_t rowtype{};            // a table's row type: the table's RID
+        // F7: a polymorphic pseudo-type ('e' anyelement, 'a' anyarray, 'n'
+        // anynonarray, 'c' anycompatible, 'A' anycompatiblearray, 'N'
+        // anycompatiblenonarray, '*' "any"); `type` unknown until specialized.
+        char poly{};
+    };
+    std::string name;
+    uint64_t schema{};                 // its schema's OID
+    uint64_t oid{};                    // its object in the catalog (RID)
+    char kind{'f'};                    // 'f' function, 'p' procedure
+    std::vector<Arg> args;             // every argument, OUT ones too
+    // The result: a type (`ret`), void, a record of columns (RETURNS TABLE, OUT
+    // arguments, a table's row type: `cols`), each SETOF or not.
+    SqlType ret;
+    std::string ret_name;              // the result type's name (format_type)
+    bool ret_void{};
+    bool setof{};
+    bool returns_table{};
+    bool trigger{};                    // RETURNS trigger (F5): `ret` an anonymous record
+    uint64_t ret_rowtype{};            // RETURNS [SETOF] t: the table's RID (its columns `cols`)
+    char ret_poly{};                   // F7: a polymorphic result (Arg::poly's codes)
+    // F7: a specialization of a polymorphic function for a call's types (its
+    // types concrete): the two families' types and their key (empty: none).
+    std::string poly_key;
+    SqlType poly_elem, poly_common;
+    mutable const void* pl_key{};      // its PL/pgSQL caches' key, found at its first call
+    bool polymorphic() const noexcept
+    {
+        if (ret_poly) return true;
+        for (const auto& a: args) {
+            if (a.poly) return true;
+        }
+        return false;
+    }
+    // The VARIADIC input's element type (none: not variadic).
+    const Arg* variadic() const noexcept
+    {
+        for (const auto& a: args) {
+            if (a.mode == 'v') return &a;
+        }
+        return nullptr;
+    }
+    std::vector<std::pair<std::string, SqlType>> cols;
+    std::string language;              // "sql", "plpgsql", "c"
+    std::string body;                  // its text; c: the registry's name
+    char body_kind{};                  // 0: AS 'body'; 'r': RETURN expr (body: expr); 'a': BEGIN ATOMIC (body: statements)
+    bool window{};                     // WINDOW (refused at CREATE: not supported)
+    // A PL/pgSQL body parsed (at CREATE and at load).
+    std::shared_ptr<const plpgsql::Function> pl;
+    // LANGUAGE c, internal: its registration (null: the program has none of
+    // that name; a call is then 42883).
+    const NativeFunction* native{};
+    // An SQL-standard body's objects (tables, views, sequences, functions: RIDs),
+    // PostgreSQL's dependencies of prosqlbody.
+    std::vector<uint64_t> refs;
+    char volatility{'v'};              // 'i', 's', 'v'
+    bool strict{};
+    bool definer{};
+    bool leakproof{};
+    char parallel{'u'};                // 's', 'r', 'u'
+    double cost{100}, rows{0};
+    std::vector<std::pair<std::string, std::string>> config;   // SET name = value
+    std::string sql;                   // its CREATE, canonical
+
+    // The IN, INOUT and VARIADIC arguments (a procedure's OUT ones too): a call's.
+    // Its signature's (proargtypes'): IN, INOUT, VARIADIC.
+    std::vector<const Arg*> inputs() const
+    {
+        std::vector<const Arg*> r;
+        for (const auto& a: args) {
+            if (a.mode == 't' || a.mode == 'o') continue;
+            r.push_back(&a);
+        }
+        return r;
+    }
+    // A call's: a procedure's OUT arguments too (PostgreSQL 14's CALL; they
+    // are not evaluated, their body's parameters are null).
+    std::vector<const Arg*> call_args() const
+    {
+        std::vector<const Arg*> r;
+        for (const auto& a: args) {
+            if (a.mode == 't' || (a.mode == 'o' && kind != 'p')) continue;
+            r.push_back(&a);
+        }
+        return r;
+    }
+    // A record of columns: TABLE, OUT arguments, a row type.
+    bool returns_record() const noexcept { return !cols.empty(); }
+    // The tables whose row types it takes or gives (its dependencies).
+    std::vector<uint64_t> rowtypes() const
+    {
+        std::vector<uint64_t> r;
+        if (ret_rowtype) r.push_back(ret_rowtype);
+        for (const auto& a: args) {
+            if (a.rowtype && std::ranges::find(r, a.rowtype) == r.end()) r.push_back(a.rowtype);
+        }
+        return r;
+    }
+};
+using FunctionP = std::shared_ptr<const Function>;
+
+// A table's row type, as a function's argument or result type: the table
+// named (schema: empty for the search path's) and its schema's name.
+struct RowTypeRef {
+    std::shared_ptr<const Table> table;
+    std::string schema_name;
+};
+using RowTypeLookup = std::function<std::optional<RowTypeRef> (std::string_view schema, std::string_view name)>;
+// functions.cpp: CREATE FUNCTION's definition checked (PostgreSQL's errors);
+// its canonical CREATE (`schema_name` empty: unqualified); one made from it.
+Expected<std::shared_ptr<Function>> function_of_def(const ast::Stmt& create, const RowTypeLookup& rows);
+// A PL/pgSQL body parsed into `f.pl` (its syntax errors placed in the body).
+Expected<void> function_compile(Function& f);
+// A LANGUAGE c function's declaration against its registration (F-L8): 42883
+// none, 42P13 a mismatch.
+Expected<void> native_check(const Function& f);
+// A PL/pgSQL exception condition's name (pg_errcodes.inc, OTHERS, SQLSTATE 'xxxxx').
+bool plpgsql_condition_known(std::string_view name);
+// A call of a C++ function (Function::native).
+Expected<Value> native_call(const Function& f, std::span<const Value> args, Ctx& ctx);
+Expected<std::vector<std::vector<Value>>> native_call_rows(const Function& f, std::span<const Value> args, Ctx& ctx);
+std::string function_sql(const Function& f, std::string_view schema_name);
+Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows);
+// Its identity in its schema: name(input types).
+std::string function_identity(const Function& f);
+// F7 (docs/sql-functions-design.md 8.7): a pseudo-type's code (Function::Arg::poly);
+// a polymorphic function specialized for a call's types.
+char poly_code(std::string_view n);
+std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType common);
+// pg_get_function_arguments's (names, defaults, OUT ones) and
+// pg_get_function_identity_arguments's text; a message's "f(integer)".
+std::string function_args_text(const Function& f, bool with_names, bool with_defaults, bool outs);
+// pg_get_functiondef's text (`schema_name` its schema's).
+std::string function_definition(const Function& f, std::string_view schema_name);
+// An argument's type in DROP | ALTER FUNCTION's list: the type, a row type's table.
+Expected<std::pair<SqlType, uint64_t>> function_arg_type(const ast::TypeName& t, const RowTypeLookup& rows);
+// plpgsql_exec.cpp: a PL/pgSQL function's call (its value; a SETOF one's rows),
+// a DO block's run.
+Expected<Value> plpgsql_call(const Function& f, std::span<const Value> args, Ctx& ctx);
+Expected<std::vector<std::vector<Value>>> plpgsql_call_rows(const Function& f, std::span<const Value> args, Ctx& ctx);
+Expected<void> plpgsql_do(const plpgsql::Function& code, Ctx& ctx);
+// F5: a trigger's call of its function: PostgreSQL's TriggerData as the
+// variables NEW, OLD and TG_* (pl_comp.c's).
+struct TriggerCall {
+    std::string_view name;             // TG_NAME
+    std::string_view when;             // TG_WHEN: "BEFORE", "AFTER"
+    bool row{};                        // TG_LEVEL: ROW | STATEMENT
+    std::string_view op;               // TG_OP: "INSERT", "UPDATE", "DELETE", "TRUNCATE"
+    uint32_t relid{};                  // TG_RELID
+    std::string_view table, schema;    // TG_TABLE_NAME (TG_RELNAME), TG_TABLE_SCHEMA
+    const std::vector<std::string>* args{};   // TG_NARGS
+    Value argv;                        // TG_ARGV, a text[] (its bytes alive through the call)
+    SqlType row_type;                  // the table's row type (a record of its shape)
+    Value new_, old_;                  // NULL where the operation has none
+};
+// Its result: the function's RETURN's (a record, or NULL).
+Expected<Value> plpgsql_trigger(const Function& f, const TriggerCall& call, Ctx& ctx);
+// pg_get_triggerdef's text of a trigger of table `t` (the names now).
+std::string trigger_def(const Storage& st, const Table& t, const Trigger& tr, bool pretty = false);
+// F-L10: the function may write (a volatile one whose body has DML, calls
+// nextval or setval, or a user function that may); a text calls one that may
+// (binder.cpp; msqld's routing of a read).
+class Storage;
+bool function_may_write(const Storage& st, const Function& f, int depth = 0);
+bool calls_writing_function(const Storage& st, std::string_view text, int depth = 0);
+// The names a text calls (schema, name; lower case, strings skipped).
+std::vector<std::pair<std::string, std::string>> called_names(std::string_view text);
+bool implicit_cast(SqlType from, SqlType to) noexcept;
+bool preferred_type(TypeId t) noexcept;
+
 struct BExpr {
     BK kind{};
     SqlType type{};
@@ -464,6 +759,7 @@ struct BExpr {
     std::string key;     // a canonical text: equal keys, equal expressions
     std::string name;    // a column's qualified name, for messages
     std::shared_ptr<const JsonExprSpec> jspec;   // BK::json_expr's
+    FunctionP ufn;       // Fn::user's function
 };
 
 // SQL's aggregates, and Datalog's (5.5): count and sum of nothing are 0; min,
@@ -620,11 +916,13 @@ struct SrfCall {
         none,          // no rows (pg_partition_ancestors: no partitions here)
         json,          // json(b)_each, _object_keys, _array_elements (J2): `jsrf`'s rows
         regexp_matches,   // regexp_matches(string, pattern[, flags]): a text[] a match
+        user,          // a user function's rows (docs/sql-functions-design.md): `ufn`
     };
     Kind kind{};
     JsonSrf jsrf{};
     int col = -1;   // json: the rows' column; -1 a record of them (one column: it)
     std::shared_ptr<const JsonTableSpec> jtable;   // json: JSON_TABLE's rows (J4.3)
+    FunctionP ufn;                                 // user: the function (col as json's)
     std::vector<BExprP> args;
     SqlType type;
 };
@@ -652,6 +950,7 @@ struct Plan {
     ast::SetOp setop{};
     bool all{};
     BExprP limit, offset;
+    bool with_ties{};   // limit: the rows tied with the last given on `exprs` too (X-R4)
     int ndistinct{};
     int cte{};
     // lookup
@@ -739,6 +1038,8 @@ Expected<std::vector<int64_t>> index_row_ids(Storage& st, uint64_t ctr, const st
                                              const BExprP& lo, bool lo_strict, const BExprP& hi, bool hi_strict,
                                              const std::vector<BExprP>& in_items, RowRef outer, Ctx& ctx);
 
+class HashedSpill;
+
 struct SubResult {
     bool done{};
     Value scalar;               // its string in the statement's pool
@@ -746,14 +1047,18 @@ struct SubResult {
     RowSet set;                 // IN's values (rows of a row value's IN without NULLs)
     bool has_null{};
     std::vector<Row> partial;   // a row value's IN: the rows with NULLs, their strings in the cache's pool
+    // SS4e (docs/session-store-design.md 5.3): IN's values past work_mem, `set` then empty.
+    std::shared_ptr<HashedSpill> big;
 };
 
 // A subquery's results by its correlation values (6.3): the keys in a RowSet,
-// a result per key.
+// a result per key. SS4e: past work_mem emptied and filled again.
 struct SubCache {
     RowSet keys;
     std::vector<std::unique_ptr<SubResult>> results;
     TextPool pool;              // the results' strings
+    size_t bytes{};             // the results' (about)
+    uint32_t running{};         // results being made (a nested evaluation of the same subquery)
 };
 
 // The state of Datalog's functors: autoinc's counter, match's patterns.
@@ -761,9 +1066,157 @@ struct DlState;
 
 // The session's settings as a statement reads and writes them
 // (current_setting, set_config: docs/sql-pg-compat-design.md, P4).
+// FK3 (docs/sql-foreign-keys-design.md): a transaction's deferred foreign
+// key checks. A key is kept in the parent's key order and types, with the
+// subtransaction that made it (ROLLBACK TO drops a savepoint's and later).
+struct FkDeferred {
+    std::optional<bool> all;                    // SET CONSTRAINTS ALL DEFERRED | IMMEDIATE
+    std::unordered_map<uint64_t, bool> modes;   // SET CONSTRAINTS name: by the foreign key's RID
+    // (the foreign key's RID, 'c' a child's new key | 'p' a parent's old key, the subtransaction)
+    std::map<std::tuple<uint64_t, char, uint64_t>, Rows> pending;
+
+    bool deferred(const ForeignKey& fk) const noexcept
+    {
+        if (!fk.deferrable) return false;
+        if (auto it = modes.find(fk.oid); it != modes.end()) return it->second;
+        if (all) return *all;
+        return fk.deferred;
+    }
+    void clear() noexcept
+    {
+        all.reset();
+        modes.clear();
+        pending.clear();
+    }
+};
+
+// A statement of a PL/pgSQL function run by the session (docs/sql-functions-design.md,
+// 4): prepared once, run with the variables as its parameters.
+struct NestedStmt {
+    virtual ~NestedStmt() = default;
+    bool bind_failed{};   // its last run's error was its binding's (a plan's error)
+    std::string_view writes;   // the word of a statement that writes ("INSERT"), empty if it reads (K-R9)
+};
+// A nested statement's rows: its Rows, or the one row of a simple expression's
+// SELECT (PostgreSQL's simple expressions: no executor, no rows kept). `->` as a
+// pointer's, as the Rows' were read.
+struct NestedRows {
+    const Rows* rows{};
+    std::span<const Value> one;
+    bool single{};
+    size_t size() const noexcept { return single ? 1 : rows ? rows->size() : 0; }
+    bool empty() const noexcept { return size() == 0; }
+    size_t arity() const noexcept { return single ? one.size() : rows ? rows->arity() : 0; }
+    Value cell(size_t i, size_t c) const noexcept { return single ? one[c] : rows->cell(i, c); }
+    const NestedRows* operator->() const noexcept { return this; }
+};
+
+struct NestedResult {
+    NestedRows rows;                    // a query's rows, RETURNING's; valid until it runs again
+    std::span<const std::string> names;
+    std::span<const SqlType> types;
+    uint64_t changes{};                 // INSERT, UPDATE, DELETE: the rows changed
+    bool query{};                       // it returns rows (a query, RETURNING)
+    bool dml{};                         // INSERT, UPDATE, DELETE (with RETURNING: query too)
+};
+
 class Session {
 public:
     virtual ~Session() = default;
+    // F5: the triggers' functions running (pg_trigger_depth()).
+    int trigger_depth{};
+    // A nested statement of one SQL text (42601 for none or several).
+    virtual Expected<std::shared_ptr<NestedStmt>> nested_prepare(std::string_view sql)
+    {
+        (void)sql;
+        return sql_error("0A000", "nested statements need a session");
+    }
+    // It run: `scope` the variables' names (none: $1.. only, EXECUTE's), `types`
+    // and `params` their slots'; `max_rows` rows kept (0: all).
+    virtual Expected<NestedResult> nested_run(NestedStmt& s, const ParamScope* scope, std::span<const SqlType> types,
+                                              std::span<const Value> params, Ctx& ctx, size_t max_rows)
+    {
+        (void)s; (void)scope; (void)types; (void)params; (void)ctx; (void)max_rows;
+        return sql_error("0A000", "nested statements need a session");
+    }
+    // A nested CALL's procedure, bound and not run; its call.
+    virtual Expected<std::pair<FunctionP, const ast::Expr*>> nested_callee(NestedStmt& s, const ParamScope* scope, std::span<const SqlType> types)
+    {
+        (void)s; (void)scope; (void)types;
+        return sql_error("0A000", "nested statements need a session");
+    }
+    // plpgsql.* settings as a call reads them (no name lookup: a call reads them
+    // each time); views valid until a setting changes.
+    struct PlSettings {
+        std::string_view variable_conflict{"error"};
+        std::string_view extra_warnings{"none"};
+        std::string_view extra_errors{"none"};
+        bool print_strict_params{};
+        bool check_asserts{true};
+    };
+    virtual PlSettings pl_settings() const { return {}; }
+    // A subtransaction (PL/pgSQL's EXCEPTION block, F4): begun, its number;
+    // ended: rolled back or not, then released.
+    virtual Expected<uint64_t> sub_begin() { return sql_error("0A000", "subtransactions need a session"); }
+    virtual Expected<void> sub_end(uint64_t n, bool rollback)
+    {
+        (void)n; (void)rollback;
+        return sql_error("0A000", "subtransactions need a session");
+    }
+    // PL/pgSQL's compiled functions of the session, by their code.
+    virtual std::unordered_map<const void*, std::shared_ptr<void>>* pl_caches() { return nullptr; }
+    // PL/pgSQL's calls running in the session, the innermost last (GET
+    // DIAGNOSTICS pg_context's lines, K-R6).
+    virtual std::vector<const void*>* pl_frames() { return nullptr; }
+    // F6: PL/pgSQL's cursors are the session's (SQL's DECLARE's, pg_cursors'):
+    // one opened with a query's rows (42P03 if the name is taken; `scroll` -1
+    // NO SCROLL); a FETCH's or MOVE's rows into `out` (its columns' types),
+    // their count; closed (34000 if none). A name for an unnamed one.
+    virtual Expected<void> cursor_open(const std::string& name, const NestedResult& r, int scroll, std::string_view statement)
+    {
+        (void)name; (void)r; (void)scroll; (void)statement;
+        return sql_error("0A000", "cursors need a session");
+    }
+    virtual Expected<size_t> cursor_fetch(const std::string& name, const ast::FetchDef& f, Rows* out, std::vector<std::string>* names)
+    {
+        (void)name; (void)f; (void)out; (void)names;
+        return sql_error("0A000", "cursors need a session");
+    }
+    virtual Expected<void> cursor_close(const std::string& name)
+    {
+        (void)name;
+        return sql_error("0A000", "cursors need a session");
+    }
+    virtual std::string cursor_unnamed() { return "<unnamed portal>"; }
+    // A FOR loop's cursor kept by a COMMIT in its body (PostgreSQL's pinned portal, held).
+    virtual void cursor_pin(const std::string& name, bool pin) { (void)name; (void)pin; }
+    // F6: COMMIT or ROLLBACK in a procedure (a CALL's or a DO's outside a
+    // transaction block, not in a function's): the statement's transaction
+    // ended, a new one begun; 2D000 where it may not.
+    virtual Expected<void> pl_transaction(bool rollback, bool chain)
+    {
+        (void)rollback; (void)chain;
+        return sql_error("2D000", "invalid transaction termination");
+    }
+    // The running procedure's transaction control set (EXECUTE's statements
+    // are atomic); the previous setting.
+    virtual bool set_nonatomic(bool v) { return v && false; }
+    // docs/sql-functions-design.md: a user function's call, its arguments of its
+    // input types: its value; a set-returning one's rows (each its columns, or
+    // one value). Strings in the statement's pool (`ctx.pool`).
+    virtual Expected<Value> call_function(const Function& fn, std::span<const Value> args, Ctx& ctx)
+    {
+        (void)args; (void)ctx;
+        return sql_error("0A000", std::format("function {} is called where no session runs it", fn.name));
+    }
+    virtual Expected<std::vector<std::vector<Value>>> call_function_rows(const Function& fn, std::span<const Value> args, Ctx& ctx)
+    {
+        (void)args; (void)ctx;
+        return sql_error("0A000", std::format("function {} is called where no session runs it", fn.name));
+    }
+    // FK3: the transaction's deferred checks and the subtransaction now; none: checks are immediate.
+    virtual FkDeferred* fk_deferred() { return nullptr; }
+    virtual uint64_t subtransaction() const { return 0; }
     virtual Expected<std::string> show(std::string_view name) const = 0;
     virtual Expected<void> set(std::string_view name, std::string_view value) = 0;
     // set_config(name, value, is_local): the value it has after; a local one
@@ -824,11 +1277,19 @@ struct Ctx {
     struct WorkTable {
         const Rows* rows{};
         size_t from{}, to{};
+        // SS6d: an iteration's rows past work_mem, all of the spill's.
+        SpillFile* spill{};
+        const RowCodec* codec{};
     };
     std::unordered_map<int, WorkTable> worktables;
     DlState* dl{};
     int64_t weight{1};                // the delta row's weight of the derivation being made (8.2)
+    bool release_rows{};              // W1: rows given in loops release their consumers' strings (a SELECT's)
+    int64_t work_mem{};               // W2: the bytes an operator keeps before it spills (docs/sql-work-mem.md); 0: no bound
     int64_t now{INT64_MIN};           // now(): the statement's first call's clock (a timestamptz)
+    // statement_timestamp(): now()'s until a procedure's COMMIT starts another
+    // transaction (F6: now() then that one's).
+    int64_t stmt_now{INT64_MIN};
     Session* session{};               // none for Datalog
     std::vector<Notice>* notices{};   // the statement's warnings (S2); none: dropped
     // transaction_read_only, read at the statement's first nextval/setval (S-R8:
@@ -868,6 +1329,18 @@ std::vector<std::string> name_parts(std::string_view text);
 Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx);
 
 using Sink = std::function<Expected<bool> (RowRef)>;
+
+// A row given in a loop (docs/sql-work-mem.md, W1): when the statement
+// releases (a SELECT's), the strings its consumers made for it are dropped
+// after its sink returns; a consumer that keeps a value copies it.
+inline Expected<bool> give(const Sink& sink, RowRef r, Ctx& ctx)
+{
+    if (!ctx.release_rows) return sink(r);
+    const size_t m = ctx.pool.mark();
+    auto res = sink(r);
+    ctx.pool.release(m);
+    return res;
+}
 
 // Pushes the plan's rows into the sink; false when the sink stopped it.
 Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink);
@@ -934,6 +1407,15 @@ public:
     // nextval or setval bound: the statement writes (a sequence's state is
     // the snapshot's; docs/sql-sequences-design.md, W).
     bool writes_sequences{};
+    std::vector<uint64_t>* used_fns{};   // K-R5: the user functions bound (DROP FUNCTION's dependencies)
+    // CALL's procedure (docs/sql-functions-design.md): its call, Fn::user.
+    Expected<BExprP> bind_call(const ast::Expr& e);
+    // A user function of the name is in the catalog (schema-qualified or not).
+    bool user_named(const std::string& name) const;
+    bool user_before_catalog(const std::string& name) const;   // K-R4
+    // The function may write (F-L10): a volatile one whose body has DML,
+    // calls nextval or setval, or calls a user function that may.
+    bool function_writes(const Function& f, int depth = 0) const;
 
     struct Scope;
     struct CteDef;
@@ -956,8 +1438,15 @@ private:
     // An expression; its error at its position (S1) unless an inner one gave one.
     Expected<BExprP> expr(const ast::Expr& e, Scope& s);
     Expected<BExprP> expr_body(const ast::Expr& e, Scope& s);
+    // A ROW(...)'s x.* items as x's fields, (x).f1, (x).f2, ... (F5: ROW(OLD.*) compared).
+    Expected<ast::ExprP> row_stars(const ast::Expr& row, Scope& s);
     Expected<BExprP> column(const ast::Expr& e, Scope& s);
     Expected<BExprP> func(const ast::Expr& e, Scope& s);
+    Expected<BExprP> builtin_func(const ast::Expr& e, Scope& s);
+    // A user function's call (docs/sql-functions-design.md, F1): PostgreSQL's
+    // func_get_detail, simplified; `builtin` the built-in's error when one of
+    // the name failed (shown when no user function is of it either).
+    Expected<BExprP> user_func(const ast::Expr& e, Scope& s, bool proc_call, Error* builtin = nullptr);
     // A call with named or VARIADIC arguments as one with positional ones (PostgreSQL's
     // parameters' names and defaults); nullopt when it has none.
     Expected<std::optional<ast::Expr>> named_args(const ast::Expr& e, Scope& s);
@@ -1035,10 +1524,17 @@ void slots_of(const BExpr& e, std::vector<int>& out);
 
 // ---- storage
 
+// A session's store (docs/session-store-design.md, SS-1): an OLTP store of
+// its own, made at its first temporary relation; storage.cpp's.
+struct SessionStore;
+
 // A session's temporary relations (docs/sql-temp-tables-design.md): their
-// schema, made on the first, and the ON COMMIT actions of its tables.
+// schema, made on the first, and the ON COMMIT actions of its tables. They
+// are in the session's store (docs/session-store-design.md, SS-2), which
+// goes with the last holder of this.
 struct TempSchema {
     std::string name;   // pg_temp_N; empty until made
+    std::shared_ptr<SessionStore> store;
     enum class OnCommit: uint8_t { delete_rows, drop };
     struct Action {
         OnCommit what;
@@ -1103,8 +1599,43 @@ struct SessionRegistry {
     }
 };
 
+// docs/sql-functions-design.md: the names a function body's statements see
+// as its parameters (the binder's, after the columns: PostgreSQL's SQL
+// functions' rule): `qual` the function's name (f.a), `names` by the
+// parameter's index (empty: none).
+struct ParamScope {
+    std::string qual;
+    std::vector<std::pair<std::string, SqlType>> names;
+    // PL/pgSQL's variables visible (innermost first): a block's label or the
+    // function's name their qualifier, a slot of the parameters theirs.
+    struct Var {
+        std::string qual;
+        std::string name;
+        int index{};
+        SqlType type;
+    };
+    std::vector<Var> vars;
+    // plpgsql.variable_conflict: 'e' a name both a column and a variable is an
+    // error, 'v' the variable, 'c' the column (an SQL function's: columns first).
+    char conflict{'c'};
+    std::optional<std::pair<int, SqlType>> find(std::string_view q, std::string_view name) const
+    {
+        for (const auto& v: vars) {
+            if (v.name == name && (q.empty() || q == v.qual)) return std::pair<int, SqlType>{v.index, v.type};
+        }
+        if (!vars.empty()) return std::nullopt;
+        if (!q.empty() && q != qual) return std::nullopt;
+        for (size_t i = 0; i < names.size(); i++) {
+            if (!names[i].first.empty() && names[i].first == name) return std::pair<int, SqlType>{int(i), names[i].second};
+        }
+        return std::nullopt;
+    }
+};
+
 class Storage {
 public:
+    // The function body being bound, its parameters' names (none: not in one).
+    const ParamScope* param_scope{};
     // A new database: in a memory store, or with `oltp_path` an OLTP store
     // made at it (`oltp_temp`: its file removed at the end; P0).
     static Expected<std::unique_ptr<Storage>> create(std::string oltp_path = {}, bool oltp_temp = false);
@@ -1131,7 +1662,7 @@ public:
     // Outside a transaction, the committed catalog taken when another
     // session's commit changed it (the version bumped: plans bound again);
     // whether it was.
-    bool refresh();
+    Expected<bool> refresh();   // an error: the thread's reads not opened (X-R7)
     // P3.2: the calling thread's read contexts (a thread other than the
     // store's reads the published heads through its own). release: the
     // heads no session reads let go (the writer reuses their blocks);
@@ -1156,6 +1687,30 @@ public:
     static void default_cache_bounds(uint64_t& writer, uint64_t& domain, uint64_t& reader) noexcept;
     // P3.4: a domain's cache of the store's read contexts (msql_domains).
     std::optional<store::DomainCacheStats> domain_cache_stats(int key) const;
+    // The directory of the sessions' stores (docs/session-store-design.md,
+    // SS-1): msqld's --temp-dir; empty: TMPDIR, else /tmp. Set before the
+    // sessions run.
+    static void set_temp_dir(std::string dir);
+    static std::string temp_dir();
+    // The sessions' store files in `dir` of processes that are gone (a crash
+    // left them) removed: their number.
+    static size_t remove_dead_session_files(const std::string& dir);
+    // A spill's container (docs/session-store-design.md, SS6): a Vector<UBigInt>
+    // in the session store's writer, not counted as a temporary write (a
+    // ROLLBACK TO past it is not refused); removed with the result (SS-L6).
+    Expected<std::unique_ptr<SpillCtr>> create_spill();
+    // A heap table of the session's results store of this thread (SS6d),
+    // made at its first need; and the tables alive.
+    Expected<std::unique_ptr<RowTable>> create_row_table();
+    uint64_t row_tables_alive() const noexcept;
+    void close_thread_results() noexcept;
+    // The spills alive (SS-L6: none at a statement's end), and made.
+    uint64_t spills_alive() const noexcept;
+    uint64_t spills_made() const noexcept;
+    // The session's writers (the store's, its session store's) made the
+    // current fiber's (W3): a statement's work moved between the session's
+    // fiber and its rows' producer (docs/session-store-design.md 7.3.2).
+    void adopt_writers() noexcept;
     // A new session over this storage's store: the committed catalog, its own
     // transactions, search path and temporary schema (P1 step 2c).
     std::unique_ptr<Storage> session() const;
@@ -1189,14 +1744,25 @@ public:
     Expected<void> commit();
     Expected<void> rollback();
     bool in_transaction() const noexcept { return explicit_; }
+    // The transaction block read or wrote a temporary object (a container of
+    // the session store): PREPARE TRANSACTION's 0A000.
+    bool temp_touched() const noexcept;
+    // The session's store is made (SS1): temp_buffers is fixed.
+    bool session_store_made() const noexcept;
 
     // Savepoints (C12, 12.1): a savepoint is the transaction's snapshot
     // committed and branched again; ROLLBACK TO drops the branch and branches
     // the savepoint's snapshot anew. PostgreSQL's errors: 25P01 outside a
     // transaction, 3B001 for a name not there.
-    Expected<void> savepoint(std::string_view name);
-    Expected<void> rollback_to(std::string_view name);
-    Expected<void> release(std::string_view name);
+    // On OLTP (F4, docs/sql-functions-design.md 6): an undo log of the rows
+    // written since, applied backwards by ROLLBACK TO; DDL since it is 0A000 then.
+    // `internal`: PL/pgSQL's (an EXCEPTION block), in an implicit transaction too.
+    Expected<void> savepoint(std::string_view name, bool internal = false);
+    Expected<void> rollback_to(std::string_view name, bool internal = false);
+    Expected<void> release(std::string_view name, bool internal = false);
+private:
+    Expected<void> oltp_rollback_to(std::string_view name);
+public:
 
     // A failed statement in a transaction aborts it (PostgreSQL's): until
     // ROLLBACK or ROLLBACK TO, statements fail with 25P02, and COMMIT rolls back.
@@ -1227,6 +1793,7 @@ public:
         std::vector<const Index*> indexes;
         std::vector<std::pair<uint64_t, std::shared_ptr<const External>>> externals;   // schema, relation
         std::vector<std::shared_ptr<const Sequence>> sequences;
+        std::vector<FunctionP> functions;   // docs/sql-functions-design.md
     };
     Contents contents() const;
     const Index* index(std::string_view key) const;
@@ -1284,6 +1851,9 @@ public:
     void set_temp(std::shared_ptr<TempSchema> t);
     // The session's temporary schema, made when it has none (in the transaction).
     Expected<uint64_t> temp_creation_schema();
+    // The relation of `key` (a table, view, index or sequence) is the
+    // session's temporary one: in its store (docs/session-store-design.md, SS-2).
+    bool temporary(std::string_view key) const;
     // A schema of temporary relations: the session's or another's.
     static bool is_temp_schema(std::string_view name) noexcept { return name.starts_with("pg_temp_"); }
     // Another session's temporary schema.
@@ -1302,6 +1872,18 @@ public:
     Expected<void> truncate(Table& t);
     Expected<void> create_index(Index ix);
     Expected<void> drop_index(std::string_view key);
+    // FK1: a foreign key of the table `key` (its object made); one dropped by name.
+    Expected<void> create_fkey(std::string_view key, ForeignKey fk);
+    Expected<void> drop_fkey(std::string_view key, std::string_view name);
+    // F5: a trigger of the table or view `key` made (kept in name order), dropped,
+    // replaced (OR REPLACE, ALTER TRIGGER RENAME, ENABLE | DISABLE: its
+    // object anew, its PostgreSQL OID kept). The trigger's `oid` is set.
+    Expected<void> create_trigger(std::string_view key, Trigger tr, std::string sql);
+    Expected<void> drop_trigger(std::string_view key, std::string_view name);
+    Expected<void> replace_trigger(std::string_view key, std::string_view name, Trigger tr, std::string sql);
+    // FK1: the foreign keys that reference the table of RID `parent`: their
+    // tables (a pointer into each: the table's fkeys).
+    std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> referencing(uint64_t parent) const;
     // A view; its SQL's relations are qualified by their schemas here, so that
     // it reads what they named when it was made, whatever the search path.
     Expected<void> create_view(View v);
@@ -1318,6 +1900,17 @@ public:
     std::shared_ptr<const Sequence> sequence_of_pg_oid(uint32_t oid) const;
     // A new sequence: its object, its heap, its state at its start.
     Expected<void> create_sequence(std::shared_ptr<Sequence> s);
+    // Functions (docs/sql-functions-design.md): their objects, kept by RID.
+    // The functions named `name` (empty: any) in schema `schema` (0: every schema).
+    std::vector<FunctionP> functions(uint64_t schema, std::string_view name) const;
+    FunctionP function(uint64_t rid) const;
+    FunctionP function_of_pg_oid(uint32_t oid) const;
+    // A new function (its object; `f->oid` given); CREATE OR REPLACE's and
+    // ALTER's: the definition anew, its object kept (`f->oid` the old one's).
+    Expected<void> create_function(std::shared_ptr<Function> f);
+    Expected<void> replace_function(std::shared_ptr<Function> f);
+    Expected<void> drop_function(uint64_t rid);
+
     // ALTER SEQUENCE: the definition replaced (its object's SQL), the state kept.
     Expected<void> redefine_sequence(std::string_view key, std::shared_ptr<Sequence> s);
     Expected<void> drop_sequence(std::string_view key);
@@ -1327,6 +1920,8 @@ public:
                                    std::vector<std::pair<uint64_t, int16_t>> defaults, bool identity = false);
     // The table of an object RID (an owner's); null when none.
     std::shared_ptr<const Table> table_of_rid(uint64_t oid) const;
+    // An object of the session's store (temporary).
+    static bool is_temp_id(uint64_t rid) noexcept;
     struct SeqValue {
         int64_t last{};
         bool called{};
@@ -1416,6 +2011,19 @@ private:
     mutable std::shared_ptr<void> catalog_cache_;
 };
 
+// FK1: what a foreign key reads of its parent: the table, the unique key its
+// columns are, and for each of the key's columns the foreign key's position.
+struct FkTarget {
+    std::shared_ptr<const Table> parent;
+    const UniqueKey* key{};
+    std::vector<size_t> order;      // order[i]: the fk's position of key column i
+    std::vector<int> child_cols;    // the child's columns, in the fk's order
+    std::vector<int> parent_cols;   // the parent's, in the fk's order
+};
+Expected<FkTarget> fk_target(const Storage& st, const Table& child, const ForeignKey& fk);
+// PostgreSQL's pg_get_constraintdef of a foreign key, with the names now.
+std::string fk_definition(const Storage& st, const Table& child, const ForeignKey& fk);
+
 // lock_timeout's and statement_timeout's text: milliseconds (0: none).
 std::chrono::milliseconds timeout_of(std::string_view t);
 
@@ -1448,15 +2056,26 @@ uint64_t external_oid(std::string_view name, size_t place);
 // An SQL cursor (docs/sql-session-messages-design.md, S3): its query's rows
 // taken at DECLARE, and a position: 0 before the first row, size + 1 after
 // the last.
+struct Prepared;   // database.cpp's
+
 struct Cursor {
     std::string name;
     std::string statement;          // its DECLARE's text (pg_cursors)
     std::vector<std::string> names;
     std::vector<SqlType> types;
+    // SS6c (docs/session-store-design.md 7.3.2): its query, its rows made by
+    // a fiber as FETCH takes them (null: all taken). `rows` holds those taken
+    // from position base + 1: a NO SCROLL cursor's given ones are dropped.
+    std::shared_ptr<Prepared> source;
     Rows rows;
+    // Positions 1..base: a NO SCROLL cursor's dropped; a SCROLL one's in
+    // `table` (SS6d: moved there past work_mem), the rest in `rows`.
+    int64_t base{};
+    std::unique_ptr<RowTable> table;
     int64_t pos{};
     bool hold{}, binary{}, scroll{true};   // scroll: may move backward
     bool in_txn{};                  // declared in the transaction in progress
+    bool pinned{};                  // F6: a PL/pgSQL FOR loop's (kept by a COMMIT in it)
     int64_t created{};              // timestamptz: its DECLARE's time
     uint64_t seq{};                 // its DECLARE's number in the session (ROLLBACK TO's)
 };
@@ -1467,9 +2086,13 @@ struct Cursors {
     uint64_t next_seq{};            // the next DECLARE's `seq`
 };
 
-// The rows a FETCH (or MOVE) gives, in order, and the cursor moved: PostgreSQL's
-// for each direction; 55000 for a move backward of a NO SCROLL cursor.
+// The rows a FETCH (or MOVE) gives, in order (their positions - 1), and the
+// cursor moved: PostgreSQL's for each direction; 55000 for a move backward of
+// a NO SCROLL cursor. The cursor's rows up to what it reaches are taken
+// (cursor_needs()), or all of them.
 Expected<std::vector<size_t>> cursor_fetch(Cursor& c, const ast::FetchDef& f);
+// The last position a FETCH (or MOVE) reaches: INT64_MAX for the end.
+int64_t cursor_needs(const Cursor& c, const ast::FetchDef& f);
 
 // The end of a transaction for the session's cursors: WITHOUT HOLD ones closed;
 // at a rollback, the WITH HOLD ones declared in it too.

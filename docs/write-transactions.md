@@ -133,7 +133,9 @@ class the interfaces let call their writers' commit and rollback after WT4:
 - the store's own tools (datascope, copy_to).
 
 The handle keeps W2 and W3 (fiber recorded at begin) but not W1's scoping: its owner commits
-or rolls back. It is reached by an include outside stores-api and a function taking the
+or rolls back. `adopt(writer)` (2026-12-14, the SQL engine's producer fibers,
+docs/session-store-design.md 7.3.3) makes the current fiber the writer's owner: W3 then
+refuses the fiber it was taken from. The fibers it moves between must not mutate it at once. It is reached by an include outside stores-api and a function taking the
 public store pointer; user code is not expected to name it.
 
 ## Diagnostics

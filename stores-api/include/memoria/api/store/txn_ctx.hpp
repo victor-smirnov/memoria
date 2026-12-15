@@ -43,6 +43,9 @@ struct WriterAccess {
     template <typename Ptr>
     static void rollback(Ptr&& w) { w->rollback_writer(); }
 
+    template <typename Ptr>
+    static void adopt(Ptr&& w) { w->adopt_writer(); }
+
     template <typename Store>
     static auto begin(Store& store) { return store.begin_writer(); }
 

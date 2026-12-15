@@ -15,6 +15,9 @@
 // The C API over sql::Database (docs/sql-capi-design.md, F1).
 
 #include <memoria/sql/capi.h>
+#include <memoria/sql/embedded.hpp>
+
+#include "../lib/rows.hpp"
 
 #include <memoria/sql/database.hpp>
 #include <memoria/sql/parser.hpp>
@@ -73,24 +76,98 @@ struct Busy {
     bool in_copy_stream{};
 };
 
+// A database and its statements live on their home reactor (docs/session-store-design.md,
+// 7.3.7, SS6e): a call that reaches the engine runs there, the calling thread
+// waiting; what a getter reads (a row, the columns, the counts, the notices)
+// is the caller's copy, made at the end of the call.
 struct msql_db {
     std::optional<sql::Database> db;
     std::string path;
     ErrorState err;
     std::shared_ptr<Busy> busy = std::make_shared<Busy>();
+    int home{-1};
 };
 
 struct msql_stmt {
     sql::Statement st;
     ErrorState err;
     std::shared_ptr<Busy> busy;
+    int home{-1};
     bool done{};
     bool row{};
     // The current row's texts, made on demand (a value's text is not NUL-terminated).
     std::vector<std::optional<std::string>> texts;
+
+    // E3: the rows a call took (up to 256 or 64 KiB), read by the next steps;
+    // the statement's end (with its error, if any) after them.
+    std::optional<sql::Rows> batch;
+    size_t next{};
+    bool ended{};
+    std::optional<Error> error;
+    std::vector<sql::Value> current;
+    // The call running (COPY streams' callbacks go to its caller).
+    sql::embedded::Call* call{};
+
+    // The caller's copies.
+    std::vector<std::string> names;
+    std::vector<sql::SqlType> types;
+    std::vector<uint32_t> param_types;
+    int64_t changes{};
+    std::string tag;
+    std::vector<sql::Notice> notices;
+    int copy_direction{};
+    bool copy_binary{};
+    int float_digits{1};
 };
 
 namespace {
+
+int no_reactors(ErrorState& err)
+{
+    return err.misuse("the engine's reactors are not running (a process forked after they started, or exiting)");
+}
+
+// `fn` on `home`, the calling thread waiting: its result, or MSQL_MISUSE with
+// no reactors.
+template <typename Fn>
+int on_home(int home, ErrorState& err, Fn&& fn) noexcept
+{
+    int rc = MSQL_OK;
+    if (!sql::embedded::run(home, [&](sql::embedded::Call& c) { rc = fn(c); })) return no_reactors(err);
+    return rc;
+}
+
+// On the home: the statement's state the getters read.
+void capture(msql_stmt* s)
+{
+    const size_t n = s->st.column_count();
+    if (s->names.size() != n) {
+        s->names.clear();
+        for (size_t i = 0; i < n; i++) s->names.push_back(s->st.column_name(i));
+    }
+    s->types.resize(n);
+    for (size_t i = 0; i < n; i++) s->types[i] = s->st.column_type(i);
+    const size_t np = s->st.param_count();
+    s->param_types.resize(np);
+    for (size_t i = 0; i < np; i++) s->param_types[i] = sql::pg_type_oid(s->st.param_type(i));
+    s->changes = s->st.changes();
+    s->tag = s->st.tag();
+    s->notices = s->st.notices();
+    switch (s->st.copy_direction()) {
+        case sql::CopyDir::in: s->copy_direction = 1; break;
+        case sql::CopyDir::out: s->copy_direction = 2; break;
+        default: s->copy_direction = 0;
+    }
+    s->copy_binary = s->st.copy_binary();
+    s->float_digits = sql::extra_float_digits();
+}
+
+// A COPY stream's callback on the thread of the caller of the call running.
+void on_caller(msql_stmt* s, std::function_ref<void()> fn)
+{
+    if (s->call) s->call->on_caller(fn);
+    else fn();
+}
 
 bool busy(const std::shared_ptr<Busy>& b) noexcept
 {
@@ -113,9 +190,17 @@ int refuse_busy_release(ErrorState& err)
 
 const sql::Value* value_at(const msql_stmt* s, int i) noexcept
 {
-    if (!s || !s->row || i < 0 || size_t(i) >= s->st.column_count()) return nullptr;
-    const auto& v = s->st.column(size_t(i));
+    if (!s || !s->row || i < 0 || size_t(i) >= s->current.size()) return nullptr;
+    const auto& v = s->current[size_t(i)];
     return v.null ? nullptr : &v;
+}
+
+// A value's text as the statement's session formats it (extra_float_digits
+// is a thread's: the home's when the rows were taken, F66).
+std::optional<std::string> format_of(const msql_stmt* s, const sql::Value& v)
+{
+    sql::set_extra_float_digits(s->float_digits);
+    return sql::format(v);
 }
 
 bool is_int(sql::TypeId t) noexcept
@@ -214,10 +299,12 @@ bool valid_text(std::string_view s, unsigned char& bad) noexcept
     return true;
 }
 
+// A binding is the statement's own memory (a parameter's conversion reads no
+// store): on the caller's thread.
 int bind(msql_stmt* s, int i, const sql::Value& v)
 {
     if (!s) return MSQL_MISUSE;
-    if (i < 1 || size_t(i) > s->st.param_count()) {
+    if (i < 1 || size_t(i) > s->param_types.size()) {
         s->err.misuse("parameter index out of range");
         return MSQL_RANGE;
     }
@@ -241,10 +328,14 @@ int msql_open(const char* path, msql_db** out) noexcept
     auto* h = new msql_db();
     *out = h;
     h->path = path ? path : "";
-    auto db = h->path.empty() ? sql::Database::open() : sql::Database::open(h->path);
-    if (!db) return h->err.set(db.error(), {});
-    h->db.emplace(std::move(*db));
-    return MSQL_OK;
+    h->home = sql::embedded::place();
+    if (h->home < 0) return no_reactors(h->err);
+    return on_home(h->home, h->err, [&](auto&) -> int {
+        auto db = h->path.empty() ? sql::Database::open() : sql::Database::open(h->path);
+        if (!db) return h->err.set(db.error(), {});
+        h->db.emplace(std::move(*db));
+        return MSQL_OK;
+    });
 }
 
 int msql_close(msql_db* h) noexcept
@@ -252,9 +343,18 @@ int msql_close(msql_db* h) noexcept
     if (!h) return MSQL_OK;
     if (busy(h->busy)) return refuse_busy_release(h->err);
     int rc = MSQL_OK;
-    if (h->db && !h->path.empty()) {
-        if (h->db->in_transaction()) (void)h->db->exec("ROLLBACK");
-        if (auto r = h->db->checkpoint(); !r) rc = MSQL_ERROR;
+    if (h->db) {
+        // The engine goes on its home (a handle of no reactors is left).
+        const int r = on_home(h->home, h->err, [&](auto&) -> int {
+            h->db->adopt();
+            if (!h->path.empty()) {
+                if (h->db->in_transaction()) (void)h->db->exec("ROLLBACK");
+                if (auto c = h->db->checkpoint(); !c) rc = MSQL_ERROR;
+            }
+            h->db.reset();
+            return MSQL_OK;
+        });
+        if (r != MSQL_OK) return r;
     }
     delete h;
     return rc;
@@ -268,8 +368,11 @@ int msql_exec(msql_db* h, const char* sql) noexcept
     if (!h->db) return h->err.misuse("the database did not open");
     if (busy(h->busy)) return refuse_busy(h->err);
     h->err.clear();
-    if (auto r = h->db->exec(sql); !r) return h->err.set(r.error(), sql);
-    return MSQL_OK;
+    return on_home(h->home, h->err, [&](auto&) -> int {
+        h->db->adopt();
+        if (auto r = h->db->exec(sql); !r) return h->err.set(r.error(), sql);
+        return MSQL_OK;
+    });
 }
 
 int msql_prepare(msql_db* h, const char* sql, size_t len, msql_stmt** out, const char** tail) noexcept
@@ -289,6 +392,8 @@ int msql_prepare_typed(msql_db* h, const char* sql, size_t len, int ntypes, cons
     if (!h->db) return h->err.misuse("the database did not open");
     if (busy(h->busy)) return refuse_busy(h->err);
     h->err.clear();
+    return on_home(h->home, h->err, [&](auto&) -> int {
+    h->db->adopt();
     const std::string_view text(sql, len == size_t(-1) ? std::char_traits<char>::length(sql) : len);
     // The first statement only: the rest is the next call's (a later
     // statement's syntax error is its own).
@@ -311,7 +416,9 @@ int msql_prepare_typed(msql_db* h, const char* sql, size_t len, int ntypes, cons
             }
             auto st = h->db->prepare(first.text, declared);
             if (!st) return h->err.set(st.error(), text, at + first.pos);
-            *out = new msql_stmt{std::move(*st), {}, h->busy, false, false, {}};
+            auto* m = new msql_stmt{std::move(*st), {}, h->busy, h->home};
+            capture(m);
+            *out = m;
             if (tail) *tail = sql + end;
             return MSQL_OK;
         }
@@ -319,6 +426,7 @@ int msql_prepare_typed(msql_db* h, const char* sql, size_t len, int ntypes, cons
     }
     if (tail) *tail = sql + text.size();
     return MSQL_OK;
+    });
 }
 
 int msql_checkpoint(msql_db* h) noexcept
@@ -327,8 +435,11 @@ int msql_checkpoint(msql_db* h) noexcept
     if (!h->db) return h->err.misuse("the database did not open");
     if (busy(h->busy)) return refuse_busy(h->err);
     h->err.clear();
-    if (auto r = h->db->checkpoint(); !r) return h->err.set(r.error(), {});
-    return MSQL_OK;
+    return on_home(h->home, h->err, [&](auto&) -> int {
+        h->db->adopt();
+        if (auto r = h->db->checkpoint(); !r) return h->err.set(r.error(), {});
+        return MSQL_OK;
+    });
 }
 
 char msql_transaction_status(const msql_db* h) noexcept
@@ -379,13 +490,13 @@ const char* msql_stmt_errdetail(const msql_stmt* s) noexcept
 
 int msql_param_count(const msql_stmt* s) noexcept
 {
-    return s ? int(s->st.param_count()) : 0;
+    return s ? int(s->param_types.size()) : 0;
 }
 
 uint32_t msql_param_type(const msql_stmt* s, int i) noexcept
 {
-    if (!s || i < 1 || size_t(i) > s->st.param_count()) return 0;
-    return sql::pg_type_oid(s->st.param_type(size_t(i - 1)));
+    if (!s || i < 1 || size_t(i) > s->param_types.size()) return 0;
+    return s->param_types[size_t(i - 1)];
 }
 
 int msql_bind_null(msql_stmt* s, int i) noexcept
@@ -413,7 +524,7 @@ int msql_bind_text(msql_stmt* s, int i, const char* p, size_t len) noexcept
     if (!p) return msql_bind_null(s, i);
     const std::string_view t(p, len == size_t(-1) ? std::char_traits<char>::length(p) : len);
     if (unsigned char bad; s && !valid_text(t, bad)) {
-        if (i < 1 || size_t(i) > s->st.param_count()) return bind(s, i, {});
+        if (i < 1 || size_t(i) > s->param_types.size()) return bind(s, i, {});
         s->err.clear();
         s->err.message = std::format("invalid byte sequence for encoding \"UTF8\": 0x{:02x}", bad);
         s->err.sqlstate = "22021";
@@ -445,21 +556,67 @@ int msql_step(msql_stmt* s) noexcept
     if (s->done) return MSQL_DONE;
     s->err.clear();
     s->texts.clear();
-    auto r = s->st.step();
-    if (!r) {
-        s->row = false;
-        s->done = true;
-        return s->err.set(r.error(), s->st.text());
+    if (!s->batch || s->next >= s->batch->size()) {
+        if (!s->ended) {
+            // E3: the next rows taken on the home, 256 or 64 KiB a call.
+            const int rc = on_home(s->home, s->err, [&](sql::embedded::Call& c) -> int {
+                s->call = &c;
+                s->st.adopt();
+                if (s->batch) s->batch->clear();
+                s->next = 0;
+                sql::Row row;
+                for (size_t k = 0; k < 256; k++) {
+                    auto r = s->st.step();
+                    if (!r) {
+                        s->error = std::move(r.error());
+                        s->ended = true;
+                        break;
+                    }
+                    if (!*r) {
+                        s->ended = true;
+                        break;
+                    }
+                    const size_t n = s->st.column_count();
+                    if (!s->batch) {
+                        std::vector<sql::SqlType> types;
+                        for (size_t i = 0; i < n; i++) types.push_back(s->st.column_type(i));
+                        s->batch.emplace(types);
+                    }
+                    row.resize(n);
+                    for (size_t i = 0; i < n; i++) row[i] = s->st.column(i);
+                    auto a = s->batch->append(sql::RowRef(row));
+                    if (!a) {
+                        s->error = std::move(a.error());
+                        s->ended = true;
+                        break;
+                    }
+                    if (s->batch->bytes() > 64 * 1024) break;
+                }
+                capture(s);
+                s->call = nullptr;
+                return MSQL_OK;
+            });
+            if (rc != MSQL_OK) return rc;
+        }
+        if (!s->batch || s->next >= s->batch->size()) {
+            s->row = false;
+            s->done = true;
+            // A call refused from the step's own COPY stream set its error
+            // (55000); the step's result is the statement's last word (Q-R29).
+            s->err.clear();
+            if (s->error) {
+                Error e = std::move(*s->error);
+                s->error.reset();
+                return s->err.set(e, s->st.text());
+            }
+            return MSQL_DONE;
+        }
     }
-    // A call refused from the step's own COPY stream set its error (55000); the
-    // step's success is the statement's last word (review Q-R29).
     s->err.clear();
-    s->row = *r;
-    if (!*r) {
-        s->done = true;
-        return MSQL_DONE;
-    }
-    s->texts.resize(s->st.column_count());
+    s->current.resize(s->batch->arity());
+    s->batch->decode(s->next++, s->current);
+    s->row = true;
+    s->texts.resize(s->current.size());
     return MSQL_ROW;
 }
 
@@ -467,35 +624,50 @@ int msql_reset(msql_stmt* s) noexcept
 {
     if (!s) return MSQL_MISUSE;
     if (busy(s->busy)) return refuse_busy(s->err);
-    s->st.reset();
+    const int rc = on_home(s->home, s->err, [&](auto&) -> int {
+        s->st.adopt();
+        s->st.reset();
+        capture(s);
+        return MSQL_OK;
+    });
     s->done = false;
     s->row = false;
+    s->ended = false;
+    s->error.reset();
+    s->next = 0;
+    // A new run may be planned anew (DDL between): its columns' types.
+    s->batch.reset();
     s->texts.clear();
-    return MSQL_OK;
+    return rc;
 }
 
 int msql_finalize(msql_stmt* s) noexcept
 {
     if (s && busy(s->busy)) return refuse_busy_release(s->err);   // it may be the running one
-    delete s;
-    return MSQL_OK;
+    if (!s) return MSQL_OK;
+    // The statement goes on its home (its producer's fiber is there).
+    return on_home(s->home, s->err, [&](auto&) -> int {
+        s->st.adopt();
+        delete s;
+        return MSQL_OK;
+    });
 }
 
 int msql_column_count(const msql_stmt* s) noexcept
 {
-    return s ? int(s->st.column_count()) : 0;
+    return s ? int(s->names.size()) : 0;
 }
 
 const char* msql_column_name(const msql_stmt* s, int i) noexcept
 {
-    if (!s || i < 0 || size_t(i) >= s->st.column_count()) return nullptr;
-    return s->st.column_name(size_t(i)).c_str();
+    if (!s || i < 0 || size_t(i) >= s->names.size()) return nullptr;
+    return s->names[size_t(i)].c_str();
 }
 
 uint32_t msql_column_type(const msql_stmt* s, int i) noexcept
 {
-    if (!s || i < 0 || size_t(i) >= s->st.column_count()) return 0;
-    return sql::pg_type_oid(s->st.column_type(size_t(i)));
+    if (!s || i < 0 || size_t(i) >= s->types.size()) return 0;
+    return sql::pg_type_oid(s->types[size_t(i)]);
 }
 
 int msql_column_null(const msql_stmt* s, int i) noexcept
@@ -509,7 +681,7 @@ const char* msql_column_text(msql_stmt* s, int i, size_t* len) noexcept
     const auto* v = value_at(s, i);
     if (!v) return nullptr;
     auto& t = s->texts[size_t(i)];
-    if (!t) t = sql::format(*v).value_or(std::string());
+    if (!t) t = format_of(s, *v).value_or(std::string());
     if (len) *len = t->size();
     return t->c_str();
 }
@@ -540,7 +712,7 @@ double msql_column_double(const msql_stmt* s, int i) noexcept
     if (v->type == sql::TypeId::float4 || v->type == sql::TypeId::float8) return v->f;
     if (is_int(v->type)) return double(v->i);
     if (v->type == sql::TypeId::numeric) {
-        const auto t = sql::format(*v);
+        const auto t = format_of(s, *v);
         return t ? std::strtod(t->c_str(), nullptr) : 0;
     }
     return 0;
@@ -557,23 +729,23 @@ int msql_column_bool(const msql_stmt* s, int i) noexcept
 
 int64_t msql_changes(const msql_stmt* s) noexcept
 {
-    return s ? s->st.changes() : 0;
+    return s ? s->changes : 0;
 }
 
 const char* msql_tag(const msql_stmt* s) noexcept
 {
-    return s ? s->st.tag().c_str() : "";
+    return s ? s->tag.c_str() : "";
 }
 
 int msql_notice_count(const msql_stmt* s) noexcept
 {
-    return s ? int(s->st.notices().size()) : 0;
+    return s ? int(s->notices.size()) : 0;
 }
 
 const char* msql_notice(const msql_stmt* s, int i, char field) noexcept
 {
-    if (!s || i < 0 || size_t(i) >= s->st.notices().size()) return nullptr;
-    const auto& n = s->st.notices()[size_t(i)];
+    if (!s || i < 0 || size_t(i) >= s->notices.size()) return nullptr;
+    const auto& n = s->notices[size_t(i)];
     switch (field) {
         case 'S': return n.severity.c_str();
         case 'C': return n.sqlstate.c_str();
@@ -586,17 +758,12 @@ const char* msql_notice(const msql_stmt* s, int i, char field) noexcept
 
 int msql_copy_direction(const msql_stmt* s) noexcept
 {
-    if (!s) return 0;
-    switch (s->st.copy_direction()) {
-        case sql::CopyDir::in: return 1;
-        case sql::CopyDir::out: return 2;
-        default: return 0;
-    }
+    return s ? s->copy_direction : 0;
 }
 
 int msql_copy_binary(const msql_stmt* s) noexcept
 {
-    return s && s->st.copy_binary() ? 1 : 0;
+    return s && s->copy_binary ? 1 : 0;
 }
 
 int msql_copy_streams(msql_stmt* s, msql_copy_in_fn in, msql_copy_out_fn out, void* ctx) noexcept
@@ -610,24 +777,31 @@ int msql_copy_streams(msql_stmt* s, msql_copy_in_fn in, msql_copy_out_fn out, vo
         return sql::sql_error_detail("57014", std::format("{} failed: {}", what, error ? error : "the application's stream failed"), "");
     };
     if (in) {
-        cs.in = [in, ctx, failed, b = s->busy]() -> Expected<std::optional<std::string_view>> {
+        // E4: the callbacks run on the caller's thread.
+        cs.in = [in, ctx, failed, b = s->busy, s]() -> Expected<std::optional<std::string_view>> {
             const char* data = nullptr;
             size_t len = 0;
             const char* error = nullptr;
-            b->in_copy_stream = true;
-            const int rc = in(ctx, &data, &len, &error);
-            b->in_copy_stream = false;
+            int rc = MSQL_ERROR;
+            on_caller(s, [&] {
+                b->in_copy_stream = true;
+                rc = in(ctx, &data, &len, &error);
+                b->in_copy_stream = false;
+            });
             if (rc == MSQL_DONE) return std::optional<std::string_view>();
             if (rc != MSQL_ROW) return failed("COPY from stdin", error);
             return std::optional<std::string_view>(std::string_view(data ? data : "", data ? len : 0));
         };
     }
     if (out) {
-        cs.out = [out, ctx, failed, busy = s->busy](std::string_view b) -> Expected<void> {
+        cs.out = [out, ctx, failed, busy = s->busy, s](std::string_view b) -> Expected<void> {
             const char* error = nullptr;
-            busy->in_copy_stream = true;
-            const int rc = out(ctx, b.data(), b.size(), &error);
-            busy->in_copy_stream = false;
+            int rc = MSQL_ERROR;
+            on_caller(s, [&] {
+                busy->in_copy_stream = true;
+                rc = out(ctx, b.data(), b.size(), &error);
+                busy->in_copy_stream = false;
+            });
             if (rc != MSQL_OK) return failed("COPY to stdout", error);
             return {};
         };

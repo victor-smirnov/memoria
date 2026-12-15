@@ -19,9 +19,11 @@
 // first step and handed out one by one.
 
 #include "copy.hpp"
+#include <memoria/sql/array.hpp>
 #include <memoria/sql/json.hpp>
 #include <memoria/sql/binary_codec.hpp>
 #include "engine.hpp"
+#include "plpgsql.hpp"
 #include "gin.hpp"
 #include "json_ops.hpp"
 #include "settings.hpp"
@@ -29,6 +31,7 @@
 #include <memoria/sql/datetime.hpp>
 #include <memoria/sql/parser.hpp>
 
+#include <bit>
 #include <cctype>
 #include <filesystem>
 #include <charconv>
@@ -37,6 +40,10 @@
 #include <format>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/fiber.hpp>
+#include <memoria/fibers/mutex.hpp>
+#include "spill.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -73,6 +80,10 @@ struct Core {
 };
 
 // A session of the database: its own state over the shared core (P1).
+struct Prepared;
+
+struct FnBody;
+
 class Engine {
 public:
     explicit Engine(std::shared_ptr<Core> c, std::unique_ptr<Storage> own = {})
@@ -88,6 +99,11 @@ public:
     // application_name from them (pg_stat_activity; kept off each statement's cost).
     bool identity_stale{true};
     std::shared_ptr<Cursors> cursors;              // the session's (S3): null until a DECLARE
+    // SS6c (docs/session-store-design.md 7.3.2): the statement whose rows a
+    // fiber makes as step() takes them; none: no producer alive.
+    Prepared* lazy{};
+    // A DECLAREd cursor's query, its producer started when the DECLARE ends.
+    std::shared_ptr<Prepared> pending;
     std::shared_ptr<NamedStatements> prepared;     // the session's: null until a PREPARE
     std::shared_ptr<SessionEntry> session;         // the session's entry in `registry` (null: none yet)
     std::shared_ptr<SessionRegistry>& registry{core->registry};
@@ -109,6 +125,33 @@ public:
     uint64_t top_sub{1};
     std::vector<uint64_t> sp_sub;
     std::map<uint64_t, uint64_t> created_in, truncated_in;
+    FkDeferred fk_defer;   // FK3: the transaction's deferred foreign key checks
+    std::vector<uint64_t> busy;   // F5: the tables whose statements' triggers run (CheckTableNotInUse's)
+    // docs/sql-functions-design.md: the functions' bodies prepared (by RID),
+    // the calls' depth, a nested statement's write (the statement wrote).
+    // (F7: a polymorphic function's by its specializations' keys.)
+    struct FnBodies {
+        std::shared_ptr<FnBody> plain;
+        std::map<std::string, std::shared_ptr<FnBody>> poly;
+    };
+    std::unordered_map<uint64_t, FnBodies> fn_bodies;
+    // PL/pgSQL's compiled functions (plpgsql_exec.cpp's), by their code.
+    std::unordered_map<const void*, std::shared_ptr<void>> pl_caches;
+    std::vector<const void*> pl_frames;   // PL/pgSQL's calls running (pg_context's)
+    uint64_t pl_subs{};   // PL/pgSQL's subtransactions made (their savepoints' names)
+    uint64_t unnamed_portals{};   // F6: PL/pgSQL's unnamed cursors made ("<unnamed portal N>")
+    // F6: transaction control. The running procedure may COMMIT (a CALL's or a
+    // DO's outside a transaction block, called by such or by the client); the
+    // CALL's procedure that will be such; the EXCEPTION blocks open; the
+    // statement took the writer at its start.
+    bool pl_nonatomic{};
+    const Function* nonatomic_call{};
+    int pl_subs_active{};
+    bool stmt_write{};
+    int fn_depth{};
+    bool nested_wrote{};
+    int nested_stmts{};   // a function's statements running (K-R2: SET CONSTRAINTS in one)
+    bool pl_txn_fresh{};  // a procedure's transaction begun by its COMMIT, no query in it yet
     uint64_t current_sub() const noexcept { return sp_sub.empty() ? top_sub : sp_sub.back(); }
 
     // SET in a transaction is undone by its ROLLBACK, and by ROLLBACK TO a
@@ -149,7 +192,29 @@ public:
     std::shared_ptr<const Database::ServerHooks>& domains{core->domains};
 };
 
+// SS6c (docs/session-store-design.md 7.3.2): a query's rows made by a fiber
+// as step() takes them, a batch at a time.
+struct Producer {
+    fibers::fiber fiber;
+    fibers::mutex m;
+    fibers::condition_variable cv;
+    Rows batch;                 // the rows made and not taken, from `next`
+    size_t next{};
+    bool waiting{};             // the producer waits for the batch to be taken
+    bool done{};                // its run ended (its result in `result`)
+    bool drain{};               // SS-L8: no more waits, the rest into the batch
+    Expected<void> result{};
+    // SS6d: a drained batch past work_mem moved to a table of the results
+    // store, read before the batch; a row read from it, its values' bytes.
+    std::unique_ptr<RowTable> table;
+    uint64_t table_next{};
+    std::optional<RowCodec> codec;
+    Rows chunk;                 // the table's rows read, from chunk_next
+    size_t chunk_next{};
+};
+
 struct Prepared {
+    ~Prepared();
     bool writes_sequences{};   // a SELECT that calls nextval or setval (it writes)
     // Not owned (a statement's session is kept by its Statement, a named
     // one's or a cursor's by the session itself).
@@ -174,6 +239,7 @@ struct Prepared {
     // be inferred); param_types starts from them at each bind.
     std::vector<SqlType> declared;
     PlanP plan;
+    PlanP rows_plan;   // the plan p.rows were made for (a nested statement's rows kept across its runs)
     std::vector<std::string> names;
     std::vector<SqlType> types;
     std::vector<Notice> notices;   // the last run's (S2)
@@ -186,6 +252,12 @@ struct Prepared {
     bool executed{};
     TextPool run_pool;
     Rows rows;                  // a query's result (6.3)
+    // A run streamed (docs/sql-streaming-results.md): its sink, the rows given.
+    const Statement::RowSink* sink{};
+    bool stop_rows{};           // the sink's consumer stops the run (not an error: SS6c)
+    Cursor* cursor{};           // the cursor whose query this is (SS6c)
+    std::unique_ptr<Producer> producer;
+    int64_t streamed{};
     size_t next{};
     Row current;
     int64_t changes{};
@@ -205,6 +277,18 @@ struct Prepared {
     CopyStreams copy_io;
     std::shared_ptr<Prepared> copy_inner;
     std::vector<std::string> copy_names;
+};
+
+// A function's body: its statements, prepared (bound at their first run,
+// again when the catalog changes); one call at a time uses it (a recursive
+// call makes its own).
+struct FnBody {
+    uint64_t version{};
+    int shift{};       // the parsed text's offset minus the body's (its positions')
+    std::string sql;   // the definition it was made of
+    ParamScope scope;
+    std::vector<std::shared_ptr<Prepared>> stmts;
+    bool busy{};
 };
 
 // A session's prepared statements: PREPARE's and a server's named ones (a
@@ -666,6 +750,11 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
             t.checks.push_back(Table::Check{name, k.expr});
         }
     }
+    else if (s.alter_op == "drop_constraint") {
+        // A CHECK's (K-R5; a key's and a foreign key's are their own objects).
+        const auto n = std::erase_if(t.checks, [&](const Table::Check& c) { return c.name == s.column; });
+        if (n == 0) return sql_error("42704", std::format("constraint \"{}\" of relation \"{}\" does not exist", s.column, t.name));
+    }
     else if (s.alter_op == "drop") {
         const int i = t.find(s.column);
         if (i < 0) {
@@ -739,11 +828,6 @@ Expected<void> apply_alter(Table& t, const Stmt& s)
 namespace {
 
 // A relation of that name in the schema (relations share one namespace a schema).
-Unexpected no_foreign_keys()
-{
-    return sql_error("0A000", "foreign keys (REFERENCES) are not supported yet");
-}
-
 bool name_taken(const Storage& st, uint64_t schema, std::string_view name)
 {
     const auto key = rel_key(schema, name);
@@ -830,12 +914,958 @@ std::vector<SqlType> types_of(const Table& t)
 
 }
 
+// ---- FK1: foreign keys (docs/sql-foreign-keys-design.md)
+
+namespace {
+
+std::string column_names(const Table& t, const std::vector<int>& cols)
+{
+    std::string r;
+    for (int c: cols) r += (r.empty() ? "" : ", ") + (c >= 0 ? sql_ident(t.cols[size_t(c)].name) : std::string("?"));
+    return r;
+}
+
+const char* fk_action_text(char a)
+{
+    switch (a) {
+        case 'r': return "RESTRICT";
+        case 'c': return "CASCADE";
+        case 'n': return "SET NULL";
+        case 'd': return "SET DEFAULT";
+        default: return "NO ACTION";
+    }
+}
+
+}
+
+std::string fk_definition(const Storage& st, const Table& child, const ForeignKey& fk)
+{
+    auto parent = fk.parent == child.oid ? nullptr : st.table_of_rid(fk.parent);
+    const Table& p = parent ? *parent : child;
+    std::string pname = sql_ident(p.name);
+    if (p.schema != child.schema) pname = sql_ident(st.schema_name(p.schema)) + "." + pname;
+    std::string r = std::format("FOREIGN KEY ({}) REFERENCES {}({})", column_names(child, fk_columns(child, fk)), pname,
+                                column_names(p, fk_columns(p, fk, true)));
+    if (fk.match == 'f') r += " MATCH FULL";
+    if (fk.on_update != 'a') r += std::format(" ON UPDATE {}", fk_action_text(fk.on_update));
+    if (fk.on_delete != 'a') {
+        r += std::format(" ON DELETE {}", fk_action_text(fk.on_delete));
+        if (!fk.delete_set_cols.empty()) {
+            std::vector<int> cols;
+            for (int16_t a: fk.delete_set_cols) cols.push_back(column_at(child, a));
+            r += " (" + column_names(child, cols) + ")";
+        }
+    }
+    if (fk.deferrable) r += " DEFERRABLE";
+    if (fk.deferred) r += " INITIALLY DEFERRED";
+    // ruleutils.c's: validity is irrelevant when NOT ENFORCED.
+    if (!fk.enforced) r += " NOT ENFORCED";
+    else if (!fk.validated) r += " NOT VALID";
+    return r;
+}
+
+namespace {
+
+// Whether a child column's values can reference the parent column's (an
+// equality between the types: PostgreSQL's ri_triggers needs an operator).
+bool fk_comparable(SqlType fk, SqlType pk)
+{
+    // ATAddForeignKeyConstraint: an equality of the parent key's operator
+    // family over both types, or an implicit cast of the child's type to the
+    // parent's (numeric references no integer key; an integer a numeric one).
+    auto family = [](TypeId t) {
+        if (is_integer(t)) return 1;
+        if (is_float(t)) return 2;
+        if (t == TypeId::date || t == TypeId::timestamp || t == TypeId::timestamptz) return 3;
+        if (t == TypeId::text || t == TypeId::varchar) return 4;
+        return 0;
+    };
+    if (fk.id == pk.id) return fk.id != TypeId::array || fk.elem == pk.elem;
+    if (family(fk.id) && family(fk.id) == family(pk.id)) return true;
+    if (is_integer(fk.id)) return pk.id == TypeId::numeric || is_float(pk.id);
+    if (fk.id == TypeId::numeric) return is_float(pk.id);
+    if (fk.id == TypeId::bpchar || fk.id == TypeId::name) return pk.id == TypeId::text || pk.id == TypeId::varchar;
+    // K-R1: text to character(n), an implicit cast (bpchar's equality: no
+    // trailing spaces compared; ChildRefs::pad).
+    if (fk.id == TypeId::text || fk.id == TypeId::varchar) return pk.id == TypeId::bpchar;
+    return false;
+}
+
+}
+
+Expected<FkTarget> fk_target(const Storage& st, const Table& child, const ForeignKey& fk)
+{
+    FkTarget r;
+    r.parent = st.table_of_rid(fk.parent);
+    if (!r.parent) return sql_error("XX000", std::format("foreign key \"{}\": its referenced table is gone", fk.name));
+    r.child_cols = fk_columns(child, fk);
+    r.parent_cols = fk_columns(*r.parent, fk, true);
+    for (const auto& u: r.parent->uniques) {
+        if (u.cols.size() != r.parent_cols.size()) continue;
+        std::vector<size_t> order;
+        for (int c: u.cols) {
+            auto it = std::ranges::find(r.parent_cols, c);
+            if (it == r.parent_cols.end()) break;
+            order.push_back(size_t(it - r.parent_cols.begin()));
+        }
+        if (order.size() == u.cols.size()) {
+            r.key = &u;
+            r.order = std::move(order);
+            return r;
+        }
+    }
+    return sql_error("XX000", std::format("foreign key \"{}\": no unique key of \"{}\" for it", fk.name, r.parent->name));
+}
+
+namespace {
+
+// A child row's key in the parent's key order and types; none: not checked
+// (MATCH SIMPLE: a NULL; FULL: all NULL), or a value no parent row can have.
+// `mixed`: MATCH FULL's NULL and non-NULL values.
+struct ChildKey {
+    std::optional<Row> key;
+    bool mixed{};
+    bool absent{};    // a value no parent row of its type can equal
+};
+
+Expected<ChildKey> child_key(const FkTarget& tg, const ForeignKey& fk, const Table& child, RowRef row, TextPool& pool)
+{
+    ChildKey r;
+    size_t nulls = 0;
+    for (int c: tg.child_cols) nulls += row[size_t(c)].null;
+    if (nulls) {
+        r.mixed = fk.match == 'f' && nulls != tg.child_cols.size();
+        return r;
+    }
+    Row k;
+    for (size_t i = 0; i < tg.key->cols.size(); i++) {
+        const size_t at = tg.order[i];
+        const Value& v = row[size_t(tg.child_cols[at])];
+        const SqlType to = tg.parent->cols[size_t(tg.key->cols[i])].type;
+        const SqlType from = child.cols[size_t(tg.child_cols[at])].type;
+        if (to.id == from.id && (to.id != TypeId::bpchar || to.mod == from.mod)) {
+            k.push_back(v);
+            continue;
+        }
+        auto c = cast(v, SqlType{to.id, to.id == TypeId::bpchar ? to.mod : -1, to.elem}, pool, false);
+        if (!c) {
+            r.absent = true;
+            return r;
+        }
+        // character(n)'s equality: trailing spaces not compared (K-R1).
+        if (to.id == TypeId::bpchar && (from.id == TypeId::text || from.id == TypeId::varchar)) {
+            k.push_back(*c);
+            continue;
+        }
+        // Exact: the value back is the value (1.5 references no integer).
+        auto back = cast(*c, SqlType{from.id, -1, from.elem}, pool, false);
+        if (!back || compare(*back, v) != 0) {
+            r.absent = true;
+            return r;
+        }
+        k.push_back(*c);
+    }
+    r.key = std::move(k);
+    return r;
+}
+
+std::string fk_key_detail(const Table& t, const std::vector<int>& cols, RowRef row)
+{
+    std::string names, vals;
+    for (size_t i = 0; i < cols.size(); i++) {
+        names += (i ? ", " : "") + t.cols[size_t(cols[i])].name;
+        vals += (i ? ", " : "") + format(row[size_t(cols[i])]).value_or("null");
+    }
+    return std::format("Key ({})=({})", names, vals);
+}
+
+// The parent's keys: by its key's index, else read once into a set (a key
+// of several columns has no index, C10).
+struct ParentKeys {
+    std::optional<RowSet> set;
+};
+
+Expected<bool> parent_has(Storage& st, const FkTarget& tg, const Row& key, ParentKeys& cache, Ctx& ctx)
+{
+    if (tg.key->ctr) {
+        LOGOS_TRY(auto found, st.lookup(tg.key->ctr, key));
+        return !found.empty();
+    }
+    if (!cache.set) {
+        std::vector<SqlType> types;
+        for (int c: tg.key->cols) types.push_back(tg.parent->cols[size_t(c)].type);
+        cache.set.emplace(types);
+        Row k(tg.key->cols.size());
+        LOGOS_TRY_VOID(st.stream(*tg.parent, [&](int64_t, RowRef r) -> Expected<bool> {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+            for (size_t i = 0; i < tg.key->cols.size(); i++) {
+                k[i] = r[size_t(tg.key->cols[i])];
+                if (k[i].null) return true;
+            }
+            LOGOS_TRY(bool fresh, cache.set->insert(k));
+            (void)fresh;
+            return true;
+        }));
+    }
+    return cache.set->find(key) >= 0;
+}
+
+Unexpected fk_child_violation(const Table& child, const ForeignKey& fk, const FkTarget& tg, RowRef row, bool mixed)
+{
+    const auto msg = std::format("insert or update on table \"{}\" violates foreign key constraint \"{}\"", child.name, fk.name);
+    if (mixed) return sql_error_detail("23503", msg, "MATCH FULL does not allow mixing of null and nonnull key values.");
+    return sql_error_detail("23503", msg, std::format("{} is not present in table \"{}\".", fk_key_detail(child, tg.child_cols, row),
+                                                       tg.parent->name));
+}
+
+// FK3: the transaction's deferred checks, when the statement is in a
+// transaction block (outside one every check is the statement's).
+FkDeferred* defer_of(Ctx& ctx)
+{
+    // K-R2: outside a block too: the statement's own transaction (a
+    // function's, a procedure's between its COMMITs) checks them at its end.
+    if (!ctx.session || !ctx.st) return nullptr;
+    return ctx.session->fk_deferred();
+}
+
+// A deferred check's key kept (in the parent's key order and types).
+Expected<void> defer_key(Ctx& ctx, FkDeferred& d, const ForeignKey& fk, char side, const FkTarget& tg, const Row& key)
+{
+    const auto at = std::make_tuple(fk.oid, side, ctx.session->subtransaction());
+    auto it = d.pending.find(at);
+    if (it == d.pending.end()) {
+        std::vector<SqlType> types;
+        for (int c: tg.key->cols) types.push_back(tg.parent->cols[size_t(c)].type);
+        it = d.pending.emplace(at, Rows(types)).first;
+    }
+    LOGOS_TRY(uint32_t n, it->second.append(key));
+    (void)n;
+    return {};
+}
+
+// Child side (L1): the rows `rows` of `child` (written), each foreign key's
+// key present in its parent. `olds`: an UPDATE's rows before (a row whose
+// key did not change is not checked).
+Expected<void> fk_check_children(Storage& st, const Table& child, const Rows& rows, const Rows* olds, Ctx& ctx, bool now = false)
+{
+    if (child.fkeys.empty()) return {};
+    Row r(child.cols.size()), o(child.cols.size());
+    TextPool pool;
+    // `now`: a validation of the rows there (ADD CONSTRAINT, VALIDATE), never deferred.
+    FkDeferred* defer = now ? nullptr : defer_of(ctx);
+    for (const auto& fk: child.fkeys) {
+        if (!fk.enforced) continue;
+        LOGOS_TRY(auto tg, fk_target(st, child, fk));
+        const bool later = defer && defer->deferred(fk);
+        ParentKeys cache;
+        for (size_t i = 0; i < rows.size(); i++) {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+            rows.decode(i, r);
+            if (olds) {
+                olds->decode(i, o);
+                bool same = true;
+                for (int c: tg.child_cols) same = same && compare(r[size_t(c)], o[size_t(c)]) == 0 && r[size_t(c)].null == o[size_t(c)].null;
+                if (same) continue;
+            }
+            LOGOS_TRY(auto k, child_key(tg, fk, child, r, pool));
+            if (k.mixed) return fk_child_violation(child, fk, tg, r, true);
+            if (k.absent) return fk_child_violation(child, fk, tg, r, false);
+            if (!k.key) continue;
+            if (later) {
+                LOGOS_TRY_VOID(defer_key(ctx, *defer, fk, 'c', tg, *k.key));
+                continue;
+            }
+            LOGOS_TRY(bool there, parent_has(st, tg, *k.key, cache, ctx));
+            if (!there) return fk_child_violation(child, fk, tg, r, false);
+        }
+    }
+    return {};
+}
+
+// The child's rows that reference keys (in the parent's key order and
+// types): by an index of the child whose leading columns are the foreign
+// key's, else the child read once into a set of keys and their RIDs.
+struct ChildRefs {
+    std::shared_ptr<const Table> child;
+    const ForeignKey* fk{};
+    FkTarget tg;
+    const Index* index{};              // its leading columns the fk's
+    std::vector<size_t> index_order;   // the key's position of index column i
+    std::optional<RowSet> set;         // read once: the child's keys
+    std::vector<std::vector<int64_t>> set_ids;   // their rows
+    Index unique_index;                // a unique key's of the child, as an Index
+    // K-R1: the key's columns (key order) of text referencing character(n):
+    // compared as character(n)'s (trailing spaces not), so read by the set.
+    std::vector<bool> pad;
+    bool any_pad{};
+};
+
+Expected<void> child_refs_init(Storage& st, ChildRefs& cr)
+{
+    LOGOS_TRY(cr.tg, fk_target(st, *cr.child, *cr.fk));
+    const auto key = rel_key(cr.child->schema, cr.child->name);
+    const size_t n = cr.tg.child_cols.size();
+    cr.pad.assign(n, false);
+    for (size_t i = 0; i < n; i++) {
+        const TypeId c = cr.child->cols[size_t(cr.tg.child_cols[cr.tg.order[i]])].type.id;
+        const TypeId p = cr.tg.parent->cols[size_t(cr.tg.key->cols[i])].type.id;
+        cr.pad[i] = (c == TypeId::text || c == TypeId::varchar) && p == TypeId::bpchar;
+        cr.any_pad |= cr.pad[i];
+    }
+    if (cr.any_pad) return {};
+    auto try_cols = [&](const std::vector<int>& cols) -> std::optional<std::vector<size_t>> {
+        if (cols.size() < n) return std::nullopt;
+        std::vector<size_t> order;
+        for (size_t i = 0; i < n; i++) {
+            auto it = std::ranges::find(cr.tg.child_cols, cols[i]);
+            if (it == cr.tg.child_cols.end()) return std::nullopt;
+            const size_t fkpos = size_t(it - cr.tg.child_cols.begin());
+            order.push_back(size_t(std::ranges::find(cr.tg.order, fkpos) - cr.tg.order.begin()));
+        }
+        return order;
+    };
+    for (const Index* ix: st.contents().indexes) {
+        if (ix->table != key || !ix->ctr || ix->gin) continue;
+        if (auto o = try_cols(ix->cols)) {
+            cr.index = ix;
+            cr.index_order = std::move(*o);
+            return {};
+        }
+    }
+    // A unique key of the child over them has an index too (one column's: C10).
+    for (const auto& u: cr.child->uniques) {
+        if (!u.ctr) continue;
+        if (auto o = try_cols(u.cols)) {
+            cr.unique_index.ctr = u.ctr;
+            cr.unique_index.cols = u.cols;
+            cr.index = &cr.unique_index;
+            cr.index_order = std::move(*o);
+            return {};
+        }
+    }
+    return {};
+}
+
+// The child's rows that reference `key` (the parent's order and types).
+Expected<std::vector<int64_t>> child_rows(Storage& st, ChildRefs& cr, const Row& key, Ctx& ctx)
+{
+    TextPool pool;
+    const Table& child = *cr.child;
+    // The key in the child's types (exact, else no child value equals it).
+    Row in_child(key.size());
+    auto trimmed = [](const Value& v) {
+        std::string_view x = v.s;
+        while (!x.empty() && x.back() == ' ') x.remove_suffix(1);
+        return Value::of_text(v.type, x);
+    };
+    for (size_t i = 0; i < key.size(); i++) {
+        const int cc = cr.tg.child_cols[cr.tg.order[i]];
+        const SqlType to = child.cols[size_t(cc)].type;
+        if (cr.any_pad && cr.pad[i]) {
+            in_child[i] = trimmed(Value::of_text(to.id, key[i].s));
+            continue;
+        }
+        if (to.id == key[i].type) {
+            in_child[i] = key[i];
+            continue;
+        }
+        auto c = cast(key[i], SqlType{to.id, -1, to.elem}, pool, false);
+        if (!c) return std::vector<int64_t>{};
+        auto back = cast(*c, cr.tg.parent->cols[size_t(cr.tg.key->cols[i])].type, pool, false);
+        if (!back || compare(*back, key[i]) != 0) return std::vector<int64_t>{};
+        in_child[i] = *c;
+    }
+    if (cr.index) {
+        Row probe;
+        for (size_t i = 0; i < cr.index_order.size(); i++) probe.push_back(in_child[cr.index_order[i]]);
+        if (probe.size() == cr.index->cols.size()) return st.lookup(cr.index->ctr, probe);
+        return st.lookup(cr.index->ctr, probe, nullptr, false, nullptr, false);
+    }
+    if (!cr.set) {
+        std::vector<SqlType> types;
+        for (size_t i = 0; i < key.size(); i++) types.push_back(child.cols[size_t(cr.tg.child_cols[cr.tg.order[i]])].type);
+        cr.set.emplace(types);
+        Row k(key.size());
+        LOGOS_TRY_VOID(st.stream(child, [&](int64_t id, RowRef r) -> Expected<bool> {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+            for (size_t i = 0; i < key.size(); i++) {
+                k[i] = r[size_t(cr.tg.child_cols[cr.tg.order[i]])];
+                if (k[i].null) return true;
+                if (cr.any_pad && cr.pad[i]) k[i] = trimmed(k[i]);
+            }
+            LOGOS_TRY(auto fi, cr.set->find_or_insert(k));
+            if (cr.set_ids.size() <= fi.first) cr.set_ids.resize(fi.first + 1);
+            cr.set_ids[fi.first].push_back(id);
+            return true;
+        }));
+    }
+    const int64_t at = cr.set->find(in_child);
+    if (at < 0) return std::vector<int64_t>{};
+    return cr.set_ids[size_t(at)];
+}
+
+// An UPDATE's rows written (`ids` changed from `olds` to `news`): their
+// unique keys checked over the state after the update (by the index, or by
+// `kept`, the rows not changed, read here when null), then the writes; rows
+// whose RID changes (a clustered table's key) removed first, then inserted
+// (T-f). `between`: run after the checks, before the writes (RETURNING).
+// The new RIDs into `ids`.
+Expected<void> write_updates(Storage& st, Table& t, std::vector<int64_t>& ids, const Rows& olds, const Rows& news,
+                             const Rows* kept, Ctx& ctx, const std::function<Expected<void> ()>& between = {})
+{
+    Row r(t.cols.size()), nr(t.cols.size());
+    std::unordered_set<int64_t> changed_ids(ids.begin(), ids.end());
+    std::optional<Rows> read_kept;
+    bool keep_needed = false;
+    for (const auto& u: t.uniques) keep_needed |= !u.ctr;
+    if (!kept && keep_needed) {
+        read_kept.emplace(types_of(t));
+        LOGOS_TRY_VOID(st.stream(t, [&](int64_t id, RowRef row) -> Expected<bool> {
+            if (changed_ids.contains(id)) return true;
+            LOGOS_TRY(uint32_t n, read_kept->append(row));
+            (void)n;
+            return true;
+        }));
+        kept = &*read_kept;
+    }
+    for (const auto& u: t.uniques) {
+        RowSet set = key_set(t, u);
+        if (!u.ctr) {
+            for (size_t i = 0; i < kept->size(); i++) {
+                kept->decode(i, r);
+                if (auto k = key_of(u, r)) {
+                    LOGOS_TRY(bool fresh, set.insert(*k));
+                    (void)fresh;
+                }
+            }
+        }
+        for (size_t i = 0; i < news.size(); i++) {
+            news.decode(i, nr);
+            if (auto k = key_of(u, nr)) {
+                LOGOS_TRY(bool fresh, set.insert(*k));
+                if (!fresh) return duplicate(t, u, nr);
+                if (u.ctr) {
+                    LOGOS_TRY(auto found, st.lookup(u.ctr, *k));
+                    for (auto x: found) {
+                        if (!changed_ids.contains(x)) return duplicate(t, u, nr);
+                    }
+                }
+            }
+        }
+    }
+    if (between) {
+        LOGOS_TRY_VOID(between());
+    }
+    std::vector<uint8_t> moved(ids.size());
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+        olds.decode(i, r);
+        news.decode(i, nr);
+        if (st.moves(t, r, nr)) {
+            moved[i] = 1;
+            LOGOS_TRY_VOID(st.remove(t, ids[i], r));
+        }
+    }
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+        olds.decode(i, r);
+        news.decode(i, nr);
+        if (moved[i]) {
+            LOGOS_TRY(ids[i], st.insert(t, nr));
+        }
+        else {
+            LOGOS_TRY(ids[i], st.update(t, ids[i], nr, r));
+        }
+    }
+    return {};
+}
+
+// K-R1: an action's statement fires the child's triggers (PostgreSQL's RI
+// query is a DELETE or UPDATE of the child): TriggerFire is defined below.
+struct TriggerFire;
+struct TriggerFireFree {
+    void operator()(TriggerFire* f) const;
+};
+using ActionFire = std::unique_ptr<TriggerFire, TriggerFireFree>;
+ActionFire action_fire(Prepared& p, Ctx& ctx, const Table& t, bool update, std::vector<int> set_cols);
+bool action_fire_rows(const TriggerFire& f, char timing);
+Expected<void> action_fire_statement(TriggerFire& f, char timing);
+Expected<bool> action_fire_before(TriggerFire& f, const Row& old, Row* nw);
+Expected<void> action_fire_after(TriggerFire& f, const Rows& olds, const Rows* news);
+Expected<void> rows_unchanged(Storage& st, const Table& t, const std::vector<int64_t>& ids, const Rows& olds, bool del);
+
+// Parent side (L1, L2, L3) of a statement that removed the rows `olds` of
+// `parent` (`news` null) or changed them to `news` (written). A worklist of
+// such changes (a cascade's are the child's), each: RESTRICT first (a child
+// row referenced an old key), then the actions (FK2: CASCADE, SET NULL, SET
+// DEFAULT: the child's rows changed as an UPDATE or DELETE of it would, its
+// constraints checked, its change the next item); when the list is empty,
+// NO ACTION for every item (a key gone that a child row still references).
+// A row a cascade changed is not changed again (27000, PostgreSQL's).
+// `p`: the statement's, whose session runs the child's triggers for an
+// action (K-R1): BEFORE and AFTER STATEMENT once an action (PostgreSQL 19's
+// batched RI query), BEFORE ROW (NULL: the row kept as it is; a changed
+// row: as changed), AFTER ROW.
+Expected<void> fk_check_parent(Storage& st, const Table& parent, const Rows& olds, const Rows* news, Ctx& ctx, Prepared* p_stmt)
+{
+    if (std::ranges::none_of(st.referencing(parent.oid), [](const auto& r) { return r.second->enforced; })) return {};
+    struct Item {
+        std::shared_ptr<const Table> table;
+        const Rows* olds{};
+        const Rows* news{};
+        std::shared_ptr<Rows> own_olds, own_news;   // a cascade's
+    };
+    std::vector<Item> work{{st.table_of_rid(parent.oid), &olds, news, {}, {}}};
+    TextPool pool;
+    std::vector<SqlType> pts;
+    Binder binder(st, pool, pts);
+
+    // A key of the parent's row `o` for the fk's unique key; none: a NULL.
+    auto key_of_row = [](const FkTarget& tg, const Row& o) -> std::optional<Row> {
+        Row key;
+        for (int c: tg.key->cols) {
+            if (o[size_t(c)].null) return std::nullopt;
+            key.push_back(o[size_t(c)]);
+        }
+        return key;
+    };
+    // A parent's key changed: PostgreSQL's ri_KeysEqual of a referenced
+    // table, by the values' images (datum_image_eq): -0 to 0, 1.0 to 1.00 is a
+    // change a cascade takes to the children.
+    auto changed = [](const FkTarget& tg, const Row& o, const Row& n) {
+        for (int c: tg.key->cols) {
+            const Value& a = n[size_t(c)];
+            const Value& b = o[size_t(c)];
+            if (a.null || b.null || compare(a, b) != 0) return true;
+            if ((a.type == TypeId::float8 || a.type == TypeId::float4) && std::signbit(a.f) != std::signbit(b.f)) return true;
+            if (a.type == TypeId::numeric && format(a) != format(b)) return true;
+        }
+        return false;
+    };
+    auto still_referenced = [&](const Table& p, const std::shared_ptr<const Table>& child, const ForeignKey* fk, const Row& o,
+                                const FkTarget& tg, bool restrict, const std::string& context) -> Unexpected {
+        // PostgreSQL's ri_ReportViolation: RESTRICT's own words.
+        auto e = restrict
+            ? sql_error_detail("23503", std::format("update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
+                                                    p.name, fk->name, child->name),
+                               std::format("{} is referenced from table \"{}\".", fk_key_detail(p, tg.parent_cols, o), child->name))
+            : sql_error_detail("23503", std::format("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                                                    p.name, fk->name, child->name),
+                               std::format("{} is still referenced from table \"{}\".", fk_key_detail(p, tg.parent_cols, o), child->name));
+        if (context.empty()) return e;
+        return Unexpected(with_context(std::move(e.error()), context));
+    };
+    // The statement ri_triggers runs for an action (its CONTEXT line).
+    auto action_sql = [&](const Table& child, const FkTarget& tg, const ForeignKey& fk, char action, bool update) {
+        std::string t = "\"" + st.schema_name(child.schema) + "\".\"" + child.name + "\"";
+        const size_t n = tg.child_cols.size();
+        std::string r, where;
+        size_t param = 1;
+        if (action == 'c' && !update) {
+            r = "DELETE FROM ONLY " + t;
+        }
+        else {
+            r = "UPDATE ONLY " + t + " SET";
+            std::vector<int> set_cols = tg.child_cols;
+            if (action != 'c' && !update && !fk.delete_set_cols.empty()) {
+                set_cols.clear();
+                for (int16_t a: fk.delete_set_cols) set_cols.push_back(column_at(child, a));
+            }
+            for (size_t i = 0; i < set_cols.size(); i++) {
+                r += std::format("{} \"{}\" = {}", i ? "," : "", child.cols[size_t(set_cols[i])].name,
+                                 action == 'c' ? std::format("${}", param++) : action == 'n' ? "NULL" : "DEFAULT");
+            }
+        }
+        // ri_GenerateQual: the child's column cast to the equality's type
+        // when it is not it (the parent key's operator family has no
+        // operator of the two types).
+        auto cast_to = [](TypeId c, TypeId pk) -> std::string_view {
+            const TypeId op = pk == TypeId::varchar ? TypeId::text : pk;
+            if (c == op) return {};
+            if ((is_integer(c) && is_integer(op)) || (is_float(c) && is_float(op))) return {};
+            switch (op) {
+                case TypeId::text: return "pg_catalog.text";
+                case TypeId::bpchar: return "pg_catalog.bpchar";
+                case TypeId::numeric: return "pg_catalog.\"numeric\"";
+                case TypeId::float8: return "pg_catalog.float8";
+                case TypeId::float4: return "pg_catalog.float4";
+                default: return {};
+            }
+        };
+        for (size_t i = 0; i < n; i++) {
+            const int cc = tg.child_cols[i];
+            const auto to = cast_to(child.cols[size_t(cc)].type.id, tg.parent->cols[size_t(tg.parent_cols[i])].type.id);
+            where += std::format(" {} ${} OPERATOR(pg_catalog.=) \"{}\"{}{}", i ? "AND" : "WHERE", param++, child.cols[size_t(cc)].name,
+                                 to.empty() ? "" : "::", to);
+        }
+        return "SQL statement \"" + r + where + "\"";
+    };
+    auto in_context = [](Expected<void> r, const std::string& context) -> Expected<void> {
+        if (r || context.empty()) return r;
+        return Unexpected(with_context(std::move(r.error()), context));
+    };
+
+    for (size_t w = 0; w < work.size(); w++) {
+        const Table& p = *work[w].table;
+        const Rows& wolds = *work[w].olds;
+        const Rows* wnews = work[w].news;
+        Row o(p.cols.size()), n(p.cols.size());
+        auto refs = st.referencing(p.oid);
+        std::erase_if(refs, [](const auto& r) { return !r.second->enforced; });
+        std::ranges::sort(refs, {}, [](const auto& r) { return r.second->oid; });
+        // The actions (L2).
+        for (auto& [child_c, fk]: refs) {
+            const char action = wnews ? fk->on_update : fk->on_delete;
+            if (action == 'a' || action == 'r') continue;
+            auto child = st.table(rel_key(child_c->schema, child_c->name));   // the writable one, as it is now
+            ChildRefs cr{child, fk};
+            LOGOS_TRY_VOID(child_refs_init(st, cr));
+            // The child's rows to change, each once, with the parent's row that was theirs.
+            std::vector<int64_t> ids;
+            std::vector<size_t> from;
+            std::unordered_set<int64_t> seen;
+            bool keyed = false;   // a parent's key removed or changed: the action's statement runs
+            for (size_t i = 0; i < wolds.size(); i++) {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+                wolds.decode(i, o);
+                auto key = key_of_row(cr.tg, o);
+                if (!key) continue;
+                if (wnews) {
+                    wnews->decode(i, n);
+                    if (!changed(cr.tg, o, n)) continue;
+                }
+                keyed = true;
+                LOGOS_TRY(auto found, child_rows(st, cr, *key, ctx));
+                for (int64_t id: found) {
+                    if (!seen.insert(id).second) continue;
+                    ids.push_back(id);
+                    from.push_back(i);
+                }
+            }
+            if (!keyed) continue;
+            // The columns an UPDATE of the child sets: the key's (CASCADE),
+            // NULL's or the defaults' (SET NULL, SET DEFAULT, their lists).
+            std::vector<int> set_cols;
+            if (action != 'c' && !wnews && !fk->delete_set_cols.empty()) {
+                for (int16_t a: fk->delete_set_cols) set_cols.push_back(column_at(*child, a));
+            }
+            else {
+                set_cols = cr.tg.child_cols;
+            }
+            const bool del = action == 'c' && !wnews;
+            // Its CONTEXT: the action's statement alone (a cascade's own
+            // actions run from the outer statement's queue, not nested in it).
+            const std::string context = action_sql(*child, cr.tg, *fk, action, wnews != nullptr);
+            auto placed = [&]<class T>(Expected<T> x) -> Expected<T> {
+                if (x || context.empty()) return x;
+                return Unexpected(with_context(std::move(x.error()), context));
+            };
+            ActionFire fire;
+            if (p_stmt && !child->triggers.empty()) {
+                fire = action_fire(*p_stmt, ctx, *child, !del, del ? std::vector<int>{} : set_cols);
+                LOGOS_TRY_VOID(placed(action_fire_statement(*fire, 'b')));
+            }
+            const bool br = fire && action_fire_rows(*fire, 'b');
+            if (ids.empty()) {
+                if (fire) {
+                    LOGOS_TRY_VOID(placed(action_fire_statement(*fire, 'a')));
+                }
+                continue;
+            }
+            LOGOS_TRY(auto rows, st.read(*child, ids));
+            auto cold = std::make_shared<Rows>(std::move(rows.first));
+            ids = std::move(rows.second);
+            Row r(child->cols.size());
+            if (del) {
+                // ON DELETE CASCADE: the child's rows removed (those its
+                // BEFORE ROW triggers return NULL for, kept).
+                if (br) {
+                    Rows kept(types_of(*child));
+                    std::vector<int64_t> kept_ids;
+                    for (size_t i = 0; i < ids.size(); i++) {
+                        cold->decode(i, r);
+                        LOGOS_TRY(bool go, placed(action_fire_before(*fire, r, nullptr)));
+                        if (!go) continue;
+                        LOGOS_TRY(uint32_t k, kept.append(r));
+                        (void)k;
+                        kept_ids.push_back(ids[i]);
+                    }
+                    // A row a trigger changed or removed (GetTupleForTrigger's 27000).
+                    LOGOS_TRY_VOID(placed(rows_unchanged(st, *child, kept_ids, kept, true)));
+                    *cold = std::move(kept);
+                    ids = std::move(kept_ids);
+                }
+                for (size_t i = 0; i < ids.size(); i++) {
+                    if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+                    cold->decode(i, r);
+                    LOGOS_TRY_VOID(st.remove(*child, ids[i], r));
+                }
+                if (fire) {
+                    LOGOS_TRY_VOID(placed(action_fire_after(*fire, *cold, nullptr)));
+                    LOGOS_TRY_VOID(placed(action_fire_statement(*fire, 'a')));
+                }
+                work.push_back(Item{child, cold.get(), nullptr, cold, {}});
+                continue;
+            }
+            std::vector<Value> defaults(child->cols.size());
+            if (action == 'd') {
+                for (int c: set_cols) {
+                    const auto& col = child->cols[size_t(c)];
+                    defaults[size_t(c)] = Value::null_of(col.type.id);
+                    if (!col.default_) continue;
+                    LOGOS_TRY(auto e, binder.bind_scalar(*col.default_));
+                    LOGOS_TRY(e, binder.coerce_assign(e, col.type, col.name));
+                    LOGOS_TRY(defaults[size_t(c)], eval(*e, RowRef{}, ctx));
+                }
+            }
+            auto cnew = std::make_shared<Rows>(types_of(*child));
+            LOGOS_TRY(auto checks, binder.bind_checks(*child));
+            Rows kept(types_of(*child));   // the rows BEFORE ROW triggers let change
+            std::vector<int64_t> kept_ids;
+            for (size_t i = 0; i < ids.size(); i++) {
+                cold->decode(i, r);
+                Row nr = r;
+                if (action == 'c') {
+                    wolds.decode(from[i], o);
+                    wnews->decode(from[i], n);
+                    // The child's column of each key column: the new value, in its type.
+                    for (size_t k = 0; k < cr.tg.key->cols.size(); k++) {
+                        const int cc = cr.tg.child_cols[cr.tg.order[k]];
+                        const Value& v = n[size_t(cr.tg.key->cols[k])];
+                        const SqlType to = child->cols[size_t(cc)].type;
+                        if (v.null) nr[size_t(cc)] = Value::null_of(to.id);
+                        else {
+                            LOGOS_TRY(nr[size_t(cc)], placed(cast(v, to, pool, true)));
+                        }
+                    }
+                }
+                else {
+                    for (int c: set_cols) {
+                        nr[size_t(c)] = action == 'n' ? Value::null_of(child->cols[size_t(c)].type.id) : defaults[size_t(c)];
+                    }
+                }
+                if (br) {
+                    LOGOS_TRY(bool go, placed(action_fire_before(*fire, r, &nr)));
+                    if (!go) continue;
+                    LOGOS_TRY(uint32_t k0, kept.append(r));
+                    (void)k0;
+                    kept_ids.push_back(ids[i]);
+                }
+                LOGOS_TRY_VOID(in_context(check_row(*child, nr, checks, ctx), context));
+                LOGOS_TRY(uint32_t k, cnew->append(nr));
+                (void)k;
+            }
+            if (br) {
+                LOGOS_TRY_VOID(placed(rows_unchanged(st, *child, kept_ids, kept, false)));
+                *cold = std::move(kept);
+                ids = std::move(kept_ids);
+            }
+            LOGOS_TRY_VOID(in_context(write_updates(st, *child, ids, *cold, *cnew, nullptr, ctx), context));
+            // The child's own foreign keys over the new values (SET DEFAULT's
+            // default must be a parent's key; L1).
+            // Its new keys checked after the action's statement, as PostgreSQL's
+            // AFTER trigger of it: no CONTEXT.
+            LOGOS_TRY_VOID(fk_check_children(st, *st.table(rel_key(child->schema, child->name)), *cnew, cold.get(), ctx));
+            if (fire) {
+                LOGOS_TRY_VOID(placed(action_fire_after(*fire, *cold, cnew.get())));
+                LOGOS_TRY_VOID(placed(action_fire_statement(*fire, 'a')));
+            }
+            work.push_back(Item{st.table(rel_key(child->schema, child->name)), cold.get(), cnew.get(), cold, cnew});
+        }
+    }
+    // At the end, in the constraints' order (PostgreSQL's AFTER triggers by
+    // name): RESTRICT (L3: a child row referenced an old key), NO ACTION and
+    // SET DEFAULT (L1: a key gone that a child row still references).
+    for (const auto& item: work) {
+        auto p = st.table_of_rid(item.table->oid);
+        if (!p) continue;
+        const Rows& wolds = *item.olds;
+        const Rows* wnews = item.news;
+        Row o(p->cols.size()), n(p->cols.size());
+        auto refs = st.referencing(p->oid);
+        std::erase_if(refs, [](const auto& r) { return !r.second->enforced; });
+        std::ranges::sort(refs, {}, [](const auto& r) { return r.second->oid; });
+        for (auto& [child, fk]: refs) {
+            // SET DEFAULT too: a default equal to the key removed leaves the
+            // row referencing it (ri_setdefault's lookup again).
+            const char action = wnews ? fk->on_update : fk->on_delete;
+            if (action != 'a' && action != 'd' && action != 'r') continue;
+            // FK3: NO ACTION deferred (RESTRICT never is): the key kept.
+            FkDeferred* defer = action == 'a' ? defer_of(ctx) : nullptr;
+            if (defer && !defer->deferred(*fk)) defer = nullptr;
+            ChildRefs cr{child, fk};
+            LOGOS_TRY_VOID(child_refs_init(st, cr));
+            ParentKeys pk;
+            for (size_t i = 0; i < wolds.size(); i++) {
+                if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+                wolds.decode(i, o);
+                auto key = key_of_row(cr.tg, o);
+                if (!key) continue;
+                if (wnews) {
+                    wnews->decode(i, n);
+                    if (!changed(cr.tg, o, n)) continue;
+                }
+                if (defer) {
+                    LOGOS_TRY_VOID(defer_key(ctx, *defer, *fk, 'p', cr.tg, *key));
+                    continue;
+                }
+                if (action != 'r') {
+                    LOGOS_TRY(bool still, parent_has(st, cr.tg, *key, pk, ctx));
+                    if (still) continue;
+                }
+                LOGOS_TRY(auto ids, child_rows(st, cr, *key, ctx));
+                if (!ids.empty()) return still_referenced(*p, child, fk, o, cr.tg, action == 'r', {});   // the outer statement's queue: no CONTEXT
+            }
+        }
+    }
+    return {};
+}
+
+// FK3: the deferred checks of the foreign keys `which` accepts (at COMMIT,
+// SET CONSTRAINTS ... IMMEDIATE), done and forgotten: a child's new key
+// still in a child row must be a parent's (insert or update's error), a
+// parent's old key gone must be in no child row (update or delete's).
+Expected<void> fk_check_deferred(Storage& st, FkDeferred& d, Ctx& ctx, const std::function<bool (const ForeignKey&)>& which)
+{
+    // The foreign keys by RID, as they are now (one dropped: its checks go).
+    std::map<uint64_t, std::pair<std::shared_ptr<const Table>, const ForeignKey*>> fks;
+    for (const auto& t: st.contents().tables) {
+        for (const auto& fk: t->fkeys) fks.emplace(fk.oid, std::pair{t, &fk});
+    }
+    // A check locks the parent's row (SELECT ... FOR KEY SHARE): refused in
+    // a read-only transaction unless the parent is temporary (PostgreSQL's).
+    bool read_only = false;
+    if (ctx.session) {
+        auto ro = ctx.session->show("transaction_read_only");
+        read_only = ro && *ro == "on";
+    }
+    for (auto it = d.pending.begin(); it != d.pending.end();) {
+        const auto [oid, side, sub] = it->first;
+        auto f = fks.find(oid);
+        if (f == fks.end()) {
+            it = d.pending.erase(it);
+            continue;
+        }
+        const auto& [child, fk] = f->second;
+        if (!fk->enforced) {
+            it = d.pending.erase(it);
+            continue;
+        }
+        if (!which(*fk)) {
+            ++it;
+            continue;
+        }
+        ChildRefs cr{child, fk};
+        LOGOS_TRY_VOID(child_refs_init(st, cr));
+        if (read_only && !it->second.empty() && !Storage::is_temp_schema(st.schema_name(cr.tg.parent->schema))) {
+            return sql_error("25006", "cannot execute SELECT FOR KEY SHARE in a read-only transaction");
+        }
+        ParentKeys pk;
+        const Rows& keys = it->second;
+        Row key(keys.arity());
+        for (size_t i = 0; i < keys.size(); i++) {
+            if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+            keys.decode(i, key);
+            LOGOS_TRY(bool there, parent_has(st, cr.tg, key, pk, ctx));
+            if (there) continue;
+            LOGOS_TRY(auto ids, child_rows(st, cr, key, ctx));
+            if (ids.empty()) continue;
+            if (side == 'c') {
+                LOGOS_TRY(auto rows, st.read(*child, std::span<const int64_t>(ids.data(), 1)));
+                Row r(child->cols.size());
+                rows.first.decode(0, r);
+                return fk_child_violation(*child, *fk, cr.tg, r, false);
+            }
+            const Table& p = *cr.tg.parent;
+            Row o(p.cols.size());
+            for (size_t k = 0; k < cr.tg.key->cols.size(); k++) o[size_t(cr.tg.key->cols[k])] = key[k];
+            return sql_error_detail("23503", std::format("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                                                         p.name, fk->name, child->name),
+                                    std::format("{} is still referenced from table \"{}\".", fk_key_detail(p, cr.tg.parent_cols, o), child->name));
+        }
+        it = d.pending.erase(it);
+    }
+    return {};
+}
+
+}
+
 // ---- statements
 
 namespace {
 
 Expected<void> run_insert(Prepared& p, Ctx& ctx);
 void describe_dml(Prepared& p);
+
+// F5: a view as a table of its columns (its triggers', its DML's through
+// INSTEAD OF triggers); none for no view of the key.
+Expected<std::shared_ptr<Table>> view_table(Storage& st, std::string_view key);
+
+// F5 (docs/sql-functions-design.md 7): a statement's firing of a table's
+// triggers for one event (ast::TrigInsert, ...); `set_cols` an UPDATE's SET
+// columns (UPDATE OF's).
+struct TriggerFire {
+    Prepared& p;
+    Ctx& ctx;
+    const Table& t;
+    uint8_t ev;
+    std::vector<int> set_cols;
+    SqlType row_type;
+    std::string schema;
+    uint32_t relid{};
+    bool shaped{};
+    TextPool argv_pool;                                  // the triggers' TG_ARGV
+    std::vector<std::pair<const Trigger*, Value>> argvs;
+    bool replica{};   // session_replication_role = replica
+
+    TriggerFire(Prepared& p, Ctx& ctx, const Table& t, uint8_t ev, std::vector<int> set_cols = {})
+        : p(p), ctx(ctx), t(t), ev(ev), set_cols(std::move(set_cols))
+    {
+        if (!t.triggers.empty()) {
+            auto it = p.engine->settings.find("session_replication_role");
+            replica = it != p.engine->settings.end() && it->second == "replica";
+            p.engine->busy.push_back(t.oid);
+        }
+    }
+    ~TriggerFire()
+    {
+        if (!t.triggers.empty()) p.engine->busy.pop_back();
+    }
+    TriggerFire(const TriggerFire&) = delete;
+    bool any(char timing, bool row) const;
+    // BEFORE or AFTER STATEMENT.
+    Expected<void> statement(char timing);
+    // BEFORE ROW (INSTEAD OF ROW: timing 'i'): `nw` the row the triggers
+    // return (INSERT, UPDATE); false: skipped (a trigger returned NULL).
+    Expected<bool> before_row(const Row* old, Row* nw, char timing = 'b');
+    // AFTER ROW, the rows in order (`olds` or `news` none where the event has none).
+    Expected<void> after_rows(const Rows* olds, const Rows* news);
+
+private:
+    bool applies(const Trigger& tr, char timing, bool row) const;
+    Value record(const Row& r);
+    Expected<Row> row_of(const Trigger& tr, const Function& f, const Value& v);
+    // The trigger's call: nullopt when its WHEN is not true.
+    Expected<std::optional<Value>> call(const Trigger& tr, bool row, const Value& nw, const Value& old);
+};
+
+// A CALL's result: the procedure's OUT arguments (none: no rows).
+void call_shape(const Function& f, std::vector<std::string>& names, std::vector<SqlType>& types)
+{
+    names.clear();
+    types.clear();
+    if (f.cols.empty() && !(f.ret.id != TypeId::record && !f.ret_void)) return;
+    if (f.ret.id == TypeId::record && !f.cols.empty()) {
+        for (const auto& [n, t]: f.cols) {
+            names.push_back(n);
+            types.push_back(t);
+        }
+    }
+    else {
+        names.push_back(f.cols.empty() ? f.name : f.cols[0].first);
+        types.push_back(f.ret);
+    }
+}
 Expected<void> run_update_delete(Prepared& p, Ctx& ctx);
 
 std::string lower_ascii(std::string_view s)
@@ -868,7 +1898,7 @@ Expected<std::string> show_setting(const Engine& e, std::string_view name)
     if (key.starts_with("transaction_")) {
         if (auto d = e.settings.find("default_" + key); d != e.settings.end()) return d->second;
     }
-    return std::string(def->value);
+    return std::string(param_default(*def));
 }
 
 // A transaction's mode changed in it: PostgreSQL's checks (check_transaction_
@@ -1014,6 +2044,8 @@ Expected<void> set_text(Engine& e, std::string_view name, std::string_view value
     }
     return set_setting(e, name, {std::string(value)});
 }
+
+Expected<void> cursor_rows(Cursor& c, const std::vector<size_t>& rows, Rows& out);
 
 // The session's cursor of that name (34000 when there is none).
 Expected<Cursor*> find_cursor(Engine& e, const std::string& name)
@@ -1163,9 +2195,136 @@ void remember_session_set(Engine& e, std::string_view name, bool local)
     }
 }
 
+Expected<Value> call_user_function(Engine& e, const Function& f, std::span<const Value> args, Ctx& ctx);
+Expected<void> engine_savepoint(Engine& e, std::string_view name, bool internal);
+Expected<void> engine_rollback_to(Engine& e, std::string_view name, bool internal);
+Expected<void> engine_release(Engine& e, std::string_view name, bool internal);
+Expected<std::vector<std::vector<Value>>> call_user_function_rows(Engine& e, const Function& f, std::span<const Value> args, Ctx& ctx);
+
+Expected<std::shared_ptr<NestedStmt>> nested_prepare_in(Engine& e, std::string_view sql);
+Expected<NestedResult> nested_run_in(Engine& e, NestedStmt& s, const ParamScope* scope, std::span<const SqlType> types,
+                                     std::span<const Value> params, Ctx& ctx, size_t max_rows);
+Expected<std::pair<FunctionP, const ast::Expr*>> nested_callee_in(Engine& e, NestedStmt& s, const ParamScope* scope,
+                                                                  std::span<const SqlType> types);
+
 class EngineSession final: public Session {
 public:
     explicit EngineSession(Engine& e) noexcept: e_(e) {}
+    Expected<Value> call_function(const Function& fn, std::span<const Value> args, Ctx& ctx) override
+    {
+        return call_user_function(e_, fn, args, ctx);
+    }
+    Expected<std::vector<std::vector<Value>>> call_function_rows(const Function& fn, std::span<const Value> args, Ctx& ctx) override
+    {
+        return call_user_function_rows(e_, fn, args, ctx);
+    }
+    Expected<std::shared_ptr<NestedStmt>> nested_prepare(std::string_view sql) override
+    {
+        return nested_prepare_in(e_, sql);
+    }
+    Expected<NestedResult> nested_run(NestedStmt& s, const ParamScope* scope, std::span<const SqlType> types,
+                                      std::span<const Value> params, Ctx& ctx, size_t max_rows) override
+    {
+        return nested_run_in(e_, s, scope, types, params, ctx, max_rows);
+    }
+    std::unordered_map<const void*, std::shared_ptr<void>>* pl_caches() override { return &e_.pl_caches; }
+    std::vector<const void*>* pl_frames() override { return &e_.pl_frames; }
+    // F4: PL/pgSQL's subtransactions, savepoints of internal names (no user's
+    // identifier starts with a control character).
+    Expected<uint64_t> sub_begin() override
+    {
+        const uint64_t n = ++e_.pl_subs;
+        LOGOS_TRY_VOID(engine_savepoint(e_, sub_name(n), true));
+        e_.pl_subs_active++;
+        return n;
+    }
+    Expected<void> sub_end(uint64_t n, bool rollback) override
+    {
+        e_.pl_subs_active--;
+        if (rollback) {
+            LOGOS_TRY_VOID(engine_rollback_to(e_, sub_name(n), true));
+        }
+        return engine_release(e_, sub_name(n), true);
+    }
+    static std::string sub_name(uint64_t n) { return "\x01plpgsql " + std::to_string(n); }
+    // F6: PL/pgSQL's cursors, the session's (their rows made at OPEN).
+    Expected<void> cursor_open(const std::string& name, const NestedResult& r, int scroll, std::string_view statement) override
+    {
+        if (e_.cursors && e_.cursors->by_name.contains(name)) return sql_error("42P03", std::format("cursor \"{}\" already in use", name));
+        auto c = std::make_unique<Cursor>();
+        c->name = name;
+        c->statement = std::string(statement);
+        c->names.assign(r.names.begin(), r.names.end());
+        c->types.assign(r.types.begin(), r.types.end());
+        c->rows = Rows(c->types);
+        for (size_t i = 0; i < r.rows.size(); i++) {
+            Row row(r.rows.arity());
+            for (size_t k = 0; k < row.size(); k++) row[k] = r.rows.cell(i, k);
+            LOGOS_TRY(uint32_t n, c->rows.append(RowRef(row)));
+            (void)n;
+        }
+        c->scroll = scroll >= 0;
+        c->in_txn = e_.st->in_transaction();
+        c->created = wall_clock_tstz();
+        if (!e_.cursors) e_.cursors = std::make_shared<Cursors>();
+        c->seq = e_.cursors->next_seq++;
+        e_.cursors->by_name.emplace(name, std::move(c));
+        return {};
+    }
+    Expected<size_t> cursor_fetch(const std::string& name, const ast::FetchDef& f, Rows* out, std::vector<std::string>* names) override
+    {
+        LOGOS_TRY(Cursor* c, find_cursor(e_, name));
+        if (names) *names = c->names;
+        if (c->source && c->source->producer) {
+            return sql_error("0A000", std::format("cursor \"{}\" of a DECLARE whose rows are not all made: FETCH it in SQL", name));
+        }
+        if (out) *out = Rows(c->types);
+        LOGOS_TRY(auto at, ::memoria::sql::cursor_fetch(*c, f));
+        if (out && !f.move) {
+            LOGOS_TRY_VOID(cursor_rows(*c, at, *out));
+        }
+        return at.size();
+    }
+    Expected<void> cursor_close(const std::string& name) override
+    {
+        if (!e_.cursors || !e_.cursors->by_name.erase(name)) return sql_error("34000", std::format("cursor \"{}\" does not exist", name));
+        return {};
+    }
+    void cursor_pin(const std::string& name, bool pin) override
+    {
+        if (!e_.cursors) return;
+        if (auto it = e_.cursors->by_name.find(name); it != e_.cursors->by_name.end()) it->second->pinned = pin;
+    }
+    Expected<void> pl_transaction(bool rollback, bool chain) override;
+    bool set_nonatomic(bool v) override { return std::exchange(e_.pl_nonatomic, v); }
+    std::string cursor_unnamed() override
+    {
+        // PostgreSQL's SPI_cursor_open: "<unnamed portal N>", a name not in use.
+        while (true) {
+            std::string n = std::format("<unnamed portal {}>", ++e_.unnamed_portals);
+            if (!e_.cursors || !e_.cursors->by_name.contains(n)) return n;
+        }
+    }
+    PlSettings pl_settings() const override
+    {
+        static const std::string vc = "plpgsql.variable_conflict", xw = "plpgsql.extra_warnings", xe = "plpgsql.extra_errors",
+                                 sp = "plpgsql.print_strict_params", ca = "plpgsql.check_asserts";
+        PlSettings r;
+        const auto& m = e_.settings;
+        if (m.empty()) return r;
+        if (auto it = m.find(vc); it != m.end()) r.variable_conflict = it->second;
+        if (auto it = m.find(xw); it != m.end()) r.extra_warnings = it->second;
+        if (auto it = m.find(xe); it != m.end()) r.extra_errors = it->second;
+        if (auto it = m.find(sp); it != m.end()) r.print_strict_params = it->second == "on";
+        if (auto it = m.find(ca); it != m.end()) r.check_asserts = it->second != "off";
+        return r;
+    }
+    Expected<std::pair<FunctionP, const ast::Expr*>> nested_callee(NestedStmt& s, const ParamScope* scope, std::span<const SqlType> types) override
+    {
+        return nested_callee_in(e_, s, scope, types);
+    }
+    FkDeferred* fk_deferred() override { return &e_.fk_defer; }
+    uint64_t subtransaction() const override { return e_.current_sub(); }
     Expected<std::string> show(std::string_view name) const override { return show_setting(e_, name); }
     Expected<void> set(std::string_view name, std::string_view value) override { return set_text(e_, name, value); }
     Expected<std::string> set_config(std::string_view name, std::optional<std::string_view> value, bool local) override
@@ -1555,7 +2714,7 @@ Expected<void> bind(Prepared& p)
     }
     // A DML statement binds when it runs; asked before (a protocol's
     // Describe), it is bound to describe it (describe_dml).
-    p.described = !(s.kind == SK::insert || s.kind == SK::update || s.kind == SK::delete_);
+    p.described = !(s.kind == SK::insert || s.kind == SK::update || s.kind == SK::delete_ || s.kind == SK::call);
     return {};
 }
 
@@ -1575,6 +2734,13 @@ void describe_dml(Prepared& p)
     EngineSession session(*p.engine);
     ctx.session = &session;
     ctx.notices = &p.notices;
+    if (p.stmt->kind == SK::call) {
+        // A procedure's OUT arguments: its result's columns, known before it runs.
+        Binder b(*p.engine->st, p.plan_pool, p.param_types);
+        if (auto c = b.bind_call(*p.stmt->call)) call_shape(*(*c)->ufn, p.names, p.types);
+        p.plan_pool.clear();
+        return;
+    }
     p.describing = true;
     auto r = p.stmt->kind == SK::insert ? run_insert(p, ctx) : run_update_delete(p, ctx);
     p.describing = false;
@@ -1632,8 +2798,10 @@ Expected<BExprP> column_default(Binder& b, const Column& col);
 
 // INSERT ... ON CONFLICT (docs 6.6): the proposed rows one at a time against
 // the table's state, the statement's writes included.
+// F5: a row's BEFORE INSERT triggers, its checks, then its conflict, as
+// ExecInsert's; `fi` and `fu` the INSERT's and DO UPDATE's triggers.
 Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, const Rows& rows, Returner& ret,
-                                  const Binder::Checks& checks)
+                                  const Binder::Checks& checks, TriggerFire& fi, TriggerFire* fu)
 {
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
@@ -1760,10 +2928,29 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
     };
 
     std::unordered_set<int64_t> touched;
+    // FK1: the rows written, checked when all are (insert_rows).
+    const bool fk_child = !t.fkeys.empty(), fk_parent = !st.referencing(t.oid).empty();
+    std::optional<Rows> fk_ins, fk_old, fk_new;
+    if (fk_child || fk_parent) {
+        fk_ins.emplace(types_of(t));
+        fk_old.emplace(types_of(t));
+        fk_new.emplace(types_of(t));
+    }
+    // F5: the AFTER ROW events in their order (true: an insert, its row in
+    // ins; false: an update, in upd_old and upd_new).
+    const bool bi = fi.any('b', true), bu = fu && fu->any('b', true);
+    const bool after = fi.any('a', true) || (fu && fu->any('a', true));
+    Rows ins(types_of(t)), upd_old(types_of(t)), upd_new(types_of(t));
+    std::vector<bool> events;
     Row row(w), old(w), nr(w), both(2 * w);
     for (size_t i = 0; i < rows.size(); i++) {
         if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         rows.decode(i, row);
+        if (bi) {
+            LOGOS_TRY(bool keep, fi.before_row(nullptr, &row));
+            if (!keep) continue;
+        }
+        LOGOS_TRY_VOID(check_row(t, row, checks, ctx));
         MaybeId found_way;
         for (size_t u = 0; u < nk && !found_way; u++) {
             if (arbiter[u]) {
@@ -1778,9 +2965,18 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
             }
             LOGOS_TRY(const int64_t id, st.insert(t, row));
             LOGOS_TRY_VOID(note(row, id));
+            if (fk_child) {
+                LOGOS_TRY(uint32_t k, fk_ins->append(row));
+                (void)k;
+            }
             touched.insert(id);
             p.changes++;
             LOGOS_TRY_VOID(ret.add(p, row, ctx));
+            if (after) {
+                LOGOS_TRY(uint32_t k, ins.append(row));
+                (void)k;
+                events.push_back(true);
+            }
             continue;
         }
         if (!oc.update) continue;
@@ -1800,6 +2996,10 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
         for (const auto& [c, e]: sets) {
             LOGOS_TRY(nr[size_t(c)], eval(*e, both, ctx));
         }
+        if (bu) {
+            LOGOS_TRY(bool keep, fu->before_row(&old, &nr));
+            if (!keep) continue;
+        }
         LOGOS_TRY_VOID(check_row(t, nr, checks, ctx));
         for (size_t u = 0; u < nk; u++) {
             LOGOS_TRY(MaybeId x, in_way(u, nr));
@@ -1808,9 +3008,45 @@ Expected<void> insert_on_conflict(Prepared& p, Ctx& ctx, Binder& b, Table& t, co
         LOGOS_TRY(way, st.update(t, way, nr, old));
         forget(old);
         LOGOS_TRY_VOID(note(nr, way));
+        if (fk_child || fk_parent) {
+            LOGOS_TRY(uint32_t k, fk_old->append(old));
+            LOGOS_TRY(k, fk_new->append(nr));
+            (void)k;
+        }
         touched.insert(way);
         p.changes++;
         LOGOS_TRY_VOID(ret.add(p, nr, ctx));
+        if (after) {
+            LOGOS_TRY(uint32_t k, upd_old.append(old));
+            LOGOS_TRY(k, upd_new.append(nr));
+            (void)k;
+            events.push_back(false);
+        }
+    }
+    if (fk_child) {
+        LOGOS_TRY_VOID(fk_check_children(st, t, *fk_ins, nullptr, ctx));
+        LOGOS_TRY_VOID(fk_check_children(st, t, *fk_new, &*fk_old, ctx));
+    }
+    if (fk_parent) {
+        LOGOS_TRY_VOID(fk_check_parent(st, t, *fk_old, &*fk_new, ctx, &p));
+    }
+    // F5: AFTER ROW, the events in order.
+    size_t ni = 0, nu = 0;
+    for (const bool insert: events) {
+        Rows o(types_of(t)), n(types_of(t));
+        if (insert) {
+            ins.decode(ni++, row);
+            LOGOS_TRY(uint32_t k, n.append(row));
+            (void)k;
+            LOGOS_TRY_VOID(fi.after_rows(nullptr, &n));
+            continue;
+        }
+        upd_old.decode(nu, old);
+        upd_new.decode(nu++, nr);
+        LOGOS_TRY(uint32_t k, o.append(old));
+        LOGOS_TRY(k, n.append(nr));
+        (void)k;
+        LOGOS_TRY_VOID(fu->after_rows(&o, &n));
     }
     return {};
 }
@@ -1911,7 +3147,9 @@ Expected<void> insert_rows(Prepared& p, Ctx& ctx, Table& t, Rows& rows, Returner
         }
     }
     p.changes = int64_t(rows.size());
-    return {};
+    // FK1: the rows' foreign keys, once all are written (a row may
+    // reference one the statement wrote: PostgreSQL's AFTER triggers).
+    return fk_check_children(st, t, rows, nullptr, ctx);
 }
 
 // COPY's server file (Database::allow_server_files; docs/sql-copy-design.md):
@@ -2144,6 +3382,10 @@ Expected<void> run_copy_from(Prepared& p, Ctx& ctx)
         }
     }
 
+    // F5: the table's INSERT triggers (CopyFrom's).
+    TriggerFire fire(p, ctx, *t, ast::TrigInsert);
+    LOGOS_TRY_VOID(fire.statement('b'));
+    const bool br = fire.any('b', true);
     Rows rows(types_of(*t));
     Row row(t->cols.size());
     std::vector<uint64_t> linenos;
@@ -2328,6 +3570,11 @@ Expected<void> run_copy_from(Prepared& p, Ctx& ctx)
             COPY_TRY(keep, eval(*where, row, ctx));
             if (keep.null || !keep.b) continue;
         }
+        if (br) {
+            auto go = fire.before_row(nullptr, &row);
+            if (!go) return placed(std::move(go.error()));
+            if (!*go) continue;
+        }
         if (auto c = check_row(*t, row, checks, ctx); !c) return placed(std::move(c.error()));
         LOGOS_TRY(uint32_t at, rows.append(row));
         (void)at;
@@ -2341,6 +3588,8 @@ Expected<void> run_copy_from(Prepared& p, Ctx& ctx)
     LOGOS_TRY_VOID(insert_rows(p, ctx, *t, rows, ret, [&](Error&& e, size_t i) {
         return with_context(std::move(e), std::format("COPY {}, line {}", rel, linenos[i]));
     }));
+    LOGOS_TRY_VOID(fire.after_rows(nullptr, &rows));
+    LOGOS_TRY_VOID(fire.statement('a'));
     if (skipped > 0 && o.log_verbosity != CopyVerbosity::silent) {
         const bool ignore = o.on_error == CopyOnError::ignore;
         std::string m = ignore ? std::format("{} {} skipped due to data type incompatibility", skipped,
@@ -2369,15 +3618,47 @@ Unexpected no_dml_target(const Storage& st, const Stmt& s)
         return sql_error("42809", std::format("cannot change sequence \"{}\"", s.name));
     }
     if (!key.empty()) return sql_error("42809", std::format("\"{}\" is not a table", s.name));
+    // The target's name placed (parserOpenTable's); TRUNCATE's is not.
+    if (s.kind != SK::truncate && s.name_pos) {
+        return sql_error_at("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schema, s.name)), uint32_t(s.name_pos));
+    }
     return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schema, s.name)));
+}
+
+// F5: a trigger function called as another (plpgsql_compile's, its CONTEXT).
+Unexpected not_as_trigger(const Function& f)
+{
+    auto e = sql_error("0A000", "trigger functions can only be called as triggers");
+    if (f.language != "plpgsql") return e;
+    return Unexpected(with_context(std::move(e.error()), std::format("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
+}
+
+// F5: a view as the target of a DML statement through its INSTEAD OF row
+// triggers of `event`; none for no view or no such trigger.
+Expected<std::shared_ptr<Table>> instead_target(Storage& st, std::string_view key, int event)
+{
+    if (key.empty()) return std::shared_ptr<Table>();
+    LOGOS_TRY(auto v, view_table(st, key));
+    if (!v) return v;
+    for (const auto& tr: v->triggers) {
+        if (tr.timing == 'i' && (tr.events & event)) return v;
+    }
+    return std::shared_ptr<Table>();
 }
 
 Expected<void> run_insert(Prepared& p, Ctx& ctx)
 {
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
-    auto t = st.table(st.resolve(s.schema, s.name));
-    if (!t) return no_dml_target(st, s);
+    const auto key = st.resolve(s.schema, s.name);
+    auto t = st.table(key);
+    bool instead = false;   // F5: a view's, its INSTEAD OF triggers' rows
+    if (!t) {
+        LOGOS_TRY(t, instead_target(st, key, ast::TrigInsert));
+        if (!t) return no_dml_target(st, s);
+        instead = true;
+        if (s.on_conflict) return sql_error("0A000", "INSERT ... ON CONFLICT into a view is not supported");
+    }
     std::vector<int> target;
     if (s.cols.empty()) {
         for (size_t i = 0; i < t->cols.size(); i++) target.push_back(int(i));
@@ -2503,6 +3784,22 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
     if (p.describing) return {};
     LOGOS_TRY_VOID(settle_params(p));
 
+    // F5: the table's triggers. ON CONFLICT's statement fires INSERT's
+    // statement triggers (and DO UPDATE's UPDATE's); its rows' triggers
+    // fire in insert_on_conflict.
+    TriggerFire fire(p, ctx, *t, ast::TrigInsert);
+    std::optional<TriggerFire> fire_upd;
+    if (s.on_conflict && s.on_conflict->update) {
+        std::vector<int> all_cols(t->cols.size());
+        for (size_t i = 0; i < all_cols.size(); i++) all_cols[i] = int(i);
+        fire_upd.emplace(p, ctx, *t, ast::TrigUpdate, std::move(all_cols));
+    }
+    LOGOS_TRY_VOID(fire.statement('b'));
+    if (fire_upd) {
+        LOGOS_TRY_VOID(fire_upd->statement('b'));
+    }
+    const bool br = (fire.any('b', true) && !s.on_conflict) || instead;
+
     // The new rows, then the checks, then the writes.
     std::optional<Error> failed;
     Rows rows(types_of(*t));
@@ -2519,9 +3816,28 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
         for (size_t i = 0; i < target.size(); i++) {
             if (!overridden[size_t(target[i])]) row[size_t(target[i])] = given[i];
         }
+        if (instead) {
+            // F5: the view's INSTEAD OF triggers write it; the row they return the statement's.
+            LOGOS_TRY(bool keep, fire.before_row(nullptr, &row, 'i'));
+            if (keep) {
+                LOGOS_TRY(uint32_t n, rows.append(row));
+                (void)n;
+            }
+            return true;
+        }
+        // F5: BEFORE ROW triggers, before the row's constraints (ExecBRInsertTriggers).
+        if (br) {
+            LOGOS_TRY(bool keep, fire.before_row(nullptr, &row));
+            if (!keep) return true;
+        }
         // A row's CHECK or NOT NULL failing: the rows before it go on to their
         // keys first, PostgreSQL's row at a time (Q-R38: this error came
-        // before an earlier row's 23505).
+        // before an earlier row's 23505). (ON CONFLICT's: insert_on_conflict's.)
+        if (s.on_conflict) {
+            LOGOS_TRY(uint32_t n, rows.append(row));
+            (void)n;
+            return true;
+        }
         if (auto c = check_row(*t, row, checks, ctx); !c) {
             failed = std::move(c.error());
             return false;
@@ -2542,26 +3858,139 @@ Expected<void> run_insert(Prepared& p, Ctx& ctx)
             if (!ok) break;
         }
     }
+    else if (br) {
+        // The query's rows first: a trigger's statements run outside its scan.
+        Rows given(plan->types);
+        LOGOS_TRY(bool ok, run(*plan, ctx, [&](RowRef r) -> Expected<bool> {
+            LOGOS_TRY(uint32_t n, given.append(r));
+            (void)n;
+            return true;
+        }));
+        (void)ok;
+        Row g(plan->types.size());
+        for (size_t i = 0; i < given.size(); i++) {
+            given.decode(i, g);
+            LOGOS_TRY(bool more, make_row(g));
+            if (!more) break;
+        }
+    }
     else {
         LOGOS_TRY(bool ok, run(*plan, ctx, make_row));
         (void)ok;
     }
+    if (instead) {
+        Row r(t->cols.size());
+        for (size_t i = 0; i < rows.size(); i++) {
+            rows.decode(i, r);
+            LOGOS_TRY_VOID(ret.add(p, r, ctx));
+        }
+        p.changes = int64_t(rows.size());
+        return fire.statement('a');
+    }
     if (s.on_conflict) {
-        LOGOS_TRY_VOID(insert_on_conflict(p, ctx, b, *t, rows, ret, checks));
+        LOGOS_TRY_VOID(insert_on_conflict(p, ctx, b, *t, rows, ret, checks, fire, fire_upd ? &*fire_upd : nullptr));
         if (failed) return std::unexpected(std::move(*failed));
-        return {};
+        if (fire_upd) {
+            LOGOS_TRY_VOID(fire_upd->statement('a'));
+        }
+        return fire.statement('a');
     }
 
     LOGOS_TRY_VOID(insert_rows(p, ctx, *t, rows, ret, {}, failed ? &*failed : nullptr));
     p.changes = int64_t(rows.size());
-    return {};
+    LOGOS_TRY_VOID(fire.after_rows(nullptr, &rows));
+    return fire.statement('a');
+}
+
+// F5: an UPDATE or DELETE of a view by its INSTEAD OF triggers: the view's
+// rows WHERE hits, each given to them; the rows they return the statement's.
+Expected<void> instead_update_delete(Prepared& p, Ctx& ctx, Binder& b, const Table& t, const BExprP& where,
+                                     const std::vector<std::pair<int, BExprP>>& sets, Returner& ret, TriggerFire& fire)
+{
+    const Stmt& s = *p.stmt;
+    const View* v = p.engine->st->view(rel_key(t.schema, t.name));
+    LOGOS_TRY(auto plan, b.bind_query(*v->query));
+    Rows all(types_of(t));
+    LOGOS_TRY(bool ok, run(*plan, ctx, [&](RowRef r) -> Expected<bool> {
+        LOGOS_TRY(uint32_t n, all.append(r));
+        (void)n;
+        return true;
+    }));
+    (void)ok;
+    Rows done(types_of(t));
+    Row r(t.cols.size()), nr(t.cols.size());
+    for (size_t i = 0; i < all.size(); i++) {
+        if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+        all.decode(i, r);
+        if (where) {
+            LOGOS_TRY(bool hit, eval_pred(*where, r, ctx));
+            if (!hit) continue;
+        }
+        if (s.kind == SK::delete_) {
+            LOGOS_TRY(bool go, fire.before_row(&r, nullptr, 'i'));
+            if (!go) continue;
+            LOGOS_TRY(uint32_t n, done.append(r));
+            (void)n;
+            continue;
+        }
+        nr = r;
+        for (const auto& [c, e]: sets) {
+            LOGOS_TRY(nr[size_t(c)], eval(*e, r, ctx));
+        }
+        LOGOS_TRY(bool go, fire.before_row(&r, &nr, 'i'));
+        if (!go) continue;
+        LOGOS_TRY(uint32_t n, done.append(nr));
+        (void)n;
+    }
+    for (size_t i = 0; i < done.size(); i++) {
+        done.decode(i, r);
+        LOGOS_TRY_VOID(ret.add(p, r, ctx));
+    }
+    p.changes = int64_t(done.size());
+    return fire.statement('a');
+}
+
+// F5: the rows a statement writes as it read them: a BEFORE ROW trigger's
+// statements changed or removed one (PostgreSQL's TM_SelfModified by a
+// later command): 27000.
+Expected<void> rows_unchanged(Storage& st, const Table& t, const std::vector<int64_t>& ids, const Rows& olds, bool del)
+{
+    LOGOS_TRY(auto now, st.read(t, ids));
+    bool same = now.second.size() == ids.size();
+    if (same) {
+        std::unordered_map<int64_t, size_t> at;
+        for (size_t i = 0; i < now.second.size(); i++) at.emplace(now.second[i], i);
+        for (size_t i = 0; i < ids.size() && same; i++) {
+            auto it = at.find(ids[i]);
+            if (it == at.end()) {
+                same = false;
+                break;
+            }
+            for (size_t c = 0; c < t.cols.size() && same; c++) {
+                const Value a = olds.cell(i, c), b = now.first.cell(it->second, c);
+                same = a.null == b.null && (a.null || compare(a, b) == 0);
+            }
+        }
+    }
+    if (same) return {};
+    // ExecUpdate's or ExecDelete's words; a row changed before its own
+    // triggers fired, GetTupleForTrigger's ("updated", a DELETE's too).
+    return sql_error_detail_hint("27000", std::format("tuple to be {} was already modified by an operation triggered by the current command",
+                                                      del ? "deleted" : "updated"),
+                                 "", "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.");
 }
 
 Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
 {
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
-    auto t = st.table(st.resolve(s.schema, s.name));
+    const auto key = st.resolve(s.schema, s.name);
+    auto t = st.table(key);
+    bool instead = false;   // F5: a view's, its INSTEAD OF triggers' rows
+    if (!t && (s.kind == SK::update || s.kind == SK::delete_)) {
+        LOGOS_TRY(t, instead_target(st, key, s.kind == SK::update ? ast::TrigUpdate : ast::TrigDelete));
+        instead = bool(t);
+    }
     if (!t) return no_dml_target(st, s);
     Binder b(st, p.plan_pool, p.param_types);
     BExprP where;
@@ -2597,6 +4026,14 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
     LOGOS_TRY(auto checks, b.bind_checks(*t));
     if (p.describing) return {};
     LOGOS_TRY_VOID(settle_params(p));
+
+    // F5: the table's triggers.
+    std::vector<int> set_cols;
+    for (const auto& x: sets) set_cols.push_back(x.first);
+    TriggerFire fire(p, ctx, *t, s.kind == SK::update ? ast::TrigUpdate : ast::TrigDelete, std::move(set_cols));
+    LOGOS_TRY_VOID(fire.statement('b'));
+    const bool br = fire.any('b', true);
+    if (instead) return instead_update_delete(p, ctx, b, *t, where, sets, ret, fire);
 
     // The table read first (the statement writes to it): the rows an index
     // finds by WHERE's equalities (C5), else the table whole; the rows hit,
@@ -2643,6 +4080,7 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
     bool keep_needed = false;
     for (const auto& u: t->uniques) keep_needed |= !u.ctr;
     Row r(t->cols.size()), nr(t->cols.size());
+    bool fired = false;   // a BEFORE ROW trigger ran
     for (size_t i = 0; i < all.size(); i++) {
         if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
         all.decode(i, r);
@@ -2657,19 +4095,51 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
             }
             continue;
         }
-        ids.push_back(all_ids[i]);
-        LOGOS_TRY(uint32_t n1, olds.append(r));
-        (void)n1;
-        if (s.kind == SK::delete_) continue;
+        if (br && fired) {
+            // F5: a row an earlier row's triggers changed (GetTupleForTrigger's 27000).
+            Rows one(types);
+            LOGOS_TRY(uint32_t n0, one.append(r));
+            (void)n0;
+            LOGOS_TRY_VOID(rows_unchanged(st, *t, {all_ids[i]}, one, false));
+        }
+        fired = br;
+        if (s.kind == SK::delete_) {
+            // F5: BEFORE ROW triggers; NULL keeps the row.
+            if (br) {
+                LOGOS_TRY(bool go, fire.before_row(&r, nullptr));
+                if (!go) continue;
+            }
+            ids.push_back(all_ids[i]);
+            LOGOS_TRY(uint32_t n1, olds.append(r));
+            (void)n1;
+            continue;
+        }
         nr = r;
         for (const auto& [c, e]: sets) {
             LOGOS_TRY(nr[size_t(c)], eval(*e, r, ctx));
         }
+        // F5: BEFORE ROW triggers, before the row's constraints; NULL keeps the row as it is.
+        if (br) {
+            LOGOS_TRY(bool go, fire.before_row(&r, &nr));
+            if (!go) {
+                if (keep_needed) {
+                    LOGOS_TRY(uint32_t n, kept.append(r));
+                    (void)n;
+                }
+                continue;
+            }
+        }
+        ids.push_back(all_ids[i]);
+        LOGOS_TRY(uint32_t n1, olds.append(r));
+        (void)n1;
         LOGOS_TRY_VOID(check_row(*t, nr, checks, ctx));
         LOGOS_TRY(uint32_t n2, news.append(nr));
         (void)n2;
     }
 
+    if (br && !ids.empty()) {
+        LOGOS_TRY_VOID(rows_unchanged(st, *t, ids, olds, s.kind == SK::delete_));
+    }
     if (s.kind == SK::delete_) {
         // RETURNING before the writes (Q-R4): its subqueries read the table
         // as the statement found it (PostgreSQL's snapshot), not as the
@@ -2684,70 +4154,29 @@ Expected<void> run_update_delete(Prepared& p, Ctx& ctx)
             LOGOS_TRY_VOID(st.remove(*t, ids[i], r));
         }
         p.changes = int64_t(ids.size());
-        return {};
+        // FK1: the rows removed referenced by none (NO ACTION: at the
+        // statement's end, so a key removed and not there again).
+        LOGOS_TRY_VOID(fk_check_parent(st, *t, olds, nullptr, ctx, &p));
+        LOGOS_TRY_VOID(fire.after_rows(&olds, nullptr));
+        return fire.statement('a');
     }
 
-    // Unique keys over the state after the update: the changed rows' new keys
-    // among themselves, and against the rows not changed (by the index, or
-    // the rows kept by the scan).
-    std::unordered_set<int64_t> changed_ids(ids.begin(), ids.end());
-    for (const auto& u: t->uniques) {
-        RowSet set = key_set(*t, u);
-        if (!u.ctr) {
-            for (size_t i = 0; i < kept.size(); i++) {
-                kept.decode(i, r);
-                if (auto k = key_of(u, r)) {
-                    LOGOS_TRY(bool fresh, set.insert(*k));
-                    (void)fresh;
-                }
-            }
-        }
-        for (size_t i = 0; i < news.size(); i++) {
+    // Unique keys over the state after the update, RETURNING before the
+    // writes (Q-R4), the writes (write_updates).
+    LOGOS_TRY_VOID(write_updates(st, *t, ids, olds, news, &kept, ctx, [&]() -> Expected<void> {
+        for (size_t i = 0; i < ids.size(); i++) {
             news.decode(i, nr);
-            if (auto k = key_of(u, nr)) {
-                LOGOS_TRY(bool fresh, set.insert(*k));
-                if (!fresh) return duplicate(*t, u, nr);
-                if (u.ctr) {
-                    LOGOS_TRY(auto found, st.lookup(u.ctr, *k));
-                    for (auto x: found) {
-                        if (!changed_ids.contains(x)) return duplicate(*t, u, nr);
-                    }
-                }
-            }
+            LOGOS_TRY_VOID(ret.add(p, nr, ctx));
         }
-    }
-    // RETURNING before the writes (Q-R4), as DELETE's.
-    for (size_t i = 0; i < ids.size(); i++) {
-        news.decode(i, nr);
-        LOGOS_TRY_VOID(ret.add(p, nr, ctx));
-    }
-    // Rows whose RID changes (a clustered table's key) are removed first, then
-    // inserted: one moving onto another's old key finds it gone (T-f).
-    std::vector<uint8_t> moved(ids.size());
-    for (size_t i = 0; i < ids.size(); i++) {
-        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
-        olds.decode(i, r);
-        news.decode(i, nr);
-        if (st.moves(*t, r, nr)) {
-            moved[i] = 1;
-            LOGOS_TRY_VOID(st.remove(*t, ids[i], r));
-        }
-    }
-    for (size_t i = 0; i < ids.size(); i++) {
-        if (ctx.due_write()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
-        olds.decode(i, r);
-        news.decode(i, nr);
-        if (moved[i]) {
-            LOGOS_TRY(const int64_t id, st.insert(*t, nr));
-            (void)id;
-        }
-        else {
-            LOGOS_TRY(const int64_t id, st.update(*t, ids[i], nr, r));
-            (void)id;
-        }
-    }
+        return {};
+    }));
     p.changes = int64_t(ids.size());
-    return {};
+    // FK1: the new keys referencing (a row whose key did not change is not
+    // checked), the old keys referenced.
+    LOGOS_TRY_VOID(fk_check_children(st, *t, news, &olds, ctx));
+    LOGOS_TRY_VOID(fk_check_parent(st, *t, olds, &news, ctx, &p));
+    LOGOS_TRY_VOID(fire.after_rows(&olds, &news));
+    return fire.statement('a');
 }
 
 // An identifier as SQL text: quoted when it is not a plain lower-case name.
@@ -3091,6 +4520,39 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
             lost_defaults.emplace_back(t, attnum);
         }
     }
+    // FK1: the foreign keys of tables not dropped that reference a table
+    // dropped, or the unique index their key is: (the child's key, the
+    // foreign key's name, its OID, its line).
+    struct LostFk {
+        std::string child;
+        std::string name;
+        uint64_t oid;
+        std::string line;
+    };
+    std::vector<LostFk> lost_fks;
+    auto dropped_key = [&](const Table& t) { return std::find(keys.begin(), keys.end(), rel_key(t.schema, t.name)) != keys.end(); };
+    for (const auto& key: keys) {
+        std::shared_ptr<const Table> parent;
+        const Index* ix = st.index(key);
+        if (ix && ix->unique) parent = st.table(ix->table);
+        else if (!ix) parent = st.table(key);
+        if (!parent) continue;
+        for (const auto& [child, fk]: st.referencing(parent->oid)) {
+            if (dropped_key(*child)) continue;
+            if (ix) {
+                auto tg = fk_target(st, *child, *fk);
+                if (!tg || tg->key->name != ix->name) continue;
+            }
+            if (std::ranges::any_of(lost_fks, [&](const LostFk& l) { return l.oid == fk->oid; })) continue;
+            const auto line = std::format("constraint {} on {} depends on {}", fk->name, described(st, rel_key(child->schema, child->name)),
+                                          ix ? "index " + ix->name : described(st, rel_key(parent->schema, parent->name)));
+            if (!cascade && !refused) {
+                refused = std::format("cannot drop {} {} because other objects depend on it", kind, ix ? ix->name : parent->name);
+            }
+            if (!cascade) why.emplace_back(fk->oid, line);
+            lost_fks.push_back(LostFk{rel_key(child->schema, child->name), fk->name, fk->oid, line});
+        }
+    }
     if (refused) {
         std::ranges::sort(why);
         std::string detail;
@@ -3112,6 +4574,10 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
                 }
             }
         }
+        for (const auto& l: lost_fks) {
+            auto c = st.table(l.child);
+            named.emplace_back(l.oid, std::format("constraint {} on table {}", l.name, c ? c->name : l.child));
+        }
         std::ranges::sort(named);
         for (auto& [oid, d]: named) dropped->push_back(std::move(d));
         for (const auto& [t, attnum]: lost_defaults) {
@@ -3124,6 +4590,9 @@ Expected<void> drop_relations(Storage& st, const std::vector<std::string>& keys,
         LOGOS_TRY_VOID(alter_by_text(st, *now, std::format("ALTER TABLE {}.{} ALTER COLUMN {} DROP DEFAULT",
                                                            sql_ident(st.schema_name(now->schema)), sql_ident(now->name),
                                                            sql_ident(column_named(*now, attnum)))));
+    }
+    for (const auto& l: lost_fks) {
+        LOGOS_TRY_VOID(st.drop_fkey(l.child, l.name));
     }
     std::ranges::sort(readers, std::greater<>{}, [](const auto& d) { return d.second; });
     for (const auto& d: readers) {
@@ -3181,6 +4650,14 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
         case SK::create_sequence: return "CREATE SEQUENCE";
         case SK::alter_sequence: return "ALTER SEQUENCE";
         case SK::drop_sequence: return "DROP SEQUENCE";
+        case SK::create_function: return s.fn && s.fn->kind == 'p' ? "CREATE PROCEDURE" : "CREATE FUNCTION";
+        case SK::create_trigger: return "CREATE TRIGGER";
+        case SK::drop_trigger: return "DROP TRIGGER";
+        case SK::alter_trigger: return "ALTER TRIGGER";
+        case SK::drop_function: return s.object_kind == "procedure" ? "DROP PROCEDURE" : s.object_kind == "routine" ? "DROP ROUTINE" : "DROP FUNCTION";
+        case SK::alter_function: return s.object_kind == "procedure" ? "ALTER PROCEDURE" : s.object_kind == "routine" ? "ALTER ROUTINE" : "ALTER FUNCTION";
+        case SK::call: return "CALL";
+        case SK::do_block: return "DO";
         case SK::begin: {
             // START TRANSACTION's own tag (PostgreSQL's; S-R12).
             const auto w = s.text.find_first_not_of(" \t\r\n");
@@ -3189,7 +4666,10 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
                                       [](char a, char b) { return (a | 0x20) == b; });
             return start ? "START TRANSACTION" : "BEGIN";
         }
-        case SK::commit: return was_aborted ? "ROLLBACK" : "COMMIT";
+        case SK::commit:
+            // PREPARE TRANSACTION never prepares (none here): rolled back.
+            if (s.object_kind == "prepare") return "ROLLBACK";
+            return was_aborted ? "ROLLBACK" : "COMMIT";
         case SK::rollback: return "ROLLBACK";
         case SK::savepoint: return "SAVEPOINT";
         case SK::rollback_to: return "ROLLBACK";
@@ -3225,6 +4705,7 @@ std::string command_tag(const Stmt& s, int64_t changes, int64_t rows, bool was_a
             return w;
         }
         case SK::set_transaction: return "SET";
+        case SK::set_constraints: return "SET CONSTRAINTS";
     }
     return "";
 }
@@ -3259,6 +4740,12 @@ Expected<void> discard_temp(Storage& st)
     if (t->name.empty()) return {};
     const auto oid = st.schema_oid(t->name);
     if (!oid) return {};
+    // The temporary functions (of temporary objects) first.
+    for (const auto& f: st.contents().functions) {
+        if (Storage::is_temp_id(f->oid)) {
+            LOGOS_TRY_VOID(st.drop_function(f->oid));
+        }
+    }
     LOGOS_TRY_VOID(drop_relations(st, st.relations_in(*oid), true, "schema", nullptr, true));
     return st.drop_schema(t->name);
 }
@@ -3294,6 +4781,22 @@ Expected<void> on_commit_actions(Storage& st)
     const auto t = st.temp();
     if (!t) return {};
     if (!t->on_commit.empty()) rekey_on_commit(st, *t);
+    // K-R2: a table emptied referenced by one that is not (heap_truncate_check_FKs).
+    std::unordered_set<uint64_t> emptied;
+    for (const auto& [k, a]: t->on_commit) {
+        if (a.what == TempSchema::OnCommit::delete_rows) emptied.insert(a.rid);
+    }
+    for (const auto& [k, a]: t->on_commit) {
+        if (a.what != TempSchema::OnCommit::delete_rows) continue;
+        auto tab = st.table(k);
+        if (!tab || tab->oid != a.rid) continue;
+        for (const auto& [child, fk]: st.referencing(tab->oid)) {
+            if (emptied.contains(child->oid)) continue;
+            return sql_error_detail("0A000", "unsupported ON COMMIT and foreign key combination",
+                                    std::format("Table \"{}\" references \"{}\", but they do not have the same ON COMMIT setting.",
+                                                child->name, tab->name));
+        }
+    }
     for (auto it = t->on_commit.begin(); it != t->on_commit.end();) {
         auto tab = st.table(it->first);
         if (!tab || tab->oid != it->second.rid) {
@@ -3322,6 +4825,19 @@ void forget_rolled_back(Storage& st)
 Expected<void> reset_all(Engine& e, bool user);
 
 // DROP of another kind's relation: PostgreSQL's hint of the right DROP.
+// A DROP of a relation not there: PostgreSQL's message names the relation
+// alone, or a named schema not there (3F000; pg_temp is there once the
+// session made its temporary schema). T-R1.
+std::pair<std::string, const char*> drop_missing(const Storage& st, const char* kind, std::string_view schema,
+                                                 std::string_view name, const char* code)
+{
+    const bool there = schema == "pg_temp" ? st.temp() && !st.temp()->name.empty() : bool(st.schema_oid(schema));
+    if (!schema.empty() && !there) {
+        return {std::format("schema \"{}\" does not exist", schema), "3F000"};
+    }
+    return {std::format("{} \"{}\" does not exist", kind, name), code};
+}
+
 std::string drop_hint(const Storage& st, const std::string& key)
 {
     if (st.table(key)) return "Use DROP TABLE to remove a table.";
@@ -3435,11 +4951,2439 @@ Expected<void> alter_sequence(Prepared& p)
     return change_sequence(st, key, *old, s.seq);
 }
 
+// A foreign key's column not in its table: a system column's own error
+// (transformColumnNameList), else "does not exist".
+Unexpected fk_missing_column(const std::string& c)
+{
+    static constexpr std::string_view system[] = {"tableoid", "ctid", "xmin", "cmin", "xmax", "cmax"};
+    if (std::ranges::find(system, c) != std::end(system)) return sql_error("0A000", "system columns cannot be used in foreign keys");
+    return sql_error("42703", std::format("column \"{}\" referenced in foreign key constraint does not exist", c));
+}
+
+// FK1: the foreign keys `defs` of the table `key` made (CREATE TABLE's,
+// ALTER TABLE ADD's): the parent resolved, its key found, the types
+// compared; `check_rows`: the table's rows checked (ALTER TABLE ADD without
+// NOT VALID).
+Expected<void> create_fkeys(Storage& st, const std::string& key, const std::vector<ast::FkDef>& defs, bool check_rows, Ctx& ctx)
+{
+    for (const auto& d: defs) {
+        auto t = st.table(key);
+        // The parent: by the search path; the table being made is one too.
+        const auto pkey = st.resolve(d.schema, d.table);
+        std::shared_ptr<const Table> parent = st.table(pkey);
+        if (!parent) {
+            if (!pkey.empty()) return sql_error("42809", std::format("referenced relation \"{}\" is not a table", d.table));
+            return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(d.schema, d.table)));
+        }
+        const bool tmp = st.temporary(key);
+        if (tmp != st.temporary(pkey)) {
+            return sql_error("42P16", tmp ? "constraints on temporary tables may reference only temporary tables"
+                                                      : "constraints on permanent tables may reference only permanent tables");
+        }
+        ForeignKey fk;
+        std::vector<int> cols, pcols;
+        for (const auto& c: d.cols) {
+            const int i = t->find(c);
+            if (i < 0) return fk_missing_column(c);
+            cols.push_back(i);
+        }
+        if (d.parent_cols.empty()) {
+            // Its primary key.
+            const auto pk = std::ranges::find_if(parent->uniques, [](const UniqueKey& u) { return u.primary; });
+            if (pk == parent->uniques.end()) {
+                return sql_error("42704", std::format("there is no primary key for referenced table \"{}\"", parent->name));
+            }
+            pcols = pk->cols;
+        }
+        else {
+            for (const auto& c: d.parent_cols) {
+                const int i = parent->find(c);
+                if (i < 0) return fk_missing_column(c);
+                if (std::ranges::find(pcols, i) != pcols.end()) {
+                    return sql_error("42830", "foreign key referenced-columns list must not contain duplicates");
+                }
+                pcols.push_back(i);
+            }
+        }
+        // A unique key of the parent of exactly those columns (any order),
+        // before the counts (transformFkeyCheckAttrs, then the count's 42830).
+        if (!d.parent_cols.empty() && std::ranges::none_of(parent->uniques, [&](const UniqueKey& u) {
+                return u.cols.size() == pcols.size() && std::ranges::all_of(pcols, [&](int c) { return std::ranges::find(u.cols, c) != u.cols.end(); });
+            })) {
+            return sql_error("42830", std::format("there is no unique constraint matching given keys for referenced table \"{}\"", parent->name));
+        }
+        if (cols.size() != pcols.size()) {
+            return sql_error("42830", "number of referencing and referenced columns for foreign key disagree");
+        }
+        for (size_t i = 0; i < cols.size(); i++) {
+            fk.cols.push_back(attnum_of(*t, size_t(cols[i])));
+            fk.parent_cols.push_back(attnum_of(*parent, size_t(pcols[i])));
+        }
+        for (const auto& c: d.delete_set_cols) {
+            const int i = t->find(c);
+            if (i < 0) return fk_missing_column(c);
+            // validateFkOnDeleteSetColumns
+            if (std::ranges::find(cols, i) == cols.end()) {
+                return sql_error("42P10", std::format("column \"{}\" referenced in ON DELETE SET action must be part of foreign key", c));
+            }
+            if (std::ranges::find(fk.delete_set_cols, attnum_of(*t, size_t(i))) == fk.delete_set_cols.end()) {
+                fk.delete_set_cols.push_back(attnum_of(*t, size_t(i)));
+            }
+        }
+        fk.parent = parent->oid;
+        fk.match = d.match;
+        fk.on_delete = d.on_delete;
+        fk.on_update = d.on_update;
+        fk.deferrable = d.deferrable;
+        fk.deferred = d.deferred;
+        // NOT ENFORCED is never valid; a new table's key is valid whatever
+        // NOT VALID says (transformFKConstraints).
+        fk.enforced = !d.not_enforced;
+        fk.validated = fk.enforced && (!check_rows || !d.not_valid);
+        // The name: given, or <table>_<columns>_fkey (ChooseForeignKeyConstraintNameAddition).
+        auto taken = [&](const std::string& n) {
+            return std::ranges::any_of(t->checks, [&](const Table::Check& x) { return x.name == n; })
+                || std::ranges::any_of(t->uniques, [&](const UniqueKey& x) { return x.name == n; })
+                || std::ranges::any_of(t->fkeys, [&](const ForeignKey& x) { return x.name == n; });
+        };
+        fk.name = d.name;
+        if (!fk.name.empty() && taken(fk.name)) {
+            return sql_error("42710", std::format("constraint \"{}\" for relation \"{}\" already exists", fk.name, t->name));
+        }
+        if (fk.name.empty()) {
+            std::string joined;
+            for (const auto& c: d.cols) joined += (joined.empty() ? "" : "_") + c;
+            fk.name = choose_name(t->name, joined, "fkey", taken);
+        }
+        // A unique key of the parent of those columns (any order), and
+        // comparable types.
+        t->fkeys.push_back(fk);   // (a copy: fk_target reads it)
+        auto tg = fk_target(st, *t, t->fkeys.back());
+        t->fkeys.pop_back();
+        if (!tg) {
+            return sql_error("42830", std::format("there is no unique constraint matching given keys for referenced table \"{}\"", parent->name));
+        }
+        for (size_t i = 0; i < cols.size(); i++) {
+            const SqlType a = t->cols[size_t(cols[i])].type, b = parent->cols[size_t(pcols[i])].type;
+            if (!fk_comparable(a, b)) {
+                return sql_error_detail("42804", std::format("foreign key constraint \"{}\" cannot be implemented", fk.name),
+                                        std::format("Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of "
+                                                    "incompatible types: {} and {}.", t->cols[size_t(cols[i])].name,
+                                                    parent->cols[size_t(pcols[i])].name,
+                                                    // format_type_be's: no modifier
+                                                    type_name(SqlType{a.id, -1, a.elem}), type_name(SqlType{b.id, -1, b.elem})));
+            }
+        }
+        // The table's rows (ALTER TABLE ADD): each references a parent row.
+        if (check_rows && fk.validated) {
+            Table probe = *t;
+            probe.fkeys = {fk};
+            LOGOS_TRY(auto all, st.read(*t));
+            LOGOS_TRY_VOID(fk_check_children(st, probe, all.first, nullptr, ctx, true));
+        }
+        fk.sql = std::format("ALTER TABLE {}.{} ADD CONSTRAINT {} {}", sql_ident(st.schema_name(t->schema)), sql_ident(t->name),
+                             sql_ident(fk.name), fk_definition(st, *t, fk));
+        LOGOS_TRY_VOID(st.create_fkey(key, std::move(fk)));
+    }
+    return {};
+}
+
+// FK3: PostgreSQL's CheckTableNotInUse: a table a deferred check is kept on
+// (a child's new key: the child; a parent's old key: the parent) is not
+// altered, truncated or dropped (55006).
+Expected<void> not_in_use(Prepared& p, const Table& t, std::string_view what)
+{
+    // F5: a statement on it running its triggers (PostgreSQL's CheckTableNotInUse).
+    if (std::ranges::find(p.engine->busy, t.oid) != p.engine->busy.end()) {
+        return sql_error("55006", std::format("cannot {} \"{}\" because it is being used by active queries in this session", what, t.name));
+    }
+    const auto& d = p.engine->fk_defer;
+    if (d.pending.empty()) return {};
+    auto& st = *p.engine->st;
+    for (const auto& [at, keys]: d.pending) {
+        const auto [oid, side, sub] = at;
+        for (const auto& c: st.contents().tables) {
+            for (const auto& fk: c->fkeys) {
+                if (fk.oid != oid || (side == 'c' ? c->oid : fk.parent) != t.oid) continue;
+                return sql_error("55006", std::format("cannot {} \"{}\" because it has pending trigger events", what, t.name));
+            }
+        }
+    }
+    return {};
+}
+
+// FK1: ALTER TABLE ADD CONSTRAINT, DROP CONSTRAINT, VALIDATE CONSTRAINT
+// (foreign keys; the table's own keys and checks are its SQL's).
+Expected<void> alter_constraint(Prepared& p, const std::string& key, Ctx& ctx)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    auto t = st.table(key);
+    if (s.alter_op == "add_constraint") {
+        if (!s.unique_keys.empty() || !s.checks.empty()) {
+            return sql_error("0A000", "ALTER TABLE ADD PRIMARY KEY, UNIQUE or CHECK is not supported yet: use CREATE UNIQUE INDEX");
+        }
+        return create_fkeys(st, key, s.fkeys, true, ctx);
+    }
+    const auto fk = std::ranges::find(t->fkeys, s.column, &ForeignKey::name);
+    const bool other = std::ranges::any_of(t->checks, [&](const Table::Check& x) { return x.name == s.column; })
+                    || std::ranges::any_of(t->uniques, [&](const UniqueKey& x) { return x.name == s.column && !st.index(rel_key(t->schema, x.name)); });
+    if (fk == t->fkeys.end()) {
+        if (other && s.alter_op == "validate_constraint") return {};   // always valid
+        if (other && s.alter_op == "alter_constraint_inherit") {
+            return sql_error("42809", std::format("constraint \"{}\" of relation \"{}\" is not a not-null constraint", s.column, t->name));
+        }
+        if (other && s.alter_op == "alter_constraint" && s.fkeys.at(0).alter_deferrability) {
+            return sql_error("42809", std::format("constraint \"{}\" of relation \"{}\" is not a foreign key constraint", s.column, t->name));
+        }
+        if (other && s.alter_op == "alter_constraint" && s.fkeys.at(0).alter_enforceability) {
+            const bool check = std::ranges::any_of(t->checks, [&](const Table::Check& x) { return x.name == s.column; });
+            if (check) return sql_error("0A000", "ALTER CONSTRAINT ... [NOT] ENFORCED of a check constraint is not supported yet");
+            return sql_error_detail_hint("42809", std::format("cannot alter enforceability of constraint \"{}\" of relation \"{}\"", s.column, t->name),
+                                         "", "Only foreign key and check constraints can change enforceability.");
+        }
+        if (other && s.alter_op == "alter_constraint") return {};
+        if (other && s.alter_op == "drop_constraint" && std::ranges::any_of(t->checks, [&](const Table::Check& x) { return x.name == s.column; })) {
+            LOGOS_TRY_VOID(not_in_use(p, *t, "ALTER TABLE"));
+            return alter_by_text(st, *t, s.text);   // K-R5: a CHECK's
+        }
+        if (other) return sql_error("0A000", "ALTER TABLE DROP CONSTRAINT of a key is not supported yet");
+        if (s.column_if) {
+            notice(p, "00000", std::format("constraint \"{}\" of relation \"{}\" does not exist, skipping", s.column, t->name));
+            return {};
+        }
+        return sql_error("42704", std::format("constraint \"{}\" of relation \"{}\" does not exist", s.column, t->name));
+    }
+    if (s.alter_op == "drop_constraint") {
+        // The referenced table is altered too (its triggers, PostgreSQL's).
+        if (auto parent = st.table_of_rid(fk->parent)) {
+            LOGOS_TRY_VOID(not_in_use(p, *parent, "ALTER TABLE"));
+        }
+        return st.drop_fkey(key, s.column);
+    }
+    if (s.alter_op == "alter_constraint_inherit") {
+        return sql_error("42809", std::format("constraint \"{}\" of relation \"{}\" is not a not-null constraint", s.column, t->name));
+    }
+    if (s.alter_op == "alter_constraint") {
+        // FK3: the attributes given (PostgreSQL's ATExecAlterConstraint), the
+        // object made again (as VALIDATE's). ENFORCED again checks the rows
+        // (the key then valid); NOT ENFORCED makes it not valid.
+        const FkDef& d = s.fkeys.at(0);
+        ForeignKey v = *fk;
+        if (d.alter_deferrability) {
+            v.deferrable = d.deferrable;
+            v.deferred = d.deferred;
+        }
+        if (d.alter_enforceability && d.not_enforced == fk->enforced) {
+            v.enforced = !d.not_enforced;
+            v.validated = v.enforced;
+            if (v.enforced) {
+                Table probe = *t;
+                probe.fkeys = {v};
+                LOGOS_TRY(auto all, st.read(*t));
+                LOGOS_TRY_VOID(fk_check_children(st, probe, all.first, nullptr, ctx, true));
+            }
+        }
+        if (v.deferrable == fk->deferrable && v.deferred == fk->deferred && v.enforced == fk->enforced) return {};
+        v.sql = std::format("ALTER TABLE {}.{} ADD CONSTRAINT {} {}", sql_ident(st.schema_name(t->schema)), sql_ident(t->name),
+                            sql_ident(v.name), fk_definition(st, *t, v));
+        LOGOS_TRY_VOID(st.drop_fkey(key, v.name));
+        return st.create_fkey(key, std::move(v));
+    }
+    // VALIDATE: the rows checked, the key marked valid.
+    if (!fk->enforced) return sql_error("55000", "cannot validate NOT ENFORCED constraint");
+    if (fk->validated) return {};
+    ForeignKey v = *fk;
+    v.validated = true;
+    Table probe = *t;
+    probe.fkeys = {v};
+    LOGOS_TRY(auto all, st.read(*t));
+    LOGOS_TRY_VOID(fk_check_children(st, probe, all.first, nullptr, ctx, true));
+    v.sql = std::format("ALTER TABLE {}.{} ADD CONSTRAINT {} {}", sql_ident(st.schema_name(t->schema)), sql_ident(t->name),
+                        sql_ident(v.name), fk_definition(st, *t, v));
+    LOGOS_TRY_VOID(st.drop_fkey(key, v.name));
+    return st.create_fkey(key, std::move(v));
+}
+
+// ---- user functions (docs/sql-functions-design.md, F1)
+
+std::string write_word(const Stmt& s);
+Expected<void> run_ddl(Prepared& p, Ctx& ctx);
+bool writes(SK k);
+
+// The statements of a function's body as parsed: AS 'body''s, RETURN's
+// (SELECT expr), BEGIN ATOMIC's (RETURN expr a SELECT); `shift` the parsed
+// text's offset of the body's start.
+Expected<std::vector<StmtP>> fn_statements(const Function& f, int& shift)
+{
+    shift = 0;
+    if (f.body_kind == 'r') {
+        shift = 7;
+        return parse_sql("SELECT " + f.body);
+    }
+    if (f.body_kind == 'a') {
+        static constexpr std::string_view head = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC";
+        shift = int(head.size());
+        LOGOS_TRY(auto ss, parse_sql(std::string(head) + f.body + "END"));
+        if (ss.size() != 1 || !ss[0]->fn) return sql_error("XX000", std::format("function {}: its body is not BEGIN ATOMIC", f.name));
+        return ss[0]->fn->atomic;
+    }
+    return parse_sql(f.body);
+}
+
+// A statement's name in "... is not allowed in ..." (its tag's words).
+std::string statement_word(const Stmt& s)
+{
+    std::string t = command_tag(s, 0, 0, false);
+    while (!t.empty() && (std::isdigit(uint8_t(t.back())) || t.back() == ' ')) t.pop_back();
+    return t;
+}
+
+// `at_call`: a call's (a CREATE's check takes a write in a non-volatile
+// function: PostgreSQL's init_execution_state refuses it at the call, K-R5).
+Expected<std::shared_ptr<FnBody>> make_fn_body(Engine& e, const Function& f, bool at_call = true)
+{
+    auto b = std::make_shared<FnBody>();
+    b->version = e.st->version();
+    b->sql = f.sql;
+    b->scope.qual = f.name;
+    std::vector<SqlType> types;
+    for (const auto* a: f.call_args()) {
+        b->scope.names.emplace_back(a->name, a->type);
+        types.push_back(a->type);
+    }
+    LOGOS_TRY(auto stmts, fn_statements(f, b->shift));
+    size_t stmt_no = 0;
+    for (auto& s: stmts) {
+        stmt_no++;
+        if (!s) continue;
+        switch (s->kind) {
+            case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint: case SK::rollback_to: case SK::release:
+            case SK::prepare: case SK::execute: case SK::deallocate: case SK::declare_cursor: case SK::fetch: case SK::close_cursor:
+            case SK::copy: case SK::create_database: case SK::drop_database: case SK::alter_database: case SK::checkpoint:
+            case SK::maintenance: case SK::discard: case SK::listen: case SK::unlisten:
+                // At the call (functions.c's init_execution_state, K-R8).
+                if (!at_call) break;
+                return sql_error_fields("0A000", std::format("{} is not allowed in an SQL function", statement_word(*s)), "", "",
+                                        std::format("SQL function \"{}\" statement {}", f.name, stmt_no));
+            default: break;
+        }
+        if (at_call && s->kind != SK::select && f.volatility != 'v' && writes(s->kind)) {
+            return sql_error_fields("0A000", std::format("{} is not allowed in a non-volatile function", statement_word(*s)), "", "",
+                                    std::format("SQL function \"{}\" statement {}", f.name, stmt_no));
+        }
+        if (s->kind == SK::call && s->call && s->call->kind == ast::EK::func) {
+            // functions.c's check: a CALL's OUT arguments have nowhere to go.
+            auto [sc, n] = std::pair{std::string(), s->call->op};
+            if (auto dot = n.rfind('.'); dot != std::string::npos) sc = n.substr(0, dot), n = n.substr(dot + 1);
+            std::vector<uint64_t> schemas;
+            if (!sc.empty()) {
+                if (auto o = e.st->schema_oid(sc)) schemas.push_back(*o);
+            }
+            else {
+                schemas = e.st->search_schema_oids();
+            }
+            for (uint64_t o: schemas) {
+                for (const auto& g: e.st->functions(o, n)) {
+                    if (g->kind == 'p' && !g->ret_void) return sql_error("0A000", "calling procedures with output arguments is not supported in SQL functions");
+                }
+            }
+        }
+        auto p = std::make_shared<Prepared>();
+        p->engine = &e;
+        p->stmt = s;
+        p->text = s->text;
+        p->declared = types;
+        p->described = false;
+        b->stmts.push_back(std::move(p));
+    }
+    return b;
+}
+
+// The function's body for a call: the cached one, or one of its own.
+Expected<std::shared_ptr<FnBody>> fn_body(Engine& e, const Function& f)
+{
+    auto& bodies = e.fn_bodies[f.oid];
+    auto& slot = f.poly_key.empty() ? bodies.plain : bodies.poly[f.poly_key];
+    if (slot && !slot->busy && slot->version == e.st->version() && slot->sql == f.sql) return slot;
+    LOGOS_TRY(auto b, make_fn_body(e, f));
+    if (!slot || !slot->busy) slot = b;
+    return b;
+}
+
+// A body's statement run inside the calling statement (no statement of the
+// store begun or ended): a query's rows into p.rows (the first only when
+// `first_row`), a DML statement's changes (its RETURNING's rows).
+// A SELECT of expressions and no FROM (PostgreSQL's simple expression): its
+// one row evaluated, not run through the executor.
+bool simple_select(const Plan& p)
+{
+    return p.kind == PK::project && p.in && p.in->kind == PK::one && p.srfs.empty();
+}
+
+Expected<void> run_fn_statement(Prepared& p, std::span<const Value> args, Ctx& outer, size_t max_rows, std::vector<Value>* one)
+{
+    auto& e = *p.engine;
+    auto& st = *e.st;
+    const Stmt& s = *p.stmt;
+    p.rows.clear();
+    p.changes = 0;
+    p.run_pool.clear();
+    p.notices.clear();
+    p.params.assign(args.begin(), args.end());
+    Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
+    ctx.session = outer.session;
+    ctx.notices = outer.notices;
+    ctx.work_mem = outer.work_mem;
+    ctx.now = outer.now;
+    ctx.stmt_now = outer.stmt_now;
+    ctx.interrupt = outer.interrupt;
+    ctx.deadline = outer.deadline;
+    ctx.next_yield = outer.next_yield;
+    ctx.read_only = outer.read_only;
+    e.nested_stmts++;
+    if (s.kind != SK::set_transaction) e.pl_txn_fresh = false;
+    struct Unnest {
+        int& n;
+        ~Unnest() { n--; }
+    } unnest{e.nested_stmts};
+    auto r = [&]() -> Expected<void> {
+        if (s.kind == SK::set) {
+            // A function's SET: the session's (SET LOCAL outside a transaction
+            // block: until the outer statement's end, its implicit transaction's).
+            if (s.values.empty() && lower_ascii(s.name) == "all") return reset_all(e, false);
+            remember_session_set(e, s.name, s.local);
+            return set_setting(e, s.name, s.values);
+        }
+        if (s.kind == SK::select || s.kind == SK::show) {
+            if (!p.plan || p.version != st.version() || s.kind == SK::show) {
+                LOGOS_TRY_VOID(bind(p));
+            }
+            if (one && simple_select(*p.plan)) {
+                one->resize(p.plan->exprs.size());
+                for (size_t i = 0; i < p.plan->exprs.size(); i++) {
+                    LOGOS_TRY((*one)[i], eval(*p.plan->exprs[i], RowRef{}, ctx));
+                }
+                return {};
+            }
+            if (p.rows_plan != p.plan) {
+                p.rows = Rows(p.plan->types);
+                p.rows_plan = p.plan;
+            }
+            LOGOS_TRY(bool ok, run(*p.plan, ctx, [&](RowRef row) -> Expected<bool> {
+                LOGOS_TRY(uint32_t n, p.rows.append(row));
+                (void)n;
+                return max_rows == 0 || p.rows.size() < max_rows;
+            }));
+            (void)ok;
+            return {};
+        }
+        if (st.in_transaction()) {
+            auto ro = e.settings.find("transaction_read_only");
+            if (ro != e.settings.end() && ro->second == "on") {
+                return sql_error("25006", std::format("cannot execute {} in a read-only transaction", write_word(s)));
+            }
+        }
+        LOGOS_TRY_VOID(st.writing());
+        e.nested_wrote = true;
+        p.described = true;
+        if (s.kind == SK::insert) return run_insert(p, ctx);
+        if (s.kind == SK::update || s.kind == SK::delete_) return run_update_delete(p, ctx);
+        return run_ddl(p, ctx);
+    }();
+    if (outer.notices) {
+        for (auto& n: p.notices) outer.notices->push_back(std::move(n));
+    }
+    p.notices.clear();
+    // now() read first here is the calling statement's (its transaction's) too.
+    if (outer.now == INT64_MIN) outer.now = ctx.now;
+    if (outer.stmt_now == INT64_MIN) outer.stmt_now = ctx.stmt_now;
+    return r;
+}
+
+// PL/pgSQL's statements (docs/sql-functions-design.md, 4): a Prepared each,
+// bound again when its parameters' types change.
+struct NestedImpl final: NestedStmt {
+    std::shared_ptr<Prepared> p;
+    std::vector<SqlType> types;
+    std::vector<std::string> search_path;   // the names resolved by it: bound again when it changes
+    std::vector<Value> one;                 // a simple expression's row (run_fn_statement's)
+    bool bound{};
+};
+
+Expected<std::shared_ptr<NestedStmt>> nested_prepare_in(Engine& e, std::string_view sql)
+{
+    LOGOS_TRY(auto stmts, parse_sql(sql));
+    if (stmts.size() != 1) {
+        return sql_error("42601", stmts.empty() ? std::string("empty query") : std::string("cannot insert multiple commands into a prepared statement"));
+    }
+    auto& s = stmts[0];
+    switch (s->kind) {
+        case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint: case SK::rollback_to: case SK::release:
+            return sql_error("0A000", "transaction control in PL/pgSQL is not supported yet (docs/sql-functions-design.md, F6)");
+        case SK::prepare: case SK::execute: case SK::deallocate: case SK::declare_cursor: case SK::fetch: case SK::close_cursor:
+        case SK::copy: case SK::create_database: case SK::drop_database: case SK::alter_database: case SK::checkpoint:
+        case SK::maintenance: case SK::discard: case SK::listen: case SK::unlisten:
+            return sql_error("0A000", std::format("{} is not supported in PL/pgSQL", statement_word(*s)));
+        default: break;
+    }
+    auto n = std::make_shared<NestedImpl>();
+    n->p = std::make_shared<Prepared>();
+    n->p->engine = &e;
+    n->p->stmt = s;
+    n->p->text = std::string(sql);
+    n->p->described = false;
+    if (writes(s->kind) || s->kind == SK::call || s->kind == SK::do_block) {
+        static constexpr std::string_view words[] = {"INSERT", "UPDATE", "DELETE", "TRUNCATE TABLE", "a statement that writes"};
+        n->writes = s->kind == SK::insert ? words[0] : s->kind == SK::update ? words[1] : s->kind == SK::delete_ ? words[2]
+                  : s->kind == SK::truncate ? words[3] : words[4];
+    }
+    return n;
+}
+
+Expected<NestedResult> nested_run_in(Engine& e, NestedStmt& ns, const ParamScope* scope, std::span<const SqlType> types,
+                                     std::span<const Value> params, Ctx& ctx, size_t max_rows)
+{
+    auto& n = static_cast<NestedImpl&>(ns);
+    Prepared& p = *n.p;
+    if (const auto& path = e.st->search_path(); path != n.search_path) {
+        n.search_path = path;
+        n.bound = false;
+    }
+    if (!n.bound || !std::ranges::equal(n.types, types, [](const SqlType& a, const SqlType& b) {
+            return a.id == b.id && a.elem == b.elem && a.mod == b.mod;
+        })) {
+        n.types.assign(types.begin(), types.end());
+        p.declared = n.types;
+        p.plan.reset();
+        n.bound = true;
+    }
+    auto& st = *e.st;
+    // The stack's check is the limit; a count of calls a net under it (K-R10).
+    if (e.fn_depth >= MaxFnDepth || stack_too_deep()) return stack_depth_error();
+    const ParamScope* saved = st.param_scope;
+    st.param_scope = scope;
+    struct Restore {
+        Storage& st;
+        const ParamScope* saved;
+        ~Restore() { st.param_scope = saved; }
+    } restore{st, saved};
+    const bool binding = !p.plan;
+    n.bind_failed = false;
+    n.one.clear();
+    if (auto ran = run_fn_statement(p, params, ctx, max_rows, &n.one); !ran) {
+        n.bind_failed = binding && !p.plan;
+        return Unexpected(std::move(ran.error()));
+    }
+    NestedResult r;
+    const SK k = p.stmt->kind;
+    r.dml = k == SK::insert || k == SK::update || k == SK::delete_;
+    r.query = k == SK::select || k == SK::show || (r.dml && !p.types.empty()) || (k == SK::call && !p.types.empty());
+    if ((k == SK::select || k == SK::show) && p.plan) {
+        r.names = p.plan->names;
+        r.types = p.plan->types;
+    }
+    else {
+        r.names = p.names;
+        r.types = p.types;
+    }
+    if (!r.query && p.rows.arity() == 0) p.rows = Rows(std::span<const SqlType>{});
+    r.rows.rows = &p.rows;
+    // A simple expression's row: in `one` (run_fn_statement's fast path).
+    if (!n.one.empty()) {
+        r.rows.single = true;
+        r.rows.one = n.one;
+    }
+    r.changes = r.dml ? p.changes : p.rows.size();
+    return r;
+}
+
+Expected<std::pair<FunctionP, const ast::Expr*>> nested_callee_in(Engine& e, NestedStmt& ns, const ParamScope* scope,
+                                                                  std::span<const SqlType> types)
+{
+    auto& n = static_cast<NestedImpl&>(ns);
+    Prepared& p = *n.p;
+    if (p.stmt->kind != SK::call || !p.stmt->call) return std::pair<FunctionP, const ast::Expr*>{};
+    auto& st = *e.st;
+    const ParamScope* saved = st.param_scope;
+    st.param_scope = scope;
+    struct Restore {
+        Storage& st;
+        const ParamScope* saved;
+        ~Restore() { st.param_scope = saved; }
+    } restore{st, saved};
+    std::vector<SqlType> ts(types.begin(), types.end());
+    TextPool pool;
+    Binder b(st, pool, ts);
+    LOGOS_TRY(auto c, b.bind_call(*p.stmt->call));
+    return std::pair<FunctionP, const ast::Expr*>{c->ufn, p.stmt->call.get()};
+}
+
+// The function's statements run; the last one's rows in its Prepared.
+Expected<std::pair<std::shared_ptr<FnBody>, Prepared*>> run_fn_body(Engine& e, const Function& f, std::span<const Value> args,
+                                                                    Ctx& ctx, bool first_row)
+{
+    // The stack's check is the limit; a count of calls a net under it (K-R10).
+    if (e.fn_depth >= MaxFnDepth || stack_too_deep()) return stack_depth_error();
+    auto made = fn_body(e, f);
+    if (!made) {
+        Error err = std::move(made.error());
+        const std::string line = std::format("SQL function \"{}\"", f.name);
+        auto c = sql_context(err);
+        return sql_error_fields(sqlstate(err), sql_message(err), sql_detail(err), sql_hint(err),
+                                c.empty() ? line : c.starts_with(line) ? c : c + "\n" + line);
+    }
+    auto body = std::move(*made);
+    auto& st = *e.st;
+    const ParamScope* saved = st.param_scope;
+    body->busy = true;
+    e.fn_depth++;
+    st.param_scope = &body->scope;
+    struct Restore {
+        Storage& st;
+        const ParamScope* saved;
+        FnBody& b;
+        int& depth;
+        ~Restore()
+        {
+            st.param_scope = saved;
+            b.busy = false;
+            depth--;
+        }
+    } restore{st, saved, *body, e.fn_depth};
+    Prepared* last = nullptr;
+    for (size_t i = 0; i < body->stmts.size(); i++) {
+        auto& p = *body->stmts[i];
+        const bool is_last = i + 1 == body->stmts.size();
+        auto r = run_fn_statement(p, args, ctx, is_last && first_row ? 1 : 0, nullptr);
+        if (!r) {
+            // PostgreSQL's CONTEXT: the function and the statement.
+            Error err = std::move(r.error());
+            const std::string ctx_line = std::format("SQL function \"{}\" statement {}", f.name, i + 1);
+            auto c = sql_context(err);
+            return sql_error_fields(sqlstate(err), sql_message(err), sql_detail(err), sql_hint(err),
+                                    c.empty() ? ctx_line : c + "\n" + ctx_line);
+        }
+        last = &p;
+    }
+    return std::pair<std::shared_ptr<FnBody>, Prepared*>{body, last};
+}
+
+// A value of the body's result as the function's type (an assignment's cast).
+Expected<Value> fn_result_value(const Value& v, SqlType to, TextPool& pool)
+{
+    if (v.null) return Value::null_of(to.id);
+    if (v.type == to.id && (to.id != TypeId::array || true)) return own(v, pool);
+    LOGOS_TRY(auto c, cast(v, to, pool, true));
+    return own(c, pool);
+}
+
+// One row of the body's last statement as the function's result: a value, a record.
+Expected<Value> fn_row_value(const Function& f, const Rows& rows, size_t i, TextPool& pool)
+{
+    if (f.ret.id == TypeId::record && !f.cols.empty()) {
+        std::vector<Value> fields;
+        for (size_t c = 0; c < f.cols.size(); c++) {
+            const Value v = c < rows.arity() ? rows.cell(i, c) : Value::null_of(f.cols[c].second.id);
+            LOGOS_TRY(auto x, fn_result_value(v, f.cols[c].second, pool));
+            fields.push_back(x);
+        }
+        return Value::of_text(TypeId::record, pool.keep(make_record(fields)));
+    }
+    return fn_result_value(rows.cell(i, 0), f.ret, pool);
+}
+
+// A PL/pgSQL call: its depth counted as an SQL function's.
+template <typename Fn>
+auto pl_call(Engine& e, Fn&& fn) -> decltype(fn())
+{
+    // The stack's check is the limit; a count of calls a net under it (K-R10).
+    if (e.fn_depth >= MaxFnDepth || stack_too_deep()) return stack_depth_error();
+    e.fn_depth++;
+    struct Dec { int& d; ~Dec() { d--; } } dec{e.fn_depth};
+    return fn();
+}
+
+// F6: a call's transaction control (a nonatomic CALL's procedure's, else none).
+struct NonAtomic {
+    bool& b;
+    bool old;
+    NonAtomic(Engine& e, bool now): b(e.pl_nonatomic), old(std::exchange(e.pl_nonatomic, now)) {}
+    ~NonAtomic() { b = old; }
+};
+
+Expected<Value> call_user_function(Engine& e, const Function& f, std::span<const Value> args, Ctx& ctx)
+{
+    if (f.trigger) return not_as_trigger(f);
+    // (PostgreSQL's: a procedure's SET or SECURITY DEFINER makes its call atomic.)
+    NonAtomic na(e, e.nonatomic_call == &f && f.config.empty() && !f.definer);
+    e.nonatomic_call = nullptr;
+    if (f.language == "plpgsql") return pl_call(e, [&] { return plpgsql_call(f, args, ctx); });
+    if (f.language == "c" || f.language == "internal") return pl_call(e, [&] { return native_call(f, args, ctx); });
+    if (f.language != "sql") return sql_error("0A000", std::format("functions in language \"{}\" are not supported yet", f.language));
+    LOGOS_TRY(auto run, run_fn_body(e, f, args, ctx, !f.setof));
+    Prepared* last = run.second;
+    if (f.ret_void) return Value::of_text(TypeId::text, "");
+    if (!last || last->rows.empty() || last->rows.arity() == 0) return Value::null_of(f.ret.id);
+    return fn_row_value(f, last->rows, 0, ctx.pool);
+}
+
+// ---- F5: triggers
+
+bool TriggerFire::applies(const Trigger& tr, char timing, bool row) const
+{
+    if (!tr.fires(replica) || tr.timing != timing || tr.row != row || !(tr.events & ev)) return false;
+    // UPDATE OF: SET names one of its columns (PostgreSQL's modifiedCols).
+    if (ev == ast::TrigUpdate && !tr.update_cols.empty()) {
+        for (int16_t a: tr.update_cols) {
+            const int c = column_at(t, a);
+            if (c >= 0 && std::ranges::find(set_cols, c) != set_cols.end()) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool TriggerFire::any(char timing, bool row) const
+{
+    for (const auto& tr: t.triggers) {
+        if (applies(tr, timing, row)) return true;
+    }
+    return false;
+}
+
+Value TriggerFire::record(const Row& r)
+{
+    return Value::of_text(TypeId::record, ctx.pool.keep(make_record(r)));
+}
+
+Expected<Row> TriggerFire::row_of(const Trigger& tr, const Function& f, const Value& v)
+{
+    (void)tr;
+    if (v.type != TypeId::record) {
+        return sql_error("42804", "cannot return non-composite value from function returning composite type");
+    }
+    auto fields = record_fields(v.s);
+    if (fields.size() != t.cols.size()) {
+        // pl_exec.c's exec_stmt_return / ExecBRInsertTriggers' check.
+        // PL/pgSQL's at its exit (K-R7: its CONTEXT).
+        return sql_error_fields("42804", "returned row structure does not match the structure of the triggering table",
+                                std::format("Number of returned columns ({}) does not match expected column count ({}).", fields.size(), t.cols.size()),
+                                "", f.language == "plpgsql" ? std::format("PL/pgSQL function {}() during function exit", f.name) : std::string());
+    }
+    Row r(t.cols.size());
+    for (size_t c = 0; c < t.cols.size(); c++) {
+        const Value& x = fields[c];
+        const SqlType ct = t.cols[c].type;
+        if (x.null) r[c] = Value::null_of(ct.id);
+        else if (x.type == ct.id && x.type != TypeId::array && ct.mod < 0) r[c] = x;
+        else {
+            LOGOS_TRY(r[c], cast(x, ct, ctx.pool, true));
+        }
+    }
+    return r;
+}
+
+Expected<std::optional<Value>> TriggerFire::call(const Trigger& tr, bool row, const Value& nw, const Value& old)
+{
+    auto& st = *p.engine->st;
+    if (!shaped) {
+        std::vector<RecordField> fs;
+        for (const auto& c: t.cols) fs.push_back(RecordField{c.name, c.type});
+        row_type = SqlType{TypeId::record, record_shape(fs)};
+        schema = st.schema_name(t.schema);
+        relid = st.pg_oid(t.oid);
+        shaped = true;
+    }
+    // TG_ARGV: made once a statement.
+    Value argv;
+    if (auto a = std::ranges::find(argvs, &tr, &std::pair<const Trigger*, Value>::first); a != argvs.end()) argv = a->second;
+    else {
+        ArrayBuilder ab(TypeId::text);
+        for (const auto& x: tr.args) ab.push(Value::of_text(TypeId::text, x));
+        argv = std::move(ab).value(argv_pool);
+        argvs.emplace_back(&tr, argv);
+    }
+    static constexpr std::string_view ops[] = {"", "INSERT", "DELETE", "", "UPDATE", "", "", "", "TRUNCATE"};
+    TriggerCall c;
+    c.name = tr.name;
+    c.when = tr.timing == 'b' ? "BEFORE" : tr.timing == 'i' ? "INSTEAD OF" : "AFTER";
+    c.row = row;
+    c.op = ops[ev];
+    c.relid = relid;
+    c.table = t.name;
+    c.schema = schema;
+    c.args = &tr.args;
+    c.argv = argv;
+    c.row_type = row_type;
+    c.new_ = nw;
+    c.old_ = old;
+    if (!tr.when.empty()) {
+        // WHEN: a PL/pgSQL expression over NEW and OLD, compiled at its first firing.
+        if (!tr.when_fn->fn) {
+            auto w = std::make_shared<Function>();
+            w->name = tr.name;
+            w->language = "plpgsql";
+            w->ret = SqlType{TypeId::boolean};
+            w->ret_name = "boolean";
+            w->body = "BEGIN RETURN (" + tr.when + "); END";
+            LOGOS_TRY_VOID(function_compile(*w));
+            tr.when_fn->fn = std::move(w);
+        }
+        NonAtomic na(*p.engine, false);
+        LOGOS_TRY(auto ok, pl_call(*p.engine, [&] { return plpgsql_trigger(*tr.when_fn->fn, c, ctx); }));
+        if (ok.null || !ok.b) return std::nullopt;
+    }
+    auto f = st.function(tr.fn);
+    if (!f) return sql_error("XX000", std::format("trigger \"{}\": its function is gone", tr.name));
+    struct Depth {
+        Session* s;
+        Depth(Session* s): s(s) { if (s) s->trigger_depth++; }
+        ~Depth() { if (s) s->trigger_depth--; }
+    } depth{ctx.session};
+    NonAtomic na(*p.engine, false);
+    LOGOS_TRY(auto r, pl_call(*p.engine, [&] { return plpgsql_trigger(*f, c, ctx); }));
+    return std::optional<Value>(r);
+}
+
+Expected<void> TriggerFire::statement(char timing)
+{
+    if (t.triggers.empty()) return {};
+    for (const auto& tr: t.triggers) {
+        if (!applies(tr, timing, false)) continue;
+        LOGOS_TRY(auto r, call(tr, false, Value::null_of(TypeId::record), Value::null_of(TypeId::record)));
+        (void)r;
+    }
+    return {};
+}
+
+Expected<bool> TriggerFire::before_row(const Row* old, Row* nw, char timing)
+{
+    for (const auto& tr: t.triggers) {
+        if (!applies(tr, timing, true)) continue;
+        const Value n = nw ? record(*nw) : Value::null_of(TypeId::record);
+        const Value o = old ? record(*old) : Value::null_of(TypeId::record);
+        LOGOS_TRY(auto r, call(tr, true, n, o));
+        if (!r) continue;
+        if (r->null) return false;
+        if (nw) {
+            auto f = p.engine->st->function(tr.fn);
+            LOGOS_TRY(*nw, row_of(tr, *f, *r));
+        }
+    }
+    return true;
+}
+
+Expected<void> TriggerFire::after_rows(const Rows* olds, const Rows* news)
+{
+    if (!any('a', true)) return {};
+    const size_t n = olds ? olds->size() : news ? news->size() : 0;
+    Row o(t.cols.size()), w(t.cols.size());
+    for (size_t i = 0; i < n; i++) {
+        if (olds) olds->decode(i, o);
+        if (news) news->decode(i, w);
+        for (const auto& tr: t.triggers) {
+            if (!applies(tr, 'a', true)) continue;
+            LOGOS_TRY(auto r, call(tr, true, news ? record(w) : Value::null_of(TypeId::record),
+                                   olds ? record(o) : Value::null_of(TypeId::record)));
+            (void)r;
+        }
+    }
+    return {};
+}
+
+void TriggerFireFree::operator()(TriggerFire* f) const
+{
+    delete f;
+}
+
+ActionFire action_fire(Prepared& p, Ctx& ctx, const Table& t, bool update, std::vector<int> set_cols)
+{
+    return ActionFire(new TriggerFire(p, ctx, t, update ? ast::TrigUpdate : ast::TrigDelete, std::move(set_cols)));
+}
+
+bool action_fire_rows(const TriggerFire& f, char timing)
+{
+    return f.any(timing, true);
+}
+
+Expected<void> action_fire_statement(TriggerFire& f, char timing)
+{
+    return f.statement(timing);
+}
+
+Expected<bool> action_fire_before(TriggerFire& f, const Row& old, Row* nw)
+{
+    return f.before_row(&old, nw);
+}
+
+Expected<void> action_fire_after(TriggerFire& f, const Rows& olds, const Rows* news)
+{
+    return f.after_rows(&olds, news);
+}
+
+Expected<std::vector<std::vector<Value>>> call_user_function_rows(Engine& e, const Function& f, std::span<const Value> args, Ctx& ctx)
+{
+    NonAtomic na(e, false);
+    if (f.trigger) return not_as_trigger(f);
+    if (f.language == "plpgsql") return pl_call(e, [&] { return plpgsql_call_rows(f, args, ctx); });
+    if (f.language == "c" || f.language == "internal") return pl_call(e, [&] { return native_call_rows(f, args, ctx); });
+    if (f.language != "sql") return sql_error("0A000", std::format("functions in language \"{}\" are not supported yet", f.language));
+    LOGOS_TRY(auto run, run_fn_body(e, f, args, ctx, false));
+    Prepared* last = run.second;
+    std::vector<std::vector<Value>> out;
+    if (!last || f.ret_void) return out;
+    const Rows& rows = last->rows;
+    for (size_t i = 0; i < rows.size(); i++) {
+        std::vector<Value> row;
+        if (f.ret.id == TypeId::record && !f.cols.empty()) {
+            for (size_t c = 0; c < f.cols.size(); c++) {
+                const Value v = c < rows.arity() ? rows.cell(i, c) : Value::null_of(f.cols[c].second.id);
+                LOGOS_TRY(auto x, fn_result_value(v, f.cols[c].second, ctx.pool));
+                row.push_back(x);
+            }
+        }
+        else {
+            LOGOS_TRY(auto x, fn_result_value(rows.cell(i, 0), f.ret, ctx.pool));
+            row.push_back(x);
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+// An assignment's cast from `from` to `to` exists (check_sql_fn_retval's).
+bool fn_assignable(SqlType from, SqlType to)
+{
+    if (from.id == TypeId::unknown || implicit_cast(from, to)) return true;
+    if (is_numeric_category(from.id) && is_numeric_category(to.id)) return true;
+    if (is_string(to.id)) return true;
+    return false;
+}
+
+bool check_bodies(const Engine& e)
+{
+    auto it = e.settings.find("check_function_bodies");
+    return it == e.settings.end() || it->second == "on" || it->second == "true";
+}
+
+// A body's offset (0-based, of the parsed text) as one of the CREATE's text:
+// past the quote and the doubled quotes of an AS string.
+uint32_t body_offset(const Stmt& create, const Function& f, int shift, uint32_t off)
+{
+    const ast::FnDef& d = *create.fn;
+    const uint32_t at = off >= uint32_t(shift) ? off - uint32_t(shift) : 0;
+    if (f.body_kind == 'r') return uint32_t(d.return_pos) + at;
+    if (f.body_kind == 'a') return uint32_t(d.atomic_pos) + at;
+    const size_t rel = size_t(d.body_pos) >= size_t(create.pos) ? size_t(d.body_pos) - size_t(create.pos) : 0;
+    std::string_view raw = rel < create.text.size() ? std::string_view(create.text).substr(rel) : std::string_view();
+    if (raw.starts_with('$')) {
+        const size_t tag = raw.find('$', 1);
+        return uint32_t(d.body_pos) + uint32_t(tag == std::string_view::npos ? 0 : tag + 1) + at;
+    }
+    // '...': a quote doubled is one character of the body.
+    size_t i = 1, k = 0;
+    while (i < raw.size() && k < at) {
+        if (raw[i] == '\'' && i + 1 < raw.size() && raw[i + 1] == '\'') i++;
+        i++;
+        k++;
+    }
+    return uint32_t(d.body_pos) + uint32_t(i);
+}
+
+// CREATE FUNCTION's check of an SQL body (check_function_bodies): its
+// statements bound, the last one's columns against the result. Its errors
+// at their places in the CREATE's text; the result's mismatch with
+// PostgreSQL's CONTEXT.
+Expected<void> check_sql_body(Engine& e, const Function& f, const Stmt& create)
+{
+    auto& st = *e.st;
+    int shift = 0;
+    auto placed = [&](Error&& err) -> Unexpected {
+        const int at = sql_position(err);
+        if (at <= 0) return Unexpected(std::move(err));
+        return Unexpected(repositioned(std::move(err), body_offset(create, f, shift, uint32_t(at - 1))));
+    };
+    auto made = make_fn_body(e, f, false);
+    if (!made) {
+        // A parse error's place: fn_statements' shift.
+        shift = f.body_kind == 'r' ? 7 : f.body_kind == 'a' ? 44 : 0;
+        Error err = std::move(made.error());
+        if (sql_position(err) > 0) return placed(std::move(err));
+        // Not of a place: functions.c's context.
+        const std::string line = std::format("SQL function \"{}\"", f.name);
+        auto c = sql_context(err);
+        return sql_error_fields(sqlstate(err), sql_message(err), sql_detail(err), sql_hint(err), c.empty() ? line : c + "\n" + line);
+    }
+    auto body = std::move(*made);
+    // F7: a polymorphic function's statements are parsed only (fmgr_sql_validator's):
+    // their types are a call's.
+    if (f.polymorphic()) return {};
+    shift = body->shift;
+    const ParamScope* saved = st.param_scope;
+    st.param_scope = &body->scope;
+    struct Restore {
+        Storage& st;
+        const ParamScope* saved;
+        ~Restore() { st.param_scope = saved; }
+    } restore{st, saved};
+    std::vector<SqlType> out;
+    bool rows = false;
+    for (auto& pp: body->stmts) {
+        auto& p = *pp;
+        const SK k = p.stmt->kind;
+        if (k == SK::select) {
+            auto r = bind(p);
+            if (!r) return placed(std::move(r.error()));
+            out = p.types;
+            rows = true;
+        }
+        else if (k == SK::insert || k == SK::update || k == SK::delete_) {
+            Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
+            p.params.assign(p.declared.size(), Value{});
+            for (size_t i = 0; i < p.declared.size(); i++) p.params[i] = Value::null_of(p.declared[i].id);
+            p.param_types = p.declared;
+            p.describing = true;
+            auto r = k == SK::insert ? run_insert(p, ctx) : run_update_delete(p, ctx);
+            p.describing = false;
+            p.plan_pool.clear();
+            if (!r) return placed(std::move(r.error()));
+            rows = !p.stmt->returning.empty();
+            out = rows ? p.types : std::vector<SqlType>{};
+        }
+        else {
+            // A utility statement: not checked (PostgreSQL's checks it as it runs).
+            rows = false;
+            out.clear();
+        }
+    }
+    // An untyped literal's column is text (PostgreSQL's resolution of unknown).
+    for (auto& t: out) {
+        if (t.id == TypeId::unknown) t = SqlType{TypeId::text};
+    }
+    if (f.ret_void || (f.kind == 'p' && f.cols.empty())) return {};
+    const std::string declared = f.ret.id == TypeId::record && !f.cols.empty() && f.ret_rowtype == 0 && f.cols.size() > 1
+                                     ? std::string("record") : f.ret_name;
+    const std::string context = std::format("SQL function \"{}\"", f.name);
+    auto mismatch = [&](std::string detail) {
+        return sql_error_fields("42P13", std::format("return type mismatch in function declared to return {}", declared), detail, "", context);
+    };
+    if (!rows) return mismatch("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.");
+    if (f.ret.id == TypeId::record && !f.cols.empty()) {
+        if (out.size() == 1 && out[0].id == TypeId::record && f.cols.size() > 1) return {};   // a whole row
+        if (out.size() > f.cols.size()) return mismatch("Final statement returns too many columns.");
+        if (out.size() < f.cols.size()) return mismatch("Final statement returns too few columns.");
+        for (size_t i = 0; i < out.size(); i++) {
+            if (!fn_assignable(out[i], f.cols[i].second)) {
+                return mismatch(std::format("Final statement returns {} instead of {} at column {}.", type_name(SqlType{out[i].id, -1, out[i].elem}),
+                                            type_name(f.cols[i].second), i + 1));
+            }
+        }
+        return {};
+    }
+    if (out.size() != 1) return mismatch("Final statement must return exactly one column.");
+    if (!fn_assignable(out[0], f.ret)) return mismatch(std::format("Actual return type is {}.", type_name(SqlType{out[0].id, -1, out[0].elem})));
+    return {};
+}
+
+RowTypeLookup row_types(Storage& st)
+{
+    return [&st](std::string_view schema, std::string_view name) -> std::optional<RowTypeRef> {
+        const auto key = st.resolve(schema, name);
+        if (key.empty()) return std::nullopt;
+        auto t = st.table(key);
+        if (!t) return std::nullopt;
+        return RowTypeRef{t, st.schema_name(t->schema)};
+    };
+}
+
+// A function named by DROP or ALTER: its definition; nullptr when none (and
+// `missing` its message).
+Expected<FunctionP> find_function(Storage& st, const ast::FnRef& r, std::string_view kind, std::string& missing)
+{
+    std::vector<uint64_t> schemas;
+    if (!r.schema.empty()) {
+        auto oid = st.schema_oid(r.schema);
+        if (!oid) return sql_error("3F000", std::format("schema \"{}\" does not exist", r.schema));
+        schemas.push_back(*oid);
+    }
+    else {
+        schemas = st.search_schema_oids();
+    }
+    const std::string shown = r.schema.empty() ? r.name : r.schema + "." + r.name;
+    const char* what = kind == "procedure" ? "procedure" : kind == "routine" ? "routine" : "function";
+    if (!r.has_args) {
+        std::vector<FunctionP> all;
+        for (uint64_t sc: schemas) {
+            for (auto& f: st.functions(sc, r.name)) all.push_back(f);
+            if (!all.empty()) break;
+        }
+        if (all.empty()) {
+            missing = std::format("could not find a {} named \"{}\"", what, shown);
+            return FunctionP{};
+        }
+        if (all.size() > 1) {
+            return sql_error_detail_hint("42725", std::format("{} name \"{}\" is not unique", what, shown), "",
+                                         std::format("Specify the argument list to select the {} unambiguously.", what));
+        }
+        return all[0];
+    }
+    // The arguments' types: the IN, INOUT, VARIADIC ones (OUT ones too when all are listed so).
+    // (F7: a polymorphic pseudo-type by its code.)
+    struct Want {
+        SqlType type;
+        uint64_t rowtype{};
+        char poly{};
+    };
+    std::vector<Want> want, want_all;
+    std::string sig;
+    for (const auto& a: r.args) {
+        Want w;
+        if (const char pc = poly_code(a.type.name)) {
+            w.poly = pc;
+            w.type = SqlType{TypeId::unknown};
+        }
+        else {
+            LOGOS_TRY(auto t, function_arg_type(a.type, row_types(st)));
+            w.type = t.first;
+            w.rowtype = t.second;
+        }
+        want_all.push_back(w);
+        if (a.mode != 'o') want.push_back(w);
+        if (a.mode != 'o') {
+            sig += std::string(sig.empty() ? "" : ", ") + (w.rowtype || w.poly ? (w.poly == '*' ? std::string("\"any\"") : a.type.name) : type_name(w.type));
+        }
+    }
+    auto fits = [&](const std::vector<const Function::Arg*>& ins, const std::vector<Want>& w) {
+        if (ins.size() != w.size()) return false;
+        for (size_t i = 0; i < ins.size(); i++) {
+            if (ins[i]->poly != w[i].poly) return false;
+            if (ins[i]->type.id != w[i].type.id || ins[i]->type.elem != w[i].type.elem || ins[i]->rowtype != w[i].rowtype) return false;
+        }
+        return true;
+    };
+    // LookupFuncWithArgs: by the input arguments; a PROCEDURE's or ROUTINE's
+    // list without modes also by all its arguments, two objects found so
+    // ambiguous.
+    FunctionP by_in, by_all;
+    bool ambiguous = false;
+    for (uint64_t sc: schemas) {
+        for (auto& f: st.functions(sc, r.name)) {
+            if (fits(f->inputs(), want)) by_in = f;
+        }
+        if (by_in) break;
+    }
+    const bool modes = std::ranges::any_of(r.args, [](const auto& a) { return a.mode_given; });
+    if ((kind == "procedure" || kind == "routine") && !r.args.empty() && !modes) {
+        for (uint64_t sc: schemas) {
+            for (auto& f: st.functions(sc, r.name)) {
+                if ((kind == "routine" || f->kind == 'p') && fits(f->call_args(), want_all)) {
+                    ambiguous = ambiguous || (by_all && by_all != f);
+                    by_all = f;
+                }
+            }
+            if (by_all) break;
+        }
+    }
+    if (ambiguous || (by_in && by_all && by_in != by_all)) {
+        return sql_error("42725", std::format("{} name \"{}\" is not unique", what, shown));
+    }
+    if (by_in) return by_in;
+    if (by_all) return by_all;
+    missing = std::format("{} {}({}) does not exist", what, shown, sig);
+    return FunctionP{};
+}
+
+// getObjectDescription's name of a function: kind name(type,type).
+std::string fn_object(const Function& f)
+{
+    std::string r = std::format("{} {}(", f.kind == 'p' ? "procedure" : "function", f.name);
+    bool first = true;
+    for (const auto* a: f.inputs()) {
+        std::string tn = a->type_name;
+        std::erase(tn, '"');
+        if (tn.starts_with("public.")) tn = tn.substr(7);
+        r += (first ? "" : ",") + tn;
+        first = false;
+    }
+    return r + ")";
+}
+
+// A function as getObjectDescription names it: its schema's name when the
+// search path does not find it (K-R3: DROP SCHEMA's DETAIL and NOTICE).
+std::string fn_object_shown(Storage& st, const Function& f)
+{
+    auto r = fn_object(f);
+    const auto schema = st.schema_name(f.schema);
+    const auto& path = st.search_path();
+    if (schema != "pg_catalog" && std::ranges::find(path, schema) == path.end()) {
+        const auto at = r.find(' ') + 1;
+        r.insert(at, sql_ident(schema) + ".");
+    }
+    return r;
+}
+
+// DROP SCHEMA's objects in findDependentObjects' order (K-R3): each of its
+// own by its RID, then what outside depends on it, depth first (foreign
+// keys of other tables, views reading it), each by its RID. (what, on what).
+Expected<std::vector<std::pair<std::string, std::string>>> schema_dependents(Storage& st, const std::string& schema,
+                                                                            const std::vector<std::string>& rels,
+                                                                            const std::vector<std::shared_ptr<const Function>>& fns)
+{
+    struct Member {
+        uint64_t rid;
+        std::string key;                         // a relation's
+        std::shared_ptr<const Function> fn;      // or a function
+    };
+    std::vector<Member> members;
+    std::unordered_set<std::string> inside(rels.begin(), rels.end());
+    for (const auto& k: rels) {
+        if (auto t = st.table(k)) members.push_back({t->oid, k, {}});
+        else if (const auto* v = st.view(k)) members.push_back({v->oid, k, {}});
+        else if (auto q = st.sequence(k)) {
+            if (!q->owner) members.push_back({q->oid, k, {}});   // an owned one: its table's
+        }
+    }
+    for (const auto& f: fns) members.push_back({f->oid, {}, f});
+    std::ranges::sort(members, {}, &Member::rid);
+    std::vector<std::pair<std::string, std::string>> out;
+    std::unordered_set<uint64_t> seen;
+    std::function<Expected<void> (const std::string&, const std::string&)> deps = [&](const std::string& key, const std::string& shown) -> Expected<void> {
+        std::vector<std::tuple<uint64_t, std::string, std::string>> next;   // (rid, line's object, its key or "")
+        if (auto t = st.table(key)) {
+            for (const auto& [child, fk]: st.referencing(t->oid)) {
+                const auto ck = rel_key(child->schema, child->name);
+                if (inside.contains(ck)) continue;
+                next.emplace_back(fk->oid, std::format("constraint {} on {}", fk->name, described(st, ck)), std::string());
+            }
+        }
+        LOGOS_TRY(auto ds, st.dependents(key));
+        for (auto& [dk, rid]: ds) {
+            if (inside.contains(dk)) continue;
+            next.emplace_back(rid, described(st, dk), dk);
+        }
+        std::ranges::sort(next);
+        for (auto& [rid, what, dk]: next) {
+            if (!seen.insert(rid).second) continue;
+            out.emplace_back(what, shown);
+            if (!dk.empty()) {
+                LOGOS_TRY_VOID(deps(dk, what));
+            }
+        }
+        return {};
+    };
+    for (const auto& m: members) {
+        const auto shown = m.fn ? fn_object_shown(st, *m.fn) : described(st, m.key);
+        out.emplace_back(shown, "schema " + schema);
+        if (!m.fn) {
+            LOGOS_TRY_VOID(deps(m.key, shown));
+        }
+    }
+    return out;
+}
+
+// An SQL-standard body's objects (PostgreSQL records them for prosqlbody):
+// the relations its statements name, the sequences of nextval('name'), the
+// user functions it calls.
+Expected<std::vector<uint64_t>> body_refs(Storage& st, const Function& f)
+{
+    std::vector<uint64_t> r;
+    auto add = [&](uint64_t x) {
+        if (x && std::ranges::find(r, x) == r.end()) r.push_back(x);
+    };
+    auto rel = [&](const std::string& schema, const std::string& name) {
+        const auto key = st.resolve(schema, name);
+        if (key.empty()) return;
+        if (auto t = st.table(key)) add(t->oid);
+        else if (const auto* v = st.view(key)) add(v->oid);
+        else if (auto q = st.sequence(key)) add(q->oid);
+    };
+    const bool std_body = f.body_kind == 'r' || f.body_kind == 'a';
+    if (std_body) {
+        int shift = 0;
+        LOGOS_TRY(auto stmts, fn_statements(f, shift));
+        for (const auto& s: stmts) {
+            if (!s) continue;
+            if (s->kind == SK::insert || s->kind == SK::update || s->kind == SK::delete_) rel(s->schema, s->name);
+            if (s->query) {
+                for (const auto& [sc, n]: query_relations(*s->query)) rel(sc, n);
+            }
+        }
+    }
+    // The defaults' (every function's) and the body's: nextval('name') and
+    // its kin's sequence, the functions called.
+    std::string b = std_body ? f.body : std::string();
+    for (const auto& a: f.args) {
+        if (!a.def_sql.empty()) b += " " + a.def_sql;
+    }
+    for (size_t at = 0; (at = b.find('(', at)) != std::string::npos; at++) {
+        size_t w = at;
+        while (w > 0 && (std::isalnum(uint8_t(b[w - 1])) || b[w - 1] == '_')) w--;
+        std::string fn = b.substr(w, at - w);
+        for (auto& c: fn) c = char(std::tolower(uint8_t(c)));
+        if (fn != "nextval" && fn != "currval" && fn != "setval") continue;
+        size_t q = at + 1;
+        while (q < b.size() && std::isspace(uint8_t(b[q]))) q++;
+        if (q >= b.size() || b[q] != '\'') continue;
+        const size_t e = b.find('\'', q + 1);
+        if (e == std::string::npos) continue;
+        auto parts = name_parts(b.substr(q + 1, e - q - 1));
+        if (parts.size() == 1) rel("", parts[0]);
+        else if (parts.size() == 2) rel(parts[0], parts[1]);
+    }
+    for (const auto& [sc, n]: called_names(b)) {
+        std::vector<uint64_t> schemas;
+        if (!sc.empty()) {
+            if (auto o = st.schema_oid(sc)) schemas.push_back(*o);
+        }
+        else {
+            schemas = st.search_schema_oids();
+        }
+        for (uint64_t o: schemas) {
+            for (const auto& g: st.functions(o, n)) add(g->oid);
+        }
+    }
+    return r;
+}
+
+// The functions whose objects are gone (a CASCADE's drop of a view that one
+// named): dropped too, their names into `dropped`.
+Expected<void> drop_orphan_functions(Prepared& p, std::vector<std::string>& dropped)
+{
+    auto& st = *p.engine->st;
+    for (bool again = true; again;) {
+        again = false;
+        const auto c = st.contents();
+        std::unordered_set<uint64_t> live;
+        for (const auto& t: c.tables) live.insert(t->oid);
+        for (const auto* v: c.views) live.insert(v->oid);
+        for (const auto& q: c.sequences) live.insert(q->oid);
+        for (const auto& f: c.functions) live.insert(f->oid);
+        for (const auto& f: c.functions) {
+            const auto rts = f->rowtypes();
+            const bool gone = std::ranges::any_of(f->refs, [&](uint64_t r) { return !live.contains(r); })
+                           || std::ranges::any_of(rts, [&](uint64_t r) { return !live.contains(r); });
+            if (!gone) continue;
+            LOGOS_TRY_VOID(st.drop_function(f->oid));
+            p.engine->fn_bodies.erase(f->oid);
+            dropped.push_back(fn_object(*f));
+            again = true;
+            break;
+        }
+    }
+    return {};
+}
+
+// The functions that depend on the objects (their RIDs): dropped with CASCADE
+// (and theirs), else 2BP01 for `what` (PostgreSQL's "cannot drop table t ...").
+Expected<void> drop_dependent_functions(Prepared& p, const std::vector<uint64_t>& rids, bool cascade, const std::string& what,
+                                        std::vector<std::string>& dropped, std::string_view on = {})
+{
+    auto& st = *p.engine->st;
+    std::vector<uint64_t> todo = rids;
+    std::vector<FunctionP> deps;
+    std::string why;
+    while (!todo.empty()) {
+        const uint64_t at = todo.back();
+        todo.pop_back();
+        for (const auto& f: st.contents().functions) {
+            if (std::ranges::find(rids, f->oid) != rids.end() || std::ranges::find(deps, f) != deps.end()) continue;
+            const auto rts = f->rowtypes();
+            const bool on_type = std::ranges::find(rts, at) != rts.end();
+            if (!on_type && std::ranges::find(f->refs, at) == f->refs.end()) continue;
+            deps.push_back(f);
+            todo.push_back(f->oid);
+            if (!on.empty()) why += std::format("{}{} depends on {}", why.empty() ? "" : "\n", fn_object(*f), on_type ? "type " + std::string(on.substr(on.find(' ') + 1)) : std::string(on));
+        }
+    }
+    if (deps.empty()) return {};
+    if (!cascade) {
+        return sql_error_detail_hint("2BP01", std::format("cannot drop {} because other objects depend on it", what), why,
+                                     "Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    for (const auto& f: deps) {
+        LOGOS_TRY_VOID(st.drop_function(f->oid));
+        p.engine->fn_bodies.erase(f->oid);
+        dropped.push_back(fn_object(*f));
+    }
+    return {};
+}
+
+// A PL/pgSQL body parsed, its SQL parts' syntax checked (check_function_bodies:
+// pl_comp.c's check_sql_expr); errors at their places in the CREATE's (or DO's) text.
+// plpgsql.extra_warnings / extra_errors: 1 shadowed_variables, 2 too_many_rows,
+// 4 strict_multi_assignment.
+int pl_checks(std::string_view v)
+{
+    int r = 0;
+    std::string w;
+    auto flush = [&] {
+        if (w == "all") r |= 7;
+        else if (w == "shadowed_variables") r |= 1;
+        else if (w == "too_many_rows") r |= 2;
+        else if (w == "strict_multi_assignment") r |= 4;
+        w.clear();
+    };
+    for (char c: v) {
+        if (c == ',') flush();
+        else if (!std::isspace(uint8_t(c))) w += char(std::tolower(uint8_t(c)));
+    }
+    flush();
+    return r;
+}
+
+// pl_gram.y's shadowed_variables check: a block's variable of a name an outer
+// block (or the function's parameters) declared.
+Expected<void> pl_shadow_check(Engine& e, const Stmt& create, const Function& f, std::vector<Notice>* notices)
+{
+    auto w = show_setting(e, "plpgsql.extra_warnings");
+    auto x = show_setting(e, "plpgsql.extra_errors");
+    const bool err = x && (pl_checks(*x) & 1);
+    const bool warn = w && (pl_checks(*w) & 1);
+    if (!err && !warn) return {};
+    std::vector<std::string> names;
+    for (const auto& a: f.args) {
+        if (!a.name.empty()) names.push_back(a.name);
+    }
+    std::optional<Error> bad;
+    std::function<void (const plpgsql::Block&)> walk;
+    std::function<void (const plpgsql::Stmts&)> walk_stmts = [&](const plpgsql::Stmts& ss) {
+        for (const auto& sp: ss) {
+            if (bad) return;
+            if (sp->block) walk(*sp->block);
+            for (const auto& b: sp->branches) walk_stmts(b);
+            walk_stmts(sp->else_);
+            walk_stmts(sp->body);
+        }
+    };
+    walk = [&](const plpgsql::Block& b) {
+        const size_t mark = names.size();
+        for (const auto& d: b.decls) {
+            if (bad) return;
+            if (std::ranges::find(names, d.name) != names.end()) {
+                const std::string msg = std::format("variable \"{}\" shadows a previously defined variable", d.name);
+                const uint32_t at = body_offset(create, f, 0, d.pos);
+                if (err) {
+                    bad = sql_error_at("42712", msg, at).error();
+                    return;
+                }
+                if (notices) {
+                    Notice n{"WARNING", "42712", msg, {}};
+                    n.position = int(at) + 1;   // an error's are moved by its statement's run (one more)
+                    notices->push_back(std::move(n));
+                }
+            }
+            names.push_back(d.name);
+        }
+        walk_stmts(b.body);
+        for (const auto& h: b.handlers) walk_stmts(h.body);
+        names.resize(mark);
+    };
+    walk(*f.pl->block);
+    if (bad) return Unexpected(std::move(*bad));
+    return {};
+}
+
+Expected<void> compile_pl(Engine& e, const Stmt& create, Function& f, std::vector<Notice>* notices)
+{
+    auto placed = [&](Error&& err, uint32_t base, int shift) -> Unexpected {
+        const int at = sql_position(err);
+        if (at <= 0) return Unexpected(std::move(err));
+        const uint32_t off = base + uint32_t(std::max(0, at - 1 - shift));
+        return Unexpected(repositioned(std::move(err), body_offset(create, f, 0, off)));
+    };
+    if (auto c = function_compile(f); !c) {
+        if (auto ctx = sql_context(c.error()); ctx.find(plpgsql::CompileMark) != std::string::npos) {
+            ctx.replace(ctx.find(plpgsql::CompileMark), plpgsql::CompileMark.size(), f.name);
+            const Error& e = c.error();
+            return sql_error_fields(sqlstate(e), sql_message(e), sql_detail(e), sql_hint(e), ctx);
+        }
+        return placed(std::move(c.error()), 0, 0);
+    }
+    // pl_comp.c's plpgsql_parse_err_condition: the handlers' conditions known.
+    {
+        std::optional<std::string> unknown;
+        int unknown_line = 0;
+        auto handlers = [&](const plpgsql::Block& b) {
+            for (const auto& h: b.handlers) {
+                for (const auto& c: h.conditions) {
+                    if (!unknown && !plpgsql_condition_known(c)) unknown = c, unknown_line = h.line;
+                }
+            }
+        };
+        handlers(*f.pl->block);
+        plpgsql::for_each_stmt(*f.pl, [&](const plpgsql::Stmt& s) {
+            if (s.block) handlers(*s.block);
+        });
+        if (unknown) {
+            return sql_error_fields("42704", std::format("unrecognized exception condition \"{}\"", *unknown), "", "",
+                                    std::format("compilation of PL/pgSQL function \"{}\" near line {}", f.name, unknown_line));
+        }
+    }
+    // pl_gram.y's RETURN checks against the function's result.
+    {
+        const bool outs = std::ranges::any_of(f.args, [](const auto& a) { return a.mode == 'o' || a.mode == 'b' || a.mode == 't'; });
+        std::optional<Error> bad;
+        plpgsql::for_each_stmt(*f.pl, [&](const plpgsql::Stmt& s) {
+            if (bad) return;
+            auto fail = [&](std::string msg, uint32_t at, std::string hint = {}) {
+                bad = placed(hint.empty() ? sql_error_at("42804", std::move(msg), at + 1).error()
+                                          : with_position(sql_error_detail_hint("42804", std::move(msg), "", hint).error(), at + 1),
+                             0, 1).error();
+            };
+            const bool do_block = f.name == "inline_code_block" && create.kind == SK::do_block;
+            if (s.kind == plpgsql::Kind::return_ && s.expr.empty() && !f.setof && f.kind != 'p' && !f.ret_void && !do_block && !outs) {
+                bad = placed(sql_error_at("42601", "missing expression at or near \";\"", s.expr.pos + 1).error(), 0, 1).error();
+            }
+            else if (s.kind == plpgsql::Kind::return_ && !s.expr.empty()) {
+                if (f.setof) fail("RETURN cannot have a parameter in function returning set", s.expr.pos, "Use RETURN NEXT or RETURN QUERY.");
+                else if (f.kind == 'p') fail("RETURN cannot have a parameter in a procedure", s.expr.pos);
+                else if (f.ret_void || do_block) fail("RETURN cannot have a parameter in function returning void", s.expr.pos);
+                else if (outs) fail("RETURN cannot have a parameter in function with OUT parameters", s.expr.pos);
+            }
+            else if (s.kind == plpgsql::Kind::return_next) {
+                if (!f.setof) fail("cannot use RETURN NEXT in a non-SETOF function", s.pos);
+                else if (outs && !s.expr.empty()) fail("RETURN NEXT cannot have a parameter in function with OUT parameters", s.expr.pos);
+            }
+            else if (s.kind == plpgsql::Kind::return_query && !f.setof) {
+                fail("cannot use RETURN QUERY in a non-SETOF function", s.pos);
+            }
+        });
+        if (bad) return Unexpected(std::move(*bad));
+    }
+    LOGOS_TRY_VOID(pl_shadow_check(e, create, f, notices));
+    if (!check_bodies(e)) return {};
+    std::optional<Error> first;
+    plpgsql::for_each_text(*f.pl, [&](const plpgsql::Text& t, bool expr) {
+        if (first) return;
+        auto r = parse_sql(expr ? "SELECT " + t.sql : t.sql);
+        if (!r) {
+            first = placed(std::move(r.error()), t.pos, expr ? 7 : 0).error();
+        }
+    });
+    if (first) return Unexpected(std::move(*first));
+    return {};
+}
+
+// SAVEPOINT, ROLLBACK TO, RELEASE: the store's and the engine's state at a
+// savepoint (settings, NOTIFYs, cursors, subtransactions' numbers, deferred
+// foreign key checks); `internal`: PL/pgSQL's (F4), in an implicit transaction too.
+Expected<void> engine_savepoint(Engine& e, std::string_view name, bool internal)
+{
+    LOGOS_TRY_VOID(e.st->savepoint(name, internal));
+    e.sp_settings.push_back({std::string(name), e.settings, e.local_saved, e.local_search_path});
+    e.sp_notify.emplace_back(e.notes.size(), e.listens.size());
+    e.sp_cursors.push_back(e.cursors ? e.cursors->next_seq : 0);
+    e.sp_sub.push_back(++e.sub_seq);
+    return {};
+}
+
+Expected<void> engine_rollback_to(Engine& e, std::string_view name, bool internal)
+{
+    LOGOS_TRY_VOID(e.st->rollback_to(name, internal));
+    // The settings as at the savepoint (it stays; the later ones go).
+    auto& sps = e.sp_settings;
+    auto it = std::find_if(sps.rbegin(), sps.rend(), [&](const auto& x) { return x.name == name; });
+    if (it != sps.rend()) {
+        sps.erase(it.base(), sps.end());
+        e.settings = sps.back().settings;
+        e.local_saved = sps.back().local_saved;
+        e.local_search_path = sps.back().local_search_path;
+        e.identity_stale = true;
+        notify_rollback_to(e, sps.size() - 1);
+        if (e.sp_notify.size() > sps.size()) e.sp_notify.resize(sps.size());
+        auto& spc = e.sp_cursors;
+        if (spc.size() >= sps.size()) {
+            const uint64_t first = spc[sps.size() - 1];
+            if (e.cursors) {
+                std::erase_if(e.cursors->by_name, [&](const auto& kv) { return kv.second->seq >= first; });
+            }
+            spc.resize(sps.size());
+        }
+        // The savepoint stays, as a new subtransaction.
+        auto& sub = e.sp_sub;
+        if (sub.size() >= sps.size()) {
+            sub.resize(sps.size());
+            // Its work and its children's undone: their numbers are
+            // the savepoint's and the later ones.
+            for (auto* m: {&e.created_in, &e.truncated_in}) {
+                std::erase_if(*m, [&](const auto& kv) { return kv.second >= sub.back(); });
+            }
+            // FK3: the deferred checks of the work undone.
+            std::erase_if(e.fk_defer.pending, [&](const auto& kv) { return std::get<2>(kv.first) >= sub.back(); });
+            sub.back() = ++e.sub_seq;
+        }
+    }
+    return {};
+}
+
+Expected<void> engine_release(Engine& e, std::string_view name, bool internal)
+{
+    LOGOS_TRY_VOID(e.st->release(name, internal));
+    auto& sps = e.sp_settings;
+    auto it = std::find_if(sps.rbegin(), sps.rend(), [&](const auto& x) { return x.name == name; });
+    if (it != sps.rend()) sps.erase(std::prev(it.base()), sps.end());
+    if (e.sp_notify.size() > sps.size()) e.sp_notify.resize(sps.size());
+    if (e.sp_cursors.size() > sps.size()) e.sp_cursors.resize(sps.size());
+    auto& sub = e.sp_sub;
+    if (sub.size() > sps.size()) {
+        const uint64_t parent = sps.empty() ? e.top_sub : sub[sps.size() - 1];
+        const uint64_t first = sub[sps.size()];
+        for (auto* m: {&e.created_in, &e.truncated_in}) {
+            for (auto& [oid, at]: *m) {
+                if (at >= first) at = parent;
+            }
+        }
+        sub.resize(sps.size());
+    }
+    return {};
+}
+
+Expected<void> create_function(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    LOGOS_TRY(uint64_t schema, creation_schema(st, s, false));
+    if (Storage::is_temp_schema(st.schema_name(schema))) {
+        return sql_error("0A000", "functions in a temporary schema are not supported");
+    }
+    LOGOS_TRY(auto f, function_of_def(s, row_types(st)));
+    f->schema = schema;
+    if (f->language == "plpgsql") {
+        LOGOS_TRY_VOID(compile_pl(*p.engine, s, *f, &p.notices));
+    }
+    if (f->language == "c" || f->language == "internal") {
+        LOGOS_TRY_VOID(native_check(*f));
+        LOGOS_TRY_VOID(function_compile(*f));
+    }
+    const char* what = f->kind == 'p' ? "procedure" : "function";
+    const auto identity = function_identity(*f);
+    FunctionP old;
+    for (auto& g: st.functions(schema, f->name)) {
+        if (function_identity(*g) == identity) old = g;
+    }
+    // format_procedure's list: the types apart by "," alone.
+    std::string drop_args = function_args_text(*f, false, false, false);
+    for (size_t k = drop_args.find(", "); k != std::string::npos; k = drop_args.find(", ", k)) drop_args.erase(k + 1, 1);
+    for (size_t k = drop_args.find("VARIADIC "); k != std::string::npos; k = drop_args.find("VARIADIC ", k)) drop_args.erase(k, 9);
+    const std::string drop_hint = std::format("Use DROP {} {}({}) first.", old && old->kind == 'p' ? "PROCEDURE" : "FUNCTION", f->name, drop_args);
+    if (old) {
+        if (!s.or_replace) {
+            return sql_error("42723", std::format("{} \"{}\" already exists with same argument types", what, f->name));
+        }
+        if (old->kind != f->kind) {
+            return sql_error_detail("42809", "cannot change routine kind",
+                                    std::format("\"{}\" is a {}.", old->name, old->kind == 'p' ? "procedure" : "function"));
+        }
+        const bool same_ret = old->ret_void == f->ret_void && old->setof == f->setof && old->ret.id == f->ret.id
+                           && old->ret.elem == f->ret.elem && old->ret_rowtype == f->ret_rowtype;
+        if (!same_ret && f->kind != 'p') {
+            return sql_error_detail_hint("42P13", "cannot change return type of existing function", "", drop_hint);
+        }
+        if (f->ret.id == TypeId::record && old->ret_rowtype == 0 && f->ret_rowtype == 0 && old->ret.mod != f->ret.mod) {
+            return sql_error_detail_hint("42P13", "cannot change return type of existing function", "Row type defined by OUT parameters is different.", drop_hint);
+        }
+        const auto oi = old->inputs(), ni = f->inputs();
+        for (size_t i = 0; i < oi.size() && i < ni.size(); i++) {
+            if (!oi[i]->name.empty() && oi[i]->name != ni[i]->name) {
+                return sql_error_detail_hint("42P13", std::format("cannot change name of input parameter \"{}\"", oi[i]->name), "", drop_hint);
+            }
+        }
+        size_t od = 0, nd = 0;
+        for (const auto* a: oi) od += !a->def_sql.empty();
+        for (const auto* a: ni) nd += !a->def_sql.empty();
+        if (nd < od) return sql_error_detail_hint("42P13", "cannot remove parameter defaults from existing function", "", drop_hint);
+    }
+    if (f->window) {
+        if (old) return sql_error_detail("42809", "cannot change routine kind", std::format("\"{}\" is a function.", old->name));
+        return sql_error("0A000", "window functions in SQL are not supported");
+    }
+    if (f->body_kind == 'a') {
+        // gram.y's routine_body_stmt: queries only (transformStmt's check).
+        int shift = 0;
+        LOGOS_TRY(auto stmts, fn_statements(*f, shift));
+        for (const auto& b: stmts) {
+            if (!b || b->kind == SK::select || b->kind == SK::insert || b->kind == SK::update || b->kind == SK::delete_) continue;
+            return sql_error("0A000", std::format("{} is not yet supported in unquoted SQL function body", statement_word(*b)));
+        }
+    }
+    LOGOS_TRY(f->refs, body_refs(st, *f));
+    std::erase(f->refs, old ? old->oid : 0);
+    for (uint64_t r: f->refs) {
+        if (!old && Storage::is_temp_id(r)) {
+            // dependency.c's notice: the first temporary object.
+            std::string what = "function";
+            const auto c = st.contents();
+            for (const auto& q: c.sequences) {
+                if (q->oid == r) what = "sequence " + q->name;
+            }
+            for (const auto& t: c.tables) {
+                if (t->oid == r) what = "table " + t->name;
+            }
+            for (const auto* v: c.views) {
+                if (v->oid == r) what = "view " + v->name;
+            }
+            notice(p, "00000", std::format("function \"{}\" will be effectively temporary", f->name),
+                   std::format("It depends on temporary {}.", what));
+            break;
+        }
+    }
+    f->sql = function_sql(*f, st.schema_name(schema));
+    // Stored, then its body checked (ProcedureCreate's order: a recursive
+    // call finds it); an error undoes the statement.
+    const bool check = f->language == "sql" && check_bodies(*p.engine);
+    auto made = f;
+    if (old) {
+        f->oid = old->oid;
+        LOGOS_TRY_VOID(st.replace_function(std::move(f)));
+    }
+    else {
+        LOGOS_TRY_VOID(st.create_function(std::move(f)));
+    }
+    p.engine->fn_bodies.erase(made->oid);
+    if (check) {
+        LOGOS_TRY_VOID(check_sql_body(*p.engine, *made, s));
+    }
+    return {};
+}
+
+Expected<void> drop_function(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    std::vector<FunctionP> fns;
+    for (const auto& r: s.fn_refs) {
+        std::string missing;
+        LOGOS_TRY(auto f, find_function(st, r, s.object_kind, missing));
+        if (!f) {
+            if (s.if_exists) {
+                // IF EXISTS: "function f(integer) does not exist, skipping".
+                if (missing.starts_with("could not find a ")) {
+                    missing = std::format("{} {}() does not exist", s.object_kind, r.schema.empty() ? r.name : r.schema + "." + r.name);
+                }
+                else {
+                    // does_not_exist_skipping's: the types as written
+                    // (TypeNameListToString: the grammar's SQL types are
+                    // pg_catalog's, K-R4).
+                    auto written = [](const ast::FnArgDef& a) {
+                        static const std::map<std::string, std::string, std::less<>> sys{
+                            {"int", "int4"}, {"integer", "int4"}, {"smallint", "int2"}, {"bigint", "int8"},
+                            {"real", "float4"}, {"float", "float8"}, {"double precision", "float8"},
+                            {"decimal", "numeric"}, {"dec", "numeric"}, {"numeric", "numeric"}, {"boolean", "bool"},
+                            {"char", "bpchar"}, {"character", "bpchar"}, {"varchar", "varchar"}, {"character varying", "varchar"},
+                            {"timestamp", "timestamp"}, {"timestamp without time zone", "timestamp"},
+                            {"timestamp with time zone", "timestamptz"}, {"time", "time"}, {"time without time zone", "time"},
+                            {"time with time zone", "timetz"}, {"interval", "interval"}, {"bit", "bit"}};
+                        std::string n = a.type.name, dims;
+                        while (n.ends_with("[]")) {
+                            n.resize(n.size() - 2);
+                            dims += "[]";
+                        }
+                        if (auto it = sys.find(n); it != sys.end()) n = "pg_catalog." + it->second;
+                        else if (!a.type_schema.empty()) n = a.type_schema + "." + n;
+                        return n + dims;
+                    };
+                    std::string args;
+                    for (const auto& a: r.args) {
+                        if (a.mode == 'o') continue;
+                        args += (args.empty() ? "" : ",") + written(a);
+                    }
+                    missing = std::format("{} {}({}) does not exist", s.object_kind, r.schema.empty() ? r.name : r.schema + "." + r.name, args);
+                }
+                notice(p, "00000", missing + ", skipping");
+                continue;
+            }
+            return sql_error("42883", missing);
+        }
+        if (s.object_kind == "function" && f->kind == 'p') {
+            return sql_error("42809", std::format("{}({}) is not a function", f->name, function_args_text(*f, false, false, false)));
+        }
+        if (s.object_kind == "procedure" && f->kind != 'p') {
+            return sql_error("42809", std::format("{}({}) is not a procedure", f->name, function_args_text(*f, false, false, false)));
+        }
+        if (std::ranges::find(fns, f) == fns.end()) fns.push_back(f);
+    }
+    std::vector<std::string> dropped;
+    for (const auto& f: fns) {
+        if (!st.function(f->oid)) continue;   // a CASCADE's before
+        // F5: its triggers (PostgreSQL's normal dependency): 2BP01, or dropped with CASCADE.
+        {
+            // (relation key, trigger, "table x"), in the triggers' order of creation (PostgreSQL's by OID).
+            std::vector<std::tuple<uint64_t, std::string, std::string, std::string>> deps;
+            auto of = [&](uint64_t schema, const std::string& name, const std::vector<Trigger>& list, const char* kind) {
+                for (const auto& tr: list) {
+                    if (tr.fn == f->oid) deps.emplace_back(st.pg_oid(tr.oid), rel_key(schema, name), tr.name, std::format("{} {}", kind, name));
+                }
+            };
+            for (const auto& t: st.contents().tables) of(t->schema, t->name, t->triggers, "table");
+            for (const auto* v: st.contents().views) of(v->schema, v->name, v->triggers, "view");
+            std::ranges::sort(deps);
+            std::vector<std::tuple<std::string, std::string, std::string>> trs;
+            std::string why;
+            for (auto& [o, k, n, rel]: deps) {
+                why += std::format("{}trigger {} on {} depends on {}", why.empty() ? "" : "\n", n, rel, fn_object(*f));
+                trs.emplace_back(std::move(k), std::move(n), std::move(rel));
+            }
+            if (!trs.empty() && !s.cascade) {
+                return sql_error_detail_hint("2BP01", std::format("cannot drop {} because other objects depend on it", fn_object(*f)), why,
+                                             "Use DROP ... CASCADE to drop the dependent objects too.");
+            }
+            for (const auto& [k, n, rel]: trs) {
+                dropped.push_back(std::format("trigger {} on {}", n, rel));
+                LOGOS_TRY_VOID(st.drop_trigger(k, n));
+            }
+        }
+        // K-R5: views calling it, columns' defaults and CHECK constraints
+        // calling it (PostgreSQL's normal dependencies, recorded at their
+        // CREATE; found here by binding them).
+        {
+            auto calls = [&](auto&& bind) {
+                TextPool pool;
+                std::vector<SqlType> pts;
+                Binder b(st, pool, pts);
+                std::vector<uint64_t> used;
+                b.used_fns = &used;
+                bind(b);
+                return std::ranges::find(used, f->oid) != used.end();
+            };
+            struct Dep {
+                uint64_t rid;
+                std::string line;            // "view v", "default value for column ...", "constraint ... on table t"
+                std::string key;             // the relation's
+                char kind;                   // 'v' a view, 'd' a default, 'c' a check
+                std::string what;            // the column's or the constraint's name
+            };
+            std::vector<Dep> deps;
+            for (const auto* v: st.contents().views) {
+                if (calls([&](Binder& b) { (void)b.bind_query(*v->query); })) {
+                    const auto k = rel_key(v->schema, v->name);
+                    deps.push_back({v->oid, described(st, k), k, 'v', {}});
+                }
+            }
+            // Other functions' argument defaults calling it.
+            for (const auto& g: st.contents().functions) {
+                if (g->oid == f->oid) continue;
+                bool uses = false;
+                for (const auto* a: g->call_args()) {
+                    if (a->def_sql.empty() || uses) continue;
+                    auto stmts = parse_sql("SELECT " + a->def_sql);
+                    if (!stmts || stmts->size() != 1 || !(*stmts)[0]->query || (*stmts)[0]->query->items.empty()) continue;
+                    const auto* x = (*stmts)[0]->query->items[0].expr.get();
+                    uses = calls([&](Binder& b) { (void)b.bind_scalar(*x); });
+                }
+                if (uses) deps.push_back({g->oid, fn_object(*g), std::to_string(g->oid), 'f', {}});
+            }
+            for (const auto& t: st.contents().tables) {
+                const auto k = rel_key(t->schema, t->name);
+                for (const auto& c: t->cols) {
+                    if (c.default_ && calls([&](Binder& b) { (void)b.bind_scalar(*c.default_); })) {
+                        deps.push_back({t->oid, std::format("default value for column {} of {}", c.name, described(st, k)), k, 'd', c.name});
+                    }
+                }
+                for (const auto& c: t->checks) {
+                    if (c.expr && calls([&](Binder& b) { (void)b.bind_over_table(*c.expr, *t, t->name); })) {
+                        deps.push_back({t->oid, std::format("constraint {} on {}", c.name, described(st, k)), k, 'c', c.name});
+                    }
+                }
+            }
+            std::ranges::stable_sort(deps, {}, &Dep::rid);
+            if (!deps.empty() && !s.cascade) {
+                std::string why;
+                for (const auto& d: deps) why += std::format("{}{} depends on {}", why.empty() ? "" : "\n", d.line, fn_object(*f));
+                return sql_error_detail_hint("2BP01", std::format("cannot drop {} because other objects depend on it", fn_object(*f)), why,
+                                             "Use DROP ... CASCADE to drop the dependent objects too.");
+            }
+            for (const auto& d: deps) {
+                if (d.kind == 'v') {
+                    if (!st.view(d.key)) continue;   // an earlier one's CASCADE took it
+                    LOGOS_TRY_VOID(drop_relations(st, {d.key}, true, "view", &dropped, true));
+                    continue;
+                }
+                if (d.kind == 'f') {
+                    const uint64_t g = std::stoull(d.key);
+                    if (!st.function(g)) continue;
+                    dropped.push_back(d.line);
+                    LOGOS_TRY_VOID(st.drop_function(g));
+                    p.engine->fn_bodies.erase(g);
+                    continue;
+                }
+                auto t = st.table(d.key);
+                if (!t) continue;
+                dropped.push_back(d.line);
+                const auto table = std::format("{}.{}", sql_ident(st.schema_name(t->schema)), sql_ident(t->name));
+                LOGOS_TRY_VOID(alter_by_text(st, *t, d.kind == 'd' ? std::format("ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT", table, sql_ident(d.what))
+                                                                   : std::format("ALTER TABLE {} DROP CONSTRAINT {}", table, sql_ident(d.what))));
+            }
+        }
+        LOGOS_TRY_VOID(drop_dependent_functions(p, {f->oid}, s.cascade, fn_object(*f), dropped, fn_object(*f)));
+        LOGOS_TRY_VOID(st.drop_function(f->oid));
+        p.engine->fn_bodies.erase(f->oid);
+    }
+    cascade_notice(p, dropped);
+    return {};
+}
+
+// ---- F5: CREATE, DROP, ALTER TRIGGER (docs/sql-functions-design.md 7)
+
+Expected<std::shared_ptr<Table>> view_table(Storage& st, std::string_view key)
+{
+    const View* v = st.view(key);
+    if (!v) return std::shared_ptr<Table>();
+    TextPool pool;
+    std::vector<SqlType> pts;
+    Binder b(st, pool, pts);
+    LOGOS_TRY(auto plan, b.bind_query(*v->query));
+    auto t = std::make_shared<Table>();
+    t->name = v->name;
+    t->schema = v->schema;
+    t->oid = v->oid;
+    t->triggers = v->triggers;
+    for (size_t i = 0; i < plan->types.size(); i++) {
+        Column c;
+        c.name = i < v->cols.size() ? v->cols[i] : plan->names[i];
+        c.type = plan->types[i].id == TypeId::unknown ? SqlType{TypeId::text} : plan->types[i];
+        t->cols.push_back(std::move(c));
+    }
+    number_columns(*t);
+    return t;
+}
+
+// Where a WHEN's text names `word` as a qualifier (word followed by a dot),
+// outside strings and quoted names; npos nowhere.
+size_t when_refers(std::string_view text, std::string_view word)
+{
+    char q = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (q) {
+            if (c == q) q = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            q = c;
+            continue;
+        }
+        if (i > 0 && (std::isalnum(uint8_t(text[i - 1])) || text[i - 1] == '_' || text[i - 1] == '.')) continue;
+        if (text.size() - i <= word.size()) continue;
+        bool same = true;
+        for (size_t k = 0; k < word.size() && same; k++) same = std::tolower(uint8_t(text[i + k])) == word[k];
+        if (!same) continue;
+        size_t j = i + word.size();
+        while (j < text.size() && std::isspace(uint8_t(text[j]))) j++;
+        if (j < text.size() && text[j] == '.') return i;
+    }
+    return std::string_view::npos;
+}
+
+// Whether a WHEN's text names `rec`.`col` (as when_refers, the column after the dot).
+bool when_column(std::string_view text, std::string_view rec, std::string_view col)
+{
+    std::string low;
+    char q = 0;
+    for (char c: text) {
+        if (q) {
+            if (c == q) q = 0;
+            low += ' ';
+            continue;
+        }
+        if (c == '\'') {
+            q = c;
+            low += ' ';
+            continue;
+        }
+        if (c == '"') continue;
+        if (std::isspace(uint8_t(c))) {
+            low += ' ';
+            continue;
+        }
+        low += char(std::tolower(uint8_t(c)));
+    }
+    // (Spaces around a dot dropped, a word's boundary kept.)
+    for (size_t at; (at = low.find(" .")) != std::string::npos;) low.erase(at, 1);
+    for (size_t at; (at = low.find(". ")) != std::string::npos;) low.erase(at + 1, 1);
+    const std::string pat = std::string(rec) + "." + std::string(col);
+    for (size_t at = low.find(pat); at != std::string::npos; at = low.find(pat, at + 1)) {
+        const bool before = at == 0 || !(std::isalnum(uint8_t(low[at - 1])) || low[at - 1] == '_' || low[at - 1] == '.');
+        const size_t end = at + pat.size();
+        const bool after = end == low.size() || !(std::isalnum(uint8_t(low[end])) || low[end] == '_');
+        if (before && after) return true;
+    }
+    return false;
+}
+
+// The table a trigger statement names: 42P01, or a relation that has none.
+Expected<std::shared_ptr<const Table>> trigger_table(Storage& st, const Stmt& s, std::string& key)
+{
+    key = st.resolve(s.schema, s.name);
+    const auto shown = Storage::shown(s.schema, s.name);
+    if (auto t = key.empty() ? nullptr : st.table(key)) return std::shared_ptr<const Table>(t);
+    if (!key.empty() && st.view(key)) {
+        // CreateTriggerFiringOn's checks of a view's.
+        if (s.kind == SK::create_trigger) {
+            const auto& d = *s.trig;
+            if (d.timing != 'i' && d.row) {
+                return sql_error_detail("42809", std::format("\"{}\" is a view", s.name), "Views cannot have row-level BEFORE or AFTER triggers.");
+            }
+            if (d.events & ast::TrigTruncate) {
+                return sql_error_detail("42809", std::format("\"{}\" is a view", s.name), "Views cannot have TRUNCATE triggers.");
+            }
+            if (d.referencing) {
+                return sql_error_detail("42809", std::format("\"{}\" is a view", s.name), "Triggers on views cannot have transition tables.");
+            }
+            if (d.timing == 'i') {
+                if (!d.row) return sql_error("0A000", "INSTEAD OF triggers must be FOR EACH ROW");
+                if (d.when) return sql_error("0A000", "INSTEAD OF triggers cannot have WHEN conditions");
+                if (!d.update_cols.empty()) return sql_error("0A000", "INSTEAD OF triggers cannot have column lists");
+            }
+        }
+        LOGOS_TRY(auto v, view_table(st, key));
+        return std::shared_ptr<const Table>(v);
+    }
+    if (!key.empty() && st.external(key)) {
+        return sql_error("42501", std::format("permission denied: \"{}\" is a system catalog", s.name));
+    }
+    if (!key.empty()) {
+        return sql_error_detail("42809", std::format("relation \"{}\" cannot have triggers", s.name), "This operation is not supported for this kind of relation.");
+    }
+    return sql_error("42P01", std::format("relation \"{}\" does not exist", shown));
+}
+
+Expected<void> create_trigger(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    const ast::TriggerDef& d = *s.trig;
+    if (d.constraint) return sql_error("0A000", "constraint triggers are not supported yet (docs/sql-functions-design.md, F5)");
+    if (d.from || d.attrs) return sql_error("42601", "FROM and DEFERRABLE are allowed for constraint triggers only");
+    std::string key;
+    LOGOS_TRY(auto t, trigger_table(st, s, key));
+    LOGOS_TRY_VOID(not_in_use(p, *t, "CREATE TRIGGER"));
+    if (d.timing == 'i' && !st.view(key)) {
+        return sql_error_detail("42809", std::format("\"{}\" is a table", t->name), "Tables cannot have INSTEAD OF triggers.");
+    }
+    if (d.referencing) {
+        // CreateTriggerFiringOn's checks of the transition relations, then refused.
+        const bool one = std::popcount(unsigned(d.events)) == 1;
+        bool old_seen = false, new_seen = false;
+        std::string old_name, new_name;
+        for (const auto& r: d.refs) {
+            if (!r.table) return sql_error("0A000", "ROW variable naming in the REFERENCING clause is not supported");
+            if (d.timing != 'a') return sql_error("42P17", "transition table name can only be specified for an AFTER trigger");
+            if (d.events & ast::TrigTruncate) return sql_error("0A000", "TRUNCATE triggers with transition tables are not supported");
+            if (!one) return sql_error("0A000", "transition tables cannot be specified for triggers with more than one event");
+            if (!d.update_cols.empty()) return sql_error("0A000", "transition tables cannot be specified for triggers with column lists");
+            if (r.old) {
+                if (!(d.events & (ast::TrigDelete | ast::TrigUpdate))) {
+                    return sql_error("42P17", "OLD TABLE can only be specified for a DELETE or UPDATE trigger");
+                }
+                if (old_seen) return sql_error("42P17", "OLD TABLE cannot be specified multiple times");
+                old_seen = true;
+                old_name = r.name;
+            }
+            else {
+                if (!(d.events & (ast::TrigInsert | ast::TrigUpdate))) {
+                    return sql_error("42P17", "NEW TABLE can only be specified for an INSERT or UPDATE trigger");
+                }
+                if (new_seen) return sql_error("42P17", "NEW TABLE cannot be specified multiple times");
+                new_seen = true;
+                new_name = r.name;
+            }
+        }
+        if (old_seen && new_seen && old_name == new_name) {
+            return sql_error("42P17", "OLD TABLE name and NEW TABLE name cannot be the same");
+        }
+        return sql_error_at("0A000", "transition tables (REFERENCING) are not supported yet (docs/sql-functions-design.md, F5)", d.referencing_pos);
+    }
+    if ((d.events & ast::TrigTruncate) && d.row) return sql_error("0A000", "TRUNCATE FOR EACH ROW triggers are not supported");
+    // CreateTriggerFiringOn's checks of WHEN.
+    if (d.when) {
+        constexpr size_t none = std::string_view::npos;
+        const size_t n = when_refers(d.when_text, "new"), o = when_refers(d.when_text, "old");
+        auto at = [&](size_t off) { return Pos(size_t(d.when_pos) + off); };
+        if (!d.row && (n != none || o != none)) {
+            return sql_error_at("42P17", "statement trigger's WHEN condition cannot reference column values", at(std::min(n, o)));
+        }
+        if ((d.events & ast::TrigInsert) && o != none) return sql_error_at("42P17", "INSERT trigger's WHEN condition cannot reference OLD values", at(o));
+        if ((d.events & ast::TrigDelete) && n != none) return sql_error_at("42P17", "DELETE trigger's WHEN condition cannot reference NEW values", at(n));
+        // NEW's system columns in a BEFORE trigger's (not yet set).
+        if (d.timing == 'b' && n != none && (when_column(d.when_text, "new", "tableoid") || when_column(d.when_text, "new", "ctid")
+                                              || when_column(d.when_text, "new", "xmin") || when_column(d.when_text, "new", "xmax"))) {
+            return sql_error_at("0A000", "BEFORE trigger's WHEN condition cannot reference NEW system columns", at(n));
+        }
+    }
+    // transformWhereClause's EXPR_KIND_TRIGGER_WHEN: no subqueries.
+    if (d.when) {
+        bool sub = false;
+        std::function<void (const ast::Expr&)> walk = [&](const ast::Expr& e) {
+            if (e.kind == ast::EK::subquery || e.kind == ast::EK::exists || e.kind == ast::EK::in_query) sub = true;
+            for (const auto& a: e.args) {
+                if (a) walk(*a);
+            }
+            if (e.else_) walk(*e.else_);
+        };
+        walk(*d.when);
+        if (sub) return sql_error_at("0A000", "cannot use subquery in trigger WHEN condition", d.when_pos);
+    }
+    // The function: of no arguments, returning trigger.
+    ast::FnRef r;
+    r.schema = d.fn_schema;
+    r.name = d.fn_name;
+    r.has_args = true;
+    std::string missing;
+    LOGOS_TRY(auto f, find_function(st, r, "function", missing));
+    if (!f) {
+        return sql_error("42883", std::format("function {}() does not exist", d.fn_schema.empty() ? d.fn_name : d.fn_schema + "." + d.fn_name));
+    }
+    if (!f->trigger) return sql_error("42P17", std::format("function {} must return type trigger", f->name));
+    Trigger tr;
+    tr.name = d.name;
+    tr.fn = f->oid;
+    tr.timing = d.timing;
+    tr.events = d.events;
+    tr.row = d.row;
+    tr.when = d.when ? d.when_text : std::string();
+    tr.args = d.args;
+    for (const auto& c: d.update_cols) {
+        const int i = t->find(c);
+        if (i < 0) return sql_error("42703", std::format("column \"{}\" of relation \"{}\" does not exist", c, t->name));
+        const int16_t a = attnum_of(*t, size_t(i));
+        if (std::ranges::find(tr.update_cols, a) != tr.update_cols.end()) {
+            return sql_error("42701", std::format("column \"{}\" specified more than once", c));
+        }
+        tr.update_cols.push_back(a);
+    }
+    // WHEN compiled now: its syntax errors at CREATE (PostgreSQL's transformWhereClause).
+    if (d.when) {
+        auto w = std::make_shared<Function>();
+        w->name = d.name;
+        w->language = "plpgsql";
+        w->ret = SqlType{TypeId::boolean};
+        w->ret_name = "boolean";
+        w->body = "BEGIN RETURN (" + tr.when + "); END";
+        if (auto c = function_compile(*w); !c) return Unexpected(std::move(c.error()));
+        tr.when_fn->fn = std::move(w);
+    }
+    const std::string sql = trigger_def(st, *t, tr);
+    if (std::ranges::find(t->triggers, d.name, &Trigger::name) != t->triggers.end()) {
+        if (!s.or_replace) return sql_error("42710", std::format("trigger \"{}\" for relation \"{}\" already exists", d.name, t->name));
+        return st.replace_trigger(key, d.name, std::move(tr), sql);
+    }
+    return st.create_trigger(key, std::move(tr), sql);
+}
+
+Expected<void> drop_trigger(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    std::string key;
+    auto t = trigger_table(st, s, key);
+    if (!t) {
+        if (s.if_exists && key.empty()) {
+            notice(p, "00000", std::format("relation \"{}\" does not exist, skipping", Storage::shown(s.schema, s.name)));
+            return {};
+        }
+        return Unexpected(std::move(t.error()));
+    }
+    LOGOS_TRY_VOID(not_in_use(p, **t, "DROP TRIGGER"));
+    if (std::ranges::find((*t)->triggers, s.column, &Trigger::name) == (*t)->triggers.end()) {
+        if (s.if_exists) {
+            notice(p, "00000", std::format("trigger \"{}\" for relation \"{}\" does not exist, skipping", s.column, s.name));
+            return {};
+        }
+        return sql_error("42704", std::format("trigger \"{}\" for table \"{}\" does not exist", s.column, (*t)->name));
+    }
+    return st.drop_trigger(key, s.column);
+}
+
+Expected<void> alter_trigger(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    std::string key;
+    LOGOS_TRY(auto t, trigger_table(st, s, key));
+    LOGOS_TRY_VOID(not_in_use(p, *t, "ALTER TRIGGER"));
+    auto it = std::ranges::find(t->triggers, s.column, &Trigger::name);
+    if (it == t->triggers.end()) return sql_error("42704", std::format("trigger \"{}\" for table \"{}\" does not exist", s.column, t->name));
+    if (std::ranges::find(t->triggers, s.target, &Trigger::name) != t->triggers.end()) {
+        return sql_error("42710", std::format("trigger \"{}\" for relation \"{}\" already exists", s.target, t->name));
+    }
+    Trigger tr = *it;
+    tr.name = s.target;
+    return st.replace_trigger(key, s.column, tr, trigger_def(st, *t, tr));
+}
+
+// ALTER TABLE ENABLE | DISABLE TRIGGER name | ALL | USER.
+Expected<void> enable_trigger(Prepared& p, const std::string& key)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    auto t = st.table(key);
+    if (!s.column.empty() && std::ranges::find(t->triggers, s.column, &Trigger::name) == t->triggers.end()) {
+        return sql_error("42704", std::format("trigger \"{}\" for table \"{}\" does not exist", s.column, t->name));
+    }
+    std::vector<Trigger> todo;
+    for (const auto& tr: t->triggers) {
+        if ((s.column.empty() || tr.name == s.column) && tr.enabled != s.target[0]) todo.push_back(tr);
+    }
+    for (auto& tr: todo) {
+        const std::string name = tr.name;
+        tr.enabled = s.target[0];
+        LOGOS_TRY_VOID(st.replace_trigger(key, name, tr, trigger_def(st, *st.table(key), tr)));
+    }
+    return {};
+}
+
+Expected<void> alter_function(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    std::string missing;
+    LOGOS_TRY(auto old, find_function(st, s.fn_refs[0], s.object_kind, missing));
+    if (!old) return sql_error("42883", missing);
+    if (s.object_kind == "function" && old->kind == 'p') {
+        return sql_error("42809", std::format("{}({}) is not a function", old->name, function_args_text(*old, false, false, false)));
+    }
+    if (s.object_kind == "procedure" && old->kind != 'p') {
+        return sql_error("42809", std::format("{}({}) is not a procedure", old->name, function_args_text(*old, false, false, false)));
+    }
+    auto f = std::make_shared<Function>(*old);
+    const char* what = f->kind == 'p' ? "procedure" : "function";
+    auto taken = [&](uint64_t schema, const std::string& name) {
+        Function probe = *f;
+        probe.name = name;
+        const auto id = function_identity(probe);
+        for (auto& g: st.functions(schema, name)) {
+            if (g->oid != f->oid && function_identity(*g) == id) return true;
+        }
+        return false;
+    };
+    if (s.alter_op == "rename") {
+        if (taken(f->schema, s.target)) {
+            return sql_error("42723", std::format("{} {}({}) already exists in schema \"{}\"", what, s.target,
+                                                  function_args_text(*f, false, false, false), st.schema_name(f->schema)));
+        }
+        f->name = s.target;
+    }
+    else if (s.alter_op == "schema") {
+        auto oid = st.schema_oid(s.target);
+        if (!oid) return sql_error("3F000", std::format("schema \"{}\" does not exist", s.target));
+        if (Storage::is_temp_schema(s.target)) return sql_error("0A000", "functions in a temporary schema are not supported");
+        if (taken(*oid, f->name)) {
+            return sql_error("42723", std::format("{} {}({}) already exists in schema \"{}\"", what, f->name,
+                                                  function_args_text(*f, false, false, false), s.target));
+        }
+        f->schema = *oid;
+    }
+    else if (s.alter_op == "owner") {
+        return {};   // one role owns everything here
+    }
+    else {
+        const ast::FnDef& d = *s.fn;
+        if (d.redundant) return sql_error_at("42601", "conflicting or redundant options", uint32_t(d.redundant_pos));
+        if (f->kind == 'p') {
+            std::optional<ast::Pos> bad;
+            for (const char* k: {"volatility", "strict", "leakproof", "parallel", "cost", "rows", "window", "support"}) {
+                if (auto it = d.opt_pos.find(k); it != d.opt_pos.end() && (!bad || it->second < *bad)) bad = it->second;
+            }
+            if (bad) return sql_error_at("42P13", "invalid attribute in procedure definition", uint32_t(*bad));
+        }
+        if (d.volatility) f->volatility = d.volatility;
+        if (d.strict) f->strict = *d.strict;
+        if (d.definer) f->definer = *d.definer;
+        if (d.leakproof) f->leakproof = *d.leakproof;
+        if (!d.parallel.empty()) {
+            if (d.parallel != "safe" && d.parallel != "restricted" && d.parallel != "unsafe") {
+                return sql_error("22023", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE");
+            }
+            f->parallel = d.parallel[0];
+        }
+        if (d.cost) {
+            if (*d.cost <= 0) return sql_error("22023", "COST must be positive");
+            f->cost = *d.cost;
+        }
+        if (d.rows) {
+            if (!f->setof) return sql_error("22023", "ROWS is not applicable when function does not return a set");
+            if (*d.rows <= 0) return sql_error("22023", "ROWS must be positive");
+            f->rows = *d.rows;
+        }
+        for (const auto& [n, v]: d.set) {
+            if (n == "all" && !v) {
+                f->config.clear();
+                continue;
+            }
+            std::erase_if(f->config, [&](const auto& c) { return c.first == n; });
+            if (v) {
+                if (*v == "\x01current") return sql_error("0A000", "SET ... FROM CURRENT is not supported yet");
+                f->config.emplace_back(n, *v);
+            }
+        }
+        if (f->volatility != 'v' && f->language == "sql") {
+            // Its DML now refused at its calls (a non-volatile function's).
+        }
+    }
+    f->sql = function_sql(*f, st.schema_name(f->schema));
+    if (f->sql == old->sql) return {};
+    p.engine->fn_bodies.erase(f->oid);
+    return st.replace_function(std::move(f));
+}
+
+// CALL: the procedure's body run; its OUT arguments' row the result.
+Expected<void> run_call(Prepared& p, Ctx& ctx)
+{
+    p.described = true;   // the run binds what describe_dml would
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    Binder b(st, p.plan_pool, p.param_types);
+    LOGOS_TRY(auto c, b.bind_call(*s.call));
+    // F6: a procedure may COMMIT when the CALL is outside a transaction block,
+    // the client's or a nonatomic procedure's (PostgreSQL's ExecuteCallStmt).
+    auto& e = *p.engine;
+    e.nonatomic_call = !st.in_transaction() && !e.implicit_block && (e.fn_depth == 0 || e.pl_nonatomic) ? &*c->ufn : nullptr;
+    auto v0 = eval(*c, RowRef{}, ctx);
+    e.nonatomic_call = nullptr;
+    LOGOS_TRY(auto v, std::move(v0));
+    const Function& f = *c->ufn;
+    std::vector<SqlType> types;
+    std::vector<std::string> names;
+    call_shape(f, names, types);
+    if (types.empty()) return {};
+    std::vector<Value> row;
+    if (f.ret.id == TypeId::record && !f.cols.empty()) {
+        if (v.null) row.assign(types.size(), Value{});
+        else row = record_fields(v.s);
+        for (size_t i = 0; i < types.size(); i++) {
+            if (i >= row.size() || row[i].null) {
+                if (i >= row.size()) row.resize(i + 1);
+                row[i] = Value::null_of(types[i].id);
+            }
+        }
+    }
+    else {
+        row.push_back(v);
+    }
+    p.names = names;
+    p.types = types;
+    p.rows = Rows(types);
+    LOGOS_TRY(uint32_t n, p.rows.append(row));
+    (void)n;
+    return {};
+}
+
+Expected<void> set_transaction_modes(Engine& e, const std::vector<std::string>& modes);
+
+// SET CONSTRAINTS (FK3), at the top level and in a function (K-R2: run_ddl
+// took a function's as nothing).
+Expected<void> set_constraints(Prepared& p)
+{
+    auto& st = *p.engine->st;
+    const Stmt& s = *p.stmt;
+    // FK3: PostgreSQL's AfterTriggerSetState.
+    // At the top level only (WarnNoTransactionBlock): a function's
+    // is its statement's transaction's (K-R2).
+    if (!st.in_transaction() && p.engine->nested_stmts == 0) {
+        notice(p, "25P01", "SET CONSTRAINTS can only be used in transaction blocks", {}, "WARNING");
+        return {};
+    }
+    auto& d = p.engine->fk_defer;
+    const bool later = s.target == "deferred";
+    std::vector<uint64_t> named;
+    if (s.object_kind == "all") {
+        d.all = later;
+        d.modes.clear();
+    }
+    else {
+        // A name: every foreign key of it in its schema, or in the search
+        // path's schemas; one not deferrable, or a key's or a check's, 55000.
+        for (size_t i = 0; i < s.names.size(); i++) {
+            bool found = false;
+            for (const auto& t: st.contents().tables) {
+                const auto schema = st.schema_name(t->schema);
+                const bool on_path = Storage::is_temp_schema(schema) || std::ranges::find(st.search_path(), schema) != st.search_path().end()
+                                  || (schema == "pg_catalog");
+                if (!s.schemas[i].empty() ? schema != s.schemas[i] : !on_path) continue;
+                for (const auto& fk: t->fkeys) {
+                    if (fk.name != s.names[i]) continue;
+                    if (!fk.deferrable) return sql_error("55000", std::format("constraint \"{}\" is not deferrable", s.names[i]));
+                    named.push_back(fk.oid);
+                    found = true;
+                }
+                const bool other = std::ranges::any_of(t->checks, [&](const Table::Check& c) { return c.name == s.names[i]; })
+                                || std::ranges::any_of(t->uniques, [&](const UniqueKey& u) { return u.name == s.names[i]; });
+                if (other) return sql_error("55000", std::format("constraint \"{}\" is not deferrable", s.names[i]));
+            }
+            if (!found) return sql_error("42704", std::format("constraint \"{}\" does not exist", s.names[i]));
+        }
+        for (uint64_t oid: named) d.modes[oid] = later;
+    }
+    if (later) return {};
+    // IMMEDIATE: the checks of those kept until now, done now.
+    Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
+    EngineSession session(*p.engine);
+    ctx.session = &session;
+    return fk_check_deferred(st, d, ctx, [&](const ForeignKey& fk) {
+        return s.object_kind == "all" || std::ranges::find(named, fk.oid) != named.end();
+    });
+}
+
 Expected<void> run_ddl(Prepared& p, Ctx& ctx)
 {
     auto& st = *p.engine->st;
     const Stmt& s = *p.stmt;
     switch (s.kind) {
+        case SK::create_function: return create_function(p);
+        case SK::drop_function: return drop_function(p);
+        case SK::alter_function: return alter_function(p);
+        case SK::create_trigger: return create_trigger(p);
+        case SK::drop_trigger: return drop_trigger(p);
+        case SK::alter_trigger: return alter_trigger(p);
+        case SK::call: return run_call(p, ctx);
+        case SK::set_constraints: return set_constraints(p);
+        case SK::set_transaction:
+            // K-R2: a function's (run_ddl took it as nothing). Its caller's
+            // query has run: the transaction's first snapshot is taken
+            // (check_transaction_isolation's, _deferrable's, _read_only's).
+            if (s.or_replace) {
+                for (const auto& m: s.values) {
+                    const auto eq = m.find('=');
+                    if (m.starts_with("transaction_deferrable")) continue;
+                    LOGOS_TRY_VOID(set_setting(*p.engine, "default_" + m.substr(0, eq), {m.substr(eq + 1)}));
+                }
+                return {};
+            }
+            if (st.in_transaction()) {
+                p.engine->txn_queried = true;
+                return set_transaction_modes(*p.engine, s.values);
+            }
+            // A procedure's transaction its COMMIT began, no query in it yet.
+            if (p.engine->pl_txn_fresh) return {};
+            for (const auto& m: s.values) {
+                const auto eq = m.find('=');
+                const auto key = m.substr(0, eq), value = m.substr(eq + 1);
+                LOGOS_TRY(auto now, show_setting(*p.engine, key));
+                if (key == "transaction_isolation" && now != value) {
+                    return sql_error("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+                }
+                if (key == "transaction_deferrable" && now != value) {
+                    return sql_error("25001", "SET TRANSACTION [NOT] DEFERRABLE must be called before any query");
+                }
+                if (key == "transaction_read_only" && now == "on" && value == "off") {
+                    return sql_error("25001", "transaction read-write mode must be set before any query");
+                }
+            }
+            return {};
+        case SK::do_block:
+            if (s.fn->language == "sql") return sql_error("0A000", "language \"sql\" does not support inline code execution");
+            if (s.fn->language != "plpgsql") return sql_error("42704", std::format("language \"{}\" does not exist", s.fn->language));
+            {
+                Function f;
+                f.name = "inline_code_block";
+                f.language = "plpgsql";
+                f.body = s.fn->as.empty() ? std::string() : s.fn->as[0];
+                LOGOS_TRY_VOID(compile_pl(*p.engine, s, f, &p.notices));
+                auto& e = *p.engine;
+                NonAtomic na(e, !st.in_transaction() && !e.implicit_block && (e.fn_depth == 0 || e.pl_nonatomic));
+                return pl_call(e, [&] { return plpgsql_do(*f.pl, ctx); });
+            }
         case SK::discard: {
             // PostgreSQL's DISCARD ALL: CLOSE ALL, DEALLOCATE ALL, RESET ALL,
             // DISCARD TEMP; PLANS and SEQUENCES: nothing kept to discard.
@@ -3457,7 +7401,6 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             return {};
         }
         case SK::create_table: {
-            if (s.references) return no_foreign_keys();
             LOGOS_TRY(uint64_t schema, creation_schema(st, s, s.temp));
             if (name_taken(st, schema, s.name)) {
                 if (s.if_not_exists) {
@@ -3537,6 +7480,8 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             }
             p.engine->created_in[t->oid] = p.engine->current_sub();
             keep_on_commit(st, s, *t);
+            // FK1: its foreign keys, the table made (one may reference it).
+            LOGOS_TRY_VOID(create_fkeys(st, rel_key(t->schema, t->name), s.fkeys, false, ctx));
             for (const auto& c: t->cols) {
                 if (!c.default_) continue;
                 if (expr_has_subquery(*c.default_)) return sql_error("0A000", "cannot use subquery in DEFAULT expression");
@@ -3575,7 +7520,6 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             return {};
         }
         case SK::alter_table: {
-            if (s.references) return no_foreign_keys();
             const auto key = st.resolve(s.schema, s.name);
             const auto shown = Storage::shown(s.schema, s.name);
             auto t = st.table(key);
@@ -3586,6 +7530,12 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     return {};
                 }
                 return sql_error("42P01", std::format("relation \"{}\" does not exist", shown));
+            }
+            LOGOS_TRY_VOID(not_in_use(p, *t, "ALTER TABLE"));
+            if (s.alter_op == "enable_trigger") return enable_trigger(p, key);
+            if (s.alter_op == "add_constraint" || s.alter_op == "drop_constraint" || s.alter_op == "validate_constraint"
+                || s.alter_op == "alter_constraint" || s.alter_op == "alter_constraint_inherit") {
+                return alter_constraint(p, key, ctx);
             }
             if (s.alter_op == "add" && s.column_if && t->find(s.columns.at(0).name) >= 0) {
                 notice(p, "42701", std::format("column \"{}\" of relation \"{}\" already exists, skipping", s.columns.at(0).name, t->name));
@@ -3598,6 +7548,71 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             if (s.alter_op == "identity_drop" && s.column_if && t->find(s.column) >= 0 && !t->cols[size_t(t->find(s.column))].identity) {
                 notice(p, "00000", std::format("column \"{}\" of relation \"{}\" is not an identity column, skipping", s.column, t->name));
                 return {};
+            }
+            // F5: a column of a trigger's UPDATE OF or WHEN: its triggers
+            // depend on it (2BP01, dropped with CASCADE).
+            if (s.alter_op == "drop" && t->find(s.column) >= 0) {
+                const int16_t attnum = attnum_of(*t, size_t(t->find(s.column)));
+                std::vector<std::pair<uint64_t, std::string>> deps;   // (trigger's OID, name)
+                for (const auto& tr: t->triggers) {
+                    const bool used = std::ranges::find(tr.update_cols, attnum) != tr.update_cols.end()
+                                   || when_column(tr.when, "new", s.column) || when_column(tr.when, "old", s.column);
+                    if (used) deps.emplace_back(tr.oid, tr.name);
+                }
+                std::ranges::sort(deps);
+                if (!deps.empty() && !s.cascade) {
+                    std::string detail;
+                    for (const auto& [o, n]: deps) {
+                        detail += (detail.empty() ? "" : "\n")
+                                + std::format("trigger {} on table {} depends on column {} of table {}", n, t->name, s.column, t->name);
+                    }
+                    return sql_error_detail_hint("2BP01", std::format("cannot drop column {} of table {} because other objects depend on it",
+                                                                      s.column, t->name),
+                                                 detail, "Use DROP ... CASCADE to drop the dependent objects too.");
+                }
+                std::vector<std::string> dropped;
+                for (const auto& [o, n]: deps) {
+                    LOGOS_TRY_VOID(st.drop_trigger(key, n));
+                    dropped.push_back(std::format("trigger {} on table {}", n, t->name));
+                }
+                cascade_notice(p, dropped);
+                t = st.table(key);
+            }
+            // FK1: a column dropped drops its table's foreign keys of it
+            // (PostgreSQL's automatic dependency), and those of other tables
+            // that reference it with CASCADE only.
+            if (s.alter_op == "drop" && t->find(s.column) >= 0) {
+                const int16_t attnum = attnum_of(*t, size_t(t->find(s.column)));
+                std::vector<std::pair<std::string, std::string>> gone;   // (table key, fk)
+                std::vector<std::pair<uint64_t, std::string>> deps;      // (fk's OID, its line)
+                for (const auto& [child, fk]: st.referencing(t->oid)) {
+                    if (child->oid == t->oid && std::ranges::find(fk->cols, attnum) != fk->cols.end()) continue;   // its own: below
+                    if (std::ranges::find(fk->parent_cols, attnum) == fk->parent_cols.end()) continue;
+                    deps.emplace_back(fk->oid, std::format("constraint {} on table {}", fk->name, child->name));
+                    gone.emplace_back(rel_key(child->schema, child->name), fk->name);
+                }
+                std::ranges::sort(deps);
+                if (!deps.empty() && !s.cascade) {
+                    std::string detail;
+                    for (const auto& [o, d]: deps) {
+                        detail += (detail.empty() ? "" : "\n") + std::format("{} depends on column {} of table {}", d, s.column, t->name);
+                    }
+                    return sql_error_detail_hint("2BP01", std::format("cannot drop column {} of table {} because other objects depend on it",
+                                                                      s.column, t->name),
+                                                 detail, "Use DROP ... CASCADE to drop the dependent objects too.");
+                }
+                {
+                    std::vector<std::string> named;
+                    for (const auto& [o, d]: deps) named.push_back(d);
+                    cascade_notice(p, named);
+                }
+                for (const auto& fk: t->fkeys) {
+                    if (std::ranges::find(fk.cols, attnum) != fk.cols.end()) gone.emplace_back(key, fk.name);
+                }
+                for (const auto& [ck, n]: gone) {
+                    LOGOS_TRY_VOID(st.drop_fkey(ck, n));
+                }
+                t = st.table(key);
             }
             auto nt = std::make_shared<Table>(*t);
             LOGOS_TRY_VOID(apply_alter(*nt, s));
@@ -3723,7 +7738,8 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     LOGOS_TRY(def, b.coerce_assign(e, col.type, col.name));
                 }
                 if (!def && (rows.size() == 0 || !col.not_null) && checks.empty()) {
-                    return st.redefine(key, nt);   // the rows read the new column as NULL
+                    LOGOS_TRY_VOID(st.redefine(key, nt));   // the rows read the new column as NULL
+                    return create_fkeys(st, key, s.fkeys, true, ctx);   // FK1: ADD COLUMN ... REFERENCES
                 }
                 // The rows with the column's value: evaluated a row at a time.
                 Rows out(types_of(*nt));
@@ -3742,7 +7758,8 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     LOGOS_TRY(uint32_t k, out.append(nr));
                     (void)k;
                 }
-                return st.rebuild(key, nt, out.size(), [&](size_t i, Row& row) { out.decode(i, row); }, all.second);
+                LOGOS_TRY_VOID(st.rebuild(key, nt, out.size(), [&](size_t i, Row& row) { out.decode(i, row); }, all.second));
+                return create_fkeys(st, key, s.fkeys, true, ctx);
             }
             // DROP: the rows without the column.
             const size_t gone = size_t(t->find(s.column));
@@ -3768,11 +7785,38 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     if (!key.empty()) return sql_error("42809", std::format("\"{}\" is not a table", s.names[i]));
                     return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.schemas[i], s.names[i])));
                 }
+                LOGOS_TRY_VOID(not_in_use(p, *t, "TRUNCATE"));
                 ts.push_back(t);
+            }
+            // FK1: a table referenced by one not truncated: refused, or with
+            // CASCADE that one truncated too (PostgreSQL's heap_truncate_check_FKs).
+            for (size_t i = 0; i < ts.size(); i++) {
+                // The children by OID (heap_truncate_find_FKs' order).
+                auto refs = st.referencing(ts[i]->oid);
+                std::ranges::sort(refs, {}, [](const auto& r) { return r.first->oid; });
+                for (const auto& [child, fk]: refs) {
+                    if (std::ranges::any_of(ts, [&](const auto& x) { return x->oid == child->oid; })) continue;
+                    if (!s.cascade) {
+                        return sql_error_detail_hint("0A000", "cannot truncate a table referenced in a foreign key constraint",
+                                                     std::format("Table \"{}\" references \"{}\".", child->name, ts[i]->name),
+                                                     std::format("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", child->name));
+                    }
+                    notice(p, "00000", std::format("truncate cascades to table \"{}\"", child->name));
+                    ts.push_back(st.table(rel_key(child->schema, child->name)));
+                }
+            }
+            // F5: BEFORE TRUNCATE triggers of every table, the truncations, then AFTER's (ExecuteTruncate's).
+            for (auto& t: ts) {
+                TriggerFire fire(p, ctx, *t, ast::TrigTruncate);
+                LOGOS_TRY_VOID(fire.statement('b'));
             }
             for (auto& t: ts) {
                 LOGOS_TRY_VOID(st.truncate(*t));
                 p.engine->truncated_in[t->oid] = p.engine->current_sub();
+            }
+            for (auto& t: ts) {
+                TriggerFire fire(p, ctx, *t, ast::TrigTruncate);
+                LOGOS_TRY_VOID(fire.statement('a'));
             }
             // RESTART IDENTITY: the tables' sequences at their start, rolled
             // back with the transaction (PostgreSQL's new relfilenode, T1).
@@ -3797,12 +7841,12 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                                    : s.kind == SK::drop_view ? bool(st.view(key)) : bool(st.index(key));
                 const auto shown = Storage::shown(s.schemas[i], s.names[i]);
                 if (key.empty()) {
+                    const auto [what, code] = drop_missing(st, kind, s.schemas[i], s.names[i], s.kind == SK::drop_index ? "42704" : "42P01");
                     if (s.if_exists) {
-                        notice(p, "00000", std::format("{} \"{}\" does not exist, skipping", kind, shown));
+                        notice(p, "00000", std::format("{}, skipping", what));
                         continue;
                     }
-                    return sql_error(s.kind == SK::drop_index ? "42704" : "42P01",
-                                     std::format("{} \"{}\" does not exist", kind, shown));
+                    return sql_error(code, what);
                 }
                 if (!of_kind) {
                     return sql_error_detail_hint("42809", std::format("\"{}\" is not a{} {}", shown, s.kind == SK::drop_index ? "n" : "", kind),
@@ -3810,8 +7854,28 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 }
                 if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
             }
-            std::vector<std::string> dropped;
+            if (s.kind == SK::drop_table) {
+                for (const auto& key: keys) {
+                    LOGOS_TRY_VOID(not_in_use(p, *st.table(key), "DROP TABLE"));
+                }
+            }
+            std::vector<std::string> dropped, fdropped;
+            {
+                // The functions of their row types, of their names in SQL-standard
+                // bodies (docs/sql-functions-design.md): dropped with CASCADE, else 2BP01.
+                for (const auto& key: keys) {
+                    uint64_t rid = 0;
+                    std::string name;
+                    if (auto t = st.table(key)) rid = t->oid, name = t->name;
+                    else if (const auto* v = st.view(key)) rid = v->oid, name = v->name;
+                    if (!rid) continue;
+                    const std::string what = std::format("{} {}", s.kind == SK::drop_view ? "view" : "table", name);
+                    LOGOS_TRY_VOID(drop_dependent_functions(p, {rid}, s.cascade, what, fdropped, what));
+                }
+            }
             LOGOS_TRY_VOID(drop_relations(st, keys, s.cascade, kind, &dropped));
+            dropped.insert(dropped.end(), fdropped.begin(), fdropped.end());
+            LOGOS_TRY_VOID(drop_orphan_functions(p, dropped));
             cascade_notice(p, dropped);
             return {};
         }
@@ -3823,19 +7887,26 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                 const auto key = st.resolve(s.schemas[i], s.names[i]);
                 const auto shown = Storage::shown(s.schemas[i], s.names[i]);
                 if (key.empty()) {
+                    const auto [what, code] = drop_missing(st, "sequence", s.schemas[i], s.names[i], "42P01");
                     if (s.if_exists) {
-                        notice(p, "00000", std::format("sequence \"{}\" does not exist, skipping", shown));
+                        notice(p, "00000", std::format("{}, skipping", what));
                         continue;
                     }
-                    return sql_error("42P01", std::format("sequence \"{}\" does not exist", shown));
+                    return sql_error(code, what);
                 }
                 if (!st.sequence(key)) {
                     return sql_error_detail_hint("42809", std::format("\"{}\" is not a sequence", shown), "", drop_hint(st, key));
                 }
                 if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
             }
-            std::vector<std::string> dropped;
+            std::vector<std::string> dropped, fdropped;
+            for (const auto& key: keys) {
+                auto q = st.sequence(key);
+                const std::string what = "sequence " + q->name;
+                LOGOS_TRY_VOID(drop_dependent_functions(p, {q->oid}, s.cascade, what, fdropped, what));
+            }
             LOGOS_TRY_VOID(drop_relations(st, keys, s.cascade, "sequence", &dropped));
+            dropped.insert(dropped.end(), fdropped.begin(), fdropped.end());
             cascade_notice(p, dropped);
             return {};
         }
@@ -3866,11 +7937,68 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
                     return sql_error("2BP01", std::format("cannot drop schema {} because it is required by the database system", name));
                 }
                 const auto rels = st.relations_in(*oid);
-                if (!rels.empty() && !s.cascade) {
-                    return sql_error("2BP01", std::format("cannot drop schema {} because other objects depend on it", name));
+                const auto fns = st.functions(*oid, {});
+                if ((!rels.empty() || !fns.empty()) && !s.cascade) {
+                    // reportDependentObjects' DETAIL (K-R3).
+                    LOGOS_TRY(auto objs, schema_dependents(st, name, rels, fns));
+                    std::string detail;
+                    for (const auto& [what, on]: objs) detail += std::format("{}{} depends on {}", detail.empty() ? "" : "\n", what, on);
+                    return sql_error_detail_hint("2BP01", std::format("cannot drop schema {} because other objects depend on it", name), detail,
+                                                 "Use DROP ... CASCADE to drop the dependent objects too.");
                 }
+                // The NOTICE's objects, as the DETAIL's (K-R3), found before they go.
+                LOGOS_TRY(auto objs, schema_dependents(st, name, rels, fns));
                 std::vector<std::string> dropped;
+                std::vector<std::pair<uint64_t, std::string>> fdropped;   // by RID: their order of creation
+                // Its relations' names in drop_relations' words, their RIDs.
+                std::map<std::string, uint64_t> rel_rids;
+                for (const auto& k: rels) {
+                    if (auto t = st.table(k)) rel_rids.emplace("table " + t->name, t->oid);
+                    else if (const auto* v = st.view(k)) rel_rids.emplace("view " + v->name, v->oid);
+                    else if (auto q = st.sequence(k)) rel_rids.emplace("sequence " + q->name, q->oid);
+                }
+                // Its functions, and the functions of its tables' row types.
+                for (const auto& f: fns) {
+                    LOGOS_TRY_VOID(st.drop_function(f->oid));
+                    p.engine->fn_bodies.erase(f->oid);
+                    fdropped.emplace_back(f->oid, fn_object(*f));
+                }
+                {
+                    std::vector<uint64_t> rids;
+                    for (const auto& k: rels) {
+                        if (auto t = st.table(k)) rids.push_back(t->oid);
+                    }
+                    for (const auto& f: st.contents().functions) {
+                        const auto rts = f->rowtypes();
+                        if (!std::ranges::any_of(rts, [&](uint64_t r) { return std::ranges::find(rids, r) != rids.end(); })) continue;
+                        LOGOS_TRY_VOID(st.drop_function(f->oid));
+                        p.engine->fn_bodies.erase(f->oid);
+                        fdropped.emplace_back(f->oid, fn_object(*f));
+                    }
+                }
                 LOGOS_TRY_VOID(drop_relations(st, rels, true, "schema", &dropped, true));
+                {
+                    // PostgreSQL's notice lists them by their creation.
+                    std::vector<std::pair<uint64_t, std::string>> all = std::move(fdropped);
+                    uint64_t last = 0;
+                    for (auto& d: dropped) {
+                        if (auto it = rel_rids.find(d); it != rel_rids.end()) last = it->second;
+                        all.emplace_back(last, std::move(d));
+                    }
+                    std::ranges::stable_sort(all, {}, &std::pair<uint64_t, std::string>::first);
+                    dropped.clear();
+                    for (auto& [r, d]: all) dropped.push_back(std::move(d));
+                }
+                // findDependentObjects' order and names (K-R3); what the drops
+                // found beyond them (defaults of sequences) after.
+                {
+                    std::vector<std::string> shown;
+                    for (const auto& [what, on]: objs) shown.push_back(what);
+                    for (auto& d: dropped) {
+                        if (d.starts_with("default value")) shown.push_back(std::move(d));
+                    }
+                    dropped = std::move(shown);
+                }
                 cascade_notice(p, dropped);
                 LOGOS_TRY_VOID(st.drop_schema(name));
             }
@@ -3908,6 +8036,7 @@ Expected<void> run_ddl(Prepared& p, Ctx& ctx)
             if (!t) {
                 return sql_error("42P01", std::format("relation \"{}\" does not exist", Storage::shown(s.table_schema, s.table)));
             }
+            LOGOS_TRY_VOID(not_in_use(p, *t, "CREATE INDEX"));
             Index ix;
             ix.table = tkey;
             ix.unique = s.unique;
@@ -4176,6 +8305,57 @@ Expected<void> database_statement(Prepared& p)
 Expected<void> execute_statement(Prepared& p);
 
 
+// work_mem (docs/sql-work-mem.md, W2): the session's, in bytes.
+int64_t work_mem_bytes(const Engine& e)
+{
+    std::optional<int64_t> kb;
+    if (auto it = e.settings.find("work_mem"); it != e.settings.end()) kb = setting_integer("work_mem", it->second);
+    if (!kb) {
+        if (const ParamDef* d = find_param("work_mem")) kb = setting_integer("work_mem", d->value);
+    }
+    return kb && *kb > 0 ? *kb * 1024 : int64_t(4) << 20;
+}
+
+// SS6d: rows [from, rows.size()) appended to a table of the session's results
+// store (made at the first call), each as RowCodec's bytes.
+Expected<void> rows_to_table(Storage& st, std::unique_ptr<RowTable>& t, const Rows& rows, size_t from, std::span<const SqlType> types)
+{
+    if (!t) {
+        LOGOS_TRY(t, st.create_row_table());
+    }
+    const RowCodec codec(types);
+    Row v(types.size());
+    std::vector<std::string> enc;
+    for (size_t i = from; i < rows.size();) {
+        enc.clear();
+        for (size_t k = 0; k < 256 && i < rows.size(); k++, i++) {
+            rows.decode(i, v);
+            enc.emplace_back();
+            codec.encode(RowRef(v), enc.back());
+        }
+        LOGOS_TRY_VOID(t->append(enc.size(), [&](size_t j) {
+            return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(enc[j].data()), enc[j].size());
+        }));
+    }
+    return {};
+}
+
+// Rows [from, from + n) of a table rows_to_table() wrote, appended to `out`
+// (one walk of the table).
+Expected<void> table_rows(RowTable& t, uint64_t from, uint64_t n, const RowCodec& codec, Rows& out)
+{
+    Row v(codec.layout().types.size());
+    Expected<void> res{};
+    LOGOS_TRY_VOID(t.scan(from, n, [&](std::span<const uint8_t> b) {
+        if (!res) return;
+        codec.decode(std::string_view(reinterpret_cast<const char*>(b.data()) + 4, b.size() - 4), v);
+        auto a = out.append(RowRef(v));
+        if (!a) res = std::unexpected(std::move(a.error()));
+    }));
+    return res;
+}
+
+
 // A statement starts: its deadline is the earlier of the budget and
 // statement_timeout; a request made before it fails it (docs/sql-interrupt.md, I3).
 Expected<void> arm_interrupt(Engine& e, Ctx& ctx)
@@ -4212,6 +8392,49 @@ bool in_local_scope(const Engine& e)
     return e.st->in_transaction() || e.implicit_block;
 }
 
+// F6: COMMIT or ROLLBACK in a nonatomic procedure (PostgreSQL's SPI_commit,
+// SPI_rollback): the statement's transaction ended as at its end (ON COMMIT's
+// actions, NOTIFY's, SET LOCAL's), the cursors not of a FOR loop closed; a new
+// one begun for the rest of the call.
+Expected<void> EngineSession::pl_transaction(bool rollback, bool chain)
+{
+    (void)chain;   // the next transaction's modes are the session's defaults anyway
+    auto& e = e_;
+    if (!e.pl_nonatomic || e.st->in_transaction()) return sql_error("2D000", "invalid transaction termination");
+    if (e.pl_subs_active > 0) {
+        return sql_error("2D000", rollback ? "cannot roll back while a subtransaction is active" : "cannot commit while a subtransaction is active");
+    }
+    auto& st = *e.st;
+    Expected<void> r;
+    if (!rollback && !e.fk_defer.pending.empty()) {
+        // K-R2: the deferred checks at the procedure's COMMIT.
+        TextPool pool;
+        const std::vector<Value> none;
+        Ctx dctx{&st, pool, none, {}, {}, {}};
+        dctx.session = this;
+        r = fk_check_deferred(st, e.fk_defer, dctx, [](const ForeignKey&) { return true; });
+    }
+    e.fk_defer.clear();
+    if (!rollback && r) r = on_commit_actions(st);
+    const bool ok = !rollback && r;
+    auto end = st.end_statement(ok, true);
+    if (!ok || !end) forget_rolled_back(st);
+    notify_at_end(e, ok && end);
+    if (!in_local_scope(e)) restore_locals(e);
+    if (e.cursors) {
+        for (auto& [n, c]: e.cursors->by_name) {
+            if (c->pinned) c->hold = true;
+        }
+        cursors_at_end(*e.cursors, ok && end);
+    }
+    e.nested_wrote = false;
+    auto b = st.begin_statement(e.stmt_write);
+    e.pl_txn_fresh = true;
+    if (!r) return r;
+    if (!end) return end;
+    return b;
+}
+
 void end_transaction_modes(Engine& e, bool rolled_back = false)
 {
     e.identity_stale = true;
@@ -4226,6 +8449,7 @@ void end_transaction_modes(Engine& e, bool rolled_back = false)
     }
     e.txn_settings.clear();
     e.sp_settings.clear();
+    e.fk_defer.clear();
     e.txn_queried = false;
     e.settings.erase("transaction_isolation");
     e.settings.erase("transaction_read_only");
@@ -4267,9 +8491,137 @@ Expected<void> reset_all(Engine& e, bool user)
 }
 
 // A statement's run, its session's activity kept around it (pg_stat_activity).
+// SS6c: a producer's batch, full at 256 rows or 64 KiB.
+constexpr size_t BatchRows = 256;
+constexpr size_t BatchBytes = 64 * 1024;
+
+void drain_producer(Prepared& p);
+void hand_over(Prepared& p);
+void stop_producer(Prepared& p);
+void start_producer(Prepared& p);
+void wait_producer(Prepared& p);
+Expected<bool> producer_next(Prepared& p);
+Expected<void> fetch_cursor(Prepared& p);
+
+// A cursor whose rows are still made by its query's producer.
+Cursor* lazy_cursor(Engine& e, const std::string& name)
+{
+    if (!e.cursors) return nullptr;
+    auto it = e.cursors->by_name.find(name);
+    return it != e.cursors->by_name.end() && it->second->source && it->second->source->producer ? it->second.get() : nullptr;
+}
+
+// SS-L8 before `p` runs: the session's suspended producer drained, or
+// stopped where its rows will not be read (its cursor closed, or ended
+// with the transaction); `fetched`: p is a FETCH or MOVE of its cursor.
+void settle_producer(Prepared& p, Cursor*& fetched)
+{
+    auto& e = *p.engine;
+    Prepared& q = *e.lazy;
+    const Stmt& s = *p.stmt;
+    Cursor* c = q.cursor;
+    if (c) {
+        if (s.kind == SK::fetch && s.name == c->name) {
+            fetched = c;
+            return;
+        }
+        const bool ends = (s.kind == SK::close_cursor && (s.name.empty() || s.name == c->name)) ||
+                          s.kind == SK::rollback || (s.kind == SK::commit && !c->hold);
+        if (ends) {
+            stop_producer(q);
+            return;
+        }
+    }
+    drain_producer(q);
+    if (s.kind == SK::fetch) fetched = lazy_cursor(e, s.name);
+}
+
+// A COMMIT's WITH HOLD cursors whose producer failed (drained before it,
+// past what its store could take; an error of its query): the first one's
+// error, the transaction aborted, so the COMMIT rolls back and fails with it
+// (PostgreSQL's, whose COMMIT runs such a cursor's query; T-R3: a silent
+// ROLLBACK).
+void hold_cursor_errors(Prepared& p, std::optional<Error>& commit_error)
+{
+    auto& e = *p.engine;
+    if (p.stmt->kind != SK::commit || !e.cursors || !e.st->in_transaction()) return;
+    for (auto& [name, c]: e.cursors->by_name) {
+        if (!c->hold || !c->source || !c->source->producer) continue;
+        auto& r = *c->source->producer;
+        if (!r.done || r.result) continue;
+        if (!commit_error) commit_error = std::move(r.result.error());
+        r.result = Expected<void>{};
+    }
+    if (commit_error) e.st->abort();
+}
+
+// FETCH or MOVE of a cursor whose producer is alive: its rows taken up to
+// what it reaches, the statement run apart from the store's statements
+// (the producer's own is open: SS-L8).
+Expected<void> fetch_lazy(Prepared& p, Cursor& c)
+{
+    auto& e = *p.engine;
+    auto& st = *e.st;
+    const Stmt& s = *p.stmt;
+    p.tag.clear();
+    p.rows.clear();
+    p.next = 0;
+    p.changes = 0;
+    p.run_pool.clear();
+    p.notices.clear();
+    p.tag_override.clear();
+    Prepared& q = *c.source;
+    // Its error first (it aborted the transaction: PostgreSQL's at this FETCH).
+    const bool failed = q.producer->done && !q.producer->result;
+    if (st.aborted() && !failed) {
+        return sql_error("25P02", "current transaction is aborted, commands ignored until end of transaction block");
+    }
+    if (st.in_transaction()) e.txn_queried = true;
+    const int64_t limit = work_mem_bytes(e);
+    auto r = [&]() -> Expected<void> {
+        const int64_t need = cursor_needs(c, s.fetch);
+        while (c.base + int64_t(c.rows.size()) < need) {
+            LOGOS_TRY(bool more, producer_next(q));
+            if (!more) {
+                stop_producer(q);
+                break;
+            }
+            LOGOS_TRY(uint32_t n, c.rows.append(RowRef(q.current)));
+            // SS6d: a SCROLL cursor's rows past work_mem moved to a table.
+            if (c.scroll && n % 256 == 255 && limit > 0 && int64_t(c.rows.bytes()) > limit) {
+                LOGOS_TRY_VOID(rows_to_table(st, c.table, c.rows, 0, c.types));
+                c.base += int64_t(c.rows.size());
+                c.rows = Rows(c.types);
+            }
+        }
+        set_extra_float_digits(q.float_digits);
+        LOGOS_TRY_VOID(fetch_cursor(p));
+        // A NO SCROLL cursor keeps none of the rows it gave.
+        if (!c.scroll && c.pos >= c.base + int64_t(c.rows.size())) {
+            c.base += int64_t(c.rows.size());
+            c.rows.clear();
+        }
+        return {};
+    }();
+    if (!q.producer) c.source.reset();   // all taken
+    if (!r) {
+        if (st.in_transaction()) st.abort();
+        return r;
+    }
+    p.tag = command_tag(s, p.changes, int64_t(p.rows.size()), false);
+    return {};
+}
+
 Expected<void> execute(Prepared& p)
 {
     auto& e = *p.engine;
+    // SS-L8: a statement's suspended producer drained before another runs
+    // (its cursor's FETCH and MOVE take from it; its end stops it).
+    Cursor* fetched = nullptr;
+    std::optional<Error> commit_error;
+    if (e.lazy && e.lazy != &p) settle_producer(p, fetched);
+    else if (p.stmt->kind == SK::fetch) fetched = lazy_cursor(e, p.stmt->name);
+    hold_cursor_errors(p, commit_error);
     auto& me = session_of(e);
     const int64_t start = wall_clock_tstz();
     {
@@ -4280,7 +8632,21 @@ Expected<void> execute(Prepared& p)
         me.query_start = start;
         me.state_change = start;
     }
-    auto r = execute_run(p);
+    auto r = fetched ? fetch_lazy(p, *fetched) : execute_run(p);
+    if (commit_error && r) {
+        // The COMMIT rolled the aborted transaction back: its tag is not given.
+        p.tag.clear();
+        r = std::unexpected(std::move(*commit_error));
+    }
+    // A DECLAREd cursor's producer: its first rows made now, its snapshot the
+    // DECLARE's (SS-L7; its error given to the FETCH that reaches it).
+    if (e.pending) {
+        auto q = std::move(e.pending);
+        if (r) {
+            start_producer(*q);
+            wait_producer(*q);
+        }
+    }
     // A statement's own transaction: its SET LOCALs end with it.
     if (!in_local_scope(e)) restore_locals(e);
     // A transaction aborted: its settings as at its BEGIN or its innermost
@@ -4313,8 +8679,11 @@ Expected<void> execute_run(Prepared& p)
     auto& st = *p.engine->st;
     const SK kind = p.stmt->kind;
     p.tag.clear();
+    // A client's statement: an earlier procedure's COMMIT left no fresh
+    // transaction for it (K-R8).
+    if (p.engine->nested_stmts == 0) p.engine->pl_txn_fresh = false;
     if (st.aborted()) {
-        if (kind == SK::commit) {
+        if (kind == SK::commit && (p.stmt->object_kind.empty() || p.stmt->object_kind == "prepare")) {
             // PostgreSQL's: COMMIT of an aborted transaction rolls back
             end_transaction_modes(*p.engine, true);
             LOGOS_TRY_VOID(st.rollback());
@@ -4335,7 +8704,7 @@ Expected<void> execute_run(Prepared& p)
         switch (kind) {
             case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint: case SK::rollback_to:
             case SK::release: case SK::set: case SK::show: case SK::set_transaction: case SK::deallocate:
-            case SK::prepare: case SK::checkpoint: case SK::close_cursor:
+            case SK::prepare: case SK::checkpoint: case SK::close_cursor: case SK::set_constraints:
             case SK::create_database: case SK::drop_database: case SK::alter_database:
                 break;
             default:
@@ -4343,10 +8712,14 @@ Expected<void> execute_run(Prepared& p)
         }
     }
     auto r = execute_statement(p);
-    if (!r && kind != SK::rollback && kind != SK::commit) {
+    // A producer's statement (SS6c) runs ahead of its rows' reader: its
+    // error aborts the transaction when it is given (producer_next, a
+    // COMMIT's WITH HOLD cursor), as PostgreSQL's FETCH that reaches it
+    // (T-R3: the statements between failed with 25P02, no error seen).
+    if (!r && kind != SK::rollback && kind != SK::commit && !p.producer) {
         st.abort();
     }
-    if (r) p.tag = p.tag_override.empty() ? command_tag(*p.stmt, p.changes, int64_t(p.rows.size()), false) : p.tag_override;
+    if (r) p.tag = p.tag_override.empty() ? command_tag(*p.stmt, p.changes, int64_t(p.rows.size()) + p.streamed, false) : p.tag_override;
     return r;
 }
 
@@ -4369,12 +8742,25 @@ Expected<void> declare_cursor(Prepared& p, Ctx& ctx)
     c->names = p.plan->names;
     c->types = p.plan->types;
     c->rows = Rows(p.plan->types);
-    LOGOS_TRY(bool ok, run(*p.plan, ctx, [&](RowRef row) -> Expected<bool> {
-        LOGOS_TRY(uint32_t n, c->rows.append(row));
-        (void)n;
-        return true;
-    }));
-    (void)ok;
+    // SS6c: its query a statement of its own, bound again with the DECLARE's
+    // parameters; its producer started when the DECLARE ends (execute()),
+    // its rows made as FETCH takes them.
+    auto q = std::make_shared<Prepared>();
+    q->engine = &e;
+    auto qs = std::make_shared<Stmt>();
+    qs->kind = SK::select;
+    qs->query = s.query;
+    qs->text = s.text;
+    q->stmt = std::move(qs);
+    q->text = s.text;
+    q->declared = p.param_types;
+    LOGOS_TRY_VOID(bind(*q));
+    for (const auto& v: p.params) q->params.push_back(own(v, q->param_pool));
+    LOGOS_TRY_VOID(settle_params(*q));
+    q->executed = true;
+    q->cursor = c.get();
+    c->source = q;
+    e.pending = std::move(q);
     c->hold = s.cursor.hold;
     c->scroll = s.cursor.scroll >= 0;
     c->in_txn = e.st->in_transaction();
@@ -4402,11 +8788,38 @@ Expected<void> fetch_cursor(Prepared& p)
     p.names = c->names;
     p.types = c->types;
     p.rows = Rows(c->types);
+    return cursor_rows(*c, rows, p.rows);
+}
+
+// The cursor's rows at those positions (cursor_fetch's) into `out`.
+Expected<void> cursor_rows(Cursor& c0, const std::vector<size_t>& rows, Rows& out)
+{
+    Cursor* c = &c0;
     Row values;
     values.resize(c->types.size());
+    // SS6d: the rows in its table read by one walk over their range (the
+    // rows a FETCH gives are consecutive, forward or backward).
+    Rows tabled;
+    size_t lo = SIZE_MAX, hi = 0;
     for (size_t i: rows) {
-        c->rows.decode(i, values);
-        LOGOS_TRY(uint32_t n, p.rows.append(RowRef(values)));
+        if (int64_t(i) < c->base) {
+            lo = std::min(lo, i);
+            hi = std::max(hi, i);
+        }
+    }
+    if (lo != SIZE_MAX) {
+        tabled = Rows(c->types);
+        LOGOS_TRY_VOID(table_rows(*c->table, lo, hi - lo + 1, RowCodec(c->types), tabled));
+    }
+    for (size_t i: rows) {
+        if (int64_t(i) < c->base) {
+            tabled.decode(i - lo, values);
+            LOGOS_TRY(uint32_t n, out.append(RowRef(values)));
+            (void)n;
+            continue;
+        }
+        c->rows.decode(i - size_t(c->base), values);
+        LOGOS_TRY(uint32_t n, out.append(RowRef(values)));
         (void)n;
     }
     return {};
@@ -4499,10 +8912,6 @@ Expected<void> run_copy_to(Prepared& p)
         LOGOS_TRY_VOID(rebind(t));
     }
     t.params.clear();
-    auto r = execute_run(t);
-    p.notices = std::move(t.notices);
-    t.notices.clear();
-    LOGOS_TRY_VOID(std::move(r));
 
     const auto& o = p.copy_opts;
     const size_t n = p.copy_names.size();
@@ -4544,10 +8953,11 @@ Expected<void> run_copy_to(Prepared& p)
         put_be(buf, 0, 4);
         put_be(buf, 0, 4);
     }
-    Row row(t.types.size());
+    // A row as the query makes it (X-R2: the query ran whole first, its rows
+    // kept, before the first was sent: 256 MiB for 3M rows a client did not
+    // read; docs/sql-streaming-results.md).
     int64_t count = 0;
-    for (size_t k = 0; k < t.rows.size(); k++) {
-        t.rows.decode(k, row);
+    auto emit = [&](RowRef row) -> Expected<void> {
         if (binary) {
             put_be(buf, uint16_t(n), 2);
             for (size_t i = 0; i < n; i++) {
@@ -4563,8 +8973,7 @@ Expected<void> run_copy_to(Prepared& p)
                 buf += *b;
             }
             count++;
-            LOGOS_TRY_VOID(flush());
-            continue;
+            return flush();
         }
         if (o.format == CopyFormat::json) {
             if (o.force_array) buf += count ? ',' : ' ';
@@ -4591,7 +9000,21 @@ Expected<void> run_copy_to(Prepared& p)
         }
         buf += '\n';
         count++;
-        LOGOS_TRY_VOID(flush());
+        return flush();
+    };
+    Statement::RowSink rows = [&]() -> Expected<void> { return emit(t.current); };
+    t.sink = &rows;
+    t.streamed = 0;
+    auto r = execute_run(t);
+    t.sink = nullptr;
+    p.notices = std::move(t.notices);
+    t.notices.clear();
+    LOGOS_TRY_VOID(std::move(r));
+    // A query whose rows were kept (not a SELECT's).
+    Row row(t.types.size());
+    for (size_t k = 0; k < t.rows.size(); k++) {
+        t.rows.decode(k, row);
+        LOGOS_TRY_VOID(emit(row));
     }
     if (o.format == CopyFormat::json && o.force_array) buf += "]\n";
     if (binary) put_be(buf, uint16_t(-1), 2);   // the trailer
@@ -4657,7 +9080,7 @@ bool may_write(SK k)
         case SK::select: case SK::explain: case SK::show: case SK::declare_cursor: case SK::fetch:
         case SK::maintenance: case SK::begin: case SK::commit: case SK::rollback: case SK::savepoint:
         case SK::rollback_to: case SK::release: case SK::set: case SK::checkpoint: case SK::deallocate:
-        case SK::prepare: case SK::close_cursor: case SK::set_transaction: case SK::listen:
+        case SK::prepare: case SK::close_cursor: case SK::set_transaction: case SK::set_constraints: case SK::listen:
         case SK::unlisten: case SK::notify:
         case SK::create_database: case SK::drop_database: case SK::alter_database:   // the server's
             return false;
@@ -4673,7 +9096,48 @@ bool writes(SK k)
         case SK::create_index: case SK::drop_index: case SK::create_view: case SK::drop_view: case SK::truncate:
         case SK::rename: case SK::alter_table: case SK::create_schema: case SK::drop_schema:
         case SK::create_sequence: case SK::alter_sequence: case SK::drop_sequence:
+        case SK::create_function: case SK::drop_function: case SK::alter_function:
+        case SK::create_trigger: case SK::drop_trigger: case SK::alter_trigger:
             return true;
+        default:
+            return false;
+    }
+}
+
+// SS2b (docs/session-store-design.md): the statement writes the session's
+// temporary relations only, so it does not take the database's writer (it
+// waits for no other session's transaction). Decided by its names; a
+// statement this does not recognize takes the writer, as any other.
+bool temp_only(const Storage& st, const Stmt& s, bool writes_sequences)
+{
+    if (writes_sequences || !st.temp()) return false;
+    // F5: a temporary table with triggers is not: its functions may write the database's.
+    auto temp_rel = [&](const std::string& schema, const std::string& name) {
+        const auto key = st.resolve(schema, name);
+        if (key.empty() || !st.temporary(key)) return false;
+        auto t = st.table(key);
+        return !t || t->triggers.empty();
+    };
+    auto own_schema = [&] {
+        return s.temp || s.schema == "pg_temp" || (!s.schema.empty() && st.temp() && s.schema == st.temp()->name);
+    };
+    switch (s.kind) {
+        case SK::insert: case SK::update: case SK::delete_:
+        case SK::alter_table: case SK::rename: case SK::alter_sequence:
+            return temp_rel(s.schema, s.name);
+        case SK::copy:
+            return s.copy && s.copy->from && temp_rel(s.schema, s.name);
+        case SK::create_index:
+            return temp_rel(s.table_schema, s.table);
+        case SK::create_table: case SK::create_view: case SK::create_sequence:
+            return own_schema();
+        case SK::truncate: case SK::drop_table: case SK::drop_view: case SK::drop_sequence: case SK::drop_index: {
+            if (s.names.empty()) return false;
+            for (size_t i = 0; i < s.names.size(); i++) {
+                if (!temp_rel(i < s.schemas.size() ? s.schemas[i] : std::string(), s.names[i])) return false;
+            }
+            return true;
+        }
         default:
             return false;
     }
@@ -4698,6 +9162,12 @@ std::string write_word(const Stmt& s)
         case SK::create_sequence: return "CREATE SEQUENCE";
         case SK::alter_sequence: return "ALTER SEQUENCE";
         case SK::drop_sequence: return "DROP SEQUENCE";
+        case SK::create_function: return s.fn && s.fn->kind == 'p' ? "CREATE PROCEDURE" : "CREATE FUNCTION";
+        case SK::create_trigger: return "CREATE TRIGGER";
+        case SK::drop_trigger: return "DROP TRIGGER";
+        case SK::alter_trigger: return "ALTER TRIGGER";
+        case SK::drop_function: return s.object_kind == "procedure" ? "DROP PROCEDURE" : s.object_kind == "routine" ? "DROP ROUTINE" : "DROP FUNCTION";
+        case SK::alter_function: return s.object_kind == "procedure" ? "ALTER PROCEDURE" : s.object_kind == "routine" ? "ALTER ROUTINE" : "ALTER FUNCTION";
         default: return "ALTER TABLE";
     }
 }
@@ -4718,7 +9188,7 @@ Expected<void> set_transaction_modes(Engine& e, const std::vector<std::string>& 
 Expected<void> execute_statement(Prepared& p)
 {
     auto& st = *p.engine->st;
-    st.refresh();   // another session's committed DDL: its plan bound again below
+    LOGOS_TRY_VOID(st.refresh());   // another session's committed DDL: its plan bound again below
     const Stmt& s = *p.stmt;
     p.rows.clear();
     p.next = 0;
@@ -4730,7 +9200,10 @@ Expected<void> execute_statement(Prepared& p)
 
     if (writes(s.kind) && st.in_transaction()) {
         auto ro = p.engine->settings.find("transaction_read_only");
-        if (ro != p.engine->settings.end() && ro->second == "on") {
+        // DML of the session's temporary tables is not refused (PostgreSQL's
+        // ExecCheckXactReadOnly; SS2b): it writes the session's store only.
+        const bool dml = s.kind == SK::insert || s.kind == SK::update || s.kind == SK::delete_;
+        if (ro != p.engine->settings.end() && ro->second == "on" && !(dml && temp_only(st, s, false))) {
             return sql_error("25006", std::format("cannot execute {} in a read-only transaction", write_word(s)));
         }
     }
@@ -4745,6 +9218,7 @@ Expected<void> execute_statement(Prepared& p)
             p.engine->txn_settings = p.engine->settings;
             return set_transaction_modes(*p.engine, s.values);
         }
+        case SK::set_constraints: return set_constraints(p);
         case SK::set_transaction:
             if (s.or_replace) {
                 // SET SESSION CHARACTERISTICS AS TRANSACTION: the defaults.
@@ -4777,13 +9251,48 @@ Expected<void> execute_statement(Prepared& p)
             return database_statement(p);
         case SK::commit:
         case SK::rollback:
+            if (s.kind == SK::commit && (s.object_kind == "commit" || s.object_kind == "rollback")) {
+                // COMMIT PREPARED, ROLLBACK PREPARED: no transaction is prepared here.
+                if (st.in_transaction()) {
+                    return sql_error("25001", std::format("{} PREPARED cannot run inside a transaction block",
+                                                          s.object_kind == "commit" ? "COMMIT" : "ROLLBACK"));
+                }
+                return sql_error("42704", std::format("prepared transaction with identifier \"{}\" does not exist", s.target));
+            }
             if (!st.in_transaction()) {
                 notice(p, "25P01", "there is no transaction in progress", {}, "WARNING");
                 return {};
             }
+            if (s.kind == SK::commit && s.object_kind == "prepare") {
+                // PREPARE TRANSACTION (PostgreSQL's with max_prepared_transactions
+                // = 0): refused, its transaction rolled back. A transaction of
+                // temporary objects first (XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
+                // Its deferred checks first (PrepareTransaction's AfterTriggerFireDeferred).
+                Ctx dctx{&st, p.run_pool, p.params, {}, {}, {}};
+                EngineSession dsession(*p.engine);
+                dctx.session = &dsession;
+                auto deferred = fk_check_deferred(st, p.engine->fk_defer, dctx, [](const ForeignKey&) { return true; });
+                auto err = !deferred ? Unexpected(std::move(deferred.error()))
+                    : st.temp_touched()
+                    ? sql_error("0A000", "cannot PREPARE a transaction that has operated on temporary objects")
+                    : sql_error_detail_hint("55000", "prepared transactions are disabled", "",
+                                            "Set \"max_prepared_transactions\" to a nonzero value.");
+                end_transaction_modes(*p.engine, true);
+                (void)st.rollback();
+                forget_rolled_back(st);
+                notify_at_end(*p.engine, false);
+                if (p.engine->cursors) cursors_at_end(*p.engine->cursors, false);
+                return err;
+            }
             {
                 if (s.kind == SK::commit) {
-                    if (auto a = on_commit_actions(st); !a) {
+                    // FK3: the deferred checks, then ON COMMIT's actions.
+                    Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
+                    EngineSession session(*p.engine);
+                    ctx.session = &session;
+                    auto a = fk_check_deferred(st, p.engine->fk_defer, ctx, [](const ForeignKey&) { return true; });
+                    if (a) a = on_commit_actions(st);
+                    if (!a) {
                         // PostgreSQL's: an error at the commit rolls it back.
                         end_transaction_modes(*p.engine, true);
                         (void)st.rollback();
@@ -4809,69 +9318,9 @@ Expected<void> execute_statement(Prepared& p)
                 return sql_error("34000", std::format("cursor \"{}\" does not exist", s.name));
             }
             return {};
-        case SK::savepoint: {
-            LOGOS_TRY_VOID(st.savepoint(s.name));
-            p.engine->sp_settings.push_back({s.name, p.engine->settings, p.engine->local_saved, p.engine->local_search_path});
-            p.engine->sp_notify.emplace_back(p.engine->notes.size(), p.engine->listens.size());
-            p.engine->sp_cursors.push_back(p.engine->cursors ? p.engine->cursors->next_seq : 0);
-            p.engine->sp_sub.push_back(++p.engine->sub_seq);
-            return {};
-        }
-        case SK::rollback_to: {
-            LOGOS_TRY_VOID(st.rollback_to(s.name));
-            // The settings as at the savepoint (it stays; the later ones go).
-            auto& sps = p.engine->sp_settings;
-            auto it = std::find_if(sps.rbegin(), sps.rend(), [&](const auto& x) { return x.name == s.name; });
-            if (it != sps.rend()) {
-                sps.erase(it.base(), sps.end());
-                p.engine->settings = sps.back().settings;
-                p.engine->local_saved = sps.back().local_saved;
-                p.engine->local_search_path = sps.back().local_search_path;
-                p.engine->identity_stale = true;
-                notify_rollback_to(*p.engine, sps.size() - 1);
-                if (p.engine->sp_notify.size() > sps.size()) p.engine->sp_notify.resize(sps.size());
-                auto& spc = p.engine->sp_cursors;
-                if (spc.size() >= sps.size()) {
-                    const uint64_t first = spc[sps.size() - 1];
-                    if (p.engine->cursors) {
-                        std::erase_if(p.engine->cursors->by_name, [&](const auto& kv) { return kv.second->seq >= first; });
-                    }
-                    spc.resize(sps.size());
-                }
-                // The savepoint stays, as a new subtransaction.
-                auto& sub = p.engine->sp_sub;
-                if (sub.size() >= sps.size()) {
-                    sub.resize(sps.size());
-                    // Its work and its children's undone: their numbers are
-                    // the savepoint's and the later ones.
-                    for (auto* m: {&p.engine->created_in, &p.engine->truncated_in}) {
-                        std::erase_if(*m, [&](const auto& kv) { return kv.second >= sub.back(); });
-                    }
-                    sub.back() = ++p.engine->sub_seq;
-                }
-            }
-            return {};
-        }
-        case SK::release: {
-            LOGOS_TRY_VOID(st.release(s.name));
-            auto& sps = p.engine->sp_settings;
-            auto it = std::find_if(sps.rbegin(), sps.rend(), [&](const auto& x) { return x.name == s.name; });
-            if (it != sps.rend()) sps.erase(std::prev(it.base()), sps.end());
-            if (p.engine->sp_notify.size() > sps.size()) p.engine->sp_notify.resize(sps.size());
-            if (p.engine->sp_cursors.size() > sps.size()) p.engine->sp_cursors.resize(sps.size());
-            auto& sub = p.engine->sp_sub;
-            if (sub.size() > sps.size()) {
-                const uint64_t parent = sps.empty() ? p.engine->top_sub : sub[sps.size() - 1];
-                const uint64_t first = sub[sps.size()];
-                for (auto* m: {&p.engine->created_in, &p.engine->truncated_in}) {
-                    for (auto& [oid, at]: *m) {
-                        if (at >= first) at = parent;
-                    }
-                }
-                sub.resize(sps.size());
-            }
-            return {};
-        }
+        case SK::savepoint: return engine_savepoint(*p.engine, s.name, false);
+        case SK::rollback_to: return engine_rollback_to(*p.engine, s.name, false);
+        case SK::release: return engine_release(*p.engine, s.name, false);
         case SK::listen:
         case SK::unlisten:
         case SK::notify: {
@@ -4901,6 +9350,11 @@ Expected<void> execute_statement(Prepared& p)
                 // RESET ALL: every setting the session set, its user and the
                 // transaction's modes apart (PostgreSQL's).
                 return reset_all(e, false);
+            }
+            if (key == "temp_buffers" && !s.values.empty() && st.session_store_made()) {
+                // PostgreSQL's check_temp_buffers: the session store's cache is set when it is made.
+                return sql_error_detail_hint("22023", std::format("invalid value for parameter \"temp_buffers\": {}", s.values[0]),
+                                             "\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session.", "");
             }
             remember_session_set(e, s.name, s.local);
             if (key == "application_name" && s.values.size() == 1) {
@@ -4958,6 +9412,8 @@ Expected<void> execute_statement(Prepared& p)
     }
 
     const bool writes = may_write(s.kind) || p.writes_sequences;
+    p.engine->nested_wrote = false;
+    p.engine->stmt_write = writes && !temp_only(st, s, p.writes_sequences);
     if (writes) {
         // The branch's writer waited for (P0: one writer per branch).
         auto lt = std::chrono::milliseconds(0), stt = std::chrono::milliseconds(0);
@@ -4965,11 +9421,14 @@ Expected<void> execute_statement(Prepared& p)
         if (auto it = p.engine->settings.find("statement_timeout"); it != p.engine->settings.end()) stt = timeout_of(it->second);
         st.set_lock_timeout(lt, stt);
     }
-    LOGOS_TRY_VOID(st.begin_statement(writes));
+    // A statement of temporary relations only: the session store's writer,
+    // taken at its first write (SS2b), not the database's.
+    LOGOS_TRY_VOID(st.begin_statement(writes && !temp_only(st, s, p.writes_sequences)));
     Ctx ctx{&st, p.run_pool, p.params, {}, {}, {}};
     EngineSession session(*p.engine);
     ctx.session = &session;
     ctx.notices = &p.notices;
+    ctx.work_mem = work_mem_bytes(*p.engine);
     if (st.in_transaction()) {
         if (p.engine->txn_now == INT64_MIN) p.engine->txn_now = wall_clock_tstz();
         ctx.now = p.engine->txn_now;
@@ -4998,6 +9457,45 @@ Expected<void> execute_statement(Prepared& p)
             case SK::explain:
             case SK::show: {
                 p.rows = Rows(p.plan->types);
+                p.rows_plan = p.plan;
+                // W1 (docs/sql-work-mem.md): a query's rows release the strings
+                // made for them; its consumers here copy (Rows) or read (a sink).
+                ctx.release_rows = true;
+                if (p.producer) {
+                    // SS6c: each row into the producer's batch, a full one
+                    // taken before the run goes on.
+                    auto& r = *p.producer;
+                    r.batch = Rows(p.plan->types);
+                    LOGOS_TRY(bool ok, run(*p.plan, ctx, [&](RowRef row) -> Expected<bool> {
+                        LOGOS_TRY(uint32_t n, r.batch.append(row));
+                        p.streamed++;
+                        if (r.drain) {
+                            // SS6d: drained past work_mem, the rows not taken to a table.
+                            if (n % 64 == 63 && ctx.work_mem > 0 && int64_t(r.batch.bytes()) > ctx.work_mem) {
+                                LOGOS_TRY_VOID(rows_to_table(st, r.table, r.batch, r.next, p.plan->types));
+                                r.batch.clear();
+                                r.next = 0;
+                            }
+                        }
+                        else if (n - r.next + 1 >= BatchRows || (n % 16 == 15 && r.batch.bytes() >= BatchBytes)) {
+                            hand_over(p);
+                        }
+                        return !p.stop_rows;   // stopped by its consumer: not an error
+                    }));
+                    (void)ok;
+                    return {};
+                }
+                if (p.sink) {
+                    // S1, S3: each row to the sink, none kept.
+                    LOGOS_TRY(bool ok, run(*p.plan, ctx, [&](RowRef row) -> Expected<bool> {
+                        p.current.assign(row.begin(), row.end());
+                        p.streamed++;
+                        LOGOS_TRY_VOID((*p.sink)());
+                        return true;
+                    }));
+                    (void)ok;
+                    return {};
+                }
                 LOGOS_TRY(bool ok, run(*p.plan, ctx, [&](RowRef row) -> Expected<bool> {
                     LOGOS_TRY(uint32_t n, p.rows.append(row));
                     (void)n;
@@ -5023,20 +9521,195 @@ Expected<void> execute_statement(Prepared& p)
     // the others' dropped (P1 step 3: a SET, a LISTEN committed an unchanged
     // branch, the master moved under another session's open transaction,
     // whose COMMIT then failed).
-    const bool wrote = writes;
+    // A function's statement may have written (a read's call of one: the binder
+    // marks a writing function's call, this is the rest).
+    const bool wrote = writes || p.engine->nested_wrote;
     // A transaction block that wrote commits its branch; one that only read
     // drops it (P1 step 2c: committing it put back a master another
     // session's commit had replaced).
     if (wrote && st.in_transaction()) st.mark_written();
     // A statement outside a transaction block commits at its end: its ON COMMIT actions.
+    if (!st.in_transaction() && !p.engine->fk_defer.pending.empty()) {
+        // K-R2: the deferred checks of its own transaction, at its commit.
+        if (r) {
+            Ctx dctx{&st, p.run_pool, p.params, {}, {}, {}};
+            EngineSession session(*p.engine);
+            dctx.session = &session;
+            r = fk_check_deferred(st, p.engine->fk_defer, dctx, [](const ForeignKey&) { return true; });
+        }
+    }
+    if (!st.in_transaction()) p.engine->fk_defer.clear();
     if (r && wrote && !st.in_transaction()) r = on_commit_actions(st);
     auto e = st.end_statement(bool(r), wrote);
     if (!r && !st.in_transaction()) forget_rolled_back(st);
     if (!st.in_transaction()) notify_at_end(*p.engine, r && e);
+    // The cursors its functions opened end with its own transaction (F6:
+    // PostgreSQL's portals at its commit; a query's rows streamed end here too).
+    if (!st.in_transaction() && p.engine->cursors) cursors_at_end(*p.engine->cursors, r && e);
     LOGOS_TRY_VOID(std::move(r));
     return e;
 }
 
+// ---- SS6c: a query's rows from a fiber (docs/session-store-design.md 7.3.2)
+
+// Whether step() takes `p`'s rows from a producer: a query's.
+bool lazy_kind(const Prepared& p)
+{
+    if (!p.stmt || !p.plan) return false;
+    const SK k = p.stmt->kind;
+    return k == SK::select || k == SK::explain || k == SK::show;
+}
+
+// The producer's full batch: it waits until the batch is taken (or it is
+// drained, stopped), the statement set aside meanwhile.
+void hand_over(Prepared& p)
+{
+    auto& r = *p.producer;
+    if (r.drain || p.stop_rows) return;
+    {
+        StackSuspend suspend;
+        std::unique_lock lk(r.m);
+        r.waiting = true;
+        r.cv.notify_all();
+        while (r.next < r.batch.size() && !r.drain && !p.stop_rows) r.cv.wait(lk);
+        r.waiting = false;
+    }
+    p.engine->st->adopt_writers();   // W3: the statement's work is this fiber's again
+}
+
+// The producer's fiber: the statement run, its rows into the batch
+// (execute_statement); a full batch waits until it is taken.
+void start_producer(Prepared& p)
+{
+    // SS-L8: one producer suspended a session.
+    if (auto* other = p.engine->lazy; other && other != &p) drain_producer(*other);
+    auto pr = std::make_unique<Producer>();
+    Producer& r = *pr;
+    p.producer = std::move(pr);
+    p.engine->lazy = &p;
+    r.fiber = fibers::fiber(fibers::attributes{"sql rows", 8u << 20}, [&p, &r] {
+        StackAnchor anchor;
+        p.engine->st->adopt_writers();
+        auto res = execute(p);
+        std::unique_lock lk(r.m);
+        r.result = std::move(res);
+        r.done = true;
+        if (p.engine->lazy == &p) p.engine->lazy = nullptr;
+        r.cv.notify_all();
+    });
+    // Its end is `done` (set as its last step: no fiber of this thread runs
+    // before it ends); nothing joins it, so its Prepared may go on another
+    // thread once it ended (a server's session moves).
+    r.fiber.detach();
+}
+
+// Waits (the caller's statement set aside) until the producer ended or made rows.
+void wait_producer(Prepared& p)
+{
+    auto& r = *p.producer;
+    {
+        StackSuspend suspend;
+        std::unique_lock lk(r.m);
+        r.cv.notify_all();
+        while (!r.done && r.next >= r.batch.size()) r.cv.wait(lk);
+    }
+    p.engine->st->adopt_writers();
+}
+
+void join_producer(Prepared& p)
+{
+    auto& r = *p.producer;
+    {
+        StackSuspend suspend;
+        std::unique_lock lk(r.m);
+        r.cv.notify_all();
+        while (!r.done) r.cv.wait(lk);
+    }
+    p.engine->st->adopt_writers();
+}
+
+// SS-L8: the rest of its rows into its batch, its run ended.
+void drain_producer(Prepared& p)
+{
+    if (!p.producer || p.producer->done) return;
+    p.producer->drain = true;
+    join_producer(p);
+}
+
+// The next row into p.current from p's producer: false at its end (its
+// fiber joined, its error given once).
+Expected<bool> producer_next_rows(Prepared& p);
+
+Expected<bool> producer_next(Prepared& p)
+{
+    auto res = producer_next_rows(p);
+    if (!res && p.engine->st->in_transaction()) p.engine->st->abort();
+    return res;
+}
+
+Expected<bool> producer_next_rows(Prepared& p)
+{
+    auto& r = *p.producer;
+    if (r.table && (r.chunk_next < r.chunk.size() || r.table_next < r.table->size())) {
+        // SS6d: the table's rows first, 256 a walk.
+        if (r.chunk_next >= r.chunk.size()) {
+            if (!r.codec) r.codec.emplace(p.plan->types);
+            r.chunk = Rows(p.plan->types);
+            r.chunk_next = 0;
+            const uint64_t k = std::min<uint64_t>(256, r.table->size() - r.table_next);
+            LOGOS_TRY_VOID(table_rows(*r.table, r.table_next, k, *r.codec, r.chunk));
+            r.table_next += k;
+        }
+        p.current.resize(r.chunk.arity());
+        r.chunk.decode(r.chunk_next++, p.current);
+        return true;
+    }
+    while (r.next >= r.batch.size() && !r.done) {
+        if (r.next > 0) {
+            // Taken: the producer makes the next rows; the batch's documents
+            // taken dropped (numbers go on: a new one made each time costs
+            // ~100 instructions a row), all at 2^30 rows.
+            if (r.next >= (size_t(1) << 30)) {
+                r.batch.clear();
+                r.next = 0;
+            }
+            else {
+                r.batch.drop_before(r.next);
+            }
+        }
+        wait_producer(p);
+    }
+    if (r.next < r.batch.size()) {
+        p.current.resize(r.batch.arity());
+        r.batch.decode(r.next++, p.current);
+        return true;
+    }
+    auto res = std::move(r.result);
+    r.result = Expected<void>{};
+    LOGOS_TRY_VOID(std::move(res));
+    return false;
+}
+
+// Its run stopped (a reset, the statement's end): not an error.
+void stop_producer(Prepared& p)
+{
+    if (!p.producer) return;
+    if (!p.producer->done) {
+        p.stop_rows = true;
+        join_producer(p);
+    }
+    p.producer.reset();
+    p.stop_rows = false;
+}
+
+}
+
+Prepared::~Prepared()
+{
+    if (producer) {
+        StackAnchor anchor;
+        stop_producer(*this);
+    }
 }
 
 // ---- the API
@@ -5135,16 +9808,59 @@ Expected<void> Database::checkpoint()
 Expected<void> Database::close()
 {
     StackAnchor anchor;
+    // SS6c: a statement's producer drained (its statement ends; its rows stay readable).
+    if (e_->lazy) drain_producer(*e_->lazy);
     auto& st = *e_->st;
     e_->closed = true;
+    if (!st.path().empty() && st.in_transaction()) (void)st.rollback();
+    // The session's temporary relations go with its store (docs/session-store-design.md, SS-1).
+    if (!st.in_transaction()) drop_session_store();
     if (st.path().empty()) return {};
-    if (st.in_transaction()) (void)st.rollback();
-    // The session's temporary relations go with it.
-    if (st.temp() && !st.temp()->name.empty()) {
-        LOGOS_TRY_VOID(exec("DISCARD TEMP"));
-    }
     if (!st.dirty()) return {};
     return st.save();
+}
+
+void Database::drop_session_store()
+{
+    auto& st = *e_->st;
+    if (!st.temp() || st.in_transaction()) return;
+    // Its relations, their ON COMMIT actions and the store go.
+    st.set_temp(nullptr);
+}
+
+uint64_t Database::spills_made() const noexcept
+{
+    return e_->st->spills_made();
+}
+
+uint64_t Database::spills_alive() const noexcept
+{
+    return e_->st->spills_alive();
+}
+
+void Database::close_thread_results() noexcept
+{
+    e_->st->close_thread_results();
+}
+
+uint64_t Database::row_tables_alive() const noexcept
+{
+    return e_->st->row_tables_alive();
+}
+
+void Database::set_temp_dir(std::string dir)
+{
+    Storage::set_temp_dir(std::move(dir));
+}
+
+std::string Database::temp_dir()
+{
+    return Storage::temp_dir();
+}
+
+size_t Database::remove_dead_session_files(const std::string& dir)
+{
+    return Storage::remove_dead_session_files(dir);
 }
 
 bool Database::in_transaction() const
@@ -5166,6 +9882,30 @@ bool Database::dirty() const
 bool Database::views_write_sequences() const
 {
     return e_->st->views_write_sequences();
+}
+
+bool Database::calls_writing_function(std::string_view text) const
+{
+    return sql::calls_writing_function(*e_->st, text);
+}
+
+void Database::adopt() noexcept
+{
+    if (e_ && e_->st) e_->st->adopt_writers();
+}
+
+void Statement::adopt() noexcept
+{
+    if (p_ && p_->engine && p_->engine->st) p_->engine->st->adopt_writers();
+}
+
+void Database::settle_rows(bool keep) noexcept
+{
+    Prepared* q = e_->lazy;
+    if (!q) return;
+    StackAnchor anchor;
+    if (q->cursor || keep) drain_producer(*q);
+    else stop_producer(*q);
 }
 
 void Database::release_view() noexcept
@@ -5405,6 +10145,11 @@ Expected<void> Database::set(std::string_view name, std::string_view value)
     return {};
 }
 
+void Database::set_server_parameter(std::string_view name, std::string value)
+{
+    set_server_default(name, std::move(value));
+}
+
 Expected<void> Database::set_startup(std::string_view name, std::string_view value)
 {
     LOGOS_TRY_VOID(set(name, value));
@@ -5494,7 +10239,7 @@ Expected<Statement> Database::prepare(std::string_view sql, std::span<const SqlT
         if (stmts.size() != 1) {
             return sql_error("42601", stmts.empty() ? "an empty statement" : "cannot prepare more than one statement");
         }
-        e_->st->refresh();   // bound against the catalog committed now
+        LOGOS_TRY_VOID(e_->st->refresh());   // bound against the catalog committed now
         auto p = std::make_shared<Prepared>();
         p->engine = e_.get();
         p->stmt = stmts[0];
@@ -5522,7 +10267,10 @@ Expected<void> Database::exec(std::string_view sql)
         // Bound against the catalog committed now, as prepare()'s (a session
         // made before another's DDL bound against the catalog it began with:
         // 42P01 for a table made since).
-        e_->st->refresh();
+        if (auto rf = e_->st->refresh(); !rf) {
+            fail_transaction();
+            return std::unexpected(std::move(rf.error()));
+        }
         auto p = std::make_shared<Prepared>();
         p->engine = e_.get();
         p->stmt = s;
@@ -5537,10 +10285,8 @@ Expected<void> Database::exec(std::string_view sql)
             fail_transaction();
             return r;
         }
-        while (true) {
-            LOGOS_TRY(bool row, st.step());
-            if (!row) break;
-        }
+        // Its rows not kept (SS6c: nor made by a fiber).
+        LOGOS_TRY_VOID(st.stream([]() -> Expected<void> { return {}; }));
     }
     return {};
 }
@@ -5576,7 +10322,19 @@ Expected<bool> Statement::step()
     auto& p = *p_;
     if (!p.executed) {
         p.executed = true;
-        LOGOS_TRY_VOID(execute(p));
+        p.streamed = 0;
+        // SS6c: a query's rows made by a fiber as they are taken.
+        if (lazy_kind(p)) {
+            start_producer(p);
+        }
+        else {
+            LOGOS_TRY_VOID(execute(p));
+        }
+    }
+    if (p.producer) {
+        LOGOS_TRY(bool more, producer_next(p));
+        if (more) set_extra_float_digits(p.float_digits);
+        return more;
     }
     if (p.next < p.rows.size()) {
         p.current.resize(p.rows.arity());
@@ -5588,9 +10346,56 @@ Expected<bool> Statement::step()
     return false;
 }
 
+Expected<void> Statement::stream(const RowSink& sink)
+{
+    StackAnchor anchor;
+    auto& p = *p_;
+    if (!p.executed) {
+        p.executed = true;
+        p.streamed = 0;
+        p.sink = &sink;
+        auto r = execute(p);
+        p.sink = nullptr;
+        if (!r) return r;
+    }
+    // SS6c: a producer that step()s started: the rest of its rows.
+    if (p.producer) {
+        while (true) {
+            LOGOS_TRY(bool more, step());
+            if (!more) return {};
+            LOGOS_TRY_VOID(sink());
+        }
+    }
+    // Rows kept: another statement's, or those left after step()s.
+    while (p.next < p.rows.size()) {
+        p.current.resize(p.rows.arity());
+        p.rows.decode(p.next++, p.current);
+        set_extra_float_digits(p.float_digits);
+        LOGOS_TRY_VOID(sink());
+    }
+    return {};
+}
+
+static_assert(sizeof(StackSuspend) <= 128 && alignof(StackSuspend) <= 16, "Statement::Suspension's storage holds a StackSuspend");
+
+Statement::Suspension::Suspension() noexcept
+{
+    new (state_) StackSuspend();
+}
+
+Statement::Suspension::~Suspension() noexcept
+{
+    std::launder(reinterpret_cast<StackSuspend*>(state_))->~StackSuspend();
+}
+
 void Statement::reset()
 {
+    if (p_->producer) {
+        StackAnchor anchor;
+        stop_producer(*p_);
+    }
     p_->executed = false;
+    p_->streamed = 0;
     p_->rows.clear();
     p_->current.clear();
     p_->next = 0;
@@ -5662,7 +10467,7 @@ size_t Statement::copy_column_count() const
 {
     // A client's CopyInResponse or CopyOutResponse goes before the run: the
     // columns of the catalog now (Q-R21). A rebind's error is the run's.
-    p_->engine->st->refresh();
+    (void)p_->engine->st->refresh();   // its error is the run's
     if (p_->version != p_->engine->st->version()) (void)rebind(*p_);
     return p_->copy_opts.format == CopyFormat::json ? 1 : p_->copy_names.size();
 }

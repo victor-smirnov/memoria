@@ -1,0 +1,3 @@
+# plpgsql_errors_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R6).
+21    # the engine adds a "PL/pgSQL expression" CONTEXT line to an error raised while running a callee of the expression; PostgreSQL only while planning it
+35    # a dynamic statement's parameter error: PostgreSQL places it in the query (LINE, QUERY)

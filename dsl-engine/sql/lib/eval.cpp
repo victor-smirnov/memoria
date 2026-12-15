@@ -18,6 +18,7 @@
 // by the frame's values.
 
 #include "engine.hpp"
+#include "external_sort.hpp"
 #include "formatting.hpp"
 #include "pg_regex.hpp"
 #include <memoria/sql/array.hpp>
@@ -33,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <cmath>
+#include <random>
 #include <format>
 #include <limits>
 #include <string>
@@ -106,6 +108,7 @@ int64_t now_of(Ctx& ctx)
             std::chrono::system_clock::now().time_since_epoch()).count();
         ctx.now = int64_t(us) + UNIX_EPOCH_DAYS * USECS_PER_DAY;
     }
+    if (ctx.stmt_now == INT64_MIN) ctx.stmt_now = ctx.now;
     return ctx.now;
 }
 
@@ -368,6 +371,14 @@ Value own(const Value& v, TextPool& pool)
         r.s = pool.keep(std::string(v.s));
         return r;
     }
+    if (!v.null && v.type == TypeId::numeric && v.n.is_long && v.n.kind == Numeric::Kind::finite) {
+        // A long numeric's digits are bytes too (SS4c: a window's max of one
+        // viewed its state's buffer, freed at the next partition).
+        Value r = v;
+        const std::string_view b = pool.keep(std::string(v.n.lng.bytes, v.n.lng.size));
+        r.n.lng.bytes = b.data();
+        return r;
+    }
     return v;
 }
 
@@ -384,15 +395,31 @@ Expected<SubResult*> sub_result(const BExpr& e, RowRef row, Ctx& ctx)
     }
     auto [cit, fresh_cache] = ctx.subs.try_emplace(&e);
     auto& cache = cit->second;
+    auto key_types = [&]() {
+        if (types.empty()) {
+            for (const auto& a: e.args) types.push_back(a->type);
+        }
+        return std::span<const SqlType>(types);
+    };
     if (fresh_cache) {
-        for (const auto& a: e.args) types.push_back(a->type);
-        cache.keys = RowSet(types);
+        cache.keys = RowSet(key_types());
+    }
+    if (const int64_t f = cache.keys.find(key); f >= 0) {
+        return cache.results[size_t(f)].get();
+    }
+    // SS4e (docs/session-store-design.md 5.3): a cache past work_mem is
+    // emptied, never while one of its results is being made.
+    if (ctx.work_mem > 0 && cache.running == 0 &&
+        int64_t(cache.bytes + cache.keys.rows().bytes() + cache.keys.size() * 16) > ctx.work_mem) {
+        cache.keys = RowSet(key_types());
+        cache.results.clear();
+        cache.pool = TextPool();
+        cache.bytes = 0;
     }
     LOGOS_TRY(auto found, cache.keys.find_or_insert(key));
-    if (!found.second) {
-        return cache.results[found.first].get();
-    }
+    (void)found;
     auto& r = *cache.results.emplace_back(std::make_unique<SubResult>());
+    cache.running++;
     ctx.corr.push_back(key.data());
     Expected<bool> run_r = true;
     size_t rows = 0;
@@ -420,40 +447,90 @@ Expected<SubResult*> sub_result(const BExpr& e, RowRef row, Ctx& ctx)
             return true;
         });
     }
-    else if (!e.items.empty()) {
-        const size_t k = e.items.size();
-        r.set = RowSet(std::span<const SqlType>(e.sub->types.data(), k));
-        run_r = run(*e.sub, ctx, [&](RowRef x) -> Expected<bool> {
-            bool nulls = false;
-            for (size_t i = 0; i < k; i++) nulls |= x[i].null;
-            if (nulls) {
-                Row p(k);
-                for (size_t i = 0; i < k; i++) p[i] = own(x[i], cache.pool);
-                r.partial.push_back(std::move(p));
-                return true;
-            }
-            LOGOS_TRY(bool added, r.set.insert(x.first(k)));
-            (void)added;
-            return true;
-        });
-    }
     else {
-        r.set = RowSet(std::span<const SqlType>(&e.sub->types[0], 1));
-        run_r = run(*e.sub, ctx, [&](RowRef x) -> Expected<bool> {
-            if (x[0].null) {
-                r.has_null = true;
-                return true;
+        // IN's values: a set, past work_mem a HashedSpill (SS4e).
+        const size_t k = e.items.empty() ? 1 : e.items.size();
+        const std::span<const SqlType> vt(e.sub->types.data(), k);
+        r.set = RowSet(vt);
+        auto put = [&](RowRef x) -> Expected<void> {
+            if (r.big) return r.big->add(x);
+            LOGOS_TRY(bool added, r.set.insert(x));
+            if (added && ctx.work_mem > 0 && (r.set.size() & 1023) == 0 &&
+                int64_t(r.set.rows().bytes() + r.set.size() * 16) > ctx.work_mem) {
+                r.big = std::make_shared<HashedSpill>(vt, ctx);
+                Row y(k);
+                for (size_t i = 0; i < r.set.size(); i++) {
+                    r.set.rows().decode(i, y);
+                    LOGOS_TRY_VOID(r.big->add(y));
+                }
+                r.set = RowSet(vt);
             }
-            LOGOS_TRY(bool added, r.set.insert(x.first(1)));
-            (void)added;
-            return true;
-        });
+            return {};
+        };
+        if (!e.items.empty()) {
+            run_r = run(*e.sub, ctx, [&](RowRef x) -> Expected<bool> {
+                bool nulls = false;
+                for (size_t i = 0; i < k; i++) nulls |= x[i].null;
+                if (nulls) {
+                    Row p(k);
+                    for (size_t i = 0; i < k; i++) p[i] = own(x[i], cache.pool);
+                    r.partial.push_back(std::move(p));
+                    return true;
+                }
+                LOGOS_TRY_VOID(put(x.first(k)));
+                return true;
+            });
+        }
+        else {
+            run_r = run(*e.sub, ctx, [&](RowRef x) -> Expected<bool> {
+                if (x[0].null) {
+                    r.has_null = true;
+                    return true;
+                }
+                LOGOS_TRY_VOID(put(x.first(1)));
+                return true;
+            });
+        }
+        if (run_r && r.big) {
+            run_r = [&]() -> Expected<bool> {
+                LOGOS_TRY_VOID(r.big->seal());
+                return true;
+            }();
+        }
     }
     ctx.corr.pop_back();
+    cache.running--;
     LOGOS_TRY(bool ran, std::move(run_r));
     (void)ran;
     r.done = true;
+    cache.bytes += sizeof(SubResult) + r.scalar.s.size() + r.set.rows().bytes() + r.set.size() * 16 +
+                   r.partial.size() * (e.items.size() * sizeof(Value) + 32);
     return &r;
+}
+
+// IN's values of a result, in memory or past work_mem in a HashedSpill (SS4e).
+[[gnu::always_inline]] inline uint64_t in_size(const SubResult& r) noexcept
+{
+    return r.big ? r.big->size() : r.set.size();
+}
+
+[[gnu::always_inline]] inline Expected<bool> in_contains(SubResult& r, RowRef x)
+{
+    if (r.big) [[unlikely]] return r.big->contains(x);
+    return r.set.find(x) >= 0;
+}
+
+// Each value (row) until `fn` gives false; false then.
+Expected<bool> in_each(SubResult& r, size_t k, const std::function<Expected<bool> (RowRef)>& fn)
+{
+    if (r.big) return r.big->each(fn);
+    Row y(k);
+    for (size_t i = 0; i < r.set.size(); i++) {
+        r.set.rows().decode(i, y);
+        LOGOS_TRY(bool m, fn(y));
+        if (!m) return false;
+    }
+    return true;
 }
 
 }
@@ -521,6 +598,7 @@ std::string reg_out(TypeId t, uint32_t oid, Storage& st)
             return sql_ident(st.schema_name(*rid));
         }
         case TypeId::regtype: {
+            if (auto p = pseudo_type_name(oid); !p.empty()) return std::string(p);
             auto ty = type_of_oid(oid);
             return ty ? type_name(*ty) : std::string{};
         }
@@ -528,6 +606,7 @@ std::string reg_out(TypeId t, uint32_t oid, Storage& st)
             for (const auto& p: pg_procs()) {
                 if (p.oid == oid) return std::string(p.name);
             }
+            if (auto f = st.function_of_pg_oid(oid)) return sql_ident(f->name);
             return {};
         default: return {};
     }
@@ -594,15 +673,31 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
                 }
             }
             if (auto ty = type_of_name(n)) return made(pg_type_oid(*ty));
+            if (auto po = pseudo_type_oid(n)) return made(po);
             return sql_error("42704", std::format("type \"{}\" does not exist", text));
         }
         case TypeId::regproc: {
             const auto& n = parts.back();
-            if (parts.size() > 2 || (parts.size() == 2 && parts[0] != "pg_catalog")) {
+            if (parts.size() > 2) {
                 return sql_error("42883", std::format("function \"{}\" does not exist", text));
             }
             for (const auto& p: pg_procs()) {
-                if (p.name == n) return made(p.oid);
+                if (p.name == n && (parts.size() == 1 || parts[0] == "pg_catalog")) return made(p.oid);
+            }
+            // A user function (docs/sql-functions-design.md): one of the name.
+            if (ctx.st) {
+                std::vector<FunctionP> fs;
+                if (parts.size() == 2) {
+                    if (auto sc = ctx.st->schema_oid(parts[0])) fs = ctx.st->functions(*sc, n);
+                }
+                else {
+                    for (uint64_t sc: ctx.st->search_schema_oids()) {
+                        fs = ctx.st->functions(sc, n);
+                        if (!fs.empty()) break;
+                    }
+                }
+                if (fs.size() > 1) return sql_error("42725", std::format("more than one function named \"{}\"", text));
+                if (fs.size() == 1) return made(ctx.st->pg_oid(fs[0]->oid));
             }
             return sql_error("42883", std::format("function \"{}\" does not exist", text));
         }
@@ -809,6 +904,196 @@ Expected<bool> wait_polling(Ctx& ctx, std::chrono::steady_clock::time_point unti
 
 }
 
+// quote_ident's: a name that is not a plain lower-case word, or a keyword that
+// is not unreserved, quoted (PostgreSQL 19's list; Q-R36: by this grammar's,
+// 90 words differed).
+std::string quote_ident_text(std::string_view s)
+{
+    static constexpr std::string_view quoted[] = {
+                "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+                "authorization", "between", "bigint", "binary", "bit", "boolean", "both", "case",
+                "cast", "char", "character", "check", "coalesce", "collate", "collation", "column",
+                "concurrently", "constraint", "create", "cross", "current_catalog", "current_date",
+                "current_role", "current_schema", "current_time", "current_timestamp",
+                "current_user", "dec", "decimal", "default", "deferrable", "desc", "distinct", "do",
+                "else", "end", "except", "exists", "extract", "false", "fetch", "float", "for",
+                "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping",
+                "having", "ilike", "in", "initially", "inner", "inout", "int", "integer",
+                "intersect", "interval", "into", "is", "isnull", "join", "json", "json_array",
+                "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query",
+                "json_scalar", "json_serialize", "json_table", "json_value", "lateral", "leading",
+                "least", "left", "like", "limit", "localtime", "localtimestamp", "merge_action",
+                "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null",
+                "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer",
+                "overlaps", "overlay", "placing", "position", "precision", "primary", "real",
+                "references", "returning", "right", "row", "select", "session_user", "setof",
+                "similar", "smallint", "some", "substring", "symmetric", "system_user", "table",
+                "tablesample", "then", "time", "timestamp", "to", "trailing", "treat", "trim",
+                "true", "union", "unique", "user", "using", "values", "varchar", "variadic",
+                "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
+                "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
+                "xmlroot", "xmlserialize", "xmltable"};
+    std::string q = sql_ident(s);
+    if (q.size() == s.size() && std::ranges::binary_search(quoted, s)) q = "\"" + q + "\"";
+    return q;
+}
+
+// quote_literal's: quotes doubled; with a backslash, backslashes doubled and E'...'.
+std::string quote_literal_text(std::string_view s)
+{
+    std::string r;
+    const bool bs = s.find('\\') != std::string_view::npos;
+    if (bs) r += 'E';
+    r += '\'';
+    for (char c: s) {
+        if (c == '\'' || (bs && c == '\\')) r += c;
+        r += c;
+    }
+    r += '\'';
+    return r;
+}
+
+// The text of a value as format() and the quote functions see it (its type's output).
+std::string text_of_value(const Value& v)
+{
+    if (is_string(v.type)) return std::string(v.s);
+    auto t = format(v);
+    return t ? *t : std::string();
+}
+
+// format(): PostgreSQL's text_format (%[n$][-][width|*[n$]]{s,I,L}, %%).
+Expected<std::string> format_text(std::string_view f, std::span<const Value> args)
+{
+    std::string out;
+    size_t next = 0;   // the next argument (0-based)
+    auto bad = [](std::string_view m) { return sql_error("22023", std::string(m)); };
+    auto number = [&](size_t& i, int64_t& n) -> bool {
+        if (i >= f.size() || !std::isdigit(uint8_t(f[i]))) return false;
+        n = 0;
+        while (i < f.size() && std::isdigit(uint8_t(f[i]))) {
+            n = n * 10 + (f[i] - '0');
+            if (n > INT32_MAX) n = INT32_MAX;
+            i++;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < f.size(); i++) {
+        if (f[i] != '%') {
+            out += f[i];
+            continue;
+        }
+        i++;
+        if (i >= f.size()) return bad("unterminated format() type specifier");
+        if (f[i] == '%') {
+            out += '%';
+            continue;
+        }
+        // [argpos$]
+        int64_t argpos = -1, width = -1;
+        bool left = false;
+        {
+            size_t j = i;
+            int64_t n;
+            if (number(j, n)) {
+                if (j < f.size() && f[j] == '$') {
+                    if (n == 0) return bad("format specifies argument 0, but arguments are numbered from 1");
+                    argpos = n;
+                    i = j + 1;
+                }
+                else {
+                    width = n;
+                    i = j;
+                }
+            }
+        }
+        if (width < 0) {
+            while (i < f.size() && f[i] == '-') {
+                left = true;
+                i++;
+            }
+            if (i < f.size() && f[i] == '*') {
+                i++;
+                size_t j = i;
+                int64_t n;
+                size_t wa = next;
+                if (number(j, n)) {
+                    if (j >= f.size() || f[j] != '$') return bad("unterminated format() type specifier");
+                    if (n == 0) return bad("format specifies argument 0, but arguments are numbered from 1");
+                    wa = size_t(n - 1);
+                    i = j + 1;
+                }
+                if (wa >= args.size()) return bad("too few arguments for format()");
+                next = wa + 1;
+                const Value& wv = args[wa];
+                if (wv.null) width = 0;
+                else {
+                    int64_t w = 0;
+                    if (is_integer(wv.type)) w = wv.i;
+                    else {
+                        auto t = text_of_value(wv);
+                        w = std::atoll(t.c_str());
+                    }
+                    if (w < 0) {
+                        left = true;
+                        w = -w;
+                    }
+                    width = w;
+                }
+            }
+            else {
+                size_t j = i;
+                int64_t n;
+                if (number(j, n)) {
+                    width = n;
+                    i = j;
+                }
+            }
+        }
+        if (i >= f.size()) return bad("unterminated format() type specifier");
+        const char t = f[i];
+        if (t != 's' && t != 'I' && t != 'L') {
+            return sql_error_detail_hint("22023", std::format("unrecognized format() type specifier \"{}\"", t), "",
+                                         "For a single \"%\" use \"%%\".");
+        }
+        const size_t ai = argpos > 0 ? size_t(argpos - 1) : next;
+        if (ai >= args.size()) return bad("too few arguments for format()");
+        next = ai + 1;
+        const Value& v = args[ai];
+        std::string piece;
+        if (t == 's') {
+            if (!v.null) piece = text_of_value(v);
+        }
+        else if (t == 'I') {
+            if (v.null) return sql_error("22004", "null values cannot be formatted as an SQL identifier");
+            piece = quote_ident_text(text_of_value(v));
+        }
+        else {
+            piece = v.null ? std::string("NULL") : quote_literal_text(text_of_value(v));
+        }
+        if (width > 0) {
+            // Characters, not bytes (UTF-8).
+            size_t chars = 0;
+            for (char c: piece) chars += (uint8_t(c) & 0xC0) != 0x80;
+            if (size_t(width) > chars) {
+                std::string pad(size_t(width) - chars, ' ');
+                piece = left ? piece + pad : pad + piece;
+            }
+        }
+        out += piece;
+        if (out.size() > MaxValueBytes) return sql_error("54000", "requested length too large");
+    }
+    return out;
+}
+
+// random()'s [0, 1). Out of eval: std::random_device is 5000 bytes, and a
+// local of eval's switch is a part of every eval's frame (K-R10: a
+// PL/pgSQL recursion's depth was 108 calls for its 6.4 kB frames).
+[[gnu::noinline, gnu::cold]] double random_unit() noexcept
+{
+    thread_local std::mt19937_64 gen{std::random_device{}()};
+    return double(gen() >> 11) * 0x1.0p-53;
+}
+
 Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
 {
     if (stack_too_deep()) [[unlikely]] return stack_depth_error();
@@ -931,7 +1216,10 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     nulls |= xs[i].null;
                 }
                 LOGOS_TRY(auto* r, sub_result(e, row, ctx));
-                if (!nulls && r->set.find(RowRef(xs.data(), k)) >= 0) return Value::of_bool(!e.negated);
+                if (!nulls) {
+                    LOGOS_TRY(bool in, in_contains(*r, RowRef(xs.data(), k)));
+                    if (in) return Value::of_bool(!e.negated);
+                }
                 bool unknown = false;
                 auto check = [&](RowRef y) {
                     bool u = false;
@@ -943,11 +1231,11 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                 };
                 for (const auto& p: r->partial) check(RowRef(p.data(), k));
                 if (nulls && !unknown) {
-                    Row y(k);
-                    for (size_t i = 0; i < r->set.size() && !unknown; i++) {
-                        r->set.rows().decode(i, y);
-                        check(RowRef(y.data(), k));
-                    }
+                    LOGOS_TRY(bool all, in_each(*r, k, [&](RowRef y) -> Expected<bool> {
+                        check(y);
+                        return !unknown;
+                    }));
+                    (void)all;
                 }
                 if (unknown) return Value::null_of(TypeId::boolean);
                 return Value::of_bool(e.negated);
@@ -957,12 +1245,11 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (e.flag) {
                 // x op ANY (negated: ALL) of the subquery's values.
                 const bool all = e.negated;
-                if (r->set.size() == 0 && !r->has_null) return Value::of_bool(all);
+                if (in_size(*r) == 0 && !r->has_null) return Value::of_bool(all);
                 if (x.null) return Value::null_of(TypeId::boolean);
-                Value v;
-                for (size_t i = 0; i < r->set.size(); i++) {
-                    r->set.rows().decode(i, std::span<Value>(&v, 1));
-                    const int c = compare(x, v);
+                std::optional<bool> decided;
+                LOGOS_TRY(bool through, in_each(*r, 1, [&](RowRef y) -> Expected<bool> {
+                    const int c = compare(x, y[0]);
                     bool b = false;
                     switch (e.fn) {
                         case Fn::eq: b = c == 0; break;
@@ -972,19 +1259,23 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                         case Fn::gt: b = c > 0; break;
                         default: b = c >= 0; break;
                     }
-                    if (all && !b) return Value::of_bool(false);
-                    if (!all && b) return Value::of_bool(true);
-                }
+                    if (all && !b) decided = false;
+                    if (!all && b) decided = true;
+                    return !decided;
+                }));
+                (void)through;
+                if (decided) return Value::of_bool(*decided);
                 if (r->has_null) return Value::null_of(TypeId::boolean);
                 return Value::of_bool(all);
             }
-            if (r->set.size() == 0 && !r->has_null) {
+            if (in_size(*r) == 0 && !r->has_null) {
                 return Value::of_bool(e.negated);
             }
             if (x.null) {
                 return Value::null_of(TypeId::boolean);
             }
-            if (r->set.find(RowRef(&x, 1)) >= 0) {
+            LOGOS_TRY(bool in, in_contains(*r, RowRef(&x, 1)));
+            if (in) {
                 return Value::of_bool(!e.negated);
             }
             if (r->has_null) {
@@ -1045,6 +1336,23 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
 
     // Calls.
     switch (e.fn) {
+        case Fn::user: {
+            // docs/sql-functions-design.md: the session runs its body.
+            Value av[16];
+            std::vector<Value> more;
+            const size_t n = e.args.size();
+            Value* args = av;
+            if (n > std::size(av)) {
+                more.resize(n);
+                args = more.data();
+            }
+            for (size_t i = 0; i < n; i++) {
+                LOGOS_TRY(args[i], eval(*e.args[i], row, ctx));
+                if (args[i].null && e.ufn->strict) return Value::null_of(e.type.id);
+            }
+            if (!ctx.session) return sql_error("0A000", std::format("function {} is called where no session runs it", e.ufn->name));
+            return ctx.session->call_function(*e.ufn, std::span<const Value>(args, n), ctx);
+        }
         case Fn::and_: {
             LOGOS_TRY(auto a, eval(*e.args[0], row, ctx));
             if (!a.null && !a.b) return Value::of_bool(false);
@@ -1072,6 +1380,23 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                 if (!v.null) return v;
             }
             return Value::null_of(e.type.id);
+        }
+        case Fn::format_fn: {
+            LOGOS_TRY(auto fv, eval(*e.args[0], row, ctx));
+            if (fv.null) return Value::null_of(TypeId::text);
+            std::vector<Value> vs;
+            for (size_t i = 1; i < e.args.size(); i++) {
+                LOGOS_TRY(auto v, eval(*e.args[i], row, ctx));
+                vs.push_back(v);
+            }
+            LOGOS_TRY(auto r, format_text(fv.s, vs));
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
+        }
+        case Fn::quote_literal:
+        case Fn::quote_nullable: {
+            LOGOS_TRY(auto v, eval(*e.args[0], row, ctx));
+            if (v.null) return e.fn == Fn::quote_literal ? Value::null_of(TypeId::text) : Value::of_text(TypeId::text, "NULL");
+            return Value::of_text(TypeId::text, ctx.pool.keep(quote_literal_text(text_of_value(v))));
         }
         case Fn::concat_fn:
         case Fn::concat_ws: {
@@ -1224,6 +1549,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             LOGOS_TRY(auto o, eval(*e.args[0], row, ctx));
             LOGOS_TRY(auto m, eval(*e.args[1], row, ctx));
             if (o.null) return Value::null_of(TypeId::text);
+            if (auto p = pseudo_type_name(uint32_t(o.i)); !p.empty()) return Value::of_text(TypeId::text, p);
             auto ty = type_of_oid(uint32_t(o.i));
             if (!ty) return Value::of_text(TypeId::text, "???");
             SqlType st = *ty;
@@ -1569,6 +1895,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             }
             return Value::of_bool(true);
         }
+        case Fn::trigger_depth: return Value::of_int(TypeId::int4, ctx.session ? ctx.session->trigger_depth : 0);
         case Fn::backend_pid:
             return Value::of_int(TypeId::int4, ctx.session ? ctx.session->backend_pid() : int32_t(::getpid()));
         case Fn::listening_channels: {
@@ -1610,34 +1937,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_text(TypeId::record, ctx.pool.keep(make_record(fs)));
         }
         case Fn::quote_ident: {
-            // PostgreSQL's: a keyword that is not unreserved quoted too, by
-            // PostgreSQL 19's list (Q-R36: by this grammar's, 90 words differed).
-            static constexpr std::string_view quoted[] = {
-                "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
-                "authorization", "between", "bigint", "binary", "bit", "boolean", "both", "case",
-                "cast", "char", "character", "check", "coalesce", "collate", "collation", "column",
-                "concurrently", "constraint", "create", "cross", "current_catalog", "current_date",
-                "current_role", "current_schema", "current_time", "current_timestamp",
-                "current_user", "dec", "decimal", "default", "deferrable", "desc", "distinct", "do",
-                "else", "end", "except", "exists", "extract", "false", "fetch", "float", "for",
-                "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping",
-                "having", "ilike", "in", "initially", "inner", "inout", "int", "integer",
-                "intersect", "interval", "into", "is", "isnull", "join", "json", "json_array",
-                "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query",
-                "json_scalar", "json_serialize", "json_table", "json_value", "lateral", "leading",
-                "least", "left", "like", "limit", "localtime", "localtimestamp", "merge_action",
-                "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null",
-                "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer",
-                "overlaps", "overlay", "placing", "position", "precision", "primary", "real",
-                "references", "returning", "right", "row", "select", "session_user", "setof",
-                "similar", "smallint", "some", "substring", "symmetric", "system_user", "table",
-                "tablesample", "then", "time", "timestamp", "to", "trailing", "treat", "trim",
-                "true", "union", "unique", "user", "using", "values", "varchar", "variadic",
-                "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
-                "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
-                "xmlroot", "xmlserialize", "xmltable"};
-            std::string q = sql_ident(a.s);
-            if (q.size() == a.s.size() && std::ranges::binary_search(quoted, std::string_view(a.s))) q = "\"" + q + "\"";
+            std::string q = quote_ident_text(a.s);
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(q)));
         }
         case Fn::pg_get_indexdef: {
@@ -1679,6 +1979,28 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_bool(rid && ctx.st->other_temp(ctx.st->schema_name(*rid)));
         }
         case Fn::type_is_visible: return type_of_oid(uint32_t(a.i)) ? Value::of_bool(true) : Value::null_of(TypeId::boolean);
+        case Fn::pg_get_triggerdef: {
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            const auto rid = ctx.st->rid_of_pg_oid(uint32_t(a.i));
+            if (!rid) return Value::null_of(TypeId::text);
+            const bool pretty = n > 1 && !b.null && b.b;
+            for (const auto& t: ctx.st->contents().tables) {
+                for (const auto& tr: t->triggers) {
+                    if (tr.oid == *rid) return Value::of_text(TypeId::text, ctx.pool.keep(trigger_def(*ctx.st, *t, tr, pretty)));
+                }
+            }
+            for (const auto* v: ctx.st->contents().views) {
+                for (const auto& tr: v->triggers) {
+                    if (tr.oid != *rid) continue;
+                    Table t;   // (its name and schema, trigger_def's)
+                    t.name = v->name;
+                    t.schema = v->schema;
+                    t.oid = v->oid;
+                    return Value::of_text(TypeId::text, ctx.pool.keep(trigger_def(*ctx.st, t, tr, pretty)));
+                }
+            }
+            return Value::null_of(TypeId::text);
+        }
         case Fn::pg_get_constraintdef: {
             if (!ctx.st) return sql_error("0A000", "no catalog here");
             auto d = constraint_definition(*ctx.st, uint64_t(a.i));
@@ -1686,6 +2008,12 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(*d)));
         }
         case Fn::function_args: {
+            if (ctx.st) {
+                if (auto f = ctx.st->function_of_pg_oid(uint32_t(a.i))) {
+                    const bool identity = n > 1 && b.i == 1;
+                    return Value::of_text(TypeId::text, ctx.pool.keep(function_args_text(*f, true, !identity, !identity)));
+                }
+            }
             // The catalog's functions are the types' input functions, of a cstring.
             for (const auto& p: pg_procs()) {
                 if (p.oid == uint32_t(a.i)) return Value::of_text(TypeId::text, "cstring");
@@ -1697,6 +2025,21 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             bool found = false;
             if (b.i == 0) {
                 for (const auto& p: pg_procs()) found |= p.oid == oid;
+                if (auto f = found ? nullptr : ctx.st->function_of_pg_oid(oid)) {
+                    // FunctionIsVisible: its schema on the path, no function of
+                    // its name and inputs in one before.
+                    const auto path = ctx.st->search_schema_oids();
+                    const auto id = function_identity(*f);
+                    bool vis = false;
+                    for (uint64_t sc: path) {
+                        if (sc == f->schema) {
+                            vis = true;
+                            break;
+                        }
+                        if (std::ranges::any_of(ctx.st->functions(sc, f->name), [&](const auto& g) { return function_identity(*g) == id; })) break;
+                    }
+                    return Value::of_bool(vis);
+                }
             }
             else {
                 found = oid == 100 || oid == 950 || oid == 951 || oid == 962;
@@ -1723,7 +2066,36 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             }
             return Value::null_of(TypeId::text);
         }
+        case Fn::functiondef: {
+            if (!ctx.st) return Value::null_of(TypeId::text);
+            auto f = ctx.st->function_of_pg_oid(uint32_t(a.i));
+            if (!f) return Value::null_of(TypeId::text);
+            return Value::of_text(TypeId::text, ctx.pool.keep(function_definition(*f, ctx.st->schema_name(f->schema))));
+        }
         case Fn::function_result: {
+            if (ctx.st) {
+                if (auto f = ctx.st->function_of_pg_oid(uint32_t(a.i))) {
+                    if (f->kind == 'p') return Value::null_of(TypeId::text);
+                    std::string r;
+                    if (f->returns_table) {
+                        r = "TABLE(";
+                        bool first = true;
+                        for (const auto& x: f->args) {
+                            if (x.mode != 't') continue;
+                            r += std::string(first ? "" : ", ") + sql_ident(x.name) + " " + x.type_name;
+                            first = false;
+                        }
+                        r += ")";
+                    }
+                    else {
+                        std::string tn = f->ret_name;
+                        std::erase(tn, '"');
+                        if (tn.starts_with("public.")) tn = tn.substr(7);
+                        r = (f->setof ? "SETOF " : "") + tn;
+                    }
+                    return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
+                }
+            }
             // The catalog's functions are the types' input functions.
             for (const auto& p: pg_procs()) {
                 if (p.oid != uint32_t(a.i)) continue;
@@ -1934,8 +2306,10 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case Fn::md5: return Value::of_text(TypeId::text, ctx.pool.keep(md5_hex(a.s)));
         // ---- R5: dates, times, intervals, bytes
-        case Fn::now_fn: {
-            const int64_t x = now_of(ctx);
+        case Fn::now_fn:
+        case Fn::stmt_now: {
+            int64_t x = now_of(ctx);
+            if (e.fn == Fn::stmt_now) x = ctx.stmt_now;
             if (t == TypeId::date) return Value::of_int(t, x >= 0 ? x / USECS_PER_DAY : -((-x + USECS_PER_DAY - 1) / USECS_PER_DAY));
             if (t == TypeId::time) return Value::of_int(t, ((x % USECS_PER_DAY) + USECS_PER_DAY) % USECS_PER_DAY);   // LOCALTIME
             return Value::of_int(t, x);
@@ -2283,6 +2657,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::degrees: return Value::of_float(TypeId::float8, a.f * (180.0 / M_PI));
         case Fn::radians: return Value::of_float(TypeId::float8, a.f * (M_PI / 180.0));
         case Fn::pi: return Value::of_float(TypeId::float8, M_PI);
+        case Fn::random: return Value::of_float(TypeId::float8, random_unit());
         case Fn::regex:
         case Fn::regex_i: {
             // PostgreSQL's textregexeq / texticregexeq (docs/sql-regex-design.md).

@@ -38,6 +38,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <cstddef>
 #include <functional>
 #include <vector>
 
@@ -73,6 +74,10 @@ std::string sql_message(const Error& e);
 std::string sql_detail(const Error& e);
 // Its CONTEXT (ErrorResponse 'W': where it happened, "JSON data, line 1: ..."); empty: none.
 std::string sql_context(const Error& e);
+// An error of a statement a function ran (PostgreSQL's internal query): its
+// text and the place in it (1-based characters); empty, 0: none.
+std::string sql_internal_query(const Error& e);
+int sql_internal_position(const Error& e);
 // An error of that SQLSTATE, message and DETAIL (a server's own errors too).
 Unexpected sql_error_detail(std::string_view state, std::string message, std::string_view detail);
 // Its HINT (ErrorResponse 'H'); empty: none.
@@ -107,6 +112,8 @@ struct Notice {
     std::string message;
     std::string detail;     // empty: none
     std::string context;    // CONTEXT (a COPY's "COPY t"); empty: none
+    std::string hint;       // HINT (RAISE ... USING HINT); empty: none
+    int position{};         // a place in the statement's text, as an error's (0: none)
 };
 
 // A COPY's stream (docs/sql-copy-design.md): FROM STDIN pulls chunks from `in`
@@ -144,6 +151,31 @@ public:
     Expected<bool> step();
     // Back to before the first step; the bindings stay.
     void reset();
+
+    // The session's writers become the calling fiber's (W3): an embedded
+    // entry point's call runs in a fiber of its own (sql::embedded, SS6e).
+    void adopt() noexcept;
+
+    // Rows given to `sink` as the plan makes them (docs/sql-streaming-results.md):
+    // a SELECT's, an EXPLAIN's, a SHOW's are not kept; another statement
+    // runs as step() runs it and its rows (RETURNING, FETCH) go to `sink`
+    // after. In the sink column(i) is the current row's value. After some
+    // step()s: the rows left. The tag counts the rows given (S2).
+    using RowSink = std::function<Expected<void>()>;
+    Expected<void> stream(const RowSink& sink);
+
+    // Held by a sink while it blocks (a socket's write): the engine's thread
+    // state set aside, as at a statement's yield; the thread's other
+    // statements run meanwhile. The row is not read after it (S6).
+    class Suspension {
+    public:
+        Suspension() noexcept;
+        ~Suspension() noexcept;
+        Suspension(const Suspension&) = delete;
+        Suspension& operator=(const Suspension&) = delete;
+    private:
+        alignas(16) std::byte state_[128];
+    };
 
     size_t column_count() const;
     const std::string& column_name(size_t i) const;
@@ -372,6 +404,8 @@ public:
     // a server runs a session's reads on the database's thread then
     // (docs/sql-sequences-design.md, W).
     bool views_write_sequences() const;
+    // The text calls a user function that may write (docs/sql-functions-design.md, F-L10).
+    bool calls_writing_function(std::string_view text) const;
     // The store changed since its file was written (a memory store's commits
     // since its last checkpoint; S-R14: a SELECT nextval commits too).
     bool dirty() const;
@@ -385,6 +419,16 @@ public:
     // ran this session's statement on another thread than its own (P-R2).
     // Outside a transaction only; none open: nothing.
     void release_view() noexcept;
+    // The session's suspended query (docs/session-store-design.md 7.3.3: its
+    // rows made by a fiber of this thread as they are taken) settled before
+    // the session's statements run on another thread: a cursor's drained (its
+    // rows kept for its FETCHes), another statement's stopped (a server with
+    // no portal open: nothing reads its rows; its step() then ends) or, with
+    // `keep`, drained too (a portal open: read on this thread later).
+    void settle_rows(bool keep = false) noexcept;
+
+    // The session's writers become the calling fiber's (W3), as Statement::adopt().
+    void adopt() noexcept;
     static void close_thread_reads() noexcept;
     // The calling thread's read context of this database's store closed (a
     // server's database dropped; docs/msqld-databases-design.md).
@@ -424,6 +468,27 @@ public:
     // parse) in a transaction: aborts it, as the engine's own errors do
     // (PostgreSQL's 25P02 until ROLLBACK; review Q-R5). Outside one: nothing.
     void fail_transaction();
+    // The session's store (docs/session-store-design.md, SS-1): its temporary
+    // relations and its file gone, outside a transaction (a server's session's
+    // end; close() calls it).
+    void drop_session_store();
+    // The session's spills (docs/session-store-design.md, SS6): made so far,
+    // and alive now (SS-L6: none between statements).
+    uint64_t spills_made() const noexcept;
+    uint64_t spills_alive() const noexcept;
+    // SS6d: the heap tables of the session's results stores alive (a SCROLL
+    // cursor's rows, a drained query's past work_mem).
+    uint64_t row_tables_alive() const noexcept;
+    // SS7 (docs/session-store-design.md 8.3): the calling thread's results
+    // store closed, when nothing of it is alive (a server's session's end, on
+    // each thread its statements ran on: a store is closed on its thread).
+    void close_thread_results() noexcept;
+    // The directory of the sessions' stores' files (msqld's --temp-dir; by
+    // default TMPDIR, else /tmp), set before the sessions run; the files in
+    // `dir` of processes that are gone removed, their number.
+    static void set_temp_dir(std::string dir);
+    static std::string temp_dir();
+    static size_t remove_dead_session_files(const std::string& dir);
     // A server's implicit transaction block of statements run without its
     // transaction lock (a Query's or an extended batch's settings-only statements):
     // SET LOCAL and set_config(..., true) last to its end, as PostgreSQL's
@@ -485,6 +550,9 @@ public:
     // A startup's parameter: set, and the session's value for RESET, SET ...
     // TO DEFAULT and RESET ALL (PostgreSQL's reset value).
     Expected<void> set_startup(std::string_view name, std::string_view value);
+    // A read-only parameter's value for every session of the process (msqld's
+    // max_connections, X-R7): before the sessions run.
+    static void set_server_parameter(std::string_view name, std::string value);
     // SHOW name.
     Expected<std::string> show(std::string_view name) const;
 

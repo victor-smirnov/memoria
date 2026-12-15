@@ -381,6 +381,23 @@ public:
         history_tree_.forget_consistency_point2();
     }
 
+    // A read context's store whose file named another consistency point
+    // than the published one: the history starts again at `superblock_pos`
+    // (HistoryTree::restart_at). Before any snapshot is opened.
+    void restart_at_consistency_point(uint64_t superblock_pos, uint64_t file_size)
+    {
+        check_if_open();
+        if (MMA_UNLIKELY(!read_only_ || !is_queue_mode())) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED,
+                "Only a read context's store (an inspection of an OLTP store) follows consistency points"));
+        }
+        follow_file_size(file_size);
+        LockGuard lock(history_mutex_);
+        auto sb = get_superblock(superblock_pos);
+        auto descr = history_tree_.new_snapshot_descriptor(superblock_pos, sb.get(), "main");
+        history_tree_.restart_at(descr);
+    }
+
     // The least sequence of a snapshot in use; OLTPReaderHub::NONE if none.
     uint64_t oldest_in_use() const
     {

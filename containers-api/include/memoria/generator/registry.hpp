@@ -131,6 +131,7 @@ inline constexpr info core_instances[] = {
     ^^Set<WritKey>,
     ^^Multimap<WritKey, UBigInt>,
     ^^Multimap<RowId, UTinyInt>,
+    ^^Vector<UBigInt>,          // SS6: a spill's words (docs/session-store-design.md)
 };
 
 // One instance: a core instance, or a service container that a profile's

@@ -494,6 +494,7 @@ class SWMRParams {
     SWMRReclamation reclamation_{SWMRReclamation::COUNTERS};
     uint64_t max_file_size_{};  // in MB, 0: no bound
     SWMRTrimPolicy trim_{};
+    bool no_sync_{false};
 public:
     SWMRParams(uint64_t file_size) noexcept :
         file_size_(file_size)
@@ -602,6 +603,19 @@ public:
 
     bool is_inspection() const noexcept {
         return inspect_;
+    }
+
+    // A store created to be thrown away (a SQL session's, docs/session-store-design.md,
+    // SS-1): its file device makes no barriers (no fdatasync, no FUA, its
+    // directory not synced), so nothing of it survives a crash, and it is
+    // never opened again. Not kept in the file.
+    SWMRParams& no_sync(bool on = true) noexcept {
+        no_sync_ = on;
+        return *this;
+    }
+
+    bool is_no_sync() const noexcept {
+        return no_sync_;
     }
 
     bool is_shared_lock() const noexcept {

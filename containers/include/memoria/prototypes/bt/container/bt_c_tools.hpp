@@ -172,6 +172,22 @@ public:
         return self.mutation_value_or_throw(std::forward<Fn>(fn)());
     }
 
+    // A point of a mutation where the tree is whole and the operation holds
+    // nothing of it (it finds its place anew after): `fn` may change the
+    // container. The allocation map's leaf walks (setup_bits(), touch_bits())
+    // refill the store's allocation pool there, which updates the map
+    // (T-R10: refused as a re-entry, the commit of a store failed).
+    template <typename Fn>
+    void ctr_reentry_point(this const MyType& self, Fn&& fn)
+    {
+        struct Restore {
+            bool& flag;
+            ~Restore() noexcept { flag = true; }
+        } restore{self.mutating_};
+        self.mutating_ = false;
+        std::forward<Fn>(fn)();
+    }
+
     // A user function the container called (`what`'s) changed it: the
     // operation's iterators are stale. CONFLICT, before the operation
     // changes anything itself.

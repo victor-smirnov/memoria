@@ -85,6 +85,10 @@ public class MetadataDump {
                             + "b boolean, f float8, bt bytea, d date, tx text, ch char(3), sm smallint, bi bigint)",
                         "CREATE TABLE md2(a int, b int, c text, PRIMARY KEY (a, b), UNIQUE (c))",
                         "CREATE TABLE chk(x int CHECK (x > 0), y text)",
+                        // FK4: foreign keys of both kinds of key, actions and deferrability.
+                        "CREATE TABLE md3(id int PRIMARY KEY, mid int REFERENCES md ON DELETE CASCADE ON UPDATE SET NULL, a int, b int, "
+                            + "CONSTRAINT md3_ab FOREIGN KEY (b, a) REFERENCES md2 (b, a) DEFERRABLE INITIALLY DEFERRED, "
+                            + "c text REFERENCES md2 (c) ON DELETE RESTRICT)",
                         "CREATE INDEX md_name ON md(name)",
                         "CREATE UNIQUE INDEX md_n ON md(n, t)",
                         "CREATE VIEW md_v AS SELECT id, name FROM md"}) {
@@ -109,6 +113,9 @@ public class MetadataDump {
             call("getImportedKeys", () -> m.getImportedKeys(null, "public", "md"));
             call("getExportedKeys", () -> m.getExportedKeys(null, "public", "md"));
             call("getCrossReference", () -> m.getCrossReference(null, "public", "md", null, "public", "md2"));
+            call("getImportedKeys md3", () -> m.getImportedKeys(null, "public", "md3"));
+            call("getExportedKeys md2", () -> m.getExportedKeys(null, "public", "md2"));
+            call("getCrossReference md2 md3", () -> m.getCrossReference(null, "public", "md2", null, "public", "md3"));
             call("getTablePrivileges", () -> m.getTablePrivileges(null, "public", "md"));
             call("getColumnPrivileges", () -> m.getColumnPrivileges(null, "public", "md", "id"));
             call("getSchemas", () -> m.getSchemas());

@@ -61,6 +61,9 @@ struct ServerOptions {
     std::chrono::seconds checkpoint_interval{60};
     std::string domains{"numa"};                       // P3.4: "numa", "l3" or "CORES@NODE; ..."
     int max_active{0};                                 // P5c: statements a thread runs at once; 0: no cap
+    // PostgreSQL's max_connections (X-R7): a connection past it is refused
+    // with 53300 at its startup, before the descriptors run out.
+    int max_connections{100};
     bool rebalance{false};
     // docs/msqld-cache-budget-design.md: the bytes the OLTP stores' caches
     // share; 0: one store's caches now (MEMORIA_SWMR_CACHE_BOUND and kin).

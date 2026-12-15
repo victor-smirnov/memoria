@@ -35,7 +35,17 @@ constexpr int32_t ProtocolV3 = 196608;          // 3.0
 constexpr int32_t SslRequestCode = 80877103;
 constexpr int32_t GssEncRequestCode = 80877104;
 constexpr int32_t CancelRequestCode = 80877102;
-constexpr size_t MaxMessage = 1u << 30;         // PostgreSQL's limit of a message
+// PostgreSQL's limits of a frontend's message (SocketBackend): PQ_LARGE_MESSAGE_LIMIT
+// (MaxAllocSize - 1) for those that carry data (Q, P, B, F, d), and
+// PQ_SMALL_MESSAGE_LIMIT for the others (S, H, D, C, E, X, c, f): a longer
+// declared length closes the connection before its body is read (X-R6: a
+// Sync of 1 GB was waited for).
+constexpr size_t MaxMessage = (1u << 30) - 2;
+constexpr size_t MaxSmallMessage = 10000;
+constexpr bool is_large_message(char type) noexcept
+{
+    return type == 'Q' || type == 'P' || type == 'B' || type == 'F' || type == 'd' || type == 'p';
+}
 
 // A message built: the type, the length filled in at end().
 class Writer {
@@ -94,7 +104,10 @@ public:
     // The next message, or nothing until its bytes are all here; an error
     // (`error()` set) for a length out of bounds (`max_len`: a state's own,
     // e.g. authentication's) or a type not in `types` (none: any).
-    std::optional<Frame> next(size_t max_len = MaxMessage, std::string_view types = {});
+    // `frontend`: a client's message read by the server, held to
+    // MaxSmallMessage unless `is_large_message` (a backend's DataRow is 'D'
+    // as a frontend's Describe is: X-R6).
+    std::optional<Frame> next(size_t max_len = MaxMessage, std::string_view types = {}, bool frontend = false);
     std::optional<Frame> next_untyped();
 
     const std::string& error() const noexcept { return error_; }

@@ -116,7 +116,7 @@ public:
         acquire_lock(file_name.data(), true);
 
         auto device = store::FileDevice::open(file_name_.to_std_string(), {
-            .create = true, .initial_size = file_size_
+            .create = true, .initial_size = file_size_, .no_sync = params.is_no_sync()
         });
         this->attach_device(Base::ok_or_throw(std::move(device)), swmr_cache_bound(params.cache_size()));
         this->set_reclamation(params.reclamation());

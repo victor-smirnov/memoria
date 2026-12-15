@@ -470,6 +470,15 @@ private:
     }
 
     // A name: an IDENTIFIER node or a token; unquoted names in lower case.
+    // A setting's name: a word, or a custom one's "class.name".
+    static std::string guc_name(AnyVal n)
+    {
+        if (code_of(n) != T::LIST) return ident(n);
+        std::string r;
+        for (AnyVal v: items_of(n)) r += (r.empty() ? "" : ".") + ident(v);
+        return r;
+    }
+
     static std::string ident(AnyVal n)
     {
         if (code_of(n) == T::IDENTIFIER) n = get(n, T::VALUE);
@@ -677,6 +686,7 @@ private:
             if (qualified) e->qual = ident(get(n, T::QUAL));
             if (has(n, T::SCHEMA)) e->qual = ident(get(n, T::SCHEMA)) + "." + e->qual;
             e->text = std::move(name);
+            e->star = has(n, T::STAR);   // x.*: x's whole row
             return e;
         }
         case T::BINOP: {
@@ -1245,6 +1255,13 @@ private:
 
     QueryP query(AnyVal n)
     {
+        // X-R10: a chain of 20000 UNIONs recursed here, unchecked, past the stack.
+        if (too_deep || stack_too_deep()) [[unlikely]] {
+            too_deep = true;
+            auto q = std::make_shared<Query>();
+            q->pos = pos(n);
+            return q;
+        }
         switch (code_of(n)) {
         case T::QUERY_EXPR: return query_expr(n);
         case T::SET_OP: {
@@ -1299,8 +1316,12 @@ private:
         for (AnyVal l: limits) {
             switch (code_of(l)) {
             case T::OFFSET_N: q->offset = expr(get(l, T::VALUE)); break;
-            case T::FETCH_ONE: q->limit = literal(Lit::integer, pos(l), "1"); break;
-            default: q->limit = opt_expr(get(l, T::VALUE)); break;   // LIMIT ALL: none
+            case T::FETCH_ONE: q->limit = literal(Lit::integer, pos(l), "1"); q->with_ties = false; break;
+            case T::FETCH_TIES:
+                q->limit = has(l, T::VALUE) ? expr(get(l, T::VALUE)) : literal(Lit::integer, pos(l), "1");
+                q->with_ties = true;
+                break;
+            default: q->limit = opt_expr(get(l, T::VALUE)); q->with_ties = false; break;   // LIMIT ALL: none
             }
         }
         return q;
@@ -1332,6 +1353,10 @@ private:
                 std::string q = has(i, T::QUAL) ? ident(get(i, T::QUAL)) : std::string{};
                 if (has(i, T::SCHEMA)) q = ident(get(i, T::SCHEMA)) + "." + q;
                 r.push_back(SelectItem{nullptr, {}, true, std::move(q)});
+            }
+            else if (AnyVal v = get(i, T::VALUE); code_of(v) == T::COLUMN && has(v, T::STAR)) {
+                // t.*: its columns (PostgreSQL's target list expansion).
+                r.push_back(SelectItem{nullptr, {}, true, ident(get(v, T::NAME))});
             }
             else {
                 r.push_back(SelectItem{expr(get(i, T::VALUE)), has(i, T::ALIAS) ? ident(get(i, T::ALIAS)) : std::string{},
@@ -1580,6 +1605,13 @@ private:
             return s;
         }
         case T::COPY: return copy_stmt(n);
+        case T::SET_CONSTRAINTS: {
+            auto s = make(SK::set_constraints, n);
+            if (has(n, T::OP)) s->object_kind = "all";
+            else qnames(get(n, T::COLS), *s);
+            s->target = lower(text_of(get(n, T::VALUE)));
+            return s;
+        }
         case T::SET_TRANSACTION: {
             auto s = make(SK::set_transaction, n);
             s->or_replace = has(n, T::OP);
@@ -1667,7 +1699,66 @@ private:
                     s->key_names = std::move(cs.key_names);
                     s->checks = std::move(cs.checks);
                     s->has_pk = cs.has_pk;
-                    s->references = cs.references;
+                    s->fkeys = std::move(cs.fkeys);
+                    break;
+                }
+                case T::ADD_CONSTRAINT: {
+                    // FK1: ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY.
+                    s->alter_op = "add_constraint";
+                    Constraints cs;
+                    table_constraint(cs, get(a, T::VALUE));
+                    if (has(a, T::NAME)) cs.name_last(ident(get(a, T::NAME)));
+                    for (auto& f: cs.fkeys) f.not_valid = f.not_valid || has(a, T::NEG);
+                    if (has(a, T::NEG) && cs.fkeys.empty() && cs.checks.empty()) {
+                        lowering_error("0A000", "NOT VALID is only supported for foreign key and check constraints", pos(a));
+                    }
+                    s->unique_keys = std::move(cs.keys);
+                    s->key_names = std::move(cs.key_names);
+                    s->checks = std::move(cs.checks);
+                    s->has_pk = cs.has_pk;
+                    s->fkeys = std::move(cs.fkeys);
+                    break;
+                }
+                case T::DROP_CONSTRAINT:
+                    s->alter_op = "drop_constraint";
+                    s->column_if = has(a, T::IF_EXISTS);
+                    s->column = ident(get(a, T::NAME));
+                    s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
+                    break;
+                case T::VALIDATE_CONSTRAINT:
+                    s->alter_op = "validate_constraint";
+                    s->column = ident(get(a, T::NAME));
+                    break;
+                case T::ALTER_CONSTRAINT: {
+                    // FK3: its deferrability (PostgreSQL's: an attribute not
+                    // given is NOT DEFERRABLE, INITIALLY IMMEDIATE).
+                    s->alter_op = "alter_constraint";
+                    s->column = ident(get(a, T::NAME));
+                    FkDef f;
+                    f.pos = pos(a);
+                    CasSeen seen;
+                    for (AnyVal o: items_of(get(a, T::ITEMS))) {
+                        const auto op = lower(text_of(get(o, T::OP)));
+                        if (op == "valid") lowering_error("0A000", "constraints cannot be altered to be NOT VALID", pos(o));
+                        if (op == "inherit") s->alter_op = "alter_constraint_inherit";
+                        else cas_attr(f, o, seen, true);
+                    }
+                    if (f.deferred) f.deferrable = true;
+                    s->fkeys.push_back(std::move(f));
+                    break;
+                }
+                case T::ENABLE_TRIGGER: {
+                    // F5: ENABLE [ALWAYS | REPLICA] | DISABLE TRIGGER name | ALL | USER:
+                    // target the state, pg_trigger's tgenabled ('O', 'D', 'A', 'R');
+                    // column the trigger (empty: all of them).
+                    s->alter_op = "enable_trigger";
+                    const bool enable = lower(text_of(get(a, T::OP))) == "enable";
+                    const auto k = has(a, T::KIND) ? lower(text_of(get(a, T::KIND))) : std::string();
+                    s->target = !enable ? "D" : k == "always" ? "A" : k == "replica" ? "R" : "O";
+                    if (has(a, T::NAME)) {
+                        s->column = ident(get(a, T::NAME));
+                        if (s->column == "user" && text_of(get(get(a, T::NAME), T::VALUE)).front() != '"') s->column.clear();
+                    }
                     break;
                 }
                 case T::DROP_COLUMN:
@@ -1719,9 +1810,153 @@ private:
             s->name = ident(get(n, T::NAME));
             return s;
         }
+        case T::CREATE_FUNCTION: {
+            auto s = make(SK::create_function, n);
+            s->or_replace = has(n, T::OP);
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            auto f = std::make_shared<FnDef>();
+            f->pos = pos(n);
+            f->kind = lower(text_of(get(n, T::KIND))) == "procedure" ? 'p' : 'f';
+            for (AnyVal a: items_of(get(n, T::COLS))) f->args.push_back(fn_arg(a));
+            if (has(n, T::TYPE)) {
+                AnyVal r = get(n, T::TYPE);
+                f->has_returns = true;
+                const auto op = has(r, T::OP) ? lower(text_of(get(r, T::OP))) : std::string();
+                if (op == "table") {
+                    f->returns_table = true;
+                    f->setof = true;
+                    for (AnyVal c: items_of(get(r, T::COLS))) f->table.push_back(fn_arg(c));
+                }
+                else {
+                    f->setof = op == "setof";
+                    f->ret = type(get(r, T::TYPE));
+                    f->ret_pos = pos(get(r, T::TYPE));
+                }
+            }
+            for (AnyVal o: items_of(get(n, T::ITEMS))) fn_opt(*f, o);
+            s->fn = std::move(f);
+            return s;
+        }
+        case T::DROP_FUNCTION: {
+            auto s = make(SK::drop_function, n);
+            s->object_kind = lower(text_of(get(n, T::KIND)));
+            s->if_exists = has(n, T::IF_EXISTS);
+            for (AnyVal r: items_of(get(n, T::ITEMS))) s->fn_refs.push_back(fn_ref(r));
+            s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+            return s;
+        }
+        case T::ALTER_FUNCTION: {
+            auto s = make(SK::alter_function, n);
+            s->object_kind = lower(text_of(get(n, T::KIND)));
+            s->fn_refs.push_back(fn_ref(get(n, T::NAME)));
+            if (has(n, T::OP)) {
+                const auto op = lower(text_of(get(n, T::OP)));
+                s->alter_op = op == "rename" ? "rename" : op == "schema" ? "schema" : "owner";
+                s->target = ident(get(n, T::TARGET));
+            }
+            else {
+                s->alter_op = "options";
+                auto f = std::make_shared<FnDef>();
+                f->pos = pos(n);
+                for (AnyVal o: items_of(get(n, T::ITEMS))) fn_opt(*f, o);
+                s->fn = std::move(f);
+            }
+            return s;
+        }
+        case T::CREATE_TRIGGER: {
+            auto s = make(SK::create_trigger, n);
+            s->or_replace = has(n, T::OP);
+            std::tie(s->schema, s->name) = qname(get(n, T::TABLE));
+            s->name_pos = pos(get(n, T::TABLE));
+            auto t = std::make_shared<TriggerDef>();
+            t->pos = pos(n);
+            t->name = ident(get(n, T::NAME));
+            t->constraint = has(n, T::NEG);
+            {
+                AnyVal k = get(n, T::KIND);
+                t->timing = code_of(k) == T::LIST ? 'i' : lower(text_of(k)) == "before" ? 'b' : 'a';
+            }
+            for (AnyVal e: items_of(get(n, T::ITEMS))) {
+                const auto op = lower(text_of(get(e, T::OP)));
+                const uint8_t bit = op == "insert" ? TrigInsert : op == "delete" ? TrigDelete : op == "update" ? TrigUpdate : TrigTruncate;
+                // gram.y's TriggerEvents: an event twice, its yyerror's token
+                // (UPDATE's reduced at the token after it, its lookahead).
+                if (t->events & bit) {
+                    const auto et = text(e);
+                    size_t at = size_t(et.data() - src_.data()), len = et.size();
+                    if (bit == TrigUpdate) {
+                        at += et.size();
+                        while (at < src_.size() && std::isspace(uint8_t(src_[at]))) at++;
+                        len = 0;
+                        while (at + len < src_.size() && (std::isalnum(uint8_t(src_[at + len])) || src_[at + len] == '_')) len++;
+                        if (len == 0 && at < src_.size()) len = 1;
+                    }
+                    lowering_error("42601", std::format("duplicate trigger events specified at or near \"{}\"", src_.substr(at, len)), Pos(at));
+                }
+                t->events |= bit;
+                for (AnyVal c: items_of(get(e, T::COLS))) t->update_cols.push_back(ident(c));
+            }
+            std::tie(t->fn_schema, t->fn_name) = qname(get(n, T::TARGET));
+            t->from = has(n, T::FROM);
+            t->attrs = !items_of(get(n, T::CONFLICT)).empty();
+            if (has(n, T::WITH)) {
+                t->referencing = true;
+                t->referencing_pos = pos(get(n, T::WITH));
+                for (AnyVal r: items_of(get(n, T::WITH))) {
+                    t->refs.push_back(ast::TriggerDef::Ref{lower(text_of(get(r, T::OP))) == "old",
+                                                           lower(text_of(get(r, T::VALUE))) == "table", ident(get(r, T::NAME))});
+                }
+            }
+            if (has(n, T::ALL)) t->row = lower(text_of(get(get(n, T::ALL), T::VALUE))) == "row";
+            if (has(n, T::WHERE)) {
+                t->when = expr(get(n, T::WHERE));
+                t->when_text = std::string(text(get(n, T::WHERE)));
+                t->when_pos = pos(get(n, T::WHERE));
+            }
+            for (AnyVal a: items_of(get(n, T::ARGS))) {
+                // CreateTrigger's: a string's value, a number's text, a word as a name.
+                if (code_of(a) == T::LIT_STR) t->args.push_back(str_value(a));
+                else t->args.push_back(ident(get(a, T::VALUE)));
+            }
+            s->trig = std::move(t);
+            return s;
+        }
+        case T::DROP_TRIGGER: {
+            auto s = make(SK::drop_trigger, n);
+            s->if_exists = has(n, T::IF_EXISTS);
+            s->column = ident(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::TABLE));
+            s->name_pos = pos(get(n, T::TABLE));
+            s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+            return s;
+        }
+        case T::ALTER_TRIGGER: {
+            auto s = make(SK::alter_trigger, n);
+            s->column = ident(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::TABLE));
+            s->name_pos = pos(get(n, T::TABLE));
+            s->target = ident(get(n, T::TARGET));
+            return s;
+        }
+        case T::CALL: {
+            auto s = make(SK::call, n);
+            s->call = expr(get(n, T::VALUE));
+            return s;
+        }
+        case T::DO_BLOCK: {
+            auto s = make(SK::do_block, n);
+            auto f = std::make_shared<FnDef>();
+            f->pos = pos(n);
+            f->language = has(n, T::NAME) ? lower(fn_lang(get(n, T::NAME))) : "plpgsql";
+            f->as.push_back(str_value(get(n, T::VALUE)));
+            f->body_pos = pos(get(n, T::VALUE));
+            s->fn = std::move(f);
+            return s;
+        }
         case T::SET_VAR: {
             auto s = make(SK::set, n);
-            s->name = lower(ident(get(n, T::NAME)));
+            s->name = lower(guc_name(get(n, T::NAME)));
             s->local = has(n, T::OP);
             const bool time_zone = s->name == "time";   // SET TIME ZONE
             if (time_zone) s->name = "timezone";
@@ -1868,13 +2103,14 @@ private:
         }
         case T::SHOW: {
             auto s = make(SK::show, n);
-            s->name = lower(ident(get(n, T::NAME)));
+            s->name = lower(guc_name(get(n, T::NAME)));
             if (s->name == "time") s->name = "timezone";   // SHOW TIME ZONE
             return s;
         }
         case T::INSERT: {
             auto s = make(SK::insert, n);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
             s->cols = names(get(n, T::COLS));
             if (has(n, T::KIND)) {
@@ -1903,6 +2139,7 @@ private:
         case T::UPDATE: {
             auto s = make(SK::update, n);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
             s->sets = sets(get(n, T::SETS));
             s->where = opt_expr(get(n, T::WHERE));
@@ -1912,6 +2149,7 @@ private:
         case T::DELETE: {
             auto s = make(SK::delete_, n);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
             s->where = opt_expr(get(n, T::WHERE));
             s->returning = select_items(get(n, T::RETURNING));
@@ -1922,7 +2160,16 @@ private:
             s->values = txn_modes(get(n, T::ITEMS));
             return s;
         }
-        case T::COMMIT: return make(SK::commit, n);
+        case T::COMMIT: {
+            auto s = make(SK::commit, n);
+            // PREPARE TRANSACTION, COMMIT PREPARED, ROLLBACK PREPARED: the
+            // command's first word, the transaction's identifier.
+            if (has(n, T::VALUE)) {
+                s->object_kind = lower(text_of(get(n, T::OP)));
+                s->target = str_value(get(n, T::VALUE));
+            }
+            return s;
+        }
         case T::ROLLBACK: {
             if (!has(n, T::NAME)) return make(SK::rollback, n);
             auto s = make(SK::rollback_to, n);
@@ -1941,6 +2188,8 @@ private:
             if (has(n, T::OP)) {
                 s->restart_identity = lower(text_of(get(get(n, T::OP), T::OP))) == "restart";
             }
+            // FK1: CASCADE truncates the tables that reference them too.
+            s->cascade = has(n, T::VALUE) && lower(text_of(get(n, T::VALUE))) == "cascade";
             return s;
         }
         default: {
@@ -1980,8 +2229,8 @@ private:
         std::vector<std::string> key_names;
         std::vector<CheckDef> checks;
         bool has_pk{}, multiple_pk{};
-        bool references{};   // a foreign key
-        int last{};   // 1: a key (last_key), 2: the last check
+        std::vector<FkDef> fkeys;
+        int last{};   // 1: a key (last_key), 2: the last check, 3: the last foreign key
         size_t last_key{};
 
         void key(bool primary, std::vector<std::string> cols, std::string name)
@@ -2009,6 +2258,7 @@ private:
         {
             if (last == 1) key_names[last_key] = std::move(name);
             if (last == 2) checks.back().name = std::move(name);
+            if (last == 3) fkeys.back().name = std::move(name);
         }
     };
 
@@ -2029,9 +2279,260 @@ private:
         case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}); break;
         case T::UNIQUE_KEY: cs.key(false, names(get(c, T::COLS)), {}); break;
         case T::CHECK: cs.check(expr(get(c, T::VALUE)), {}); break;
-        case T::REFERENCES: cs.references = true; break;
+        case T::FOREIGN_KEY: {
+            cs.fkeys.push_back(foreign_key(get(c, T::VALUE), names(get(c, T::COLS)), {}, true));
+            cs.last = 3;
+            break;
+        }
         default: break;
         }
+    }
+
+    // ---- functions (docs/sql-functions-design.md, F1)
+
+    // LANGUAGE's name: a word or a string ('plpgsql').
+    std::string fn_lang(AnyVal n)
+    {
+        const auto t = text_of(n);
+        if (t.starts_with('\'')) return string_value(t);
+        return code_of(n) == T::IDENTIFIER ? ident(n) : std::string(t);
+    }
+
+    FnArgDef fn_arg(AnyVal a)
+    {
+        FnArgDef d;
+        d.pos = pos(a);
+        if (has(a, T::OP)) {
+            const auto m = lower(text_of(get(a, T::OP)));
+            d.mode = m == "out" ? 'o' : m == "inout" ? 'b' : m == "variadic" ? 'v' : 'i';
+            d.mode_given = true;
+        }
+        if (has(a, T::NAME)) d.name = ident(get(a, T::NAME));
+        d.type = type(get(a, T::TYPE));
+        d.type_pos = pos(get(a, T::TYPE));
+        if (has(a, T::VALUE)) {
+            d.def = expr(get(a, T::VALUE));
+            d.def_text = std::string(text(get(a, T::VALUE)));
+        }
+        return d;
+    }
+
+    FnRef fn_ref(AnyVal r)
+    {
+        FnRef f;
+        f.pos = pos(r);
+        std::tie(f.schema, f.name) = qname(get(r, T::NAME));
+        f.has_args = has(r, T::OP);
+        for (AnyVal a: items_of(get(r, T::COLS))) f.args.push_back(fn_arg(a));
+        return f;
+    }
+
+    static double signed_number(std::string_view t, bool neg)
+    {
+        std::string v(t);
+        std::erase(v, '_');
+        return (neg ? -1 : 1) * std::strtod(v.c_str(), nullptr);
+    }
+
+    void fn_opt(FnDef& f, AnyVal o)
+    {
+        const auto op = lower(text_of(get(o, T::OP)));
+        {
+            // gram.y's compute_common_attribute: each kind of option once.
+            const std::string group = op == "immutable" || op == "stable" || op == "volatile" ? "volatility"
+                                    : op == "strict" || op == "null" || op == "called" ? "strict"
+                                    : op == "definer" || op == "invoker" ? "security"
+                                    : op == "set" || op == "reset" ? std::string() : op;
+            if (!group.empty()) f.opt_pos.emplace(group, pos(o));
+            if (!group.empty() && !f.seen.insert(group).second && !f.redundant) {
+                f.redundant = true;
+                f.redundant_pos = pos(o);
+            }
+        }
+        if (op == "language") f.language = lower(fn_lang(get(o, T::VALUE)));
+        else if (op == "as") {
+            f.as.push_back(str_value(get(o, T::VALUE)));
+            f.body_pos = pos(get(o, T::VALUE));
+            if (has(o, T::RHS)) f.as.push_back(str_value(get(o, T::RHS)));
+        }
+        else if (op == "immutable") f.volatility = 'i';
+        else if (op == "stable") f.volatility = 's';
+        else if (op == "volatile") f.volatility = 'v';
+        else if (op == "leakproof") f.leakproof = !has(o, T::NEG);
+        else if (op == "strict" || op == "null") f.strict = true;
+        else if (op == "called") f.strict = false;
+        else if (op == "definer") f.definer = true;
+        else if (op == "invoker") f.definer = false;
+        else if (op == "parallel") f.parallel = lower(ident(get(o, T::VALUE)));
+        else if (op == "cost" || op == "rows") {
+            AnyVal v = get(o, T::VALUE);
+            (op == "cost" ? f.cost : f.rows) = signed_number(text_of(get(v, T::VALUE)), has(v, T::OP));
+        }
+        else if (op == "support") f.support = std::get<1>(qname(get(o, T::VALUE)));
+        else if (op == "window") f.window = true;
+        else if (op == "set") {
+            const auto name = lower(ident(get(o, T::NAME)));
+            if (has(o, T::RHS)) {
+                f.set.emplace_back(name, std::string("\x01current"));
+            }
+            else {
+                std::string v;
+                for (AnyVal x: items_of(get(o, T::ITEMS))) {
+                    std::string one = code_of(x) == T::LIT_STR ? str_value(x)
+                                    : code_of(x) == T::LIT_INT || code_of(x) == T::LIT_DEC
+                                        ? (has(x, T::OP) ? "-" : "") + std::string(text_of(get(x, T::VALUE)))
+                                    : code_of(x) == T::DEFAULT_VALUE ? std::string() : ident(x);
+                    v += (v.empty() ? "" : ", ") + one;
+                }
+                f.set.emplace_back(name, std::move(v));
+            }
+        }
+        else if (op == "reset") {
+            f.set.emplace_back(lower(code_of(get(o, T::NAME)) == T::IDENTIFIER ? ident(get(o, T::NAME)) : std::string(text_of(get(o, T::NAME)))),
+                               std::nullopt);
+        }
+        else if (op == "return") {
+            f.return_expr = expr(get(o, T::VALUE));
+            f.return_pos = pos(get(o, T::VALUE));
+            f.return_text = std::string(text(get(o, T::VALUE)));
+        }
+        else if (op == "atomic") {
+            f.has_atomic = true;
+            {
+                // The statements' text: between BEGIN ATOMIC and END.
+                std::string t(text(o));
+                std::string l = lower(t);
+                size_t from = l.find("atomic");
+                size_t to = l.rfind("end");
+                if (from != std::string::npos && to != std::string::npos && to > from + 6) {
+                    f.atomic_text = t.substr(from + 6, to - from - 6);
+                    f.atomic_pos = Pos(size_t(pos(o)) + from + 6);
+                }
+            }
+            for (AnyVal x: items_of(get(o, T::ITEMS))) {
+                if (x.is_null()) continue;
+                if (code_of(x) == T::FN_OPT) {
+                    // RETURN expr: SELECT expr.
+                    auto r = make(SK::select, x);
+                    auto q = std::make_shared<Query>();
+                    SelectItem it;
+                    it.expr = expr(get(x, T::VALUE));
+                    q->items.push_back(std::move(it));
+                    r->query = std::move(q);
+                    f.atomic.push_back(std::move(r));
+                    continue;
+                }
+                if (auto st = stmt(x)) f.atomic.push_back(std::move(st));   // as script()
+            }
+        }
+    }
+
+    // A constraint's attributes, each clause against the ones before it, the
+    // error at the later one. A column's (`table_form` false) are
+    // parse_utilcmd.c's transformConstraintAttrs; a table constraint's and
+    // ALTER CONSTRAINT's gram.y's ConstraintAttributeSpec (a repeat allowed, a
+    // conflict "conflicting constraint properties").
+    struct CasSeen {
+        bool deferrability{}, initially{}, enforced{};
+        bool deferrable{}, not_deferrable{}, immediate{}, deferred{}, enforce{}, not_enforce{};
+    };
+    void cas_attr(FkDef& f, AnyVal o, CasSeen& seen, bool table_form)
+    {
+        const auto op = lower(text_of(get(o, T::OP)));
+        const bool neg = has(o, T::NEG);
+        auto conflict = [&] { lowering_error("42601", "conflicting constraint properties", pos(o)); };
+        if (op == "deferrable") {
+            if (table_form) {
+                (neg ? seen.not_deferrable : seen.deferrable) = true;
+                if (seen.not_deferrable && seen.deferred) {
+                    lowering_error("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos(o));
+                }
+                if (seen.deferrable && seen.not_deferrable) conflict();
+            }
+            else if (seen.deferrability) {
+                lowering_error("42601", "multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed", pos(o));
+            }
+            seen.deferrability = true;
+            f.not_deferrable = neg;
+            f.deferrable = !neg;
+            f.alter_deferrability = true;
+        }
+        else if (op == "initially") {
+            const bool later = lower(text_of(get(o, T::VALUE))) == "deferred";
+            if (table_form) {
+                (later ? seen.deferred : seen.immediate) = true;
+                if (seen.not_deferrable && seen.deferred) {
+                    lowering_error("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos(o));
+                }
+                if (seen.immediate && seen.deferred) conflict();
+            }
+            else if (seen.initially) {
+                lowering_error("42601", "multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed", pos(o));
+            }
+            seen.initially = true;
+            f.deferred = later;
+            f.alter_deferrability = true;
+        }
+        else if (op == "enforced") {
+            if (table_form) {
+                (neg ? seen.not_enforce : seen.enforce) = true;
+                if (seen.enforce && seen.not_enforce) conflict();
+            }
+            else if (seen.enforced) {
+                lowering_error("42601", "multiple ENFORCED/NOT ENFORCED clauses not allowed", pos(o));
+            }
+            seen.enforced = true;
+            f.not_enforced = neg;
+            f.alter_enforceability = true;
+        }
+        else if (op == "valid") {
+            f.not_valid = true;
+        }
+        if (!table_form && f.not_deferrable && f.deferred) {
+            lowering_error("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE", pos(o));
+        }
+    }
+
+    // FK1: REFERENCES ... with its options, for the columns `cols`.
+    FkDef foreign_key(AnyVal r, std::vector<std::string> cols, std::string name, bool table_form)
+    {
+        FkDef f;
+        f.name = std::move(name);
+        f.cols = std::move(cols);
+        f.pos = pos(r);
+        std::tie(f.schema, f.table) = qname(get(r, T::NAME));
+        if (has(r, T::COLS)) f.parent_cols = names(get(r, T::COLS));
+        CasSeen seen;
+        for (AnyVal o: items_of(get(r, T::ITEMS))) {
+            const auto op = lower(text_of(get(o, T::OP)));
+            if (op == "delete" || op == "update") {
+                const AnyVal a = get(o, T::VALUE);
+                const auto w = lower(text_of(get(a, T::VALUE)));
+                const char act = w == "cascade" ? 'c' : w == "restrict" ? 'r' : w == "null" ? 'n' : w == "default" ? 'd' : 'a';
+                if (op == "delete") {
+                    f.on_delete = act;
+                    if (has(a, T::COLS)) f.delete_set_cols = names(get(a, T::COLS));
+                }
+                else {
+                    f.on_update = act;
+                    f.update_set_cols = has(a, T::COLS);
+                    if (f.update_set_cols) {
+                        lowering_error("0A000", std::format("a column list with {} is only supported for ON DELETE actions",
+                                                            act == 'n' ? "SET NULL" : "SET DEFAULT"), pos(o));
+                    }
+                }
+            }
+            else if (op == "match") {
+                const auto w = lower(text_of(get(o, T::VALUE)));
+                f.match = w == "full" ? 'f' : w == "partial" ? 'p' : 's';
+                if (f.match == 'p') lowering_error("0A000", "MATCH PARTIAL not yet implemented", pos(o));
+            }
+            else {
+                cas_attr(f, o, seen, table_form);
+            }
+        }
+        if (f.deferred) f.deferrable = true;
+        return f;
     }
 
     // A statement's error found while it is lowered (PostgreSQL's parse
@@ -2115,7 +2616,10 @@ private:
             }
             if (code == T::DEFAULT_VALUE) c.default_ = expr(get(k, T::VALUE));
             if (code == T::CHECK) cs.check(expr(get(k, T::VALUE)), std::move(cname));
-            if (code == T::REFERENCES) cs.references = true;
+            if (code == T::REFERENCES) {
+                cs.fkeys.push_back(foreign_key(k, {c.name}, std::move(cname), false));
+                cs.last = 3;
+            }
             if ((code == T::IDENTITY_COL && has_default) || (code == T::DEFAULT_VALUE && c.identity)) {
                 lowering_error("42601", std::format("both default and identity specified for column \"{}\" of table \"{}\"",
                                                     c.name, table), pos(k));
@@ -2217,7 +2721,7 @@ private:
         }
         s->unique_keys = std::move(cs.keys);
         s->key_names = std::move(cs.key_names);
-        s->references = cs.references;
+        s->fkeys = std::move(cs.fkeys);
         s->checks = std::move(cs.checks);
         s->has_pk = cs.has_pk;
         s->multiple_pk = cs.multiple_pk;

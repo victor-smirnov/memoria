@@ -106,7 +106,9 @@ MSQL_API const char* msql_stmt_errdetail(const msql_stmt* st) MSQL_NOEXCEPT;
 
 /* Parameters, 1-based ($1.. or ?). A value is cast to the type the statement
  * infers for the parameter; text goes through that type's input function.
- * Strings and blobs are copied. */
+ * Strings and blobs are copied. A parameter not bound is NULL, and so is a
+ * text whose s is NULL (SQLite's); a blob's p may be NULL only with len 0
+ * (MSQL_MISUSE otherwise). Text of invalid UTF-8: MSQL_ERROR, 22021. */
 MSQL_API int msql_param_count(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API uint32_t msql_param_type(const msql_stmt* st, int i) MSQL_NOEXCEPT;
 MSQL_API int msql_bind_null(msql_stmt* st, int i) MSQL_NOEXCEPT;

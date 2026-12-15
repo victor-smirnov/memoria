@@ -114,9 +114,15 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | walks over trees | [docs/btfl-rides-design.md](docs/btfl-rides-design.md) |
 | packed structures, read path | [docs/packed-performance.md](docs/packed-performance.md), [docs/performance-round.md](docs/performance-round.md) |
 | errors | [docs/error-model.md](docs/error-model.md) |
-| stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/memory-store-image.md](docs/memory-store-image.md) (the memory store's file, its checksum), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred) |
+| stores | [docs/raw-device-design.md](docs/raw-device-design.md) (raw partitions, TRIM), [docs/swmr-file-growth-design.md](docs/swmr-file-growth-design.md), [docs/allocation-pool.md](docs/allocation-pool.md), [docs/datascope-design.md](docs/datascope-design.md), [docs/memory-store-image.md](docs/memory-store-image.md) (the memory store's file, its checksum), [docs/descriptorless-descent.md](docs/descriptorless-descent.md) (draft, deferred), [docs/writer-block-state.md](docs/writer-block-state.md) (a writer's per-block state by position) |
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
 | msqld on many cores | [docs/msqld-parallelism-design.md](docs/msqld-parallelism-design.md) (draft: workers, the writer's queue, the balancer) |
 | msqld's databases | [docs/msqld-databases-design.md](docs/msqld-databases-design.md) (`--data DIR`, CREATE / DROP / ALTER DATABASE) |
+| a statement's memory | [docs/sql-work-mem.md](docs/sql-work-mem.md) (work_mem: strings released per row, spills) |
+| a session's store | [docs/session-store-design.md](docs/session-store-design.md) (approved: temporary relations and, SS6, spills in a per-session OLTP store; cursors as fibers) |
+| a sort under a LIMIT | [docs/sql-top-n.md](docs/sql-top-n.md) (top-N: LIMIT + OFFSET rows kept) |
+| foreign keys | [docs/sql-foreign-keys-design.md](docs/sql-foreign-keys-design.md) (FK1 built: checks at the statement's end, objects by RID and attnum) |
+| user functions | [docs/sql-functions-design.md](docs/sql-functions-design.md) (F1 built: SQL functions and procedures, CALL; F2: PL/pgSQL and DO; F3: C++ functions linked into msqld, `MEMORIA_SQL_FUNCTION`; F4: EXCEPTION blocks, savepoints on OLTP by an undo log; F5: triggers, INSTEAD OF on views; F6: PL/pgSQL cursors, COMMIT/ROLLBACK in procedures; F7: polymorphic types, VARIADIC) |
+| a query's rows streamed | [docs/sql-streaming-results.md](docs/sql-streaming-results.md) (`Statement::stream`, msqld's Query and Execute) |
 | msqld's cache budget | [docs/msqld-cache-budget-design.md](docs/msqld-cache-budget-design.md) (B1: one `--cache-budget` divided among the stores by their device reads) |
 | network | [docs/hrpc-transport.md](docs/hrpc-transport.md), [docs/hrpc-quic.md](docs/hrpc-quic.md), [docs/http-design.md](docs/http-design.md) |

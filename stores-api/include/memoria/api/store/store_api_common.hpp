@@ -125,6 +125,11 @@ protected:
 
     friend struct WriterAccess;
     virtual void commit_writer(ConsistencyPoint cp) = 0;
+    // The writer handed over to the current fiber (W3's owner changed; the
+    // internal handle's, docs/write-transactions.md): a writer whose work
+    // moves between fibers that run one at a time. A store whose writer is
+    // its thread's (LMDB) has nothing to change.
+    virtual void adopt_writer() {}
 };
 
 

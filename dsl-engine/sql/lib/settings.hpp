@@ -20,6 +20,7 @@
 
 #include <memoria/core/error.hpp>
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,10 +52,17 @@ struct ParamDef {
 
 // By name ignoring case; nothing for an unknown one.
 const ParamDef* find_param(std::string_view name);
+// A read-only parameter's value: the server's (set_server_default) or its
+// built-in one. Set before the server's sessions run, read after.
+std::string_view param_default(const ParamDef& p);
+void set_server_default(std::string_view name, std::string value);
 std::span<const ParamDef> params();
 
 // The value SET stores (one_of's normalized), or the error PostgreSQL gives.
 Expected<std::string> check_setting(const ParamDef& p, std::string_view value);
+// An integer setting's value in its base unit (work_mem's kB) from its text,
+// as SET keeps it ("4MB"); nullopt: no such setting or not an integer.
+std::optional<int64_t> setting_integer(std::string_view name, std::string_view text);
 
 // application_name as PostgreSQL keeps it: non-printable bytes as \xNN, 63 bytes.
 std::string clean_application_name(std::string_view value);

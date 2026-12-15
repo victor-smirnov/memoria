@@ -16,7 +16,7 @@
 // (docs/msql-design.md, M3).
 //
 //   msqld [--db FILE | --data DIR] [--store oltp|memory] [--listen HOST:PORT] [--passwords FILE]
-//         [--tls-cert FILE --tls-key FILE] [--lock-timeout MS] [--checkpoint-interval S]
+//         [--tls-cert FILE --tls-key FILE] [--lock-timeout MS] [--checkpoint-interval S] [--temp-dir DIR]
 //   msqld --make-verifier        a password from stdin -> its SCRAM verifier
 //
 // It prints "msqld: listening on HOST:PORT" when it takes connections (PORT 0:
@@ -35,6 +35,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -127,6 +128,23 @@ int serve()
     so.lock_timeout = std::chrono::milliseconds(opts["lock-timeout"].as<int64_t>());
     so.checkpoint_interval = std::chrono::seconds(opts["checkpoint-interval"].as<int64_t>());
 
+    // The sessions' stores (docs/session-store-design.md, SS-1): --temp-dir,
+    // by default TMPDIR (not under --data DIR: its files are its databases);
+    // the files a crashed server left there removed.
+    {
+        std::string tmp = opts.count("temp-dir") ? opts["temp-dir"].as<std::string>() : std::string();
+        if (!tmp.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(tmp, ec);
+            if (ec || !std::filesystem::is_directory(tmp)) {
+                std::cerr << "msqld: --temp-dir " << tmp << " is not a directory\n";
+                return 2;
+            }
+            sql::Database::set_temp_dir(tmp);
+        }
+        (void)sql::Database::remove_dead_session_files(tmp.empty() ? sql::Database::temp_dir() : tmp);
+    }
+
     std::string listen = opts["listen"].as<std::string>();
     const auto colon = listen.rfind(':');
     if (colon == std::string::npos) {
@@ -193,6 +211,12 @@ int serve()
 
     const std::string domains = so.domains = opts["domains"].as<std::string>();
     so.max_active = opts["max-active"].as<int>();
+    so.max_connections = opts["max-connections"].as<int>();
+    if (so.max_connections < 1 || so.max_connections > 262143) {
+        std::cerr << "msqld: --max-connections " << so.max_connections << ": 1 to 262143\n";
+        return 1;
+    }
+    sql::Database::set_server_parameter("max_connections", std::to_string(so.max_connections));
     so.rebalance = opts["rebalance"].as<bool>();
     if (const int64_t ms = opts["client-check-interval"].as<int64_t>(); ms >= 0) {
         so.client_check = std::chrono::milliseconds(ms);
@@ -229,11 +253,25 @@ int serve()
     bool closing = false;
 
     fibers::fiber acceptor([&] {
+        auto reported = std::chrono::steady_clock::time_point{};
         while (true) {
             auto data = listener->accept();
-            if (!data || closing) {
+            if (closing) {
                 if (data) (void)ServerSocketConnection::create(std::move(*data));   // closed with it
                 return;
+            }
+            // A connection not accepted (EMFILE at the process's limit of
+            // descriptors, ENFILE, ENOBUFS, ...): reported, and accepting goes
+            // on once the cause passes, as PostgreSQL's postmaster (X-R7: the
+            // acceptor ended, the server took no connection again).
+            if (!data) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - reported >= std::chrono::seconds(10)) {
+                    std::fprintf(stderr, "msqld: could not accept a new connection: %s\n", to_string(data.error()).c_str());
+                    reported = now;
+                }
+                fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
+                continue;
             }
             // The connection's thread (P3.2): its socket made there.
             auto conn_data = std::make_shared<SocketConnectionData>(std::move(*data));
@@ -335,6 +373,9 @@ int main(int argc, char** argv)
         }
     }
     std::signal(SIGPIPE, SIG_IGN);
+    // A file past RLIMIT_FSIZE: its write fails with EFBIG, the statement's
+    // error, as PostgreSQL's postmaster has it (X-R7: SIGXFSZ killed msqld).
+    std::signal(SIGXFSZ, SIG_IGN);
     sigset_t stop_set;
     sigemptyset(&stop_set);
     sigaddset(&stop_set, SIGINT);
@@ -361,6 +402,8 @@ int main(int argc, char** argv)
         ("tls-key", boost::program_options::value<std::string>(), "TLS: the private key (PEM)")
         ("lock-timeout", boost::program_options::value<int64_t>()->default_value(30000), "ms a statement waits for another session's transaction (a session's lock_timeout overrides)")
         ("checkpoint-interval", boost::program_options::value<int64_t>()->default_value(60), "s between writes of a changed database file")
+        ("temp-dir", boost::program_options::value<std::string>(),
+         "the sessions' stores' and spill files' directory (temporary tables, sorts past work_mem); none: TMPDIR, else /tmp")
         ("statement-slice", boost::program_options::value<int64_t>()->default_value(500),
          "us a statement runs before it lets the other sessions of its thread run (at its row polls); 0: never")
         ("client-check-interval", boost::program_options::value<int64_t>()->default_value(1000),
@@ -369,6 +412,8 @@ int main(int argc, char** argv)
          "MiB the databases' caches share, divided by their reads from the device; 0: one database's caches (256 MiB, 512 MiB a domain, 32 MiB a thread)")
         ("rebalance", boost::program_options::value<bool>()->default_value(false),
          "a busy thread's sessions run their reads on the idlest thread (their sockets stay; a hop a message: measured slower for point reads)")
+        ("max-connections", boost::program_options::value<int>()->default_value(100),
+         "sessions at once (PostgreSQL's max_connections); one more is refused at its startup (53300)")
         ("max-active", boost::program_options::value<int>()->default_value(0),
          "statements a thread runs at once (the others wait for a place, in arrival order); 0: no cap")
         ("domains", boost::program_options::value<std::string>()->default_value("numa"),

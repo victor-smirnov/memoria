@@ -405,7 +405,7 @@ TEST_CASE("damaged images: inspection opens", "[store][swmr]")
 {
     introspect::store::init_memoria();
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / "memoria-damaged-inspect";
+    const fs::path dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") / (std::string("memoria-damaged-inspect-") + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     for (SWMRProfileKind kind: {SWMRProfileKind::COW, SWMRProfileKind::COW_LITE})

@@ -87,9 +87,23 @@ else()
   message(STATUS "SQL engine JIT: off (no LLVM 20)")
 endif()
 
+# The reactors of the embedded entry points (docs/session-store-design.md,
+# 7.3.7, SS6e): the C API's and msql's local mode's.
+# C++ functions (docs/sql-functions-design.md, 5): every functions/*.cpp and
+# MEMORIA_SQL_FUNCTION_SOURCES (a user's own) as an OBJECT library, so its
+# registrations (static objects) are not dropped by the linker. Linked into
+# msqld, msql, the C API and the unit tests.
+set(MEMORIA_SQL_FUNCTION_SOURCES "" CACHE STRING "C++ sources of SQL functions linked into msqld and msql (MEMORIA_SQL_FUNCTION)")
+file(GLOB MEMORIA_SQL_FUNCTIONS_BUILTIN CONFIGURE_DEPENDS functions/*.cpp)
+add_library(MemoriaSqlFunctions OBJECT ${MEMORIA_SQL_FUNCTIONS_BUILTIN} ${MEMORIA_SQL_FUNCTION_SOURCES})
+target_link_libraries(MemoriaSqlFunctions PUBLIC MemoriaSql)
+
+add_library(MemoriaSqlEmbedded STATIC embedded/embedded.cpp)
+target_link_libraries(MemoriaSqlEmbedded PUBLIC MemoriaSql ReactorLib)
+
 # The C API (docs/sql-capi-design.md, F1): libmsql.so, only msql_* exported.
 add_library(MemoriaSqlC SHARED capi/capi.cpp)
-target_link_libraries(MemoriaSqlC PRIVATE MemoriaSql)
+target_link_libraries(MemoriaSqlC PRIVATE MemoriaSqlEmbedded MemoriaSqlFunctions)
 target_compile_definitions(MemoriaSqlC PRIVATE MSQL_BUILDING MSQL_VERSION_TEXT="${PROJECT_VERSION}")
 # Its own libstdc++ (hidden by the version script): a host process may have an
 # older one loaded (node's, the JVM's).

@@ -14,6 +14,9 @@
 
 // Unit tests of memoria::fibers (runtimes/fibers, docs/fibers-design.md).
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <memoria/fibers/fibers.hpp>
 
 #include "expected_checks.hpp"
@@ -689,13 +692,29 @@ TEST_CASE("fibers: promise and future on one thread", "[fibers]")
     }
 }
 
+namespace {
+// Allocations of this thread while it lives are not leaks to LeakSanitizer.
+struct LsanDisabled {
+#if defined(__SANITIZE_ADDRESS__)
+    LsanDisabled() { __lsan_disable(); }
+    ~LsanDisabled() { __lsan_enable(); }
+#else
+    LsanDisabled() {}
+    ~LsanDisabled() {}
+#endif
+};
+}
+
 TEST_CASE("fibers: a future completed after its waiter's scheduler is gone wakes nothing", "[fibers]")
 {
     // M-R20 (M-R14's open item): the scheduler leaks a fiber blocked on the
     // future when it is destroyed; the promise set later reached the freed
     // scheduler. It reaches its lifeline now, which says the scheduler is gone.
+    // The leak is the case tested: LeakSanitizer is told (X-R10).
+    LsanDisabled quiet;
     auto pr = std::make_unique<promise<int>>();
     std::thread owner([&] {
+        LsanDisabled quiet_owner;
         Scheduler scheduler;
         fiber waiter([fut = pr->get_future()]() mutable {
             (void)fut.get();
