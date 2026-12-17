@@ -3,7 +3,7 @@
   id: "embedded-sql",
   title: "SQL inside a process, with PostgreSQL's dialect and wire protocol",
   status: "works",
-  reviewed: "2026-12-15",
+  reviewed: "2026-12-17",
 
   problem: "Query and change tables with SQL from inside a program, as with SQLite, in PostgreSQL's dialect, and reach the same database from other processes with PostgreSQL's drivers.",
   forces: ["SQL in the process, no server to run", "PostgreSQL's dialect, types and errors", "the same program embedded and against a server", "Memoria containers read as tables", "Datalog and incremental queries over the same engine"],
@@ -44,14 +44,14 @@
   ],
 
   anchors: {
-    "sql.database.api": "a311a96cac5d6bfe",
-    "sql.database.statement": "0b357c43fc3b4e03",
-    "sql.storage.end_statement": "330a504dd693b114",
-    "sql.storage.savepoint": "8a4847cc077aafa6",
-    "sql.capi.header": "2df28bffd4ca1b20",
+    "sql.database.api": "f4b440bdb2d44c58",
+    "sql.database.statement": "8f470fef320b21ec",
+    "sql.storage.end_statement": "7558f79aad74b440",
+    "sql.storage.savepoint": "76dc42dad4e0f901",
+    "sql.capi.header": "3ad269fd241f5fc1",
     "docs.msql.transaction_lock": "db6db0127c876bc4"
   },
-  stamped_at: "b39372a08",
+  stamped_at: "b7655227f",
   docs: ["docs/sql-engine-design.md", "docs/sql-tables-design.md", "docs/msql-design.md", "docs/sql-capi-design.md", "docs/sql-pg-compat-design.md", "docs/session-store-design.md"],
   examples: ["kb/examples/embedded-sql/orders.cpp"],
   related: ["versioned-kv", "store-introspection"]
@@ -68,7 +68,15 @@ indexes are B+trees of the memory copy-on-write store, and a transaction is a br
 A file can instead be an OLTP store (`Database::open(path, StoreKind::oltp)`; an existing
 file opens as the kind it is): each commit is durable, the file is the store; its savepoints
 are an undo log of the rows written after them (`ROLLBACK TO` writes each row back, about
-1.3 times its write; DDL after a savepoint makes its `ROLLBACK TO` `0A000`). A session's temporary tables are in a store of its own,
+1.3 times its write; DDL after a savepoint makes its `ROLLBACK TO` `0A000`). `StoreKind::swmr` is
+the same with block counters inside: the transactions, savepoints and threads of an OLTP store,
+and the database is the branch `main` of a store of branches: `Database::branch(name)` opens
+another branch's database (its own catalog and sessions; one writer for the store),
+`memoria_branch(name)` makes one at the current branch's head, `memoria_branch_delete` removes
+one with no sessions, the view `memoria_branches` lists them. Each commit is a point of the
+history, kept 7 days (`Database::set_history_retention`; about 52 KB and 2 ms more a durable
+commit than with none, 0): `memoria_log` and `memoria_points` list them, `Database::at(point or
+time)` reads one, read only (docs/sql-branches-design.md). A session's temporary tables are in a store of its own,
 a file in TMPDIR (msqld's `--temp-dir`) removed when the session ends; they are never in the
 database's file, and `ROLLBACK TO` a savepoint made before a temporary table was written is
 `0A000` (docs/session-store-design.md). What sorts, hash aggregates, DISTINCT, set
@@ -127,7 +135,9 @@ packages wrap them as their drivers do: Python's `cursor.copy()` (psycopg's) and
 **Other languages and processes.** One API across them, embedded or remote by the target:
 
 - C: `memoria/sql/capi.h`, `libmsql.so` (SQLite's shape, PostgreSQL's type OIDs, SQLSTATEs and
-  DETAIL; the packages give the DETAIL as their stock drivers do).
+  DETAIL; `msql_errfield` an error's other fields by libpq's letters: HINT, CONTEXT, the schema,
+  table, column, constraint and type it is about; the packages give the DETAIL as their stock
+  drivers do).
 - Python: `memoria_sql`, DB-API as psycopg's; `connect(":memory:" | path | "postgresql://...")`.
 - Node: `memoria-sql`, a synchronous `Database` as better-sqlite3's and `connect()` as
   node-postgres's.
@@ -175,8 +185,10 @@ caller's thread waiting (docs/session-store-design.md 7.3.8); the C API's `step`
 rows a call.
 It sees the others' commits at its next statement outside a transaction; a transaction
 block that only read commits nothing. One writer at a time: a transaction that writes holds
-the database from its first write to its end, another session's write waits (`lock_timeout`:
-`55P03`) or, from the same thread, fails with `40P01`; it writes on the others' commits,
+the database from its first write to its end (or to its error, with no savepoint: its
+writes are rolled back then, as PostgreSQL's locks are released), another session's write
+waits (`lock_timeout`: `55P03`; a cycle with advisory locks: `40P01` after
+`deadlock_timeout`) or, from the same thread, fails with `40P01`; it writes on the others' commits,
 `40001` when their DDL changed the catalog it read. Readers do not wait.
 msqld gives each connection such a session. Temporary tables (`CREATE TEMP TABLE`,
 `ON COMMIT`, `DISCARD TEMP`) are the session's: a server drops a connection's when it
@@ -223,7 +235,10 @@ commit is durable when it returns: a process killed loses none; `CHECKPOINT` mak
 consistency point. Commits of sessions in fibers of one thread (msqld's) are grouped: one
 consistency point for the commits made while it was due (a commit of rows waits up to
 2 ms for the others; DDL is durable at once), and the others see a commit once it is
-durable. The thread's statements run one at a time; they let each other run where one
+durable. A COMMIT never waits for another session's open transaction (the store's
+`flush_head()` makes the point under an open writer). `Database::set_no_sync()` (msqld
+`--no-sync`) is PostgreSQL's `fsync = off`, for measurements: no device flushes, a commit
+of rows published in memory without the group's wait, not durable. The thread's statements run one at a time; they let each other run where one
 waits (for the writer, for durability, for a COPY's client). `msqld --threads N` spreads
 the connections over N threads: reads of a session with no transaction run on its own
 thread, everything else on the database's (16 clients of point SELECTs: 60k per second on

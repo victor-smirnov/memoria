@@ -180,7 +180,7 @@ Result test_regex(std::string_view pattern, std::string_view string, std::string
     }
     const auto wp = decode(pattern);
     raw::Regex* re = nullptr;
-    if (const int rc = raw::compile(wp.data(), wp.size(), f.cflags, re); rc != raw::OKAY) {
+    if (const int rc = raw::compile(wp.data(), wp.size(), f.cflags, raw::CtypeC, re); rc != raw::OKAY) {
         res.error = "invalid regular expression: " + raw::error_text(rc, nullptr);
         return res;
     }

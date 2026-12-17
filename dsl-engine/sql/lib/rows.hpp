@@ -34,6 +34,11 @@ using RowRef = std::span<const Value>;
 
 // The hash of a row's values (equal under `same`, equal hashes).
 uint64_t hash_values(RowRef r) noexcept;
+// G15b: so, a string column of a nondeterministic collation (colls[c] its
+// id, else 0) hashed by its sort key (its equal strings', equal hashes).
+uint64_t hash_values(RowRef r, std::span<const uint16_t> colls) noexcept;
+// The ids of a key's nondeterministic collations (empty: none, the bytes').
+std::vector<uint16_t> nondet_colls(std::span<const SqlType> types);
 
 // A row of a plan's column types as 64-bit words: the null bitmap (a word per
 // 64 columns), then a slot per column: one word (boolean, the integers, the
@@ -48,6 +53,7 @@ struct RowLayout {
     // A string column ordered by its bytes: not a bpchar's, an array's, a
     // record's or a reg type's (their order is compare()'s).
     std::vector<uint8_t> bytes_order;
+    std::vector<uint16_t> nondet;   // G15b: nondet_colls(types)
     uint32_t null_words{};
     uint32_t stride{};            // the words of a row
     uint32_t strings{};           // the string columns
@@ -170,6 +176,11 @@ public:
     int64_t find(RowRef r) const noexcept;
     // Finds or adds; the row's number and whether it was added.
     Expected<std::pair<uint32_t, bool>> find_or_insert(RowRef r);
+    // A row's hash here (its spill partition's too).
+    uint64_t hash(RowRef r) const noexcept
+    {
+        return rows_.layout().nondet.empty() ? hash_values(r) : hash_values(r, rows_.layout().nondet);
+    }
 
     const Rows& rows() const noexcept { return rows_; }
     size_t size() const noexcept { return rows_.size(); }

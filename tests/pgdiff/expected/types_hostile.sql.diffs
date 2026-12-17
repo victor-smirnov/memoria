@@ -1,0 +1,2 @@
+# types_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R3).
+121    # a string literal compared with a composite column reads as the column's type (PostgreSQL's: anonymous record input refused)

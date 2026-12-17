@@ -69,7 +69,7 @@ def wait_for(cond, seconds=5.0):
 
 class Server:
     def __init__(self, prefix=(), args=()):
-        cmd = list(prefix) + [MSQLD, "--listen", "127.0.0.1:0", "--data", DATA, "--temp-dir", TMP] + list(args)
+        cmd = list(prefix) + [MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--data", DATA, "--temp-dir", TMP] + list(args)
         self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.port = int(self.p.stdout.readline().split("127.0.0.1:")[1].split(",")[0])
 

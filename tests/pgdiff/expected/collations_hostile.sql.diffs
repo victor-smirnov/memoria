@@ -1,0 +1,10 @@
+# collations_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R10).
+21     # BETWEEN's bounds take COLLATE (PostgreSQL's b_expr bounds: a syntax error)
+55     # INTERSECT under a nondeterministic collation: the left side's value of the class (PostgreSQL's hashed setop shows the right's)
+76     # a unique key of a nondeterministic collation is refused (keys compare bytes: G15's gap)
+77     # the same: the table not made before
+78     # the same: a unique index
+80     # the same: no key to violate
+81     # the same: the rows inserted
+82     # the same: no unique key to reference
+92     # no regcollation type

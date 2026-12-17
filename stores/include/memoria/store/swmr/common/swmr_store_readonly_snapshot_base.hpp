@@ -67,6 +67,10 @@ public:
         return snapshot_descriptor_->is_system_snapshot();
     }
 
+    uint64_t sequence_id() {
+        return uint64_t(snapshot_descriptor_->sequence_id());
+    }
+
     void start_no_reentry(const CtrID& ctr_id) {}
     void finish_no_reentry(const CtrID& ctr_id) noexcept {}
 

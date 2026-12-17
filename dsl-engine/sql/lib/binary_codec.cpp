@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/sql/binary_codec.hpp>
+#include <memoria/sql/range.hpp>
 #include "engine.hpp"
 
 #include <memoria/sql/types.hpp>
@@ -224,7 +225,10 @@ std::optional<std::string> to_binary(const Value& v)
         case TypeId::float4: return be32(std::bit_cast<int32_t>(float(v.f)));
         case TypeId::float8: return be64(std::bit_cast<int64_t>(v.f));
         case TypeId::text: case TypeId::varchar: case TypeId::bpchar: case TypeId::bytea: case TypeId::unknown:
+        case TypeId::uuid:   // uuid_send: the 16 bytes
+        case TypeId::aclitem:   // none in PostgreSQL: the text
             return std::string(v.s);
+        case TypeId::char_: return v.s.empty() ? std::string(1, '\0') : std::string(v.s);   // char_send: one byte
         case TypeId::date: return be32(int32_t(v.i));
         case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: return be64(v.i);
         case TypeId::interval: return be64(v.iv.us) + be32(v.iv.days) + be32(v.iv.months);
@@ -233,7 +237,7 @@ std::optional<std::string> to_binary(const Value& v)
             return t ? numeric_text_to_binary(*t) : std::nullopt;
         }
         case TypeId::oid: return be32(int32_t(uint32_t(v.i)));
-        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
+        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: case TypeId::regprocedure:
             return be32(int32_t(reg_oid(v.s)));   // regclasssend: the oid
         case TypeId::name: case TypeId::json: return std::string(v.s);
         case TypeId::jsonb: {
@@ -242,14 +246,15 @@ std::optional<std::string> to_binary(const Value& v)
             return t ? std::optional<std::string>("\1" + *t) : std::nullopt;
         }
         case TypeId::array: {
-            // array_send: ndim (0: empty), has-nulls, the element's OID, the
-            // dimension's length and lower bound 1, the elements.
+            // array_send: ndim (0: empty), has-nulls, the element's OID, each
+            // dimension's length and lower bound (G12), the elements.
             auto a = ArrayView::of(v.s);
             if (!a) return std::nullopt;
             bool nulls = false;
             for (Value e: *a) nulls |= e.null;
-            std::string out = be32(a->size() ? 1 : 0) + be32(nulls ? 1 : 0) + be32(int32_t(pg_type_oid(a->elem())));
-            if (a->size()) out += be32(int32_t(a->size())) + be32(1);
+            const ArrayShape sh = a->shape();
+            std::string out = be32(sh.ndim) + be32(nulls ? 1 : 0) + be32(int32_t(pg_type_oid(a->elem())));
+            for (int d = 0; d < sh.ndim; d++) out += be32(int32_t(sh.dims[d])) + be32(sh.lbs[d]);
             for (Value e: *a) {
                 if (e.null) {
                     out += be32(-1);
@@ -258,6 +263,31 @@ std::optional<std::string> to_binary(const Value& v)
                 auto b = to_binary(e);
                 if (!b) return std::nullopt;
                 out += be32(int32_t(b->size())) + *b;
+            }
+            return out;
+        }
+        case TypeId::range: {
+            // range_send: the flags, then each finite bound's length and bytes (G14).
+            const Range r = range_of(v.s);
+            std::string out(1, char(uint8_t(v.s.empty() ? RangeEmpty : uint8_t(v.s[0]) & ~RangeDiscrete)));
+            if (!r.empty) {
+                for (const RangeBound* b: {&r.lo, &r.hi}) {
+                    if (b->inf) continue;
+                    auto x = to_binary(b->v);
+                    if (!x) return std::nullopt;
+                    out += be32(int32_t(x->size())) + *x;
+                }
+            }
+            return out;
+        }
+        case TypeId::multirange: {
+            // multirange_send: the count, then each range's length and range_send's bytes.
+            const auto rs = multirange_ranges(v.s);
+            std::string out = be32(int32_t(rs.size()));
+            for (auto r: rs) {
+                auto x = to_binary(Value::of_text(TypeId::range, r));
+                if (!x) return std::nullopt;
+                out += be32(int32_t(x->size())) + *x;
             }
             return out;
         }
@@ -343,6 +373,14 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
         case 17:
             keep.assign(bytes);
             return Value::of_text(TypeId::bytea, keep);
+        case 18:   // char_recv: one byte (\0: empty)
+            if (bytes.size() != 1) return make_error(ErrorCode::INVALID_ARGUMENT, "insufficient data left in message (SQLSTATE 08P01)");
+            keep.assign(bytes[0] ? bytes : std::string_view());
+            return Value::of_text(TypeId::char_, keep);
+        case 2950:   // uuid_recv
+            if (bytes.size() != 16) return make_error(ErrorCode::INVALID_ARGUMENT, "insufficient data left in message (SQLSTATE 08P01)");
+            keep.assign(bytes);
+            return Value::of_text(TypeId::uuid, keep);
         case 1082: {
             // PostgreSQL's date_recv and timestamp_recv: the type's range, or infinite.
             const int64_t d = r.i32();
@@ -398,6 +436,52 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
             return Value::of_text(TypeId::unknown, keep);
         }
     }
+    // G14: range_recv, multirange_recv (the type's canonical form made).
+    auto range_recv = [&](int32_t id, std::string_view b, std::string& out) -> Expected<void> {
+        BeReader rr(b);
+        const auto& d = range_desc(id);
+        const uint8_t f = rr.i8();
+        if (!rr.ok()) return short_data();
+        Range rg;
+        rg.empty = f & RangeEmpty;
+        rg.lo.inc = f & RangeLbInc;
+        rg.hi.inc = f & RangeUbInc;
+        rg.lo.inf = f & RangeLbInf;
+        rg.hi.inf = f & RangeUbInf;
+        std::string lk, hk;
+        TextPool tp;   // the bounds' text parsed: until the range's bytes are made
+        for (auto [bound, k]: {std::pair{&rg.lo, &lk}, std::pair{&rg.hi, &hk}}) {
+            if (rg.empty || bound->inf) continue;
+            const int32_t len = rr.i32();
+            if (!rr.ok() || len < 0 || size_t(len) > rr.left()) return short_data();
+            LOGOS_TRY(bound->v, from_binary(pg_type_oid(d.subtype), rr.bytes(size_t(len)), *k, param));
+            if (bound->v.type == TypeId::unknown) {
+                LOGOS_TRY(bound->v, parse_value(bound->v.s, d.subtype, tp));
+            }
+        }
+        if (!rr.done()) return trailing(param);
+        LOGOS_TRY(out, make_range(d.subtype.id, d.discrete, rg));
+        return {};
+    };
+    if (auto id = range_of_oid(oid, false)) {
+        LOGOS_TRY_VOID(range_recv(*id, bytes, keep));
+        return Value::of_text(TypeId::range, keep);
+    }
+    if (auto id = range_of_oid(oid, true)) {
+        const auto& d = range_desc(*id);
+        const int32_t n = r.i32();
+        if (!r.ok()) return short_data();
+        if (n < 0 || size_t(n) > r.left() / 4) return short_data();
+        std::vector<std::string> rs(static_cast<size_t>(n));
+        for (auto& x: rs) {
+            const int32_t len = r.i32();
+            if (!r.ok() || len < 0 || size_t(len) > r.left()) return short_data();
+            LOGOS_TRY_VOID(range_recv(*id, r.bytes(size_t(len)), x));
+        }
+        if (!r.done()) return trailing(param);
+        keep = make_multirange(d.subtype.id, d.discrete, rs);
+        return Value::of_text(TypeId::multirange, keep);
+    }
     if (auto elem = elem_of_array_oid(oid)) {
         // array_recv's checks, in its order.
         const int32_t ndim = r.i32();
@@ -420,21 +504,27 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
             return make_error(ErrorCode::INVALID_ARGUMENT, "binary data has array element type {} ({}) instead of expected {} ({}) (SQLSTATE 42804)",
                               elem_oid, name_of(elem_oid), pg_type_oid(SqlType{*elem}), name_of(pg_type_oid(SqlType{*elem})));
         }
-        if (ndim > 1) return make_error(ErrorCode::INVALID_ARGUMENT, "Memoria SQL's arrays have one dimension (SQLSTATE 0A000)");
-        int32_t n = 0;
-        if (ndim == 1) {
-            n = r.i32();
+        // G12: each dimension's length and lower bound (array_recv's checks).
+        ArrayShape sh;
+        sh.ndim = ndim;
+        int64_t n = ndim ? 1 : 0;
+        for (int d = 0; d < ndim; d++) {
+            const int32_t len = r.i32();
             const int32_t lower = r.i32();
             if (!r.ok()) return short_data();
-            if (lower != 1 && n > 0) {
-                return make_error(ErrorCode::INVALID_ARGUMENT, "Memoria SQL's arrays have lower bound 1: dimension decorations are not supported (SQLSTATE 0A000)");
+            if (len < 0) return make_error(ErrorCode::INVALID_ARGUMENT, "array size exceeds the maximum allowed (134217727) (SQLSTATE 54000)");
+            if (len > 0 && int64_t(lower) + len - 1 > INT32_MAX) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "array upper bound is too large: {} (SQLSTATE 54000)", int64_t(lower) + len - 1);
+            }
+            sh.dims[d] = uint32_t(len);
+            sh.lbs[d] = lower;
+            n *= len;
+            // ArrayGetNItems' bound.
+            if (n > 134217727) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "array size exceeds the maximum allowed (134217727) (SQLSTATE 54000)");
             }
         }
-        // ArrayGetNItems' bound; at least 4 bytes an element, so a count
-        // past the bytes is short data.
-        if (n < 0 || n > 134217727) {
-            return make_error(ErrorCode::INVALID_ARGUMENT, "array size exceeds the maximum allowed (134217727) (SQLSTATE 54000)");
-        }
+        // At least 4 bytes an element, so a count past the bytes is short data.
         if (size_t(n) > r.left() / 4) return short_data();
         ArrayBuilder b(*elem);
         TextPool pool;
@@ -457,6 +547,7 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
             b.push(x);
         }
         if (!r.done()) return trailing(param);
+        if (n > 0) b.set_shape(sh);
         keep = std::move(b).finish();
         return Value::of_text(TypeId::array, keep);
     }

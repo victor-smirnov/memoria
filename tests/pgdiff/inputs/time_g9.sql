@@ -1,0 +1,76 @@
+-- G9 (docs/sql-pg-gaps-design.md): AT TIME ZONE, AT LOCAL, interval qualifiers,
+-- "char", infinite intervals. A timestamptz is shown in UTC (an intended
+-- difference): under another session zone they are compared, not shown.
+SELECT timestamp '2024-01-01 12:00' AT TIME ZONE 'UTC';
+SELECT timestamp '2024-07-01 12:00' AT TIME ZONE 'America/New_York';
+SELECT timestamptz '2024-01-01 12:00+00' AT TIME ZONE 'America/New_York';
+SELECT timestamptz '2024-07-01 12:00+00' AT TIME ZONE 'europe/berlin';
+SELECT timestamptz '2024-01-01 12:00+00' AT TIME ZONE 'UTC';
+SELECT timestamptz '2024-01-01 12:00+00' AT TIME ZONE '+05:30';
+SELECT timestamptz '2024-01-01 12:00+00' AT TIME ZONE 'EST', timestamptz '2024-07-01 12:00+00' AT TIME ZONE 'PDT';
+SELECT timestamptz '2024-01-01 12:00+00' AT TIME ZONE INTERVAL '-03:00';
+SELECT timestamp '2024-01-01 12:00' AT TIME ZONE INTERVAL '02:00';
+SELECT timestamp '2024-01-01 12:00' AT TIME ZONE INTERVAL '1 day';
+SELECT timezone('UTC', timestamp '2024-01-01 12:00');
+SELECT timezone('Asia/Tokyo', timestamptz '2024-01-01 00:00+00');
+SELECT timezone(INTERVAL '05:00', timestamptz '2024-01-01 00:00+00');
+SELECT pg_typeof(timestamp '2024-01-01' AT TIME ZONE 'UTC'), pg_typeof(timestamptz '2024-01-01' AT TIME ZONE 'UTC');
+SELECT pg_typeof('2024-01-01 10:00' AT TIME ZONE 'UTC'), pg_typeof(date '2024-01-01' AT TIME ZONE 'UTC');
+SELECT timestamp '2024-01-01 12:00' AT LOCAL;
+SELECT timestamptz '2024-01-01 12:00+00' AT LOCAL;
+SELECT timestamp '2024-01-01 12:00' AT TIME ZONE 'No/Such_Zone';
+SELECT NULL::timestamp AT TIME ZONE 'UTC', timestamp '2024-01-01' AT TIME ZONE NULL;
+SELECT timestamp 'infinity' AT TIME ZONE 'UTC', timestamptz '-infinity' AT TIME ZONE 'Asia/Tokyo';
+SELECT x AT TIME ZONE 'Europe/Berlin' FROM (VALUES (timestamp '2024-03-31 02:30'), (timestamp '2024-10-27 02:30')) t(x);
+SELECT x AT TIME ZONE 'Europe/Berlin' FROM (VALUES (timestamptz '2024-03-31 00:59:59+00'), (timestamptz '2024-03-31 01:00+00')) t(x);
+SELECT timestamp '2024-01-01 12:00' AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata';
+SELECT 1 + 2 AT TIME ZONE 'UTC';
+SELECT - interval '1 hour' AT TIME ZONE 'UTC';
+SET timezone = 'Europe/Berlin';
+SELECT timestamp '2024-01-01 12:00' AT LOCAL = timestamptz '2024-01-01 11:00+00';
+SELECT timestamptz '2024-07-01 12:00+00' AT LOCAL;
+SELECT timestamp '2024-07-01 12:00' AT TIME ZONE 'UTC' = timestamptz '2024-07-01 12:00+00';
+RESET timezone;
+SELECT time '12:00' AT TIME ZONE 'UTC';
+SELECT timetz '12:00+02' AT TIME ZONE 'UTC';
+-- interval qualifiers
+SELECT INTERVAL '1' DAY, INTERVAL '2' HOUR, INTERVAL '3' MINUTE, INTERVAL '4' SECOND;
+SELECT INTERVAL '1 2:03:04' DAY TO SECOND, INTERVAL '1 2:03' DAY TO MINUTE, INTERVAL '1 2' DAY TO HOUR;
+SELECT INTERVAL '2-3' YEAR TO MONTH, INTERVAL '5' YEAR, INTERVAL '7' MONTH;
+SELECT INTERVAL '1 day 2 hours 3 minutes 4.5 seconds' HOUR TO MINUTE;
+SELECT INTERVAL '1 day 2 hours 3 minutes 4.5 seconds' DAY;
+SELECT INTERVAL '1.5' SECOND(0), INTERVAL '1.555' SECOND(2);
+SELECT '1 year 2 months 3 days'::interval YEAR;
+SELECT CAST('3 days 4 hours' AS interval DAY TO HOUR);
+CREATE TABLE iq (a interval HOUR TO MINUTE, b interval(2), c interval YEAR);
+INSERT INTO iq VALUES ('1 day 2:03:04.567', '1.23456 second', '3 years 4 months');
+SELECT * FROM iq;
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'iq'::regclass AND attnum > 0 ORDER BY attnum;
+DROP TABLE iq;
+-- "char"
+SELECT 'a'::"char", 'abc'::"char", ''::"char", pg_typeof('x'::"char");
+SELECT 'a'::"char" < 'b'::"char", 'z'::"char"::text, 65::"char", ascii('A'::"char"::text);
+CREATE TABLE ch (c "char");
+INSERT INTO ch VALUES ('x'), ('y'), (NULL);
+SELECT c, c = 'x' FROM ch ORDER BY c;
+SELECT relkind FROM pg_class WHERE relname = 'ch';
+SELECT pg_typeof(relkind) FROM pg_class WHERE relname = 'ch';
+DROP TABLE ch;
+-- infinite intervals (PostgreSQL 17)
+SELECT interval 'infinity', interval '-infinity', 'infinity'::interval = 'infinity'::interval;
+SELECT interval 'infinity' > interval '1000 years', interval '-infinity' < interval '-1000 years';
+SELECT isfinite(interval 'infinity'), isfinite(interval '1 day');
+SELECT timestamp 'infinity' - timestamp '2024-01-01', timestamp '2024-01-01' - timestamp '-infinity';
+SELECT timestamp '2024-01-01' + interval 'infinity', timestamp '2024-01-01' - interval 'infinity';
+SELECT date '2024-01-01' + interval 'infinity';
+SELECT interval 'infinity' + interval '1 day', interval 'infinity' - interval 'infinity';
+SELECT interval 'infinity' * 2, interval 'infinity' * -1, interval 'infinity' / 3, interval 'infinity' * 0;
+SELECT -interval 'infinity';
+SELECT extract(epoch FROM interval 'infinity'), extract(hour FROM interval 'infinity'), date_part('day', interval '-infinity');
+SELECT date_trunc('day', interval 'infinity');
+SELECT age(timestamp 'infinity', timestamp '2024-01-01');
+SELECT justify_hours(interval 'infinity');
+SELECT sum(x), avg(x), max(x), min(x) FROM (VALUES (interval '1 day'), (interval 'infinity')) t(x);
+SELECT sum(x) FROM (VALUES (interval 'infinity'), (interval '-infinity')) t(x);
+SELECT to_char(interval 'infinity', 'HH24');
+SELECT interval '1 day' * 'infinity'::float8;

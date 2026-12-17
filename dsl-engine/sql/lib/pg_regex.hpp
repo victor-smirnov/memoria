@@ -17,6 +17,20 @@ using Span = pgre_raw::Span;
 
 struct Compiled;
 
+// G15: the collation the thread's regex operations follow (their classes and
+// case): an operator's or a function's input collation, set for the call.
+extern thread_local uint16_t tl_collation;
+class CollationScope {
+public:
+    explicit CollationScope(uint16_t coll) noexcept: saved_(tl_collation) { tl_collation = coll; }
+    ~CollationScope() { tl_collation = saved_; }
+    CollationScope(const CollationScope&) = delete;
+    CollationScope& operator=(const CollationScope&) = delete;
+
+private:
+    uint16_t saved_;
+};
+
 // The pattern's (UTF-8) regex under `cflags`, from the thread's cache of the
 // 32 most recently used (regexp.c's). Valid until the thread compiles another.
 // Errors: 2201B "invalid regular expression: ...", 57014 (the statement's

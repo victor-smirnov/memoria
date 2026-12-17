@@ -1,28 +1,10 @@
 # plpgsql_record.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
 # pl/plpgsql/src/sql/plpgsql_record.sql as it is).
-0     # composite types and domains: not in the engine
-1     # composite types and domains: not in the engine
-2     # composite types and domains: not in the engine
-3     # composite types and domains: not in the engine
-4     # composite types and domains: not in the engine
-5     # differs: select retc(42);
-6     # composite types and domains: not in the engine
-7     # differs: select retc(42);
-8     # composite types and domains: not in the engine
 9     # differs: select retc(42);
-10    # composite types and domains: not in the engine
 11    # differs: select retc(42);
-12    # composite types and domains: not in the engine
-13    # differs: select retc(42);
-14    # composite types and domains: not in the engine
 15    # differs: select retc(42);
-16    # composite types and domains: not in the engine
 17    # differs: select retc(42);
-18    # composite types and domains: not in the engine
 19    # differs: select retc(42);
-20    # composite types and domains: not in the engine
-21    # composite types and domains: not in the engine
-22    # composite types and domains: not in the engine
 23    # composite types and domains: not in the engine
 24    # composite types and domains: not in the engine
 25    # composite types and domains: not in the engine
@@ -35,14 +17,7 @@
 32    # composite types and domains: not in the engine
 33    # composite types and domains: not in the engine
 34    # composite types and domains: not in the engine
-35    # composite types and domains: not in the engine
-36    # differs: select getq1(retc(344));
 37    # differs: select getq1(row(1,2));
-38    # composite types and domains: not in the engine
-39    # composite types and domains: not in the engine
-40    # composite types and domains: not in the engine
-41    # composite types and domains: not in the engine
-44    # composite types and domains: not in the engine
 46    # composite types and domains: not in the engine
 47    # differs: do $$
 50    # RETURNS record with a column definition list (F1 open)
@@ -65,13 +40,10 @@
 69    # differs: select * from returnsrecord(42) as r(x int, y int);
 70    # differs: select * from returnsrecord(42) as r(x int, y int, z int);
 71    # differs: select * from returnsrecord(42) as r(x int, y bigint);
-75    # composite types and domains: not in the engine
 76    # composite types and domains: not in the engine
 78    # composite types and domains: not in the engine
 82    # differs: select getf2(row(1,2));
-83    # composite types and domains: not in the engine
 84    # composite types and domains: not in the engine
-85    # composite types and domains: not in the engine
 87    # composite types and domains: not in the engine
 89    # differs: select returnssetofholes();
 91    # differs: select returnssetofholes();
@@ -80,26 +52,14 @@
 107   # composite types and domains: not in the engine
 112   # composite types and domains: not in the engine
 117   # composite types and domains: not in the engine
-124   # composite types and domains: not in the engine
 125   # debug_discard_caches: not a setting here
 127   # composite types and domains: not in the engine
 129   # debug_discard_caches: not a setting here
-130   # differs: drop type recmut2.rtype;
-132   # composite types and domains: not in the engine
 134   # differs: drop schema recmut2 cascade;
 135   # differs: drop schema recmut1 cascade;
-136   # composite types and domains: not in the engine
 137   # differs: do $$
-138   # differs: drop type recmove;
-139   # composite types and domains: not in the engine
 140   # differs: do $$
-141   # differs: drop type recmove;
-142   # composite types and domains: not in the engine
 143   # differs: do $$
-144   # differs: drop type recmove;
-145   # composite types and domains: not in the engine
-148   # differs: do $$
-150   # differs: drop type recmove;
 153   # composite types and domains: not in the engine
 157   # composite types and domains: not in the engine
 162   # system columns in triggers: not in the engine
@@ -120,15 +80,8 @@
 187   # system columns in triggers: not in the engine
 188   # composite types and domains: not in the engine
 189   # differs: drop table sysparam, sysparam_old;
-190   # composite types and domains: not in the engine
-191   # differs: DO $$
-192   # differs: DROP TYPE altered_type;
-193   # composite types and domains: not in the engine
 194   # differs: DO $$
-195   # differs: DROP TYPE altered_type;
-196   # composite types and domains: not in the engine
 197   # differs: DO $$
-198   # differs: DROP TYPE altered_type;
 201   # differs: table mutable;
 204   # differs: table mutable;
 205   # composite types and domains: not in the engine
@@ -153,13 +106,8 @@
 224   # composite types and domains: not in the engine
 225   # composite types and domains: not in the engine
 226   # composite types and domains: not in the engine
-227   # composite types and domains: not in the engine
 228   # composite types and domains: not in the engine
 233   # composite types and domains: not in the engine
 234   # composite types and domains: not in the engine
 235   # composite types and domains: not in the engine
-236   # composite types and domains: not in the engine
-237   # composite types and domains: not in the engine
-238   # differs: insert into two_int8s_tab values (compresult(42));
 239   # \c: the database's name
-240   # differs: table two_int8s_tab;

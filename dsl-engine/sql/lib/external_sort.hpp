@@ -263,6 +263,7 @@ private:
     bool maybe(uint64_t h) const noexcept;
 
     std::vector<SqlType> types_;    // the hash, then the values'
+    std::vector<uint16_t> colls_;   // G15b: the values' nondeterministic collations (nondet_colls)
     Ctx* ctx_;
     std::optional<ExternalSort> sort_;
     RowCodec codec_;

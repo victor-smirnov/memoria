@@ -28,6 +28,7 @@
 
 #include <memoria/http/stream.hpp>
 #include <memoria/http/tls.hpp>
+#include <memoria/pgwire/hba.hpp>
 #include <memoria/pgwire/scram.hpp>
 #include <memoria/sql/database.hpp>
 #include <memoria/fibers/condition_variable.hpp>
@@ -55,6 +56,7 @@ struct ServerOptions {
     // files the databases; `db` then unused.
     std::string data;
     sql::StoreKind store{sql::StoreKind::oltp};        // a new file's
+    std::chrono::seconds history_retention{7 * 24 * 3600};   // a swmr database's points (BR3)
     std::map<std::string, pgwire::ScramVerifier> users;   // none: trust
     std::shared_ptr<http::TlsContext> tls;             // none: SSLRequest answered 'N'
     std::chrono::milliseconds lock_timeout{30000};     // when the session's lock_timeout is 0
@@ -72,7 +74,17 @@ struct ServerOptions {
     // running a statement are still there (PostgreSQL's
     // client_connection_check_interval); one gone: the statement cancelled
     // (its UPDATE queued for the writer ran after its client left). 0: never.
-    std::chrono::milliseconds client_check{1000};                             // P5d: reads of a busy thread's sessions run elsewhere (measured: off)
+    std::chrono::milliseconds client_check{1000};
+    // CL4 (docs/msqld-cluster-design.md): the bootstrap superuser's name (a
+    // --data directory's cluster takes it when it is made); a user that is
+    // no role nor it logs in (as the bootstrap superuser) only with
+    // superuser_for_unknown (the behaviour before CL4).
+    std::string superuser{"postgres"};
+    bool superuser_for_unknown{false};
+    // CL6 (docs/msqld-cluster-design.md, C5): pg_hba.conf's path; empty: a
+    // --data directory's DIR/pg_hba.conf when there is one. No file: the
+    // implicit rules (role passwords and --passwords, else trust).
+    std::string hba;                             // P5d: reads of a busy thread's sessions run elsewhere (measured: off)
 };
 
 // A database the server serves (docs/msqld-databases-design.md, D4).
@@ -82,7 +94,7 @@ struct Hosted {
     std::shared_ptr<sql::Database> db;                 // the server's session of it (its core)
     int home{};                                        // its writer's thread
     uint32_t oid{};                                    // pg_database.oid (D2)
-    bool shared{};                                     // an OLTP store (P0): no transaction lock
+    bool shared{};                                     // an OLTP or SWMR store (P0): no transaction lock
     // The memory store's transaction lock (its home thread's).
     fibers::mutex mutex;
     fibers::condition_variable cv;
@@ -101,6 +113,16 @@ struct Hosted {
     uint64_t reads_seen{};
     double reads_rate{};   // the device reads a division, decayed (C4)
     uint64_t resident{};   // its caches' bytes at the last division (B-R3)
+    // Branches (docs/sql-branches-design.md, BR2): a branch's database is a
+    // Hosted of its own (its sessions, its catalog, NOTIFY's registry) over
+    // its store's (`parent`, the main branch's), on its home thread. Under
+    // Server::dbs_mutex_: the branches opened (closed with the store).
+    std::string branch;
+    // A point's database (BR3: `db@at`): read only, its sessions on its
+    // home thread (no thread's read context opens a point).
+    bool pinned{};
+    std::weak_ptr<Hosted> parent;
+    std::map<std::string, std::shared_ptr<Hosted>> branches;
 };
 
 class Server {
@@ -172,6 +194,13 @@ private:
     // pid among its sessions; null: none of that name.
     std::shared_ptr<Hosted> attach(int32_t pid, const std::string& name);
     void detach(int32_t pid, Hosted& h);
+    // The database of the branch `branch` of `h`'s store (its main: `h`'s
+    // store's), opened at the first ask; 3D000: no such branch.
+    // `revision`: "branch", "branch@at", "@at" (BR3: a point's database, by
+    // a point's ID or a time on the branch).
+    Expected<std::shared_ptr<Hosted>> branch_host(const std::shared_ptr<Hosted>& h, const std::string& revision);
+    // `pid` moved to the database `to` (memoria_checkout) of the same store.
+    void move_session(int32_t pid, Hosted& from, Hosted& to);
     // A database opened on its home thread (the one of fewest homes): `oid`
     // written when not 0.
     Expected<std::shared_ptr<Hosted>> host(std::string name, std::string path, uint32_t oid);
@@ -198,6 +227,7 @@ private:
     // ErrorCode as 55P03 at the timeout, 57014 when the waiter is canceled.
     Expected<void> acquire(Session& s);
     void release(Session& s);
+    void release_owner(Session& s);
     void cancel(int32_t pid, int32_t key);
     void cancel_here(int cpu, int32_t pid, int32_t key);
     // pg_cancel_backend, pg_terminate_backend (P-R10): false: no session `pid`.
@@ -212,6 +242,31 @@ private:
     // The databases by name (D4); `single_`: the one of --db or memory.
     mutable std::mutex dbs_mutex_;
     std::map<std::string, std::shared_ptr<Hosted>> dbs_;
+    // CL4: the cluster's system database (--data DIR's global/catalog.mdb),
+    // on the main thread; its roles every database's.
+    std::shared_ptr<sql::Database> cluster_;
+    // The databases joined to it (h's database and its sessions read roles there).
+    Expected<void> join_cluster(const std::shared_ptr<Hosted>& h);
+    Expected<void> open_cluster();
+    // The other databases' references to a role (DROP ROLE's DETAIL).
+    std::vector<std::pair<std::string, size_t>> role_references(const Hosted& from, uint64_t rid) const;
+public:
+    // The bootstrap superuser's name: the cluster's, else --superuser.
+    std::string superuser() const;
+
+    // CL6: pg_hba.conf. load_hba at the start (a file with an error: the
+    // start's error); reload_hba at SIGHUP and pg_reload_conf() (a file with
+    // an error not taken: the rules before stay, a LOG line; false). hba():
+    // the rules in force (none: no file). hba_rules(): the file as it is now
+    // (pg_hba_file_rules).
+    Expected<void> load_hba();
+    bool reload_hba();
+    std::shared_ptr<const pgwire::HbaFile> hba() const;
+    std::vector<sql::Database::HbaRuleRow> hba_rules() const;
+private:
+    std::string hba_path() const;
+    mutable std::mutex hba_mutex_;
+    std::shared_ptr<const pgwire::HbaFile> hba_;
     std::set<std::string> making_;                    // names a CREATE or RENAME is making
     std::shared_ptr<Hosted> single_;
     std::vector<int> homes_;                          // databases a thread is home of
@@ -238,6 +293,18 @@ private:
     std::unique_ptr<Worker[]> workers_;
     std::atomic<uint64_t> place_seed_{0x9e3779b97f4a7c15ull};
     friend class Admission;
+    // H-R13: the logins admitted, per database and per role (all of the
+    // cluster's databases): CONNECTION LIMIT's check and count are one step
+    // under the mutex (the sessions' registries counted before a session was
+    // in them, so a burst of logins passed a limit).
+    std::mutex logins_mutex_;
+    std::map<std::string, size_t> db_logins_, role_logins_;
+public:
+    // 0: admitted (counted); 1: the database's limit reached; 2: the role's.
+    // A limit < 0: none.
+    int admit_login(const std::string& db, const std::string& user, int64_t db_limit, int64_t role_limit);
+    void release_login(const std::string& db, const std::string& user);
+private:
     std::mutex where_mutex_;
     std::map<int32_t, int> where_;
     std::atomic<size_t> count_{0};

@@ -910,6 +910,27 @@ Expected<void> json_text_of(std::string& out, const Value& v, SqlType t, bool pr
     }
     if (id == TypeId::array) {
         auto a = ArrayView::of(v.s);
+        if (a && a->ndim() > 1) {
+            // G12: nested arrays by dimension (array_dim_to_json's; a line
+            // between the outer dimension's when pretty).
+            const SqlType et = t.id == TypeId::array ? t.element() : SqlType{a->elem()};
+            const ArrayShape sh = a->shape();
+            uint32_t at[MaxArrayDims]{};
+            for (int d = 0; d < sh.ndim; d++) out.push_back('[');
+            for (Value x: *a) {
+                LOGOS_TRY_VOID(json_text_of(out, x, et));
+                int d = sh.ndim - 1;
+                while (d >= 0 && ++at[d] == sh.dims[d]) {
+                    at[d] = 0;
+                    out.push_back(']');
+                    d--;
+                }
+                if (d < 0) break;
+                out += pretty && d == 0 ? ",\n " : ",";
+                for (int e = d + 1; e < sh.ndim; e++) out.push_back('[');
+            }
+            return {};
+        }
         out.push_back('[');
         size_t i = 0;
         if (a) {
@@ -1088,10 +1109,15 @@ Expected<Value> json_construct(JsonFn fn, std::span<const Value> args, SqlType r
             // json_object(text[]): keys and values alternating; (text[], text[]): apart.
             std::vector<Value> ks, vs;
             if (auto a = ArrayView::of(args[0].s)) {
+                // G12: one dimension, or two of two columns (json_object's).
+                const ArrayShape sh = a->shape();
+                if (args.size() == 1 && sh.ndim == 2 && sh.dims[1] != 2) return sql_error("2202E", "array must have two columns");
+                if (sh.ndim > (args.size() == 1 ? 2 : 1)) return sql_error("2202E", "wrong number of array subscripts");
                 for (Value x: *a) ks.push_back(x);
             }
             if (args.size() > 1) {
                 if (auto a = ArrayView::of(args[1].s)) {
+                    if (a->ndim() > 1) return sql_error("2202E", "wrong number of array subscripts");
                     for (Value x: *a) vs.push_back(x);
                 }
                 // An empty array has no dimensions (PostgreSQL's ndims 0).

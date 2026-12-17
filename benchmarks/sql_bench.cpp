@@ -54,11 +54,19 @@ const std::vector<std::pair<std::string, std::string>> queries = {
     {"regex-alt", "SELECT count(*) FROM a WHERE s ~ 'row(12|345|9999)'"},
     {"join", "SELECT count(*) FROM a JOIN b ON a.id = b.id WHERE b.w = 3"},
     {"group", "SELECT g, count(*), sum(v), max(s) FROM a GROUP BY g"},
+    // H-R6: window aggregates: a sliding frame re-summed, a running one, RANGE's
+    // offsets, an exclusion.
+    {"window-rows", "SELECT sum(x) FROM (SELECT sum(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) x FROM a) t"},
+    {"window-running", "SELECT sum(x) FROM (SELECT sum(v) OVER (ORDER BY id) x FROM a) t"},
+    {"window-range", "SELECT sum(x) FROM (SELECT count(*) OVER (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) x FROM a) t"},
     {"sort", "SELECT id FROM a ORDER BY s DESC LIMIT 10"},
     {"distinct", "SELECT count(*) FROM (SELECT DISTINCT substr(s, 1, 6) FROM a) t"},
     {"except", "SELECT count(*) FROM (SELECT g FROM a EXCEPT ALL SELECT w FROM b) t"},
     {"recursive", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100000) SELECT count(*) FROM r"},
     {"in", "SELECT count(*) FROM a WHERE id IN (SELECT id FROM b WHERE w = 1)"},
+    // H-R10: an IN list's comparisons; a DISTINCT aggregate's sorted duplicates.
+    {"in-list", "SELECT count(*) FROM a WHERE g + 0 IN (1, 3, 5, 7)"},
+    {"agg-distinct", "SELECT g, cardinality(array_agg(DISTINCT v)) FROM a GROUP BY g"},
     {"rows", "SELECT id, s FROM a"},
     // numeric's short form (docs/sql-numeric-design.md, N6): casts, a product,
     // sums and an average (a division) per group, a comparison.
@@ -100,6 +108,10 @@ const std::vector<std::pair<std::string, std::string>> queries = {
     {"nextval-one", "SELECT nextval('qs')"},
     // SQ3: n rows into si, its key an identity column (ALWAYS).
     {"identity-insert", "INSERT INTO si(g) SELECT g FROM a"},
+    // Arrays (docs/sql-pg-gaps-design.md, G12): built, subscripted, aggregated, searched.
+    {"array-sub", "SELECT sum((ARRAY[id, g, v])[2]) FROM a"},
+    {"array-agg", "SELECT g, cardinality(array_agg(id)) FROM a GROUP BY g"},
+    {"array-any", "SELECT count(*) FROM a WHERE g = ANY('{1,5,9,13}'::int[])"},
 };
 
 void check(const Expected<void>& r)

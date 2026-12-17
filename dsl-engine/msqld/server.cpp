@@ -14,6 +14,8 @@
 
 #include "server.hpp"
 
+#include <memoria/core/tools/uuid.hpp>
+
 #include <charconv>
 #include <filesystem>
 #include <memoria/sql/binary_codec.hpp>
@@ -23,6 +25,7 @@
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/pgwire/messages.hpp>
 #include <memoria/sql/parser.hpp>
+#include <memoria/sql/regex.hpp>
 #include <memoria/sql/types.hpp>
 
 #include <openssl/rand.h>
@@ -104,12 +107,15 @@ bool calls_sequence_write(std::string_view text)
     auto has = [&](std::string_view w) {
         for (size_t i = 0; i + w.size() <= text.size(); i++) {
             size_t j = 0;
-            while (j < w.size() && (text[i + j] | 0x20) == w[j]) j++;
+            // ASCII letters case-blind ('_' | 0x20 is not '_').
+            while (j < w.size() && (w[j] >= 'a' && w[j] <= 'z' ? (text[i + j] | 0x20) == w[j] : text[i + j] == w[j])) j++;
             if (j == w.size()) return true;
         }
         return false;
     };
-    return has("nextval") || has("setval");
+    // A store of branches' functions and views (docs/sql-branches-design.md):
+    // the store's, its thread's.
+    return has("nextval") || has("setval") || has("memoria_");
 }
 
 bool ends_transaction(SK k) { return k == SK::commit || k == SK::rollback; }
@@ -367,8 +373,12 @@ private:
                                                 std::string_view types = {});
 
     Expected<bool> startup();
-    Expected<bool> authenticate(const std::string& user);
+    Expected<bool> authenticate(const std::string& user, const std::optional<sql::Database::LoginRole>& role,
+                                const std::string& dbname);
+    // CL6: a cleartext password (pg_hba.conf's `password`) checked against `known`.
+    Expected<bool> authenticate_cleartext(const std::string& user, const std::optional<pgwire::ScramVerifier>& known);
     void fatal(std::string_view state, std::string_view message);
+    void fatal_detail(std::string_view state, std::string_view message, std::string_view detail);
     void error(const Error& e);
     void error(std::string_view state, std::string_view message);
 
@@ -427,7 +437,7 @@ private:
     Expected<bool> step(sql::Statement& st);
     Expected<int64_t> stream_rows(sql::Statement& st, const std::vector<int16_t>& formats);
     Expected<void> data_row(const sql::Statement& st, const std::vector<int16_t>& formats);
-    bool returns_rows(const Prep& p) const { return !p.empty && p.st && p.st->column_count() > 0; }
+    bool returns_rows(const Prep& p) const { return !p.empty && p.st && p.st->returns_rows(); }
 
     Server& srv_;
     std::shared_ptr<Hosted> host_;
@@ -487,6 +497,14 @@ private:
     std::string out_;
     std::string copy_chunk_;   // a COPY FROM STDIN's CopyData, until the next
     std::string user_;
+    // H-R13: its login counted by the server until it ends.
+    struct LoginSlot {
+        Server& srv;
+        std::string db, user;
+        ~LoginSlot() { srv.release_login(db, user); }
+    };
+    std::unique_ptr<LoginSlot> login_slot_;
+    bool ssl_{};   // the connection's TLS (pg_hba.conf's hostssl, CL6)
     std::map<std::string, std::shared_ptr<Prep>> preps_;
     std::map<std::string, Portal> portals_;
     bool implicit_{};          // the open transaction is an implicit one
@@ -500,6 +518,9 @@ private:
     // not a ROLLBACK's, a set_config's, a SET LOCAL's end).
     std::vector<std::pair<std::string, std::string>> reported_;
     void report_changes();
+    // memoria_checkout's branch taken (BR2): the session goes on in that
+    // branch's database, its settings with it.
+    void checkout();
     // An extended batch's settings-only statements run beside another's
     // transaction: their implicit block opened, the settings before it (put
     // back when the batch fails, Q-R27).
@@ -700,6 +721,14 @@ void Session::fatal(std::string_view state, std::string_view message)
     closing_ = true;
 }
 
+void Session::fatal_detail(std::string_view state, std::string_view message, std::string_view detail)
+{
+    if (closing_) return;
+    pgwire::error_response(out_, pgwire::error_fields("FATAL", state, message, detail));
+    (void)flush();
+    closing_ = true;
+}
+
 void Session::error(std::string_view state, std::string_view message)
 {
     if (closing_) return;
@@ -723,6 +752,9 @@ void Session::error(const Error& e)
         n.set('q', std::move(q));
     }
     if (auto c = sql::sql_context(e); !c.empty()) n.set('W', std::move(c));
+    for (char f: {'s', 't', 'c', 'd', 'n'}) {   // F14: the object's fields
+        if (auto v = sql::sql_error_object(e, f); !v.empty()) n.set(f, std::move(v));
+    }
     // PostgreSQL's routine of a re-planned statement whose result changed:
     // the drivers (pgjdbc, asyncpg) prepare their cached statement again on
     // it (Q-R19: without it every later run failed).
@@ -809,6 +841,8 @@ bool Session::runs_here(const pgwire::Frame& f)
 {
     parsed_.reset();
     if (cpu_ == host_->home) return true;
+    // A point's database is read at home (BR3).
+    if (host_->pinned) return false;
     // A memory store's database is its home thread's alone (A-R2: with many
     // databases its sessions are placed on any thread; one ran a statement
     // on its own and took the database's lock from another scheduler).
@@ -837,7 +871,9 @@ bool Session::runs_here(const pgwire::Frame& f)
             auto it = portals_.find(m->portal);
             if (it == portals_.end() || !it->second.prep) return true;   // its error
             const auto& p = *it->second.prep;
-            return p.empty || (reads(p.kind) && !(p.st && p.st->writes_sequences()));
+            // G-R1: a function that names memoria_ by Execute too.
+            return p.empty || (reads(p.kind) && !(p.st && p.st->writes_sequences()) && !calls_sequence_write(p.text)
+                               && !db_->calls_writing_function(p.text));
         }
         default:
             return true;
@@ -961,6 +997,7 @@ Expected<bool> Session::startup()
             LOGOS_TRY(auto tls, http::TlsStream::server(srv_.options_.tls, std::move(tcp)));
             LOGOS_TRY_VOID(tls->handshake());
             io_ = std::move(tls);
+            ssl_ = true;
             gss_done = true;
             continue;
         }
@@ -1017,18 +1054,50 @@ Expected<bool> Session::startup()
             fatal("08P01", "replication connections are not supported");
             return false;
         }
-        LOGOS_TRY(bool ok, authenticate(user_));
-        if (!ok) return false;
-
         // Its database (docs/msqld-databases-design.md, D4): the startup's
         // `database`, the user's name when none (PostgreSQL's); a server of
         // one database serves it by any name.
-        std::string dbname = clip_name(st->param("database"));
+        std::string dbname = st->param("database");
         if (dbname.empty()) dbname = user_;
+        // `db/branch` (docs/sql-branches-design.md 4.1): the branch of a
+        // store of branches.
+        // `db@at` (BR3): a point's database, read only.
+        // Each part cut to a name's bytes, not the whole (G-R6: a branch of
+        // 63 bytes, made, could not be connected to).
+        std::string branch;
+        if (auto cut = dbname.find_first_of("/@"); cut != std::string::npos) {
+            branch = dbname.substr(dbname[cut] == '/' ? cut + 1 : cut);
+            dbname.resize(cut);
+            if (auto at = branch.find('@'); at != std::string::npos) {
+                branch = clip_name(branch.substr(0, at)) + branch.substr(at, 64);
+            }
+            else {
+                branch = clip_name(std::move(branch));
+            }
+        }
+        dbname = clip_name(std::move(dbname));
         host_ = srv_.attach(pid, dbname);
         if (!host_) {
+            // Authenticated first: no database's name told to a stranger.
+            LOGOS_TRY(bool ok, authenticate(user_, std::nullopt, dbname));
+            if (!ok) return false;
             fatal("3D000", std::format("database \"{}\" does not exist", dbname));
             return false;
+        }
+        if (!branch.empty()) {
+            auto b = host_->db->has_branches()
+                         ? srv_.branch_host(host_, branch)
+                         : Expected<std::shared_ptr<Hosted>>(sql_failure("3D000", std::format("database \"{}\" has no branches", dbname)));
+            if (!b) {
+                srv_.detach(pid, *host_);
+                host_.reset();
+                LOGOS_TRY(bool ok, authenticate(user_, std::nullopt, dbname));
+                if (!ok) return false;
+                fatal(sql::sqlstate(b.error()), sql::sql_message(b.error()));
+                return false;
+            }
+            srv_.move_session(pid, *host_, **b);
+            host_ = std::move(*b);
         }
         // A memory store's session is made (and ended) on its home thread:
         // its store's shared state is that thread's (A-R2).
@@ -1037,6 +1106,60 @@ Expected<bool> Session::startup()
         }
         else {
             at_home([&] { db_.emplace(host_->db->session()); return 0; });
+        }
+        // G7c (docs/sql-pg-gaps-design.md, R5): a role of the database logs in
+        // by its password when it has one, then needs LOGIN and a free
+        // CONNECTION LIMIT; another user (the bootstrap superuser) as before.
+        const auto role = db_->login_role(user_);
+        {
+            LOGOS_TRY(bool ok, authenticate(user_, role, dbname));
+            if (!ok) return false;
+        }
+        // CL4 (docs/msqld-cluster-design.md, C4): a user that is no role logs
+        // in as the bootstrap superuser when it is its name, or with
+        // --superuser-for-unknown (the behaviour before).
+        if (!role && user_ != srv_.superuser() && !srv_.options_.superuser_for_unknown) {
+            fatal("28000", std::format("role \"{}\" does not exist", user_));
+            return false;
+        }
+        if (role && !role->login) {
+            fatal("28000", std::format("role \"{}\" is not permitted to log in", user_));
+            return false;
+        }
+        // The database's CONNECT privilege (a superuser has it).
+        if (role && !role->super) {
+            auto may = db_->may_connect(user_);
+            if (!may) {
+                fatal(sql::sqlstate(may.error()), sql::sql_message(may.error()));
+                return false;
+            }
+            if (!*may) {
+                fatal_detail("42501", std::format("permission denied for database \"{}\"", host_->name.empty() ? dbname : host_->name),
+                             "User does not have CONNECT privilege.");
+                return false;
+            }
+        }
+        // CL5: the database's ALLOW_CONNECTIONS (everyone's) and CONNECTION
+        // LIMIT (a superuser's not counted), PostgreSQL's CheckMyDatabase.
+        {
+            const auto dbl = db_->login_database();
+            const std::string shown = host_->name.empty() ? dbname : host_->name;
+            if (!dbl.allow) {
+                fatal("55000", std::format("database \"{}\" is not currently accepting connections", shown));
+                return false;
+            }
+            // H-R13: checked and counted in one step (a superuser counted, not limited).
+            const bool limited = role && !role->super;
+            const int a = srv_.admit_login(shown, user_, limited ? int64_t(dbl.connlimit) : -1, limited ? int64_t(role->connlimit) : -1);
+            if (a == 1) {
+                fatal("53300", std::format("too many connections for database \"{}\"", shown));
+                return false;
+            }
+            if (a == 2) {
+                fatal("53300", std::format("too many connections for role \"{}\"", user_));
+                return false;
+            }
+            login_slot_.reset(new LoginSlot{srv_, shown, user_});   // (a temporary's destructor would release it)
         }
 
         // The session's settings: the defaults, the user, the startup's
@@ -1055,6 +1178,10 @@ Expected<bool> Session::startup()
             }
             given.emplace_back(k, v);
         }
+        // CL5: the settings of the role and the database (pg_db_role_setting),
+        // before the client's own; checked when they were set, ignored if
+        // one fails now (PostgreSQL warns).
+        for (const auto& [k, v]: db_->login_settings(user_)) (void)db_->set_startup(k, v);
         std::optional<Error> bad;
         for (const auto& [k, v]: given) {
             auto r = db_->set_startup(k, v);
@@ -1074,10 +1201,57 @@ Expected<bool> Session::startup()
     }
 }
 
-Expected<bool> Session::authenticate(const std::string& user)
+Expected<bool> Session::authenticate(const std::string& user, const std::optional<sql::Database::LoginRole>& role,
+                                     const std::string& dbname)
 {
     const auto& users = srv_.options_.users;
-    if (users.empty()) return true;   // trust
+    // The verifier: the role's password (G7c; past its VALID UNTIL or not
+    // SCRAM's: none, its proof fails), else `--passwords`' entry; neither and
+    // no `--passwords` nor pg_hba.conf: trust.
+    std::optional<pgwire::ScramVerifier> known;
+    const bool by_role = role && role->password;
+    if (by_role) {
+        if (!role->expired) known = pgwire::ScramVerifier::parse(*role->password);
+    }
+    else if (auto it = users.find(user); it != users.end()) {
+        known = it->second;
+    }
+    // CL6 (docs/msqld-cluster-design.md, C5): pg_hba.conf's first rule that
+    // matches the connection names the method (PostgreSQL's check_hba).
+    if (const auto hba = srv_.hba()) {
+        pgwire::HbaConnection c;
+        c.ssl = ssl_;
+        // The peer: "tcp A.B.C.D:PORT" or "tcp [V6]:PORT".
+        std::string host(io_->tcp().peer());
+        if (host.starts_with("tcp ")) host.erase(0, 4);
+        if (const auto colon = host.rfind(':'); colon != std::string::npos) host.resize(colon);
+        if (host.size() > 1 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+        if (auto ip = pgwire::parse_ip(host)) {
+            c.family = ip->first;
+            c.addr = ip->second;
+        }
+        c.user = user;
+        c.database = dbname;
+        c.member_of = [&](std::string_view of) { return db_ && db_->role_member(user, of); };
+        const auto* rule = pgwire::check_hba(*hba, c);
+        const std::string where = std::format("host \"{}\", user \"{}\", database \"{}\", {}", host, user, dbname,
+                                              ssl_ ? "SSL encryption" : "no encryption");
+        if (!rule) {
+            fatal("28000", "no pg_hba.conf entry for " + where);
+            return false;
+        }
+        if (rule->method == "reject") {
+            fatal("28000", "pg_hba.conf rejects connection for " + where);
+            return false;
+        }
+        if (rule->method == "trust") return true;
+        if (rule->method == "password") return authenticate_cleartext(user, known);
+        // scram-sha-256, md5 (the verifiers are SCRAM's: PostgreSQL's md5
+        // with a SCRAM password runs SCRAM): the exchange below.
+    }
+    else if (!known && users.empty() && !by_role) {
+        return true;   // trust
+    }
     pgwire::auth_sasl(out_, {"SCRAM-SHA-256"});
     LOGOS_TRY_VOID(flush());
 
@@ -1103,8 +1277,7 @@ Expected<bool> Session::authenticate(const std::string& user)
     }
     // An unknown user goes through the exchange with a verifier of no
     // password: its proof fails as a wrong password's (no user enumeration).
-    auto it = users.find(user);
-    pgwire::ScramServer scram(it != users.end() ? it->second : pgwire::scram_verifier(std::to_string(random_key()), 4096));
+    pgwire::ScramServer scram(known ? *known : pgwire::scram_verifier(std::to_string(random_key()), 4096));
     auto server_first = scram.first(first);
     if (!server_first) {
         fatal("08P01", "malformed SCRAM message");
@@ -1117,8 +1290,37 @@ Expected<bool> Session::authenticate(const std::string& user)
     if (!f2) return false;
     if (f2->type != 'p') return failed();
     auto server_final = scram.final(f2->body);
-    if (!server_final || it == users.end()) return failed();
+    if (!server_final || !known) return failed();
     pgwire::auth_sasl_final(out_, *server_final);
+    return true;
+}
+
+Expected<bool> Session::authenticate_cleartext(const std::string& user, const std::optional<pgwire::ScramVerifier>& known)
+{
+    pgwire::auth_cleartext(out_);
+    LOGOS_TRY_VOID(flush());
+    LOGOS_TRY(auto f, next(false, AuthMessageMax, "p"));
+    if (!f) return false;
+    if (f->type != 'p') {
+        fatal("08P01", std::format("expected password response, got message type {}", int(uint8_t(f->type))));
+        return false;
+    }
+    pgwire::Reader r(f->body);
+    const std::string password(r.str());
+    if (!r.done()) {
+        fatal("08P01", "invalid password packet size");
+        return false;
+    }
+    if (password.empty()) {
+        fatal("28P01", "empty password returned by client");
+        return false;
+    }
+    // The password's SCRAM keys with the verifier's salt and iterations
+    // (PostgreSQL's scram_verify_plain_password).
+    if (!known || pgwire::scram_verifier(password, known->iterations, known->salt).stored_key != known->stored_key) {
+        fatal("28P01", std::format("password authentication failed for user \"{}\"", user));
+        return false;
+    }
     return true;
 }
 
@@ -1131,6 +1333,34 @@ Expected<void> Session::enter()
     return srv_.acquire(*this);
 }
 
+void Session::checkout()
+{
+    if (!db_) return;
+    auto to = db_->take_checkout();
+    if (!to) return;
+    auto target = srv_.branch_host(host_, *to);
+    if (!target || *target == host_) return;
+    const auto old = db_->settings();
+    entry.end_session();
+    srv_.move_session(pid, *host_, **target);
+    host_ = std::move(*target);
+    // Its prepared statements go with it, planned again on the branch (G-R2:
+    // drivers prepare on their own, and checkout was refused for them).
+    portals_.clear();
+    auto from = std::move(*db_);
+    db_.emplace(host_->db->session());
+    sql::Database::Settings s;
+    s.search_path = old.search_path;
+    s.values = old.values;
+    db_->set_settings(std::move(s));
+    db_->adopt_prepared(from);
+    for (auto& [name, p]: preps_) {
+        if (p->st) p->st->move_to(*db_);
+    }
+    db_->set_session(pid, [this] { notify_idle(); });
+    entry = db_->settings();
+}
+
 Expected<void> Session::ready()
 {
     if (closing_) return {};
@@ -1141,7 +1371,13 @@ Expected<void> Session::ready()
             portals_.clear();   // a transaction's portals end with it
             srv_.release(*this);
         }
+        // CC2: a failed transaction that holds nothing lets the others go on
+        // (PostgreSQL releases its locks at the error): a deadlock's other side.
+        else if (status == 'E' && db_->transaction_released()) {
+            srv_.release_owner(*this);
+        }
     }
+    if (status == 'I') checkout();
     report_changes();
     // Notifications at a transaction's end (and an idle session's not sent yet).
     if (status == 'I') put_notifications(out_);
@@ -1165,6 +1401,7 @@ Expected<void> Session::before_statement(SK kind, bool& skip)
         if (kind == SK::begin) {
             // BEGIN in an implicit transaction makes it the explicit one.
             implicit_ = false;
+            db_->set_implicit_transaction(false);
             skip = true;
             return {};
         }
@@ -1184,6 +1421,7 @@ Expected<void> Session::before_statement(SK kind, bool& skip)
     if (db_->transaction_status() == 'I' && kind != SK::begin && !ends_transaction(kind) && kind != SK::checkpoint && !database &&
         kind != SK::savepoint && kind != SK::release && kind != SK::rollback_to) {
         LOGOS_TRY_VOID(db_->exec("BEGIN"));
+        db_->set_implicit_transaction();
         implicit_ = true;
     }
     return {};
@@ -1456,7 +1694,7 @@ Expected<void> Session::simple_query(std::string_view text)
                     err_offset_ = s->pos;
                     LOGOS_TRY(auto st, db_->prepare(s->text));
                     LOGOS_TRY_VOID(st.require_no_params());
-                    if (st.column_count() > 0) row_description(st, {});
+                    if (st.returns_rows()) row_description(st, {});
                     LOGOS_TRY_VOID(stream_rows(st, {}).transform([](int64_t) {}));
                     send_notices(st);
                     pgwire::command_complete(out_, st.tag());
@@ -1492,7 +1730,7 @@ Expected<void> Session::simple_query(std::string_view text)
             LOGOS_TRY(auto st, db_->prepare(s->text));
             LOGOS_TRY_VOID(st.require_no_params());
             LOGOS_TRY_VOID(copy_start(st));
-            const bool rows = st.column_count() > 0;
+            const bool rows = st.returns_rows();
             if (rows) row_description(st, {});
             LOGOS_TRY_VOID(stream_rows(st, {}).transform([](int64_t) {}));
             send_notices(st);
@@ -2028,8 +2266,176 @@ Expected<void> Server::open()
         // checkpoint; a kill -9 before it gave it again at every start).
         on(h->home, [&] { checkpoint_if_due(*h, true); return 0; });
     }
+    LOGOS_TRY_VOID(open_cluster());
     divide_caches();
     return {};
+}
+
+// CL4 (docs/msqld-cluster-design.md, C1, C3): DIR/global/catalog.mdb opened
+// after the databases (a head left in doubt resolved by its database's
+// decision), then every database joined to it.
+Expected<void> Server::open_cluster()
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(options_.data) / "global";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return make_error(ErrorCode::IO, "{}: {}", dir.string(), ec.message());
+    const std::string path = (dir / "catalog.mdb").string();
+    const bool made = !fs::exists(path, ec);
+    auto decided = [this](const UUID& mark) {
+        for (const auto& h: hosts()) {
+            if (h->oid != uint32_t(mark.hi())) continue;
+            const bool yes = on(h->home, [&] { return h->db->decided(mark); });
+            std::fprintf(stderr, "msqld: a two-phase commit of database %s in doubt: %s\n", h->name.c_str(),
+                         yes ? "kept (its database recorded it)" : "dropped (not recorded)");
+            return yes;
+        }
+        std::fprintf(stderr, "msqld: a two-phase commit of database OID %u in doubt: dropped (no such database)\n",
+                     unsigned(mark.hi()));
+        return false;
+    };
+    auto c = sql::Database::open_cluster(path, decided);
+    if (!c) return make_error(ErrorCode::IO, "{}: {}", path, to_string(c.error()));
+    cluster_ = std::make_shared<sql::Database>(std::move(*c));
+    const int home = main_;
+    cluster_->set_cluster_runner([home](const std::function<void ()>& fn) { on(home, [&] { fn(); return 0; }); });
+    if (made) {
+        LOGOS_TRY_VOID(cluster_->set_cluster_superuser(options_.superuser));
+    }
+    else if (const auto su = cluster_->cluster_superuser(); su != options_.superuser && options_.superuser != "postgres") {
+        std::fprintf(stderr, "msqld: the cluster's superuser is %s (made so); --superuser %s ignored\n", su.c_str(),
+                     options_.superuser.c_str());
+    }
+    for (const auto& h: hosts()) {
+        LOGOS_TRY_VOID(join_cluster(h));
+    }
+    return {};
+}
+
+Expected<void> Server::join_cluster(const std::shared_ptr<Hosted>& h)
+{
+    if (!cluster_ || !h->db) return {};
+    return on(h->home, [&] { return h->db->set_cluster(*cluster_); });
+}
+
+std::string Server::superuser() const
+{
+    return cluster_ ? cluster_->cluster_superuser() : options_.superuser;
+}
+
+// ---- pg_hba.conf (CL6)
+
+std::string Server::hba_path() const
+{
+    if (!options_.hba.empty()) return options_.hba;
+    if (options_.data.empty()) return {};
+    const auto p = std::filesystem::path(options_.data) / "pg_hba.conf";
+    std::error_code ec;
+    return std::filesystem::exists(p, ec) ? p.string() : std::string();
+}
+
+namespace {
+
+// PostgreSQL's regular expressions for /regex tokens (H-R14: std::regex's
+// ECMAScript took patterns PostgreSQL refuses and matched others otherwise).
+pgwire::HbaOptions hba_options(bool tls)
+{
+    pgwire::HbaOptions o;
+    o.ssl = tls;
+    o.regex.check = [](std::string_view p) { return sql::auth_regex_error(p); };
+    o.regex.search = [](std::string_view p, std::string_view t) { return sql::auth_regex_search(p, t); };
+    return o;
+}
+
+std::string first_error(const pgwire::HbaFile& f)
+{
+    for (const auto& l: f.lines) {
+        if (!l.error.empty()) return std::format("{}:{}: {}", l.file, l.line, l.error);
+    }
+    return {};
+}
+
+}  // namespace
+
+Expected<void> Server::load_hba()
+{
+    const std::string path = hba_path();
+    if (path.empty()) return {};
+    auto f = std::make_shared<pgwire::HbaFile>(pgwire::read_hba(path, hba_options(options_.tls != nullptr)));
+    if (!f->ok()) return make_error(ErrorCode::INVALID_ARGUMENT, "msqld: could not load {}: {}", path, first_error(*f));
+    std::lock_guard lk(hba_mutex_);
+    hba_ = std::move(f);
+    return {};
+}
+
+bool Server::reload_hba()
+{
+    const std::string path = hba_path();
+    std::shared_ptr<pgwire::HbaFile> f;
+    if (!path.empty()) {
+        f = std::make_shared<pgwire::HbaFile>(pgwire::read_hba(path, hba_options(options_.tls != nullptr)));
+        if (!f->ok()) {
+            std::fprintf(stderr, "LOG:  %s was not reloaded: %s\n", path.c_str(), first_error(*f).c_str());
+            return false;
+        }
+    }
+    std::lock_guard lk(hba_mutex_);
+    // A --hba file gone: its error above; DIR/pg_hba.conf removed: the implicit rules.
+    hba_ = std::move(f);
+    return true;
+}
+
+std::shared_ptr<const pgwire::HbaFile> Server::hba() const
+{
+    std::lock_guard lk(hba_mutex_);
+    return hba_;
+}
+
+std::vector<sql::Database::HbaRuleRow> Server::hba_rules() const
+{
+    std::vector<sql::Database::HbaRuleRow> r;
+    const std::string path = hba_path();
+    if (path.empty()) return r;
+    const auto f = pgwire::read_hba(path, hba_options(options_.tls != nullptr));
+    int n = 0;
+    for (const auto& l: f.lines) {
+        sql::Database::HbaRuleRow row;
+        row.file = l.file;
+        row.line = l.line;
+        row.error = l.error.empty() ? l.note : l.error;
+        if (l.error.empty()) {
+            // PostgreSQL's: a rule with a note (hostssl without TLS) shown,
+            // without a number.
+            if (l.note.empty()) row.rule_number = ++n;
+            row.type = l.type;
+            for (const auto& t: l.databases) row.databases.push_back(t.text);
+            for (const auto& t: l.users) row.users.push_back(t.text);
+            row.address = l.address;
+            row.netmask = l.netmask;
+            row.method = l.method;
+            row.options = l.options;
+        }
+        r.push_back(std::move(row));
+    }
+    return r;
+}
+
+std::vector<std::pair<std::string, size_t>> Server::role_references(const Hosted& from, uint64_t rid) const
+{
+    std::vector<std::pair<std::string, size_t>> r;
+    auto count = [&](const Hosted& h, const std::string& name) {
+        if (&h == &from || !h.db) return;
+        if (const size_t n = h.db->role_references(rid)) r.emplace_back(name, n);
+    };
+    std::lock_guard lk(dbs_mutex_);
+    for (const auto& [name, h]: dbs_) {
+        count(*h, name);
+        for (const auto& [b, bh]: h->branches) {
+            if (bh && !bh->pinned) count(*bh, name + "/" + b);
+        }
+    }
+    return r;
 }
 
 Expected<std::shared_ptr<Hosted>> Server::host(std::string name, std::string path, uint32_t oid)
@@ -2053,7 +2459,8 @@ Expected<std::shared_ptr<Hosted>> Server::host(std::string name, std::string pat
             LOGOS_TRY_VOID(db.set_database_oid(oid));
         }
         h->oid = db.database_oid();
-        h->shared = db.store_kind() == sql::StoreKind::oltp;
+        h->shared = db.store_kind() != sql::StoreKind::memory;
+        if (db.has_branches()) db.set_history_retention(options_.history_retention);
         h->db = std::make_shared<sql::Database>(std::move(db));
         return {};
     });
@@ -2076,6 +2483,55 @@ void Server::set_hooks(const std::shared_ptr<Hosted>& h)
         .set = [this](std::string_view spec) { return set_domains(spec); },
         .signal = [this](int32_t pid, bool terminate) { return signal(pid, terminate); },
     };
+    hooks.reload_conf = [this] { (void)reload_hba(); return true; };   // PostgreSQL's: true (the signal sent)
+    hooks.hba_file_rules = [this] { return hba_rules(); };
+    if (h->db->has_branches()) {
+        // memoria_checkout (BR2): the branch's database opened now (its
+        // error the statement's); the session moves to it at its ReadyForQuery.
+        std::weak_ptr<Hosted> w = h;
+        hooks.checkout = [this, w](int32_t, const std::string& branch) -> Expected<void> {
+            auto from = w.lock();
+            LOGOS_TRY(auto b, branch_host(from, branch));
+            (void)b;
+            return {};
+        };
+        // BR-L6: a branch with the server's sessions is not deleted; one
+        // deleted, its database closed (here: the statement runs at home).
+        hooks.branch_in_use = [this, w](const std::string& branch) {
+            auto from = w.lock();
+            std::shared_ptr<Hosted> root = from;
+            if (auto p = from->parent.lock()) root = std::move(p);
+            // PostgreSQL's DROP DATABASE: sessions ending are waited for, up
+            // to 5 s (G-R2: a client's close just sent made it fail 55006).
+            for (int i = 0;; i++) {
+                {
+                    std::lock_guard lk(dbs_mutex_);
+                    auto it = root->branches.find(branch);
+                    if (it == root->branches.end() || it->second->pids.empty()) return false;
+                }
+                if (i == 50) return true;
+                fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
+            }
+        };
+        hooks.branch_deleted = [this, w](const std::string& branch) {
+            auto from = w.lock();
+            std::shared_ptr<Hosted> root = from;
+            if (auto p = from->parent.lock()) root = std::move(p);
+            std::shared_ptr<Hosted> b;
+            {
+                std::lock_guard lk(dbs_mutex_);
+                auto it = root->branches.find(branch);
+                if (it == root->branches.end()) return;
+                b = std::move(it->second);
+                root->branches.erase(it);
+                b->closed = true;
+            }
+            // The threads' read contexts are the store's (its other
+            // branches'): a head of this one they hold goes at their next
+            // publish.
+            b->db.reset();
+        };
+    }
     if (many()) {
         // The server's work on its main thread, the calling session's
         // fiber waiting (its thread's others run). The database is the
@@ -2095,7 +2551,21 @@ void Server::set_hooks(const std::shared_ptr<Hosted>& h)
             return on(main_, [&] { return rename_database(*from, name, target); });
         };
     }
+    if (many()) {
+        std::weak_ptr<Hosted> w2 = h;
+        hooks.role_references = [this, w2](uint64_t rid) {
+            auto from = w2.lock();
+            return from ? role_references(*from, rid) : std::vector<std::pair<std::string, size_t>>{};
+        };
+    }
     h->db->set_server_hooks(std::move(hooks));
+    // CL4: a database hosted after the start (CREATE DATABASE, a branch's)
+    // joins the cluster now.
+    if (cluster_) {
+        if (auto j = join_cluster(h); !j) {
+            std::fprintf(stderr, "msqld: %s: not joined to the cluster: %s\n", h->name.c_str(), to_string(j.error()).c_str());
+        }
+    }
 }
 
 std::vector<std::shared_ptr<Hosted>> Server::hosts() const
@@ -2111,7 +2581,12 @@ std::vector<sql::Database::DatabaseRow> Server::database_rows() const
 {
     std::lock_guard lk(dbs_mutex_);
     std::vector<sql::Database::DatabaseRow> r;
-    for (const auto& [n, h]: dbs_) r.push_back({n, h->oid, h->db});
+    for (const auto& [n, h]: dbs_) {
+        r.push_back({n, h->oid, h->db});
+        // Its branches' and points' sessions (G-R7: not in pg_stat_activity,
+        // so neither cancelled nor terminated by pid from SQL).
+        for (const auto& [bn, b]: h->branches) r.push_back({b->name, h->oid, b->db, true});
+    }
     return r;
 }
 
@@ -2126,14 +2601,157 @@ std::shared_ptr<Hosted> Server::attach(int32_t pid, const std::string& name)
     return h;
 }
 
+int Server::admit_login(const std::string& db, const std::string& user, int64_t db_limit, int64_t role_limit)
+{
+    std::lock_guard lk(logins_mutex_);
+    size_t& d = db_logins_[db];
+    size_t& r = role_logins_[user];
+    if (db_limit >= 0 && d + 1 > size_t(db_limit)) return 1;
+    if (role_limit >= 0 && r + 1 > size_t(role_limit)) return 2;
+    d++;
+    r++;
+    return 0;
+}
+
+void Server::release_login(const std::string& db, const std::string& user)
+{
+    std::lock_guard lk(logins_mutex_);
+    if (auto it = db_logins_.find(db); it != db_logins_.end() && it->second && --it->second == 0) db_logins_.erase(it);
+    if (auto it = role_logins_.find(user); it != role_logins_.end() && it->second && --it->second == 0) role_logins_.erase(it);
+}
+
 void Server::detach(int32_t pid, Hosted& h)
 {
     std::lock_guard lk(dbs_mutex_);
     h.pids.erase(pid);
+    // A branch's session is its store's too (a DROP DATABASE waits for it).
+    if (auto p = h.parent.lock()) p->pids.erase(pid);
+}
+
+Expected<std::shared_ptr<Hosted>> Server::branch_host(const std::shared_ptr<Hosted>& from, const std::string& revision)
+{
+    // The store's database (its main branch's).
+    std::shared_ptr<Hosted> h = from;
+    if (auto p = from->parent.lock()) h = std::move(p);
+    const auto at_pos = revision.find('@');
+    const std::string branch = revision.substr(0, at_pos);
+    if (at_pos != std::string::npos) {
+        // A point: of the branch's database (a time is on that branch).
+        const std::string at = revision.substr(at_pos + 1);
+        LOGOS_TRY(auto base, branch_host(h, branch));
+        std::optional<sql::Database> d;
+        std::string key;
+        auto r = on(h->home, [&]() -> Expected<void> {
+            LOGOS_TRY(auto p, base->db->at(at));
+            key = "@" + p.point_id();
+            d.emplace(std::move(p));
+            return {};
+        });
+        if (!r) return std::unexpected(std::move(r.error()));
+        std::shared_ptr<Hosted> found;
+        {
+            std::lock_guard lk(dbs_mutex_);
+            if (h->closed) return sql_failure("3D000", std::format("database \"{}\" does not exist", h->name));
+            if (auto it = h->branches.find(key); it != h->branches.end()) found = it->second;
+        }
+        if (found) {
+            // Open already: this session's opening let go at home.
+            on(h->home, [&] { d.reset(); return 0; });
+            return found;
+        }
+        auto b = std::make_shared<Hosted>();
+        b->name = h->name + (branch.empty() ? std::string() : "/" + branch) + "@" + at;
+        b->path = h->path;
+        b->home = h->home;
+        b->oid = h->oid;
+        b->shared = h->shared;
+        b->branch = key;
+        b->pinned = true;
+        b->parent = h;
+        on(h->home, [&] {
+            d->set_name(b->name);
+            b->db = std::make_shared<sql::Database>(std::move(*d));
+            d.reset();
+            return 0;
+        });
+        set_hooks(b);
+        std::shared_ptr<Hosted> other;
+        {
+            std::lock_guard lk(dbs_mutex_);
+            auto [it, made] = h->branches.emplace(key, b);
+            if (made) return b;
+            other = it->second;
+        }
+        on(h->home, [&] { b->db.reset(); return 0; });
+        return other;
+    }
+    if (branch == "main" || branch.empty()) return h;
+    {
+        std::lock_guard lk(dbs_mutex_);
+        if (h->closed) return sql_failure("3D000", std::format("database \"{}\" does not exist", h->name));
+        if (auto it = h->branches.find(branch); it != h->branches.end()) return it->second;
+    }
+    auto b = std::make_shared<Hosted>();
+    b->name = h->name + "/" + branch;
+    b->path = h->path;
+    b->home = h->home;
+    b->oid = h->oid;
+    b->shared = h->shared;
+    b->branch = branch;
+    b->parent = h;
+    auto r = on(h->home, [&]() -> Expected<void> {
+        auto d = h->db->branch(branch);
+        if (!d) {
+            if (sql::sqlstate(d.error()) == "3D000") {
+                return sql_failure("3D000", std::format("branch \"{}\" of database \"{}\" does not exist", branch, h->name));
+            }
+            return std::unexpected(std::move(d.error()));
+        }
+        d->set_name(b->name);
+        b->db = std::make_shared<sql::Database>(std::move(*d));
+        return {};
+    });
+    if (!r) return std::unexpected(std::move(r.error()));
+    set_hooks(b);
+    std::shared_ptr<Hosted> other;
+    {
+        std::lock_guard lk(dbs_mutex_);
+        auto [it, made] = h->branches.emplace(branch, b);
+        if (made) return b;
+        other = it->second;
+    }
+    // Another session opened it meanwhile: ours closed at home.
+    on(h->home, [&] { b->db.reset(); return 0; });
+    return other;
+}
+
+void Server::move_session(int32_t pid, Hosted& from, Hosted& to)
+{
+    std::lock_guard lk(dbs_mutex_);
+    from.pids.erase(pid);
+    to.pids.insert(pid);
+    // The store's database keeps it (its branches' sessions are its).
+    if (auto p = to.parent.lock()) p->pids.insert(pid);
+    else to.pids.insert(pid);
 }
 
 void Server::unhost(Hosted& h)
 {
+    // Its branches' databases first (sessions of the store's: none left).
+    std::map<std::string, std::shared_ptr<Hosted>> branches;
+    {
+        std::lock_guard lk(dbs_mutex_);
+        branches.swap(h.branches);
+    }
+    for (auto& [n, b]: branches) {
+        on(h.home, [&] {
+            if (auto r = b->db->close(); !r) {
+                std::fprintf(stderr, "msqld: %s branch %s not written: %s\n", h.path.c_str(), n.c_str(), to_string(r.error()).c_str());
+            }
+            b->db.reset();
+            return 0;
+        });
+    }
     // Every thread's read context of its store (no session of it is left).
     for (int cpu = 0; cpu < cpus_; cpu++) {
         reactor::engine().run_at_v(cpu, [&] { h.db->close_thread_reads_of(); });
@@ -2356,6 +2974,8 @@ void Server::close_all()
         single_.reset();
     }
     for (auto& h: all) unhost(*h);
+    // The cluster's store after its databases' (their sessions of it gone).
+    if (cluster_) on(main_, [&] { cluster_.reset(); return 0; });
 }
 
 Expected<std::string> Server::set_domains(std::string_view spec)
@@ -2535,7 +3155,18 @@ Expected<void> Server::acquire(Session& s)
     const auto deadline = std::chrono::steady_clock::now() + (stmt_timeout ? *stmt_timeout : timeout);
     s.waiting = true;
     const bool blocked = owner_ && owner_ != &s;
-    if (blocked) s.entry.set_waiting(true);
+    // CC2 (docs/msqld-concurrency-design.md): the wait is an edge to the
+    // holder in the waits-for graph, kept as the holder changes; the cycle
+    // through it looked for once deadlock_timeout has passed.
+    std::chrono::milliseconds deadlock_after{1000};
+    if (auto v = s.setting("deadlock_timeout")) deadlock_after = parse_ms(*v, deadlock_after);
+    Session* seen = nullptr;
+    auto since = std::chrono::steady_clock::now();
+    bool checked = false;
+    if (blocked) {
+        seen = owner_;
+        s.entry.set_waiting(true, true, &seen->entry);
+    }
     struct Waiting {
         Session& s;
         bool blocked, acquired = false;
@@ -2551,7 +3182,27 @@ Expected<void> Server::acquire(Session& s)
             return sql_failure("57014", "canceling statement due to user request");
         }
         if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
-        if (cv_.wait_until(lk, deadline) == fibers::cv_status::timeout && owner_ && owner_ != &s) {
+        if (owner_ != seen) {
+            seen = owner_;
+            checked = false;
+            since = std::chrono::steady_clock::now();
+            s.entry.set_waiting(true, true, &seen->entry);
+            continue;
+        }
+        if (!checked && std::chrono::steady_clock::now() - since >= deadlock_after) {
+            checked = true;
+            lk.unlock();
+            auto cycle = s.entry.deadlock_cycle();
+            lk.lock();
+            if (!cycle.empty()) {
+                return sql::sql_error_detail_hint("40P01", "deadlock detected", cycle, "See server log for query details.");
+            }
+            continue;
+        }
+        auto until = deadline;
+        if (!checked && since + deadlock_after < until) until = since + deadlock_after;
+        if (cv_.wait_until(lk, until) == fibers::cv_status::timeout && owner_ && owner_ != &s &&
+            std::chrono::steady_clock::now() >= deadline) {
             if (stmt_timeout) return sql_failure("57014", "canceling statement due to statement timeout");
             // PostgreSQL's message; why, in the DETAIL: one transaction at a time.
             return sql::sql_error_detail("55P03", "canceling statement due to lock timeout",
@@ -2568,6 +3219,17 @@ Expected<void> Server::acquire(Session& s)
     return {};
 }
 
+// CC2: a failed transaction holding nothing lets the others go on, the
+// session still in its block (only its end runs, nothing of the database's
+// read or written).
+void Server::release_owner(Session& s)
+{
+    Hosted& h = *s.host();
+    if (h.shared || h.owner != &s) return;
+    h.owner = nullptr;
+    h.cv.notify_all();
+}
+
 void Server::release(Session& s)
 {
     Hosted& h = *s.host();
@@ -2575,7 +3237,10 @@ void Server::release(Session& s)
         s.held = false;
         return;
     }
-    if (h.owner != &s) return;
+    if (h.owner != &s) {
+        s.held = false;   // its database let go of before its end (release_owner)
+        return;
+    }
     s.held = false;
     h.owner = nullptr;
     // A checkpoint due is written between two transactions: under steady
@@ -2635,13 +3300,15 @@ void Server::cancel_here(int cpu, int32_t pid, int32_t key)
 
 void Server::checkpoint_if_due(Hosted& h, bool force)
 {
-    // An OLTP store's commits are durable: nothing to write.
+    // An OLTP store's commits are durable: nothing to write; with --no-sync,
+    // its heads in memory written by a consistency point (below).
     // dirty: the statements' kinds; the store's own mark too (a SELECT that
     // calls nextval commits; S-R14: its values lost at a kill -9).
     // Its own reference: a DROP's close (on this thread, at the statement
     // lock) may let the database go while the checkpoint waits for that lock.
     const auto db = h.db;
-    if (h.shared || h.path.empty() || !db || !(h.dirty || db->dirty()) || h.owner) return;
+    if (h.path.empty() || !db || h.owner) return;
+    if (h.shared ? !(db->store_kind() != sql::StoreKind::memory && db->dirty()) : !(h.dirty || db->dirty())) return;
     if (!force && std::chrono::steady_clock::now() - h.last_checkpoint < options_.checkpoint_interval) return;
     if (auto r = db->checkpoint(); !r) {
         std::fprintf(stderr, "msqld: %s not written: %s\n", h.path.c_str(), to_string(r.error()).c_str());
@@ -2799,7 +3466,6 @@ void Server::tick()
     // Not while a CREATE, DROP or RENAME runs (it divides at its end).
     if (std::unique_lock ddl(ddl_, std::try_to_lock); ddl) divide_caches();
     for (auto& h: hosts()) {
-        if (h->shared) continue;
         on(h->home, [&] { checkpoint_if_due(*h, false); return 0; });
     }
 }
@@ -2807,7 +3473,6 @@ void Server::tick()
 void Server::checkpoint_now()
 {
     for (auto& h: hosts()) {
-        if (h->shared) continue;
         on(h->home, [&] { checkpoint_if_due(*h, true); return 0; });
     }
 }

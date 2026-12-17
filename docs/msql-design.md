@@ -73,7 +73,7 @@ were commits.
 | Part | Made |
 |---|---|
 | startup | `StartupMessage` (user, database, options, `application_name`); `SSLRequest` (TLS through OpenSSL, as runtimes/http's `TlsContext`); `GSSENCRequest` refused (`N`); `CancelRequest` (M-c: closes the statement's wait, not a running statement) |
-| authentication | `trust` (default on a loopback address), `scram-sha-256` (a password file, `--passwords FILE` of `user:SCRAM-SHA-256$...` verifiers as `pg_authid` keeps them); cleartext and md5 refused |
+| authentication | `trust` (default on a loopback address), `scram-sha-256` (a role's password, or a password file, `--passwords FILE` of `user:SCRAM-SHA-256$...` verifiers as `pg_authid` keeps them); cleartext and md5 refused. A user that is no role logs in only as the bootstrap superuser (`--superuser NAME`, `postgres` by default) or with `--superuser-for-unknown` (the behaviour before docs/msqld-cluster-design.md, CL4); a role needs LOGIN and the database's CONNECT |
 | simple query | `Query`: several statements, each `RowDescription` / `DataRow`s / `CommandComplete`, `EmptyQueryResponse`; an error ends the string (PostgreSQL's implicit transaction) |
 | extended query | `Parse` (named and unnamed, parameter types), `Bind` (text and binary parameters and results), `Describe` (statement, portal), `Execute` (row limits: portal suspended), `Sync`, `Close`, `Flush` |
 | messages | `ParameterStatus` (`server_version` "17.0 (Memoria SQL)", `server_encoding`/`client_encoding` UTF8, `DateStyle` ISO, MDY, `integer_datetimes` on, `standard_conforming_strings` on, `TimeZone` UTC, `IntervalStyle` postgres, `application_name`), `BackendKeyData`, `ReadyForQuery` with `I`/`T`/`E`, `ErrorResponse` and `NoticeResponse` with S/V/C/M fields (SQLSTATE: the engine's) |

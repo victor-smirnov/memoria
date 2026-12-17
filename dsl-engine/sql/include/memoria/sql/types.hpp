@@ -60,20 +60,40 @@ enum class TypeId: uint8_t {
     json,          // s: the text as given (R1)
     jsonb,         // s: a Writ document's image (R2)
     jsonpath,      // s: a Writ document's image (J3.1, lib/jsonpath.hpp)
+    // docs/sql-pg-gaps-design.md, G3a: s: the label's order key and the label
+    // (memoria/sql/enum.hpp); SqlType::mod the type's description.
+    enum_,
+    uuid,          // s: the 16 bytes (G5)
+    aclitem,       // s: its text, grantee=privileges/grantor (G7b; made where a statement runs)
+    char_,         // s: "char", PostgreSQL's one byte (G9): empty for \0, else the byte
+    // G14: s: memoria/sql/range.hpp's bytes; SqlType::mod the range type's description.
+    range,
+    multirange,
+    // G17: as regproc, shown as the function's name and argument types. Last:
+    // an array's, a record's and a range's bytes keep TypeId's numbers.
+    regprocedure,
 };
 
-// The four in a row: one range check (compare's and hash's default branch).
+// The reg types (P4, G17): one bit of a mask (compare's and hash's default
+// branch), as cheap as the range check of the first four it was.
+inline constexpr uint64_t RegTypes = (uint64_t(1) << uint8_t(TypeId::regclass)) | (uint64_t(1) << uint8_t(TypeId::regproc))
+                                   | (uint64_t(1) << uint8_t(TypeId::regtype)) | (uint64_t(1) << uint8_t(TypeId::regnamespace))
+                                   | (uint64_t(1) << uint8_t(TypeId::regprocedure));
+static_assert(uint8_t(TypeId::regprocedure) < 64, "is_reg's mask holds every TypeId");
 constexpr bool is_reg(TypeId t) noexcept
 {
-    return uint8_t(uint8_t(t) - uint8_t(TypeId::regclass)) <= uint8_t(TypeId::regnamespace) - uint8_t(TypeId::regclass);
+    return (RegTypes >> (uint8_t(t) & 63)) & 1;
 }
-static_assert(uint8_t(TypeId::regnamespace) - uint8_t(TypeId::regclass) == 3);
 
 struct SqlType {
     TypeId id{TypeId::unknown};
     // An array's element type (unknown otherwise). Before `mod`: the type
     // stays 8 bytes, a register (sql_bench's scans and groups pay for 12).
     TypeId elem{TypeId::unknown};
+    // G15: a collatable value's collation (memoria/sql/collation.hpp's id; 0 the
+    // default's), in the two bytes of padding. Not the type's identity: `==`
+    // does not compare it (PostgreSQL's exprType and exprCollation are apart).
+    uint16_t coll{};
     // varchar(n), char(n): n; numeric(p, s): p << 16 | s; -1 none. An
     // array's: its elements'.
     int32_t mod{-1};
@@ -81,12 +101,33 @@ struct SqlType {
     constexpr SqlType() noexcept = default;
     constexpr SqlType(TypeId t, int32_t m = -1, TypeId e = TypeId::unknown) noexcept: id(t), elem(e), mod(m) {}
 
-    static constexpr SqlType array_of(SqlType e) noexcept { return SqlType{TypeId::array, e.mod, e.id}; }
-    constexpr SqlType element() const noexcept { return SqlType{elem, mod}; }
+    static constexpr SqlType array_of(SqlType e) noexcept
+    {
+        SqlType a{TypeId::array, e.mod, e.id};
+        a.coll = e.coll;
+        return a;
+    }
+    constexpr SqlType element() const noexcept
+    {
+        SqlType t{elem, mod};
+        t.coll = coll;
+        return t;
+    }
 
-    constexpr bool operator==(const SqlType&) const noexcept = default;
+    constexpr bool operator==(const SqlType& o) const noexcept { return id == o.id && elem == o.elem && mod == o.mod; }
 };
 static_assert(sizeof(SqlType) == 8);
+
+// The type without its modifier (varchar(n)'s n, numeric(p, s)'s): a
+// record's shape and an enum's description (G3a) are its identity, kept.
+constexpr SqlType unmodified(SqlType t) noexcept
+{
+    const TypeId b = t.id == TypeId::array ? t.elem : t.id;
+    if (b == TypeId::enum_ || b == TypeId::record || b == TypeId::range || b == TypeId::multirange) return t;
+    SqlType r{t.id, -1, t.elem};
+    r.coll = t.coll;
+    return r;
+}
 
 constexpr bool is_integer(TypeId t) noexcept { return t == TypeId::int2 || t == TypeId::int4 || t == TypeId::int8; }
 constexpr bool is_float(TypeId t) noexcept { return t == TypeId::float4 || t == TypeId::float8; }
@@ -95,11 +136,16 @@ constexpr bool is_string(TypeId t) noexcept
 {
     return t == TypeId::text || t == TypeId::varchar || t == TypeId::bpchar || t == TypeId::name;
 }
+// G15: a type with a collation (a string's, an array of strings').
+constexpr bool collatable(SqlType t) noexcept
+{
+    return is_string(t.id == TypeId::array ? t.elem : t.id);
+}
 // A value whose bytes are in Value::s (copied when a value is kept).
 constexpr bool has_bytes(TypeId t) noexcept
 {
     return is_string(t) || t == TypeId::bytea || t == TypeId::array || t == TypeId::record || t == TypeId::unknown || t == TypeId::json || t == TypeId::jsonb
-        || t == TypeId::jsonpath
+        || t == TypeId::jsonpath || t == TypeId::enum_ || t == TypeId::uuid || t == TypeId::range || t == TypeId::multirange
         || is_reg(t);
 }
 // Dates, times and timestamps: an int64 in Value::i.

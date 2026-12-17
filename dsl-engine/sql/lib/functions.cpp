@@ -59,21 +59,31 @@ struct Resolved {
     SqlType type;
     std::string name;      // format_type's
     uint64_t rowtype{};    // a table's row type: its RID
-    std::vector<std::pair<std::string, SqlType>> cols;   // its columns
+    uint64_t domain{};     // G3b: a domain's RID
+    std::vector<std::pair<std::string, SqlType>> cols;   // its columns (a composite type's fields too)
 };
 
-// An argument's or a result's type: a type, or a table's row type
-// (PostgreSQL's composite types; a schema's table found by `rows`).
-Expected<Resolved> resolve_type(const TypeName& tn, const std::string& schema, const RowTypeLookup& rows)
+// An argument's or a result's type: a type (a user type's by `scope`), or a
+// table's row type (PostgreSQL's composite types; a schema's table found by `rows`).
+Expected<Resolved> resolve_type(const TypeName& tn, const std::string& schema, const RowTypeLookup& rows, const TypeScope* scope)
 {
     Resolved r;
     std::string name = tn.name;
-    if (schema.empty() && name.find('.') == std::string::npos) {
-        if (auto t = type_named(tn)) {
-            r.type = *t;
-            // PostgreSQL's arguments and results have no modifiers.
-            r.type.mod = -1;
+    if (scope || (schema.empty() && name.find('.') == std::string::npos)) {
+        TypeName q = tn;
+        if (!schema.empty()) q.name = schema + "." + name;
+        if (auto t = type_named(q, scope)) {
+            // PostgreSQL's arguments and results have no modifiers (a user
+            // type's description is its type, not a modifier).
+            r.type = unmodified(*t);
             r.name = type_name(r.type);
+            if (auto d = domain_named(q, scope)) {
+                r.domain = d->oid;
+                r.name = d->shown.empty() ? d->name : d->shown;
+            }
+            if (r.type.id == TypeId::record) {
+                for (const auto& f: record_shape_fields(r.type.mod)) r.cols.emplace_back(f.name, f.type);
+            }
             return r;
         }
         else if (sqlstate(t.error()) != "42704") {
@@ -122,12 +132,17 @@ char poly_code(std::string_view n)
     if (n == "anycompatiblearray") return 'A';
     if (n == "anycompatiblenonarray") return 'N';
     if (n == "any") return '*';
+    // G14: the ranges' ('r', 'm' of family 1; 'R', 'M' of family 2).
+    if (n == "anyrange") return 'r';
+    if (n == "anymultirange") return 'm';
+    if (n == "anycompatiblerange") return 'R';
+    if (n == "anycompatiblemultirange") return 'M';
     return 0;
 }
 
 // F7: a polymorphic function made concrete for a call: family 1's type `elem`,
 // family 2's `common` (docs/sql-functions-design.md 8.7).
-std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType common)
+std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType common, SqlType rng1, SqlType rng2)
 {
     auto s = std::make_shared<Function>(f);
     auto concrete = [&](char pc) -> SqlType {
@@ -136,6 +151,10 @@ std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType co
             case 'a': return elem.id == TypeId::array ? elem : SqlType::array_of(elem);
             case 'c': case 'N': return common;
             case 'A': return common.id == TypeId::array ? common : SqlType::array_of(common);
+            case 'r': return rng1;
+            case 'm': return SqlType{TypeId::multirange, rng1.mod};
+            case 'R': return rng2;
+            case 'M': return SqlType{TypeId::multirange, rng2.mod};
             default: return SqlType{TypeId::unknown};
         }
     };
@@ -160,6 +179,8 @@ std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType co
     s->poly_elem = elem;
     s->poly_common = common;
     s->poly_key = type_name(elem) + "|" + type_name(common);
+    if (rng1.id == TypeId::range) s->poly_key += "|r" + std::to_string(rng1.mod);
+    if (rng2.id == TypeId::range) s->poly_key += "|R" + std::to_string(rng2.mod);
     return s;
 }
 
@@ -191,13 +212,13 @@ std::string mode_word(char m)
 
 }
 
-Expected<std::pair<SqlType, uint64_t>> function_arg_type(const TypeName& t, const RowTypeLookup& rows)
+Expected<std::pair<SqlType, uint64_t>> function_arg_type(const TypeName& t, const RowTypeLookup& rows, const TypeScope* scope)
 {
-    LOGOS_TRY(auto r, resolve_type(t, "", rows));
+    LOGOS_TRY(auto r, resolve_type(t, "", rows, scope));
     return std::pair<SqlType, uint64_t>{r.type, r.rowtype};
 }
 
-Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowTypeLookup& rows)
+Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowTypeLookup& rows, const TypeScope* scope)
 {
     const FnDef& d = *s.fn;
     auto f = std::make_shared<Function>();
@@ -263,12 +284,13 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
             x.type_name = a.type.name;
         }
         else {
-            auto rt = resolve_type(a.type, a.type_schema, rows);
+            auto rt = resolve_type(a.type, a.type_schema, rows, scope);
             if (!rt) return Unexpected(with_position(std::move(rt.error()), uint32_t(a.type_pos)));
             auto t = std::move(*rt);
             x.type = t.type;
             x.type_name = t.name;
             x.rowtype = t.rowtype;
+            x.domain = t.domain;
         }
         // F7: VARIADIC, the last input, of an array type (interpret_function_parameter_list's).
         if (a.mode != 'o' && after_variadic) return sql_error_at("42P13", "VARIADIC parameter must be the last input parameter", uint32_t(a.pos));
@@ -315,10 +337,11 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
                     x.type_name = c.type.name;
                 }
                 else {
-                    LOGOS_TRY(auto t, resolve_type(c.type, c.type_schema, rows));
+                    LOGOS_TRY(auto t, resolve_type(c.type, c.type_schema, rows, scope));
                     x.type = t.type;
                     x.type_name = t.name;
                     x.rowtype = t.rowtype;
+                    x.domain = t.domain;
                 }
                 f->cols.emplace_back(c.name, x.type);
                 f->args.push_back(std::move(x));
@@ -347,7 +370,7 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
                 f->ret_poly = pc;
             }
             else {
-                auto rt = resolve_type(d.ret, d.ret_schema, rows);
+                auto rt = resolve_type(d.ret, d.ret_schema, rows, scope);
                 if (!rt) return Unexpected(with_position(std::move(rt.error()), uint32_t(d.ret_pos)));
                 declared = std::move(*rt);
             }
@@ -393,8 +416,9 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
         f->ret = declared->type;
         f->ret_name = declared->name;
         f->ret_rowtype = declared->rowtype;
+        f->ret_domain = declared->domain;
         f->cols = declared->cols;
-        if (f->ret.id == TypeId::record && !f->ret_rowtype) {
+        if (f->ret.id == TypeId::record && !f->ret_rowtype && !record_shape_name(f->ret.mod)) {
             return sql_error("0A000", "a function returning record without OUT parameters is not supported yet");
         }
     }
@@ -410,12 +434,24 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
 
     // F7: a polymorphic result needs an input of its family (check_valid_polymorphic_signature).
     {
-        bool fam1 = false, fam2 = false;
+        bool fam1 = false, fam2 = false, rng1 = false, rng2 = false;
         for (const auto* a: f->inputs()) {
-            fam1 |= a->poly == 'e' || a->poly == 'a' || a->poly == 'n';
-            fam2 |= a->poly == 'c' || a->poly == 'A' || a->poly == 'N';
+            fam1 |= a->poly == 'e' || a->poly == 'a' || a->poly == 'n' || a->poly == 'r' || a->poly == 'm';
+            fam2 |= a->poly == 'c' || a->poly == 'A' || a->poly == 'N' || a->poly == 'R' || a->poly == 'M';
+            rng1 |= a->poly == 'r' || a->poly == 'm';
+            rng2 |= a->poly == 'R' || a->poly == 'M';
         }
         auto check = [&](char pc, const std::string& n) -> Expected<void> {
+            // G14: a range result needs a range's input (the subtype does not name its range).
+            if ((pc == 'r' || pc == 'm') && !rng1) {
+                return sql_error_detail("42P13", "cannot determine result data type",
+                                        std::format("A result of type {} requires at least one input of type anyrange or anymultirange.", n));
+            }
+            if ((pc == 'R' || pc == 'M') && !rng2) {
+                return sql_error_detail("42P13", "cannot determine result data type",
+                                        std::format("A result of type {} requires at least one input of type anycompatiblerange or "
+                                                    "anycompatiblemultirange.", n));
+            }
             if (pc == 'e' || pc == 'a' || pc == 'n') {
                 if (!fam1) {
                     return sql_error_detail("42P13", "cannot determine result data type",
@@ -653,13 +689,13 @@ std::string function_definition(const Function& f, std::string_view schema_name)
     return r + "\n";
 }
 
-Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows)
+Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows, const TypeScope* scope)
 {
     LOGOS_TRY(auto stmts, parse_sql(sql));
     if (stmts.size() != 1 || stmts[0]->kind != SK::create_function || !stmts[0]->fn) {
         return make_error(ErrorCode::CORRUPT_DATA, "a function's catalog object is not one CREATE FUNCTION: {}", sql);
     }
-    auto f = function_of_def(*stmts[0], rows);
+    auto f = function_of_def(*stmts[0], rows, scope);
     if (!f) return make_error(ErrorCode::CORRUPT_DATA, "a function's catalog object: {}: {}", sql, sql_message(f.error()));
     if (auto c = function_compile(**f); !c) {
         return make_error(ErrorCode::CORRUPT_DATA, "a function's catalog object: {}: {}", sql, sql_message(c.error()));
@@ -849,6 +885,7 @@ bool implicit_cast(SqlType from, SqlType to) noexcept
     if (rank(a) && rank(b)) return rank(a) < rank(b);
     auto str = [](TypeId t) { return t == TypeId::text || t == TypeId::varchar || t == TypeId::bpchar || t == TypeId::name; };
     if (str(a) && str(b)) return true;
+    if (a == TypeId::char_ && b == TypeId::text) return true;   // G9: "char" to text
     if (a == TypeId::date) return b == TypeId::timestamp || b == TypeId::timestamptz;
     if (a == TypeId::timestamp) return b == TypeId::timestamptz;
     if (a == TypeId::time) return b == TypeId::interval;

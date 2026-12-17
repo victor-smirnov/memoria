@@ -47,12 +47,27 @@ def check(cond, what):
         sys.stderr.write("FAILED: %s\n" % what)
 
 
+def _any_tracer():
+    # Yama's ptrace_scope 1: a test's watchdog (a sibling, not an ancestor)
+    # may attach gdb to the server for its stacks.
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
+    except Exception:
+        pass
+
+
 class Server:
     def __init__(self, *args):
         # MSQLD_ARGS: more arguments for every server (msqld.protocol_threads:
         # "--threads 4", the sessions spread over threads, P3.2).
         extra = os.environ.get("MSQLD_ARGS", "").split()
-        self.p = subprocess.Popen([MSQLD, *extra, "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # MSQLD_STORE: a new database's store where the test names none
+        # (msqld.protocol_swmr: swmr).
+        if os.environ.get("MSQLD_STORE") and "--store" not in args:
+            extra += ["--store", os.environ["MSQLD_STORE"]]
+        self.p = subprocess.Popen([MSQLD, *extra, "--superuser-for-unknown", "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  preexec_fn=_any_tracer)
         line = self.p.stdout.readline()
         if "listening on" not in line:
             sys.stderr.write("msqld did not start: %r %s\n" % (line, self.p.stderr.read()))
@@ -149,6 +164,8 @@ class Client:
                 kind = struct.unpack("!i", b[:4])[0]
                 if kind == 10:
                     self.scram(password)
+                elif kind == 3:   # pg_hba.conf's password: cleartext (CL6)
+                    self.send(b"p", (password or "").encode() + b"\0")
             elif t == b"S":
                 k, v, _ = b.split(b"\0")
                 self.status[k.decode()] = v.decode()
@@ -378,7 +395,7 @@ def session_messages(port):
     # P: 1-based characters of the Query's text, a later statement's offset in it.
     for sql, pos in [("SELECT nope FROM sm", "8"), ("SELECT id, sm.zz FROM sm", "12"), ("SELECT 1 FROM nothere", "15"),
                      ("SELECT 1 + 'a'::text", "10"), ("SELEC 1", "1"), ("SELECT 1; SELECT 'é', missing", "23"),
-                     ("SELECT", "7")]:
+                     ("SELECT 1 +", "11")]:
         res, err = c.query(sql)
         check(err is not None and err.fields.get("P") == pos, "%s: P %s: %s" % (sql, pos, err and err.fields))
     res, err = c.query("SELECT 1/0")
@@ -1675,6 +1692,63 @@ def scram_and_tls(passwords, cert, key):
         s.stop()
 
 
+def role_login(passwords):
+    # G7c (docs/sql-pg-gaps-design.md, R5): a role of the database logs in by
+    # its password, needs LOGIN, a VALID UNTIL not past, a free CONNECTION LIMIT;
+    # with --passwords too, a role without one by the file's entry.
+    for args in ((), ("--passwords", passwords)):
+        s = Server(*args)
+        try:
+            admin_pw = "pencil" if args else None
+            a = Client(s.port, user="alice" if args else "tester", password=admin_pw)
+            res, err = a.query("CREATE ROLE r_nologin; CREATE ROLE r_pw LOGIN PASSWORD 'secret'; "
+                               "CREATE ROLE r_old LOGIN PASSWORD 'x' VALID UNTIL '2000-01-01'; "
+                               "CREATE ROLE r_lim LOGIN CONNECTION LIMIT 1; CREATE USER r_plain")
+            check(err is None, "roles made: %s" % (err and err.fields))
+            # r_nologin with --passwords: no entry, its password fails first (PostgreSQL's order).
+            for user, pw, code in (("r_nologin", "x", "28P01" if args else "28000"), ("r_pw", "wrong", "28P01"), ("r_old", "x", "28P01")):
+                try:
+                    Client(s.port, user=user, password=pw)
+                    check(False, "%s refused" % user)
+                except PgError as e:
+                    check(e.code == code and e.fields.get("S") == "FATAL", "%s: %s for %s" % (code, e.fields, user))
+            c = Client(s.port, user="r_pw", password="secret")
+            res, err = c.query("SELECT current_user, session_user")
+            check(rows_of(res) == [["r_pw", "r_pw"]], "a role's password: %s" % rows_of(res))
+            c.terminate()
+            if not args:
+                c = Client(s.port, user="r_plain")
+                res, err = c.query("SELECT current_user")
+                check(rows_of(res) == [["r_plain"]], "a role with no password, trust: %s" % rows_of(res))
+                c.terminate()
+            else:
+                try:
+                    Client(s.port, user="r_plain", password="any")
+                    check(False, "a role with no password, no entry, refused")
+                except PgError as e:
+                    check(e.code == "28P01", "28P01 for r_plain: %s" % e.fields)
+            if not args:
+                l1 = Client(s.port, user="r_lim")
+                try:
+                    Client(s.port, user="r_lim")
+                    check(False, "CONNECTION LIMIT 1: a second session refused")
+                except PgError as e:
+                    check(e.code == "53300" and "too many connections for role" in e.fields.get("M", ""), "53300: %s" % e.fields)
+                l1.terminate()
+                ok = False
+                for _ in range(100):
+                    try:
+                        Client(s.port, user="r_lim").terminate()
+                        ok = True
+                        break
+                    except PgError:
+                        time.sleep(0.05)
+                check(ok, "CONNECTION LIMIT 1: a session after the first ended")
+            a.terminate()
+        finally:
+            s.stop()
+
+
 def oltp_durable(db):
     """P0 (docs/msqld-parallelism-design.md): a new file is an OLTP store by
     default, each commit durable: a server killed (-9) loses none of them; a
@@ -1707,6 +1781,56 @@ def oltp_durable(db):
         c = Client(s.port)
         res, err = c.query("SELECT count(*) FROM od")
         check(rows_of(res) == [["3"]], "OLTP: the commits kept after kill -9: %s %s" % (rows_of(res), err and err.fields))
+        c.terminate()
+    finally:
+        s.stop()
+
+
+def oltp_no_sync(db):
+    """msqld --no-sync (PostgreSQL's fsync = off): each commit a consistency
+    point without a device flush, read at once by the sessions of every
+    thread. A durable commit's group commit waited for its flush while
+    another session's open writer held the store's writer (that session
+    waiting for the first one's advisory lock): no such wait here."""
+    if os.path.exists(db):
+        os.remove(db)
+    s = Server("--db", db, "--store", "oltp", "--no-sync")
+    try:
+        a = Client(s.port)
+        b = Client(s.port)
+        a.query("CREATE TABLE ns(a int)")
+        a.query("INSERT INTO ns VALUES (1)")
+        res, err = b.query("SELECT count(*) FROM ns")
+        check(rows_of(res) == [["1"]], "--no-sync: a commit read by another session: %s %s" % (rows_of(res), err and err.fields))
+        # a holds the lock and the writer; b waits for the writer, then for the lock.
+        a.query("BEGIN")
+        a.query("SELECT pg_advisory_xact_lock(7)")
+        a.query("INSERT INTO ns VALUES (2)")
+        got = {}
+        def second():
+            b.query("BEGIN")
+            b.query("INSERT INTO ns VALUES (3)")
+            got["lock"] = b.query("SELECT pg_advisory_xact_lock(7)")
+            got["commit"] = b.query("COMMIT")
+        t = threading.Thread(target=second)
+        t.start()
+        time.sleep(0.3)
+        res, err = a.query("COMMIT")
+        check(err is None, "--no-sync: COMMIT of the lock's holder: %s" % (err and err.fields))
+        t.join(10)
+        check(not t.is_alive() and got.get("commit", (None, 1))[1] is None,
+              "--no-sync: the second session took the lock and committed: %s" % got)
+        res, err = a.query("SELECT count(*) FROM ns")
+        check(rows_of(res) == [["3"]], "--no-sync: the commits read: %s %s" % (rows_of(res), err and err.fields))
+        a.terminate()
+        b.terminate()
+    finally:
+        s.stop()
+    s = Server("--db", db, "--store", "oltp")
+    try:
+        c = Client(s.port)
+        res, err = c.query("SELECT count(*) FROM ns")
+        check(rows_of(res) == [["3"]], "--no-sync: the commits after a restart: %s %s" % (rows_of(res), err and err.fields))
         c.terminate()
     finally:
         s.stop()
@@ -1803,7 +1927,7 @@ def domains(db):
     given, msql_domains lists them with their caches, msql_set_domains
     changes them; a wrong list is refused with the core it names."""
     allowed = sorted(os.sched_getaffinity(0))
-    bad = subprocess.run([MSQLD, "--listen", "127.0.0.1:0", "--domains", "%d" % (max(allowed) + 1000)], capture_output=True, text=True, timeout=30)
+    bad = subprocess.run([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--domains", "%d" % (max(allowed) + 1000)], capture_output=True, text=True, timeout=30)
     check(bad.returncode == 2 and "is not one the process may run on" in bad.stderr, "--domains refused: %s %r" % (bad.returncode, bad.stderr))
     if len(allowed) < 2:
         return
@@ -1858,7 +1982,7 @@ def workers(db):
     """P5 (docs/msqld-parallelism-design.md): msql_workers lists the threads,
     new connections spread over them by load, and --max-active makes a
     thread's statements beyond the cap wait for a place in arrival order."""
-    bad = subprocess.run([MSQLD, "--listen", "127.0.0.1:0", "--max-active", "-1"], capture_output=True, text=True, timeout=30)
+    bad = subprocess.run([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--max-active", "-1"], capture_output=True, text=True, timeout=30)
     check(bad.returncode == 2 and "--max-active -1" in bad.stderr, "--max-active refused: %s %r" % (bad.returncode, bad.stderr))
     if os.path.exists(db):
         os.remove(db)
@@ -2439,7 +2563,8 @@ def many_databases(data):
     s = Server("--data", data, *threads)
     fatal = b"C57P01\0Mterminating connection due to administrator command\0"
     try:
-        check(sorted(os.listdir(data)) == ["postgres.mdb"], "a new directory gets postgres: %s" % os.listdir(data))
+        # CL4: and the cluster's system database (global/).
+        check(sorted(os.listdir(data)) == ["global", "postgres.mdb"], "a new directory gets postgres: %s" % os.listdir(data))
         try:
             Client(s.port)
             check(False, "an unknown database refused")
@@ -2453,7 +2578,7 @@ def many_databases(data):
         check(err is None and res[-1][2] == "CREATE DATABASE", "CREATE DATABASE: %s" % (err and err.fields))
         res, err = p.query("CREATE DATABASE a")
         check(err is not None and err.code == "42P04" and err.fields.get("M") == 'database "a" already exists', "42P04: %s" % (err and err.fields))
-        res, err = p.query("CREATE DATABASE b WITH OWNER = tester ENCODING 'UTF8' TEMPLATE template0 CONNECTION LIMIT -1")
+        res, err = p.query("CREATE DATABASE b WITH OWNER = postgres ENCODING 'UTF8' TEMPLATE template0 CONNECTION LIMIT -1")
         check(err is None, "options taken: %s" % (err and err.fields))
         for sql in ("BEGIN; CREATE DATABASE z", "SELECT 1; CREATE DATABASE z"):
             res, err = p.query(sql)
@@ -2653,7 +2778,7 @@ def review_a1(data):
         served = sorted(r[0] for r in rows_of(res))
         p.terminate()
         files = sorted(f[:-4] for f in os.listdir(data) if f.endswith(".mdb"))
-        check(served == files and all(f.endswith(".mdb") for f in os.listdir(data)), "served %s, files %s" % (served, os.listdir(data)))
+        check(served == files and all(f.endswith(".mdb") or f == "global" for f in os.listdir(data)), "served %s, files %s" % (served, os.listdir(data)))
     finally:
         s.stop()
     check(s.err == "", "a clean stop: %s" % s.err[-500:])
@@ -3071,7 +3196,7 @@ def review_a10(data, store, seed):
             res, err = sess(db).query("SELECT k, v FROM kv ORDER BY k")
             check({int(k): int(v) for k, v in rows_of(res)} == model[db], "%s's rows at the end" % db)
         close_all()
-        check(len(os.listdir(data)) == len(model), "the files: %s, the model's %s" % (sorted(os.listdir(data)), sorted(model)))
+        check(len([f for f in os.listdir(data) if f != "global"]) == len(model), "the files: %s, the model's %s" % (sorted(os.listdir(data)), sorted(model)))
     finally:
         if s.p.poll() is None:
             s.stop()
@@ -3347,7 +3472,7 @@ def cache_budget(data):
         s.stop()
     # B-R1: a budget out of range refused, in the user's terms.
     for bad in ("-5", "1073741825"):
-        p = subprocess.run([MSQLD, "--data", data, "--cache-budget", bad, "--listen", "127.0.0.1:0"], capture_output=True, text=True, timeout=30)
+        p = subprocess.run([MSQLD, "--data", data, "--cache-budget", bad, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], capture_output=True, text=True, timeout=30)
         check(p.returncode == 2 and "--cache-budget is MiB from 0" in p.stderr, "--cache-budget %s refused: %s %r" % (bad, p.returncode, p.stderr))
     # A memory store: no part.
     shutil.rmtree(data, ignore_errors=True)
@@ -3563,6 +3688,7 @@ def main():
     temp_left_in_file(os.path.join(WORK, "tl.mdb"))
     checkpoint_interval(os.path.join(WORK, "ci.mdb"))
     oltp_durable(os.path.join(WORK, "oltp.db"))
+    oltp_no_sync(os.path.join(WORK, "ons.db"))
     readers_beside_writers(os.path.join(WORK, "rw.db"))
     domains(os.path.join(WORK, "dom.db"))
     workers(os.path.join(WORK, "wk.db"))
@@ -3598,6 +3724,7 @@ def main():
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=localhost",
                     "-days", "2", "-keyout", key, "-out", cert], check=True, capture_output=True)
     scram_and_tls(passwords, cert, key)
+    role_login(passwords)
 
     if failures:
         sys.stderr.write("%d failed\n" % len(failures))

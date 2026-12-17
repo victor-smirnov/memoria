@@ -49,7 +49,7 @@ env = dict(os.environ, TMPDIR=WORK)
 
 class Server:
     def __init__(self):
-        self.p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", "--data", DATA, "--threads", "4", "--cache-budget", "8"],
+        self.p = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--data", DATA, "--threads", "4", "--cache-budget", "8"],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         self.port = int(self.p.stdout.readline().split("127.0.0.1:")[1].split(",")[0])
 

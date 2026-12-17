@@ -79,7 +79,7 @@ def on_terminal(args, answer, env=None):
 
 class Msqld:
     def __init__(self, *args):
-        self.p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.port = self.p.stdout.readline().split("127.0.0.1:")[1].split(",")[0]
 
     def stop(self):
@@ -143,7 +143,8 @@ def against_msqld():
             f.write("CREATE DATABASE app;\n\\l\n\\c app\nSELECT current_database();\n\\c - - 127.0.0.1 -\nSELECT current_database();\n"
                     "\\c nope\nSELECT current_database();\n\\c postgres tester\nSELECT current_database(), current_user;\n")
         r = msql("-h", "127.0.0.1", "-p", s.port, "-U", "tester", "-d", "postgres", "-A", "-t", "-q", "-f", script)
-        check(r.stdout == "app|tester|UTF8|C|C\npostgres|tester|UTF8|C|C\napp\napp\napp\npostgres|tester\n"
+        # The databases' owner: the cluster's bootstrap superuser (CL4).
+        check(r.stdout == "app|postgres|UTF8|C|C\npostgres|postgres|UTF8|C|C\napp\napp\napp\npostgres|tester\n"
               and 'database "nope" does not exist' in r.stderr and "Previous connection kept" in r.stdout + r.stderr,
               "\\l and \\c DBNAME: %r %r" % (r.stdout, r.stderr))
         # A-R6: names with a '.', a space, quotes, as psql's \c reads them
@@ -172,7 +173,7 @@ def against_msqld():
                                capture_output=True, text=True, env=ENV)
             lines = r.stdout.splitlines()
             check(r.returncode == 0 and r.stderr == "" and any(l.startswith("a.b|") and "|pg_default|" in l and " kB|" in l for l in lines)
-                  and "pg_default|tester|" in lines and "pg_global|tester|" in lines and lines[-1] == "t|t",
+                  and "pg_default|postgres|" in lines and "pg_global|postgres|" in lines and lines[-1] == "t|t",
                   "psql's \\l+ and \\db: %r %r" % (r.stdout, r.stderr))
     finally:
         s.stop()

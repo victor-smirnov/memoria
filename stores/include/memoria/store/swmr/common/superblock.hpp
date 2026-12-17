@@ -78,8 +78,11 @@ public:
     // 10 (2026-12-13): two retired counters runs (docs/swmr-file-growth-design.md,
     // G4: one retired before the last consistency point, one since; with one
     // slot a growth after a consistency point was refused: OUT_OF_SPACE).
+    // 11 (2026-12-16): the two-phase prepare's mark; an OLTP store keeps its
+    // previous consistency point (docs/msqld-cluster-design.md, CL2): every
+    // file of this format protects CP2, so it opens.
     // Older files are refused (no migration).
-    static constexpr uint64_t VERSION = 10;
+    static constexpr uint64_t VERSION = 11;
 
     // A counters run a growth replaced (G4): allocated until the prepare()
     // of consistency point `cp` frees it. Zero blocks: none.
@@ -117,10 +120,11 @@ private:
     // stands.
     uint64_t check_word_;
 
-    // 352 bytes: with the check word, the retired counters runs, the block
-    // ID counter and the roots' hashes the superblock stays within its 4 KiB
-    // (the description is under 300 characters).
-    char magic_buffer_[352];
+    // 336 bytes: with the check word, the retired counters runs, the block
+    // ID counter, the roots' hashes and the prepared mark (CL2) the
+    // superblock stays within its 4 KiB (the description is under 300
+    // characters).
+    char magic_buffer_[336];
     SequenceID sequence_id_;
     SequenceID consistency_point_sequence_id_;
     SnapshotID snapshot_id_;
@@ -156,6 +160,10 @@ private:
 
     // The counters runs growths replaced (docs/swmr-file-growth-design.md, G4).
     RetiredRun retired_[RETIRED_RUNS];
+
+    // CL2 (docs/msqld-cluster-design.md): a two-phase prepare's transaction
+    // (null: none). A head with it is in doubt after an open until resolved.
+    UUID prepared_mark_;
 
     // Cow (docs/cow-block-ids.md, B1): a block's ID is the base with atom 0
     // replaced by the counter. Store-wide: a snapshot takes them from the head.
@@ -251,6 +259,12 @@ public:
         consistency_point_sequence_id_++;
     }
 
+    // CC1 (docs/msqld-concurrency-design.md): a writer's superblock follows
+    // a consistency point made after its begin (flush_head()).
+    void set_consistency_point_sequence_id(SequenceID id)  {
+        consistency_point_sequence_id_ = id;
+    }
+
     void mark_for_rollback()
     {
         consistency_point_sequence_id_ -= 2;
@@ -293,6 +307,9 @@ public:
     void set_retired_run(size_t i, uint64_t pos, uint64_t blocks, uint64_t cp)  {
         retired_[i] = RetiredRun{pos, blocks, cp};
     }
+
+    const UUID& prepared_mark() const  {return prepared_mark_;}
+    void set_prepared_mark(const UUID& mark)  {prepared_mark_ = mark;}
 
     uint64_t evc_queue_file_pos() const  {return evc_queue_file_pos_;}
     uint64_t evc_queue_size() const  {return evc_queue_size_;}
@@ -414,6 +431,7 @@ public:
         reclamation_ = SWMRReclamation::COUNTERS;
         evc_queue_file_pos_ = 0;
         evc_queue_size_ = 0;
+        prepared_mark_ = UUID{};
 
         for (auto& r: retired_) r = RetiredRun{0, 0, 0};
 
@@ -481,6 +499,7 @@ public:
         reclamation_ = other.reclamation_;
         evc_queue_file_pos_ = other.evc_queue_file_pos_;
         evc_queue_size_ = other.evc_queue_size_;
+        prepared_mark_ = UUID{};   // a prepare's own (CL2), never inherited
 
         for (size_t i = 0; i < RETIRED_RUNS; i++) retired_[i] = other.retired_[i];
 

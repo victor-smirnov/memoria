@@ -15,10 +15,13 @@
 // What an OLTP store shares with its read contexts on other threads
 // (docs/msqld-parallelism-design.md, P3.1). The store and each context run
 // on one thread each, their caches their own; only this crosses threads:
-// - the published head: the last consistency point, durable;
-// - each context's announcement: the oldest sequence it may read (its
-//   snapshots in use and the head it is about to open); the writer frees a
-//   block for reuse only past every announcement;
+// - the published head: the last consistency point, durable; of a store
+//   of branches (COUNTERS, docs/sql-branches-design.md 5.0) the head of
+//   each branch at it too;
+// - each context's announcement: the sequences it may read (its snapshots
+//   in use and the head it is about to open); a QUEUE writer frees a block
+//   for reuse only past the least of them, a COUNTERS writer evicts no
+//   snapshot announced or published;
 // - the freed log: the positions the writer gave back for reuse, by the
 //   head's sequence when it did; a context drops them from its cache before
 //   it opens a later head;
@@ -61,6 +64,7 @@ public:
     // head it follows (the freed log is kept back to the least of these).
     struct Slot {
         std::atomic<uint64_t> oldest{NONE};
+        std::vector<uint64_t> held;   // exact (COUNTERS); under the hub's mutex
         std::atomic<uint64_t> followed{0};
         // Its cache's resident bytes at its last apply_cache_bounds() (B-R3).
         std::atomic<uint64_t> resident{0};
@@ -76,12 +80,30 @@ public:
 
     // The writer's thread.
 
-    // A consistency point committed: what the contexts open next.
-    void publish(const Head& head)
+    // A consistency point committed: what the contexts open next. `branches`:
+    // each branch's head at it (a store of branches; none: QUEUE's one).
+    void publish(const Head& head, std::vector<std::pair<std::string, Head>> branches = {})
     {
         std::lock_guard lk(mutex_);
         head_ = head;
+        branches_ = std::move(branches);
         sequence_.store(head.sequence, std::memory_order_seq_cst);
+    }
+
+    // The writer's (COUNTERS): the sequences of the snapshots the contexts
+    // announced or may open (the published heads), sorted.
+    std::vector<uint64_t> protected_sequences() const
+    {
+        std::vector<uint64_t> r;
+        std::lock_guard lk(mutex_);
+        for (const Slot* s: slots_) {
+            r.insert(r.end(), s->held.begin(), s->held.end());
+        }
+        r.push_back(head_.sequence);
+        for (const auto& [name, h]: branches_) r.push_back(h.sequence);
+        std::ranges::sort(r);
+        r.erase(std::unique(r.begin(), r.end()), r.end());
+        return r;
     }
 
     bool has_readers() const noexcept {
@@ -146,6 +168,29 @@ public:
     {
         std::lock_guard lk(mutex_);
         return head_;
+    }
+
+    // A branch's published head and the published sequence it goes with;
+    // none: the branch has none (not there, or made after the last point).
+    std::optional<std::pair<Head, uint64_t>> head(std::string_view branch) const
+    {
+        std::lock_guard lk(mutex_);
+        const uint64_t g = sequence_.load(std::memory_order_seq_cst);
+        if (branches_.empty() && branch == "main") return std::pair{head_, g};
+        for (const auto& [name, h]: branches_) {
+            if (name == branch) return std::pair{h, g};
+        }
+        return std::nullopt;
+    }
+
+    // A context's announcement: what it may read (its least too, QUEUE's).
+    void announce(Slot& slot, std::vector<uint64_t> held)
+    {
+        uint64_t oldest = NONE;
+        for (uint64_t s: held) oldest = std::min(oldest, s);
+        std::lock_guard lk(mutex_);
+        slot.held = std::move(held);
+        slot.oldest.store(oldest, std::memory_order_seq_cst);
     }
 
     // A context's slot, announcing `oldest` from the start; removed with
@@ -268,6 +313,7 @@ private:
     std::atomic<uint64_t> device_reads_{0};
     mutable std::mutex mutex_;
     Head head_;
+    std::vector<std::pair<std::string, Head>> branches_;
     std::atomic<uint64_t> sequence_;
     std::atomic<int64_t> readers_{0};
     std::vector<Slot*> slots_;

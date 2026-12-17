@@ -42,6 +42,8 @@
 #include <functional>
 #include <vector>
 
+namespace memoria { class UUID; }
+
 namespace memoria::sql {
 
 class Engine;
@@ -49,6 +51,7 @@ struct Cursors;
 struct NamedStatements;
 struct TempSchema;
 struct SessionEntry;
+struct SessionRegistry;
 
 // A notification (NOTIFY, docs/sql-notify-design.md): the sending session's
 // process ID, the channel, the payload.
@@ -65,6 +68,7 @@ class Relation;
 
 namespace memoria::sql {
 struct Prepared;
+class Database;
 
 // The SQLSTATE of an engine's error ("XX000" when it has none).
 std::string sqlstate(const Error& e);
@@ -82,6 +86,17 @@ int sql_internal_position(const Error& e);
 Unexpected sql_error_detail(std::string_view state, std::string message, std::string_view detail);
 // Its HINT (ErrorResponse 'H'); empty: none.
 std::string sql_hint(const Error& e);
+// The object an error is about (F14, docs/sql-pg-gaps-design.md G5):
+// ErrorResponse's 's' SCHEMA NAME, 't' TABLE NAME, 'c' COLUMN NAME,
+// 'n' CONSTRAINT NAME, 'd' DATA TYPE NAME, as PostgreSQL's errtable,
+// errtablecol, errtableconstraint, errdatatype, errdomainconstraint set them;
+// empty: none.
+std::string sql_error_object(const Error& e, char field);
+struct ErrorObject {
+    std::string schema, table, column, constraint, datatype;
+};
+// The error with those fields (the empty ones: none).
+Error with_object(Error&& e, const ErrorObject& o);
 // The same with a CONTEXT, a HINT, or any of them (an empty one: none).
 Unexpected sql_error_context(std::string_view state, std::string message, std::string_view detail, std::string_view context);
 Unexpected sql_error_detail_hint(std::string_view state, std::string message, std::string_view detail, std::string_view hint);
@@ -145,6 +160,10 @@ public:
     // changes their types fails with 0A000, as PostgreSQL's; a Statement
     // without it is re-planned to the new columns.
     void fix_result_shape();
+    // A statement of another database (a session's checkout of a branch,
+    // G-R2): planned again in d's catalog at its next use, as after DDL
+    // (a changed result shape 0A000, a relation not there 42P01).
+    void move_to(const Database& d);
 
     // The next row: true when there is one, false when done. A statement that
     // returns no rows runs on its first step.
@@ -178,6 +197,9 @@ public:
     };
 
     size_t column_count() const;
+    // Whether it gives rows (a RowDescription, PostgreSQL's), columns or none:
+    // a query, a statement with RETURNING.
+    bool returns_rows() const;
     const std::string& column_name(size_t i) const;
     SqlType column_type(size_t i) const;
     ColumnOrigin column_origin(size_t i) const;
@@ -251,8 +273,9 @@ private:
 
 // The store a new database file is made as (docs/msqld-parallelism-design.md,
 // P0). memory: a memory store, its image written at checkpoints and at the
-// end; oltp: an OLTP store, each commit durable, no savepoints (0A000).
-enum class StoreKind { memory, oltp };
+// end; oltp: an OLTP store, each commit durable; swmr: a store of branches
+// and history (docs/sql-branches-design.md), each commit durable and a point.
+enum class StoreKind { memory, oltp, swmr };
 
 // P6 (docs/msqld-parallelism-design.md): a statement running longer than
 // `slice` lets the other fibers of its thread run at its polls (every 1024
@@ -266,8 +289,8 @@ std::chrono::microseconds statement_slice() noexcept;
 // kb-anchor: sql.database.api
 class Database {
 public:
-    // A database in a new memory store (MEMORIA_SQL_STORE=oltp: an OLTP store
-    // in a file of its own under TMPDIR, removed at its end; for tests).
+    // A database in a new memory store (MEMORIA_SQL_STORE=oltp or swmr: such
+    // a store in a file of its own under TMPDIR, removed at its end; tests).
     static Expected<Database> open();
     // A database in a file: read when the file is there, made when it is not.
     // It is written by checkpoint() (and CHECKPOINT) and when the database is
@@ -291,6 +314,34 @@ public:
     // changed the catalog its transaction read. The sessions are used from one
     // thread at a time.
     Database session() const;
+
+    // Branches (docs/sql-branches-design.md, BR2), a store of branches'
+    // (StoreKind::swmr): the database of its branch `name` (a session of it:
+    // its own catalog and sessions; the store, its writer and its durability
+    // shared). 3D000: no such branch; 0A000: a store without branches.
+    Expected<Database> branch(std::string_view name) const;
+    // The branch this database is ("main" of a store without branches).
+    std::string branch_name() const;
+    bool has_branches() const;
+    // History (BR3): the database of a point (`at`: a point's ID, a
+    // branch's name, a time on this database's branch), read only (25006);
+    // how long the points are kept (default 7 days; 0: no history).
+    Expected<Database> at(std::string_view at) const;
+    void set_history_retention(std::chrono::seconds s);
+    bool pinned() const;
+    // A point's database's point (its ID's text); empty: a branch's.
+    std::string point_id() const;
+    // A server's implicit transaction just begun (msqld's around an extended
+    // protocol's batch): no block for a branch's operation until it writes.
+    // BEGIN in it (false) makes it a block.
+    void set_implicit_transaction(bool on = true);
+    // A checkout (G-R2): from's named statements (PREPARE's, a server's
+    // Parse's) become this session's, re-planned at their next use.
+    void adopt_prepared(Database& from);
+    // A server's session: the branch memoria_checkout asked for (its
+    // ServerHooks::checkout accepted it), taken once; the server's session
+    // continues on that branch's database with the settings it has.
+    std::optional<std::string> take_checkout();
     // The database to its file, outside a transaction (none: an error).
     Expected<void> checkpoint();
     // The end of the database's use: a file's database written if it changed
@@ -332,6 +383,18 @@ public:
         uint64_t device_reads{};   // its store's and contexts', at the last division
         uint64_t resident{};       // its caches' bytes, at the last division
     };
+    // CL6 (docs/msqld-cluster-design.md, C5): a line of pg_hba.conf as
+    // pg_hba_file_rules shows it (an error line: its file, line and error).
+    struct HbaRuleRow {
+        std::optional<int> rule_number;
+        std::string file;
+        int line{};
+        std::string type;
+        std::vector<std::string> databases, users;
+        std::string address, netmask, method;
+        std::vector<std::string> options;
+        std::string error;
+    };
     struct WorkerRow {
         int cpu{};                 // the reactor's thread
         int domain{};
@@ -348,6 +411,9 @@ public:
         std::string name;
         uint32_t oid{};
         std::shared_ptr<const Database> db;
+        // A branch's or a point's database (`db/branch`, `db@at`): its
+        // sessions are pg_stat_activity's, it is no pg_database row (G-R7).
+        bool branch{};
     };
     struct ServerHooks {
         std::function<std::vector<DomainRow>()> list;
@@ -375,6 +441,24 @@ public:
         std::function<Expected<bool>(int32_t pid, const std::string& name, bool force)> drop_database;
         // ALTER DATABASE name RENAME TO target.
         std::function<Expected<void>(int32_t pid, const std::string& name, const std::string& target)> rename_database;
+        // CL4 (docs/msqld-cluster-design.md, C3): the other databases'
+        // references to a role (its RID in the cluster): (database's name,
+        // objects that refer to it), the ones with some; DROP ROLE's check,
+        // made holding the cluster's writer.
+        std::function<std::vector<std::pair<std::string, size_t>>(uint64_t rid)> role_references;
+        // CL6: pg_reload_conf() (pg_hba.conf read again: its rules taken if
+        // it has no error, else the old ones kept); pg_hba_file_rules (the
+        // file as it is now).
+        std::function<bool()> reload_conf;
+        std::function<std::vector<HbaRuleRow>()> hba_file_rules;
+        // memoria_checkout (docs/sql-branches-design.md, BR2): the session
+        // `pid`'s branch becomes `branch` after its statement. None set:
+        // 0A000 (an embedded session's branch is its Database's).
+        std::function<Expected<void>(int32_t pid, const std::string& branch)> checkout;
+        // memoria_branch_delete: whether the server has sessions on the
+        // branch (BR-L6), and the branch deleted (its database closed).
+        std::function<bool(const std::string& branch)> branch_in_use;
+        std::function<void(const std::string& branch)> branch_deleted;
     };
     void set_server_hooks(ServerHooks hooks);
 
@@ -387,6 +471,36 @@ public:
     std::string name() const;
     uint32_t database_oid() const;
     Expected<void> set_database_oid(uint32_t oid);
+
+    // CL3 (docs/msqld-cluster-design.md, C2, C3): a cluster's system database
+    // (an OLTP store at `path`, made when there is none): the roles of the
+    // databases joined to it. A head left in doubt by a crash (between a
+    // two-phase commit's prepare and its decision) is kept when
+    // `decided(mark)` (a database's decided()), else dropped.
+    static Expected<Database> open_cluster(std::string_view path, std::function<bool (const UUID&)> decided);
+    // This database's roles read and written in `cluster`'s system database
+    // (a database in a file; set outside a transaction, before its sessions
+    // are made). A transaction that writes both commits in two phases.
+    Expected<void> set_cluster(const Database& cluster);
+    // Whether this database's last commit recorded `mark` as a two-phase
+    // decision (a cluster's resolver's question; the mark's high half is the
+    // database's OID).
+    bool decided(const UUID& mark) const;
+    // CL4: the cluster's operations on its store run by `run` (a server's:
+    // on the thread that opened it, the store's writer's); none: on the
+    // calling thread. Set on the cluster's Database before databases join.
+    void set_cluster_runner(std::function<void (const std::function<void ()>&)> run);
+    // CL4: the cluster's bootstrap superuser's name (RID 0, OID 10; msqld
+    // --superuser), written to the cluster's store; "postgres" when none was.
+    Expected<void> set_cluster_superuser(std::string name);
+    std::string cluster_superuser() const;
+    // CL4: the objects of this database's last commit that refer to the
+    // role `rid` (owners, ACL items, default privileges, policies).
+    size_t role_references(uint64_t rid) const;
+    // Tests: called at a two-phase commit's points, 1 after the cluster's
+    // prepare, 2 after this database's decision (the files copied there are
+    // a crash's image); none: nothing called.
+    static void set_two_phase_hook(std::function<void (int step)> fn);
 
     bool in_transaction() const;
 
@@ -451,6 +565,14 @@ public:
     // environment: MEMORIA_SWMR_CACHE_BOUND, MEMORIA_SQL_DOMAIN_CACHE,
     // MEMORIA_SQL_READER_CACHE).
     static CacheBounds default_cache_bounds() noexcept;
+    // msqld --no-sync: the OLTP and SWMR stores opened after it without
+    // fdatasync and FUA writes (SWMRParams::no_sync); a commit of rows only
+    // is published to the readers in memory, with no group commit's wait,
+    // its heads written by the next consistency point (the server's
+    // checkpoint). `points`: each commit a consistency point (no device
+    // flush), for readers of other threads, which open the points only. A
+    // commit is not durable: PostgreSQL's fsync = off. For measurements.
+    static void set_no_sync(bool on, bool points = false) noexcept;
     // Set on the database's thread, outside a statement; false: the store has
     // no caches (a memory store: its image is the database).
     Expected<bool> set_cache_bounds(const CacheBounds& bounds);
@@ -464,6 +586,11 @@ public:
     // PostgreSQL's transaction status: 'I' idle, 'T' in a transaction, 'E' in
     // a failed one (its statements refused until ROLLBACK).
     char transaction_status() const;
+    // A failed transaction holding nothing (CC2): its writes rolled back at
+    // the error and no savepoint to go back to, only its end left; a server
+    // serializing transactions lets the others go on (PostgreSQL releases a
+    // failed transaction's locks at the error).
+    bool transaction_released() const;
     // An error found outside the engine (a statement the caller could not
     // parse) in a transaction: aborts it, as the engine's own errors do
     // (PostgreSQL's 25P02 until ROLLBACK; review Q-R5). Outside one: nothing.
@@ -538,10 +665,18 @@ public:
         void set_client_query(std::string text) const;
         // Waiting for the database (a server's lock): pg_stat_activity shows the
         // session active, its query, wait_event Lock; after, the wait ended
-        // (not `acquired`: the statement failed, the session idle).
-        void set_waiting(bool on, bool acquired = true) const;
+        // (not `acquired`: the statement failed, the session idle). `holder`:
+        // the session holding it, the edge of the waits-for graph (CC2,
+        // docs/msqld-concurrency-design.md); called again when it changes.
+        void set_waiting(bool on, bool acquired = true, const Settings* holder = nullptr) const;
         // The session waits for a lock (the database's, the store's writer).
         bool waiting() const;
+        // CC2: the cycle of waits through this session's (PostgreSQL's 40P01
+        // DETAIL lines); empty: none.
+        std::string deadlock_cycle() const;
+        // The engine's registry of the database's sessions, and its OID.
+        std::shared_ptr<SessionRegistry> registry;
+        uint32_t database_oid{};
     };
     Settings settings() const;
     void set_settings(Settings s);
@@ -555,6 +690,35 @@ public:
     static void set_server_parameter(std::string_view name, std::string value);
     // SHOW name.
     Expected<std::string> show(std::string_view name) const;
+
+    // G7c: a server's login. The role of the name in this database (none: the
+    // bootstrap superuser, not a role), its LOGIN, password (a SCRAM-SHA-256
+    // verifier's text), VALID UNTIL past or not, CONNECTION LIMIT (-1: none).
+    struct LoginRole {
+        bool login{}, super{}, expired{};
+        std::optional<std::string> password;
+        int32_t connlimit{-1};
+    };
+    std::optional<LoginRole> login_role(std::string_view user) const;
+    // CL4: the user (a role) has the database's CONNECT privilege.
+    Expected<bool> may_connect(std::string_view user);
+    // The database's other live sessions of the user (CONNECTION LIMIT's count).
+    size_t sessions_of(std::string_view user) const;
+    // CL5 (docs/msqld-cluster-design.md): the database's attributes a login
+    // checks (ALLOW_CONNECTIONS, CONNECTION LIMIT) and its other live sessions.
+    struct LoginDatabase {
+        bool allow{true};
+        int32_t connlimit{-1};
+        size_t sessions{};
+    };
+    LoginDatabase login_database() const;
+    // CL6: pg_hba.conf's +role and samerole: `user` a member of `role`
+    // (directly or not, a superuser not implicitly); false: either no role.
+    bool role_member(std::string_view user, std::string_view role) const;
+    // The settings a login of `user` starts with, PostgreSQL's order (a later
+    // one wins): ALTER ROLE ALL SET's, ALTER DATABASE SET's, ALTER ROLE SET's,
+    // ALTER ROLE ... IN DATABASE SET's; the client's own parameters after them.
+    std::vector<std::pair<std::string, std::string>> login_settings(std::string_view user) const;
 
     // The session's prepared statements by name: PREPARE's, and the ones a
     // server adds for its protocol's named statements (Parse), one namespace
@@ -591,6 +755,7 @@ public:
 
 private:
     friend struct DatabaseAccess;
+    friend class Statement;
     explicit Database(std::shared_ptr<Engine> e): e_(std::move(e)) {}
     std::shared_ptr<Engine> e_;
 };

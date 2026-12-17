@@ -299,7 +299,7 @@ class Postgres:
 class Msqld:
     def __init__(self, msqld, role="postgres"):
         self.role = role
-        self.p = subprocess.Popen([msqld, "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([msqld, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.p.stdout.readline()
         self.port = line.split("127.0.0.1:")[1].split(",")[0]
 

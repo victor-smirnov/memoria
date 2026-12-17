@@ -166,6 +166,97 @@ TEST_CASE("sql arrays: compare is a total order and equal arrays hash equal", "[
     }
 }
 
+// G12 (docs/sql-pg-gaps-design.md): random shapes of the random arrays: a
+// split of the count into up to three dimensions, random lower bounds.
+static std::vector<Value> random_shaped(TypeId elem, TextPool& pool, uint32_t seed)
+{
+    std::mt19937 rnd(seed);
+    std::vector<Value> out;
+    for (const Value& a: random_arrays(elem, pool, seed)) {
+        const auto n = uint32_t(ArrayView::of(a.s)->size());
+        for (int k = 0; k < 3; k++) {
+            if (n == 0) {
+                out.push_back(a);
+                break;
+            }
+            ArrayShape sh;
+            uint32_t left = n;
+            const int want = 1 + int(rnd() % 3);
+            while (sh.ndim < want - 1) {
+                uint32_t d = 1;
+                for (uint32_t f = 2; f <= left; f++) {
+                    if (left % f == 0 && rnd() % 2) {
+                        d = f;
+                        break;
+                    }
+                }
+                sh.dims[sh.ndim++] = d;
+                left /= d;
+            }
+            sh.dims[sh.ndim++] = left;
+            for (int d = 0; d < sh.ndim; d++) sh.lbs[d] = int32_t(rnd() % 5) - 2;
+            out.push_back(Value::of_text(TypeId::array, pool.keep(reshape_array(a.s, sh))));
+        }
+    }
+    return out;
+}
+
+TEST_CASE("G12: shaped arrays: array_in(array_out(a)) = a, the shape kept", "[sql][array]")
+{
+    TextPool pool;
+    for (TypeId elem: {TypeId::int4, TypeId::text}) {
+        for (const Value& a: random_shaped(elem, pool, uint32_t(elem) * 13 + 5)) {
+            const auto text = format(a);
+            REQUIRE(text);
+            auto back = parse_value(*text, SqlType::array_of(SqlType{elem}), pool);
+            REQUIRE(back);
+            CHECK(compare(*back, a) == 0);
+            CHECK(ArrayView::of(back->s)->shape() == ArrayView::of(a.s)->shape());
+            CHECK(format(*back) == text);
+        }
+    }
+}
+
+TEST_CASE("G12: shaped arrays: compare is a total order, equal iff elements and shape, hash agrees", "[sql][array]")
+{
+    TextPool pool;
+    const auto as = random_shaped(TypeId::int4, pool, 77);
+    for (const auto& x: as) {
+        CHECK(compare(x, x) == 0);
+        for (const auto& y: as) {
+            const int c = compare(x, y);
+            CHECK(c == -compare(y, x));
+            if (c == 0) {
+                CHECK(hash(x) == hash(y));
+                CHECK(ArrayView::of(x.s)->shape() == ArrayView::of(y.s)->shape());
+            }
+            for (const auto& z: as) {
+                if (c <= 0 && compare(y, z) <= 0) CHECK(compare(x, z) <= 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("G12: shaped arrays: SQL laws", "[sql][array]")
+{
+    auto db = open_db();
+    // A whole slice is the array with lower bounds 1; a[i][j] is the slice's element.
+    CHECK(one(db, "SELECT a[0:1][5:6] = '{{1,2},{3,4}}', a[1][6], (a[1:1][6:6])[1][1] FROM (SELECT '[0:1][5:6]={{1,2},{3,4}}'::int[] a) s")
+          == "t|4|4");
+    // Assignment then read gives the value; the array grows in one dimension only.
+    CHECK(db.exec("DO $$ DECLARE a int[] := '[3:4]={1,2}'; BEGIN a[1] := 9; ASSERT a[1] = 9 AND array_dims(a) = '[1:4]' AND a[2] IS NULL; END $$"));
+    CHECK(state_of(db, "DO $$ DECLARE a int[] := '{{1,2}}'; BEGIN a[2][1] := 9; END $$") == "2202E");
+    // ARRAY[...] of arrays stacks them; array_agg of arrays too; unnest flattens.
+    CHECK(one(db, "SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] = '{{1,2},{3,4}}', array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(a)")
+          == "t|{{1,2},{3,4}}");
+    CHECK(all(db, "SELECT unnest('[0:1][0:1]={{1,2},{3,4}}'::int[])") == std::vector<std::string>{"1", "2", "3", "4"});
+    CHECK(state_of(db, "SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3])) v(a)") == "2202E");
+    // A table's column keeps the shape; INSERT of a slice places it.
+    CHECK(db.exec("CREATE TABLE sh(a int[])"));
+    CHECK(db.exec("INSERT INTO sh(a[2:3]) VALUES ('{7,8}')"));
+    CHECK(one(db, "SELECT a, array_lower(a, 1), to_json(a) FROM sh") == "[2:3]={7,8}|2|[7,8]");
+}
+
 TEST_CASE("sql arrays: literals, output, casts", "[sql][array]")
 {
     auto db = open_db();
@@ -174,7 +265,9 @@ TEST_CASE("sql arrays: literals, output, casts", "[sql][array]")
     CHECK(one(db, "SELECT ARRAY[1.5, 2]::numeric[], ARRAY[1,2]::text[], '{}'::int[], ARRAY[true,false]") == "{1.5,2}|{1,2}|{}|{t,f}");
     CHECK(one(db, "SELECT ARRAY[DATE '2026-12-05'], ARRAY['\\x0102'::bytea]") == "{2026-12-05}|{\"\\\\x0102\"}");
     CHECK(one(db, "SELECT '{1}'::_int8 || 2::int8, ARRAY['a'::varchar(3)] || 'b'::varchar") == "{1,2}|{a,b}");
-    CHECK(state_of(db, "SELECT '{{1,2},{3,4}}'::int[]") == "0A000");
+    CHECK(one(db, "SELECT '{{1,2},{3,4}}'::int[], '[0:1]={a,b}'::text[], '[2:2][-1:0]={{1,2}}'::int[]")
+          == "{{1,2},{3,4}}|[0:1]={a,b}|[2:2][-1:0]={{1,2}}");
+    CHECK(state_of(db, "SELECT '{{1,2},{3}}'::int[]") == "22P02");
     CHECK(state_of(db, "SELECT '{1,2'::int[]") == "22P02");
     CHECK(state_of(db, "SELECT '{a}'::int[]") == "22P02");
     CHECK(state_of(db, "CREATE TABLE z(a int[], b text[], r record)") == "42P16");   // a record is a pseudo-type (Q-R28), no column's

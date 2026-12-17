@@ -51,7 +51,8 @@ rm -f "$dir/demo.mdb"
 
 # psql's connection by the environment, as for any PostgreSQL server; the
 # demo's \! commands start psql the same way. No password: msqld without
-# --passwords trusts every user.
+# --passwords trusts a loopback address; the user `demo` is msqld's bootstrap
+# superuser (--superuser demo; another user that is no role is refused).
 export PGHOST=127.0.0.1 PGUSER=demo PGDATABASE=demo PGSSLMODE=disable PGCONNECT_TIMEOUT=10
 unset PGSERVICE PGPASSWORD PGOPTIONS
 export PATH="$(dirname "$psql"):$PATH"
@@ -60,7 +61,7 @@ msqld_pid=""
 start_msqld() {
     # Port 0: a free port; msqld's first line names it. The memory store: the
     # demo shows savepoints (an OLTP store, msqld's default, has none).
-    coproc MSQLD { exec "$msqld" --db "$dir/demo.mdb" --store memory --listen 127.0.0.1:0 2>>"$dir/msqld.log"; }
+    coproc MSQLD { exec "$msqld" --db "$dir/demo.mdb" --store memory --superuser demo --listen 127.0.0.1:0 2>>"$dir/msqld.log"; }
     msqld_pid=$MSQLD_PID
     local line
     read -r line <&"${MSQLD[0]}"

@@ -687,8 +687,8 @@ TEST_CASE("store_relations.datascope_session_shell_and_mcp", "[datascope][store]
     CHECK(tool("dump_block", R"({"store":"c","block_id":"1"})").second);
 }
 
-// An OLTP store (docs/oltp-store-design.md): one branch, the head only (no
-// history container), no block counters; the header slots say QUEUE and
+// An OLTP store (docs/oltp-store-design.md): one branch, the head and the
+// consistency point before it (no history container), no block counters; the header slots say QUEUE and
 // where the eviction queue is.
 TEST_CASE("store_relations.oltp_store", "[datascope][store]") {
     TempDir dir;
@@ -701,7 +701,12 @@ TEST_CASE("store_relations.oltp_store", "[datascope][store]") {
     CHECK(st[0] == std::vector<Value>{Value("oltp"), Value("CowLiteProfile"), Value(4096), Value(1), Value(0), Value(0)});
 
     auto head = text(b.store.committed.back().id);
-    CHECK(env.texts("SELECT snapshot_id FROM snapshots WHERE store_id = 's'") == std::set<std::string>{head});
+    // The head and the consistency point before it (CL2, docs/msqld-cluster-design.md:
+    // the store can roll back to it; the store's own, made by its creation or a close,
+    // when the fixture's commits made no other).
+    const auto snaps = env.texts("SELECT snapshot_id FROM snapshots WHERE store_id = 's'");
+    CHECK(snaps.size() == 2);
+    CHECK(snaps.count(head) == 1);
     CHECK(env.sql("SELECT name, head_snapshot_id FROM branches WHERE store_id = 's'") == Rows{{Value("main"), Value(head)}});
 
     std::map<std::string, std::int64_t> sizes;

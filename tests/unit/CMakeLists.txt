@@ -24,7 +24,7 @@ set_target_properties(MemoriaStoreFixture PROPERTIES COMPILE_FLAGS "${MEMORIA_CO
 target_link_libraries(MemoriaStoreFixture PUBLIC AppInit Stores Containers)
 
 if (NOT TARGET MemoriaPgWire)
-  list(REMOVE_ITEM UNIT_TEST_SOURCES pgwire_test.cpp)
+  list(REMOVE_ITEM UNIT_TEST_SOURCES pgwire_test.cpp pgwire_hba_test.cpp)
 endif()
 add_executable(memoria_unit_tests)
 target_sources(memoria_unit_tests PRIVATE ${UNIT_TEST_SOURCES})
@@ -60,6 +60,11 @@ catch_discover_tests(memoria_unit_tests
 # thread's) left out.
 add_test(NAME oltp.sql COMMAND memoria_unit_tests "[sql]~[savepoints]~[threads]")
 set_tests_properties(oltp.sql PROPERTIES TIMEOUT 1500 LABELS "oltp;unit" ENVIRONMENT "MEMORIA_SQL_STORE=oltp")
+
+# The same on a store of branches (docs/sql-branches-design.md, BR1): SWMR's
+# block counters, the database its branch main.
+add_test(NAME swmr.sql COMMAND memoria_unit_tests "[sql]~[savepoints]~[threads]")
+set_tests_properties(swmr.sql PROPERTIES TIMEOUT 1500 LABELS "branches;unit" ENVIRONMENT "MEMORIA_SQL_STORE=swmr")
 
 # The malloc replacement (docs/memory-design.md, step 2) in a program of its
 # own: once malloc has used the CPU heaps they stay started.

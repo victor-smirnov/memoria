@@ -8,5 +8,3 @@
 127   # EXPLAIN of a call in FROM: the function's scan, not its body inlined
 131
 137
-151   # ALTER TABLE ... ALTER COLUMN TYPE is not there
-152

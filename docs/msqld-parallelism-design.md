@@ -397,6 +397,11 @@ with epoch reclamation, and branches are replicated across domains.
     followed, follow, open. `release()` announces the snapshots in use only. The file's
     header is not trusted for the head: it may name a consistency point not published
     yet, or one rolled back; the published one is followed.
+  - **A store of branches** (SWMR's block counters, 2026-12-15, docs/sql-branches-design.md
+    5.0) has the same contexts: the hub publishes every branch's head at a point,
+    `open(branch)` opens one; an announcement is the exact set of sequences (the least is
+    still QUEUE's), and the COUNTERS writer's `prepare_eviction` keeps a snapshot announced
+    or published. A context's store reads no history container and no counters.
   - **Why it is safe.** A block is reused only past every announcement and the writer's
     own last consistency point: a head a context announced and every snapshot it keeps
     are read whole. A position reused was logged with the head's sequence at its release;
@@ -694,6 +699,36 @@ is waited for in `Storage`, commits are grouped. The memory store keeps `owner_`
 - **Admission.** Each worker caps the statements it runs at once. Above the cap, a statement
   waits in the session's queue, not inside the engine, so that thousands of sessions do not
   evict each other's blocks. IO depth per device stays the IO queue's (io-stack Q4).
+
+### P4's open problem: a durable commit waits for another session's writer (2026-12-17)
+
+Found by the CRM's tests (decline-reqinfo, offer-c5: 120 s hangs, then the client pool
+exhausted). A commit of rows only releases the branch's writer and waits in `wait_durable`;
+its flusher's `flush()` takes the store's `writer_mutex_`, held by any open writable
+snapshot. So a durable COMMIT waits for the end of another session's open write
+transaction, and when that session waits for something the first one holds until its
+COMMIT returns (a transaction's advisory lock), neither ends:
+
+1. A: BEGIN; `pg_advisory_xact_lock(k)`; INSERT; COMMIT: the store commit, the branch's
+   writer released, A waits to be durable.
+2. B: BEGIN; INSERT (the branch's writer, the store's writer snapshot); then
+   `pg_advisory_xact_lock(k)`: waits for A.
+3. A's flush waits for B's writer snapshot.
+
+The deadlock check sees advisory waits only. Not fixed: the ways out change the commit's
+contract (a transaction's locks released before it is durable, as PostgreSQL's
+synchronous_commit = off; a consistency point of the committed head while a writer is open;
+the writer held until durable, losing group commit). To be decided.
+
+`msqld --no-sync` (2026-12-17, for measurements; PostgreSQL's fsync = off) has no such
+wait: the stores are opened without fdatasync and FUA writes (`SWMRParams::no_sync`); a
+commit of rows only is made without a consistency point and its head published to the
+readers in memory (`durable_view`, as SWMRStore's own `open()` reads the history's head),
+the next consistency point (the server's checkpoint, `--checkpoint-interval`; DDL) writing
+the heads. The readers of other threads (`OLTPReaderHub`'s contexts) open the published
+consistency points only, a commit's blocks reaching the file at its `flush_data()`: on a
+server of several threads each commit is a consistency point (no device flush), made while
+the session still holds the writer. No commit is durable.
 
 ### P5's inventory and steps (2026-12-13, proposed)
 

@@ -24,12 +24,14 @@
 #include "external_sort.hpp"
 #include "gin.hpp"
 #include "pg_regex.hpp"
+#include <memoria/sql/range.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
 #include "relation.hpp"
 #include <memoria/fibers/fibers.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 #include <format>
@@ -100,6 +102,10 @@ struct AggState {
     Numeric nsum{};
     double fsum{};
     uint64_t usum{};    // Datalog's sum of integers: wrapping
+    // G9: sum and avg of intervals (PostgreSQL 17's interval_avg_accum): the
+    // finite ones' sum, the infinite ones counted.
+    Interval ivsum{};
+    int64_t pinf{}, ninf{};
     Value best;         // its bytes in best_buf (W1, M1: not the statement's pool)
     Row witness;        // dl_min, dl_max: the extremum's row's witnesses, their bytes in witness_buf
     std::unique_ptr<std::string> best_buf;
@@ -277,7 +283,14 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, TextPoo
     switch (a.fn) {
         case AggFn::sum:
         case AggFn::avg:
-            if (is_integer(v.type)) {
+            if (v.type == TypeId::interval) {
+                if (iv_noend(v.iv)) s.pinf++;
+                else if (iv_nobegin(v.iv)) s.ninf++;
+                else {
+                    LOGOS_TRY(s.ivsum, interval_plus(s.ivsum, v.iv));
+                }
+            }
+            else if (is_integer(v.type)) {
                 s.isum += v.i;
             }
             else if (is_float(v.type)) {
@@ -309,11 +322,12 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, TextPoo
             break;
         // PostgreSQL's numeric_larger and the others: of equal values the
         // later (Q-R31: max of 3 and 3.000 is 3.000).
+        // G15: a string's by the argument's collation.
         case AggFn::min:
-            if (s.best.null || compare(v, s.best) <= 0) s.best = hold(s.best_buf, v);
+            if (s.best.null || compare(v, s.best, a.arg->type.coll) <= 0) s.best = hold(s.best_buf, v);
             break;
         case AggFn::max:
-            if (s.best.null || compare(v, s.best) >= 0) s.best = hold(s.best_buf, v);
+            if (s.best.null || compare(v, s.best, a.arg->type.coll) >= 0) s.best = hold(s.best_buf, v);
             break;
         case AggFn::string_agg:
             // PostgreSQL's StringInfo bound, MaxAllocSize (Q-R8).
@@ -323,8 +337,37 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, TextPoo
             if (s.count > 1 && v2 && !v2->null) s.text.append(v2->s);
             s.text.append(v.s);
             break;
+        case AggFn::range_agg: {
+            // G14: the ranges, each a 4-byte length and its bytes; made a multirange at the end.
+            auto put = [&](std::string_view r) {
+                const auto n = uint32_t(r.size());
+                s.text.append(reinterpret_cast<const char*>(&n), 4);
+                s.text.append(r);
+            };
+            if (v.type == TypeId::range) put(v.s);
+            else {
+                for (auto r: multirange_ranges(v.s)) put(r);
+            }
+            if (s.text.size() > (size_t(1) << 30) - 1) {
+                return sql_error("54000", "out of memory: range_agg's result is larger than 1 GB");
+            }
+            break;
+        }
+        case AggFn::range_intersect_agg: {
+            if (s.count == 1) s.text.assign(v.s);
+            else if (v.type == TypeId::range) {
+                LOGOS_TRY(s.text, range_intersect(s.text, v.s));
+            }
+            else s.text = multirange_setop('*', s.text, v.s);
+            break;
+        }
         case AggFn::array_agg:
-            array_agg_push(s.text, a.type.elem, v, s.count);
+            if (a.arg && a.arg->type.id == TypeId::array) [[unlikely]] {   // G12: array_agg(anyarray)
+                LOGOS_TRY_VOID(array_agg_array_push(s.text, v));
+            }
+            else {
+                array_agg_push(s.text, a.type.elem, v, s.count);
+            }
             // SS4f: a value's bound, PostgreSQL's MaxAllocSize, as string_agg's.
             if (s.text.size() > (size_t(1) << 30) - 1) {
                 return sql_error("54000", "out of memory: array_agg's result is larger than 1 GB");
@@ -443,6 +486,21 @@ Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
         case AggFn::json_object_agg:
             if (!s.count) return Value::null_of(a.type.id);
             return json_agg_result(s.text, a.fn == AggFn::json_object_agg, a.json_flags & JsonAggUnique, a.type.id, pool, s.skipped);
+        case AggFn::range_agg: {
+            if (!s.count) return Value::null_of(a.type.id);
+            std::vector<std::string> rs;
+            for (size_t at = 0; at + 4 <= s.text.size();) {
+                uint32_t n;
+                std::memcpy(&n, s.text.data() + at, 4);
+                rs.emplace_back(s.text.substr(at + 4, n));
+                at += 4 + n;
+            }
+            const auto& d = range_desc(a.type.mod);
+            return Value::of_text(TypeId::multirange, pool.keep(make_multirange(d.subtype.id, d.discrete, rs)));
+        }
+        case AggFn::range_intersect_agg:
+            if (!s.count) return Value::null_of(a.type.id);
+            return Value::of_text(a.type.id, s.text);   // a view into the state, as string_agg's
         case AggFn::array_agg:
             if (!s.count) return Value::null_of(TypeId::array);
             return Value::of_text(TypeId::array, s.text);   // a view into the state, as string_agg's
@@ -460,6 +518,10 @@ Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
         case AggFn::sum: {
             if (!s.count) return Value::null_of(a.type.id);
             const TypeId at = a.arg->type.id;
+            if (at == TypeId::interval) {
+                if (s.pinf && s.ninf) return sql_error("22008", "interval out of range");
+                return Value::of_interval(s.pinf ? IV_NOEND : s.ninf ? IV_NOBEGIN : s.ivsum);
+            }
             if (is_integer(at)) {
                 if (a.type.id == TypeId::int8) {
                     if (s.isum > INT64_MAX || s.isum < INT64_MIN) return sql_error("22003", "bigint out of range");
@@ -474,6 +536,12 @@ Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
         case AggFn::avg: {
             if (!s.count) return Value::null_of(a.type.id);
             const TypeId at = a.arg->type.id;
+            if (at == TypeId::interval) {
+                if (s.pinf && s.ninf) return sql_error("22008", "interval out of range");
+                if (s.pinf || s.ninf) return Value::of_interval(s.pinf ? IV_NOEND : IV_NOBEGIN);
+                LOGOS_TRY(auto r, interval_div(s.ivsum, double(s.count)));
+                return Value::of_interval(r);
+            }
             if (is_float(at)) return Value::of_float(TypeId::float8, s.fsum / double(s.count));
             Numeric sum = s.nsum;
             if (is_integer(at)) {
@@ -536,6 +604,44 @@ Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir, bo
         }
         return std::optional<Value>{Value::of_float(TypeId::float8, t)};
     }
+    // H-R6: date, timestamp, timestamptz, interval and time keys (PostgreSQL's
+    // in_range_date_interval, in_range_timestamp_interval, ..._interval_interval,
+    // ..._time_interval): an infinite offset against an infinite key, every
+    // row; a date moved as its midnight's timestamp; a time's offset its time
+    // part only, unwrapped.
+    if (v.type == TypeId::date || v.type == TypeId::timestamp || v.type == TypeId::timestamptz) {
+        const int64_t base = v.type != TypeId::date ? v.i
+                             : v.i == DATE_NOBEGIN  ? TS_NOBEGIN
+                             : v.i == DATE_NOEND    ? TS_NOEND
+                                                    : v.i * USECS_PER_DAY;
+        if (iv_noend(n.iv) && (dir < 0 ? base == TS_NOEND : base == TS_NOBEGIN)) {
+            every = true;
+            return std::optional<Value>{};
+        }
+        Interval off = n.iv;
+        if (dir < 0) {
+            LOGOS_TRY(off, interval_neg(off));
+        }
+        LOGOS_TRY(auto r, timestamp_plus(base, off));
+        return std::optional<Value>{Value::of_int(v.type == TypeId::date ? TypeId::timestamp : v.type, r)};
+    }
+    if (v.type == TypeId::interval) {
+        if (iv_noend(n.iv) && (dir < 0 ? iv_noend(v.iv) : iv_nobegin(v.iv))) {
+            every = true;
+            return std::optional<Value>{};
+        }
+        Interval off = n.iv;
+        if (dir < 0) {
+            LOGOS_TRY(off, interval_neg(off));
+        }
+        LOGOS_TRY(auto r, interval_plus(v.iv, off));
+        return std::optional<Value>{Value::of_interval(r)};
+    }
+    if (v.type == TypeId::time) {
+        const __int128 t = __int128(v.i) + __int128(dir) * n.iv.us;
+        if (t > INT64_MAX) return std::optional<Value>{};
+        return std::optional<Value>{Value::of_int(TypeId::time, int64_t(t))};
+    }
     // An infinite key moved by an infinite offset against it: every row, as
     // a float's (Q-R33: NaN, no rows).
     if (v.n.is_inf() && n.n.is_inf() && (v.n.sign() > 0) != (dir > 0)) {
@@ -548,15 +654,20 @@ Expected<std::optional<Value>> moved(const Value& v, const Value& n, int dir, bo
     return std::optional<Value>{Value::of_numeric(*r)};
 }
 
-Expected<Value> frame_offset(const WinBound& b, Ctx& ctx, bool start)
+Expected<Value> frame_offset(const WinBound& b, Ctx& ctx, bool start, bool range, TypeId key)
 {
     LOGOS_TRY(auto v, eval(*b.n, RowRef{}, ctx));
     const char* which = start ? "starting" : "ending";
     if (v.null) {
         return sql_error("22004", std::format("frame {} offset must not be null", which));
     }
-    const bool neg = is_integer(v.type) ? v.i < 0 : is_float(v.type) ? v.f < 0 || std::isnan(v.f) : v.n.sign() < 0;
+    const bool neg = v.type == TypeId::interval ? (key == TypeId::time ? v.iv.us < 0 : interval_span(v.iv) < 0)
+                     : is_integer(v.type)       ? v.i < 0
+                     : is_float(v.type)         ? v.f < 0 || std::isnan(v.f)
+                                                : v.n.sign() < 0 || v.n.is_nan();
     if (neg) {
+        // H-R6: RANGE's is its in_range function's (PostgreSQL's in_range_*).
+        if (range) return sql_error("22013", "invalid preceding or following size in window function");
         return sql_error("22013", std::format("frame {} offset must not be negative", which));
     }
     return v;
@@ -571,11 +682,13 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
     const size_t np = ws.partition.size(), no = ws.order.size();
     const size_t a0 = np + no;   // the arguments' first column
     Value off_start, off_end;
+    const bool range = ws.mode == ast::FrameMode::range;
+    const TypeId key = range && !ws.order.empty() ? ws.order[0]->type.id : TypeId::unknown;
     if (ws.start.n) {
-        LOGOS_TRY(off_start, frame_offset(ws.start, ctx, true));
+        LOGOS_TRY(off_start, frame_offset(ws.start, ctx, true, range, key));
     }
     if (ws.end.n) {
-        LOGOS_TRY(off_end, frame_offset(ws.end, ctx, false));
+        LOGOS_TRY(off_end, frame_offset(ws.end, ctx, false, range, key));
     }
 
     auto same_cols = [&](uint32_t a, uint32_t b, size_t from, size_t to) {
@@ -646,6 +759,18 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
             if (!t) return size_t(sign > 0 ? hi : lo);
             // The first row past the bound: dir*cmp(key, t) > 0 (after) or >= 0.
             size_t a = lo, b = hi;
+            if (key.type == TypeId::date) [[unlikely]] {
+                // H-R6: a date against its moved midnight (a timestamp).
+                while (a < b) {
+                    const size_t mid = (a + b) / 2;
+                    const int64_t d = kv.cell(part[mid], np).i;
+                    const int64_t u = d == DATE_NOBEGIN ? TS_NOBEGIN : d == DATE_NOEND ? TS_NOEND : d * USECS_PER_DAY;
+                    const int c = dir * (u < t->i ? -1 : u > t->i);
+                    if (after ? c <= 0 : c < 0) a = mid + 1;
+                    else b = mid;
+                }
+                return a;
+            }
             while (a < b) {
                 const size_t mid = (a + b) / 2;
                 const int c = dir * compare(kv.cell(part[mid], np), *t);
@@ -686,8 +811,46 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
             return std::pair<size_t, size_t>{fs, std::max(fs, fe)};
         };
 
-        const bool running = ws.fn == WinFn::aggregate &&
+        const bool running = ws.fn == WinFn::aggregate && !ws.exclude &&
                              (ws.mode == ast::FrameMode::none || ws.start.kind == BoundKind::unbounded_preceding);
+        // G8: the frame's rows but the excluded ones (EXCLUDE CURRENT ROW: the
+        // row; GROUP: its peers; TIES: its peers but itself), in order: up to
+        // two spans and the row between them.
+        struct Pieces {
+            std::array<std::pair<size_t, size_t>, 3> p{};
+            size_t n{};
+            size_t size() const
+            {
+                size_t r = 0;
+                for (size_t i = 0; i < n; i++) r += p[i].second - p[i].first;
+                return r;
+            }
+            // The k-th row of them; k < size().
+            size_t at(size_t k) const
+            {
+                for (size_t i = 0; i < n; i++) {
+                    const size_t len = p[i].second - p[i].first;
+                    if (k < len) return p[i].first + k;
+                    k -= len;
+                }
+                return SIZE_MAX;
+            }
+        };
+        auto pieces = [&](size_t pos, std::pair<size_t, size_t> f) {
+            Pieces r;
+            if (!ws.exclude) {
+                r.p[r.n++] = f;
+                return r;
+            }
+            const size_t xs = ws.exclude == 'c' ? pos : gs[pos], xe = ws.exclude == 'c' ? pos + 1 : ge[pos];
+            auto add = [&](size_t a, size_t b) {
+                if (a < b) r.p[r.n++] = {a, b};
+            };
+            add(f.first, std::min(f.second, xs));
+            if (ws.exclude == 't' && pos >= f.first && pos < f.second) add(pos, pos + 1);
+            add(std::max(f.first, xe), f.second);
+            return r;
+        };
         st = AggState{};
         size_t added = 0;
         size_t ntile_from = SIZE_MAX;   // ntile's first row with a count
@@ -743,30 +906,56 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
                 case WinFn::first_value:
                 case WinFn::last_value:
                 case WinFn::nth_value: {
-                    LOGOS_TRY(auto f, frame(pos));
-                    size_t at = f.first;
-                    if (ws.fn == WinFn::last_value) at = f.second - 1;
+                    LOGOS_TRY(auto fr, frame(pos));
+                    const Pieces f = pieces(pos, fr);
+                    const size_t len = f.size();
+                    size_t k = 0;
+                    if (ws.fn == WinFn::last_value) k = len - 1;
                     if (ws.fn == WinFn::nth_value) {
-                        const Value k = arg(pos, 1);
-                        if (k.null) {
+                        const Value kv = arg(pos, 1);
+                        if (kv.null) {
                             r = Value::null_of(ws.type.id);
                             break;
                         }
-                        if (k.i <= 0) return sql_error("22016", "argument of nth_value must be greater than zero");
-                        at = f.first + size_t(k.i) - 1;
+                        if (kv.i <= 0) return sql_error("22016", "argument of nth_value must be greater than zero");
+                        k = size_t(kv.i) - 1;
                     }
-                    r = f.first < f.second && at < f.second ? own(arg(at, 0), ctx.pool) : Value::null_of(ws.type.id);
+                    r = len && k < len ? own(arg(f.at(k), 0), ctx.pool) : Value::null_of(ws.type.id);
                     break;
                 }
                 case WinFn::aggregate: {
                     LOGOS_TRY(auto f, frame(pos));
-                    if (!running) {
+                    if (ws.exclude) {
                         st = AggState{};
-                        added = f.first;
+                        const Pieces ps = pieces(pos, f);
+                        for (size_t i = 0; i < ps.n; i++) {
+                            for (size_t at = ps.p[i].first; at < ps.p[i].second; at++) {
+                                const Value v = ws.agg.arg ? arg(at, 0) : Value{};
+                                if (ws.agg.arg2) {   // H-R6: string_agg's, json_object_agg's
+                                    const Value v2 = arg(at, 1);
+                                    LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool, &v2));
+                                }
+                                else {
+                                    LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool));
+                                }
+                            }
+                        }
                     }
-                    for (; added < f.second; added++) {
-                        const Value v = ws.agg.arg ? arg(added, 0) : Value{};
-                        LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool));
+                    else {
+                        if (!running) {
+                            st = AggState{};
+                            added = f.first;
+                        }
+                        for (; added < f.second; added++) {
+                            const Value v = ws.agg.arg ? arg(added, 0) : Value{};
+                            if (ws.agg.arg2) {   // H-R6: string_agg's, json_object_agg's
+                                const Value v2 = arg(added, 1);
+                                LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool, &v2));
+                            }
+                            else {
+                                LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool));
+                            }
+                        }
                     }
                     // The result may view the state (array_agg's, string_agg's
                     // text), which grows and is reset: the row's own copy
@@ -1288,7 +1477,7 @@ static Expected<bool> run_distinct(Ctx& ctx, const Sink& sink, std::span<const S
         }
         if (spilling) {
             if (seen.find(k) >= 0) return true;
-            const size_t part = size_t(hash_values(k) >> (59 - 5 * depth)) & (PARTS - 1);
+            const size_t part = size_t(seen.hash(k) >> (59 - 5 * depth)) & (PARTS - 1);
             if (parts.empty()) parts.resize(PARTS);
             if (!parts[part]) {
                 LOGOS_TRY(parts[part], SpillFile::create(ctx.st));
@@ -1352,8 +1541,9 @@ static Expected<bool> run_setop(const Plan& p, Ctx& ctx, const Sink& sink,
     const RowCodec codec(p.types);
     std::string bytes;
     std::vector<std::optional<SpillFile>> rparts, lparts;
+    const std::vector<uint16_t> colls = nondet_colls(p.types);   // G15b
     auto spill = [&](std::vector<std::optional<SpillFile>>& parts, RowRef r) -> Expected<void> {
-        const size_t part = size_t(hash_values(r) >> (59 - 5 * depth)) & (PARTS - 1);
+        const size_t part = size_t(hash_values(r, colls) >> (59 - 5 * depth)) & (PARTS - 1);
         if (parts.empty()) parts.resize(PARTS);
         if (!parts[part]) {
             LOGOS_TRY(parts[part], SpillFile::create(ctx.st));
@@ -1364,7 +1554,7 @@ static Expected<bool> run_setop(const Plan& p, Ctx& ctx, const Sink& sink,
         (void)off;
         return {};
     };
-    auto part_of = [&](RowRef r) { return size_t(hash_values(r) >> (59 - 5 * depth)) & (PARTS - 1); };
+    auto part_of = [&](RowRef r) { return size_t(hash_values(r, colls) >> (59 - 5 * depth)) & (PARTS - 1); };
 
     // The right side's distinct rows and their counts.
     RowSet right(p.types);
@@ -1554,7 +1744,7 @@ static Expected<bool> run_aggregate(const Plan& p, Ctx& ctx, const Sink& sink,
         if (spilling) {
             const int64_t f = groups.find(key);
             if (f < 0) {
-                const size_t part = size_t(hash_values(key) >> (59 - 5 * depth)) & (PARTS - 1);
+                const size_t part = size_t(groups.hash(key) >> (59 - 5 * depth)) & (PARTS - 1);
                 if (parts.empty()) parts.resize(PARTS);
                 if (!parts[part]) {
                     LOGOS_TRY(parts[part], SpillFile::create(ctx.st));
@@ -1661,11 +1851,21 @@ static Expected<bool> run_aggregate(const Plan& p, Ctx& ctx, const Sink& sink,
         int64_t prev_group = -1;
         std::vector<Value> prev(dcells.size());
         std::vector<std::unique_ptr<std::string>> prev_buf(dcells.size());
+        // H-R10: a nondeterministic collation's argument: equal by it (the sort
+        // puts its equal values together), not by the bytes.
+        uint16_t nd_coll = 0;
+        if (spec.distinct && !spec.raw && spec.arg && collatable(spec.arg->type) && collate_nondeterministic(spec.arg->type.coll)) {
+            nd_coll = spec.arg->type.coll;
+        }
         LOGOS_TRY(bool m, ordered[a]->finish(nk + 3 + nraw, [&](RowRef cells) -> Expected<bool> {
             const int64_t g = cells[0].i;
             if (spec.distinct) {
                 bool dup = g == prev_group;
-                for (size_t i = 0; dup && i < dcells.size(); i++) dup = same(prev[i], cells[dcells[i]]);
+                for (size_t i = 0; dup && i < dcells.size(); i++) {
+                    const Value& x = prev[i];
+                    const Value& y = cells[dcells[i]];
+                    dup = nd_coll && !x.null && !y.null ? compare(x, y, nd_coll) == 0 : same(x, y);
+                }
                 if (dup) return true;
                 prev_group = g;
                 for (size_t i = 0; i < dcells.size(); i++) prev[i] = hold(prev_buf[i], cells[dcells[i]]);
@@ -1774,7 +1974,8 @@ static Expected<bool> run_sort(const Plan& p, Ctx& ctx, const Sink& sink, int64_
     std::vector<BExprP> extra;
     std::vector<ExternalSort::Key> skeys(k);
     for (size_t j = 0; j < k; j++) {
-        if (p.exprs[j]->kind == BK::column) {
+        // A column's cells, unless the key orders by another collation (G15: `b COLLATE "x"`).
+        if (p.exprs[j]->kind == BK::column && p.exprs[j]->type.coll == p.in->types[size_t(p.exprs[j]->index)].coll) {
             at[j] = size_t(p.exprs[j]->index);
         }
         else {
@@ -1822,7 +2023,7 @@ static Expected<bool> run_sort(const Plan& p, Ctx& ctx, const Sink& sink, int64_
                     before = a.null == bool(p.nulls_first[j]);
                     break;
                 }
-                if (const int c = compare(a, b); c != 0) {
+                if (const int c = compare(a, b, types[at[j]].coll); c != 0) {
                     before = p.desc[j] ? c > 0 : c < 0;
                     break;
                 }
@@ -1910,7 +2111,7 @@ static bool window_streams(const WinSpec& ws, Ctx& ctx, int64_t& lag_by)
             return true;
         }
         case WinFn::aggregate:
-            if (ws.start.kind != BoundKind::unbounded_preceding) return false;
+            if (ws.exclude || ws.start.kind != BoundKind::unbounded_preceding) return false;
             if (ws.mode == ast::FrameMode::none) return !ws.order.empty();
             return ws.end.kind == BoundKind::current;
         default:
@@ -2081,7 +2282,13 @@ static Expected<bool> window_stage(const Plan& p, Ctx& ctx, size_t k, ExternalSo
                 if (ws.agg.arg) {
                     LOGOS_TRY(v, eval(*ws.args[0], base.first(w), ctx));
                 }
-                LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool));
+                if (ws.agg.arg2) {   // H-R6: string_agg's, json_object_agg's
+                    LOGOS_TRY(Value v2, eval(*ws.args[1], base.first(w), ctx));
+                    LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool, &v2));
+                }
+                else {
+                    LOGOS_TRY_VOID(accumulate(ws.agg, st, v, ctx.pool));
+                }
                 if (peers) {
                     LOGOS_TRY(uint32_t n, group.append(base));
                     (void)n;
@@ -2176,11 +2383,12 @@ static Expected<bool> run_window(const Plan& p, Ctx& ctx, const Sink& sink,
     std::string bytes;
     Row key(common.size());
     uint32_t since_check = 0;
+    const std::vector<uint16_t> colls = nondet_colls(types_of(common));   // G15b
     auto spill = [&](RowRef r) -> Expected<void> {
         for (size_t i = 0; i < common.size(); i++) {
             LOGOS_TRY(key[i], eval(*common[i], r, ctx));
         }
-        const size_t part = size_t(hash_values(key) >> (59 - 5 * depth)) & (PARTS - 1);
+        const size_t part = size_t(hash_values(key, colls) >> (59 - 5 * depth)) & (PARTS - 1);
         if (!parts[part]) {
             LOGOS_TRY(parts[part], SpillFile::create(ctx.st));
         }
@@ -2432,7 +2640,9 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     bool equal = have;
                     for (size_t i = 0; i < p.exprs.size(); i++) {
                         LOGOS_TRY(key[i], eval(*p.exprs[i], r, ctx));
-                        equal = equal && same(key[i], last[i]);
+                        const uint16_t coll = p.exprs[i]->type.coll;
+                        equal = equal && (collate_nondeterministic(coll) && !key[i].null && !last[i].null
+                                              ? compare(key[i], last[i], coll) == 0 : same(key[i], last[i]));
                     }
                     if (equal) return true;
                     for (size_t i = 0; i < key.size(); i++) last[i] = hold(bufs[i], key[i]);
@@ -2894,8 +3104,21 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                         continue;
                     }
                     if (c.kind == SrfCall::Kind::regexp_matches) {
+                        pgre::CollationScope coll_scope(c.args.empty() ? uint16_t(0) : c.args[0]->type.coll);   // G15: the text's
                         LOGOS_TRY(auto rows, pgre::matches_rows(std::span<const Value>(a, c.args.size()), ctx));
                         g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
+                    if (c.kind == SrfCall::Kind::aclexplode) {
+                        const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::aclexplode && prev->args[0] == c.args[0]) {
+                            g.rows = gens[k - 1].rows;
+                        }
+                        else {
+                            LOGOS_TRY(auto rows, aclexplode_rows(a[0], ctx));
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        }
                         g.live = !g.rows->empty();
                         continue;
                     }
@@ -2986,6 +3209,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                                 break;
                             case SrfCall::Kind::none: break;
                             case SrfCall::Kind::regexp_matches:
+                            case SrfCall::Kind::aclexplode:
                             case SrfCall::Kind::user:
                             case SrfCall::Kind::json: {
                                 const auto& row = (*g.rows)[size_t(g.pos++)];

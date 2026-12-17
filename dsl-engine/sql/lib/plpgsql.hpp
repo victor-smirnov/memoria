@@ -54,6 +54,8 @@ struct Decl {
     bool not_null{};
     uint32_t not_null_pos{};
     std::optional<Text> def;       // DEFAULT, := or =
+    std::string collation;         // G15: its COLLATE (empty: none)
+    uint32_t collation_pos{};
     std::optional<Name> alias;     // ALIAS FOR name | $n
     bool cursor{};                 // a bound cursor (F6): its type refcursor, its value its name
     int cursor_scroll{};           // -1 NO SCROLL, 1 SCROLL, 0 neither

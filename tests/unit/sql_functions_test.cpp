@@ -245,6 +245,55 @@ TEST_CASE("sql functions: procedures and CALL", "[sql][fn]")
     exec(db, "ROLLBACK");
 }
 
+// G17 (docs/sql-pg-gaps-design.md): regprocedure's laws. Its text read back is
+// the same function; the text is qualified only when the search path would not
+// find the function by it; a procedure's OUT arguments are not in it.
+TEST_CASE("sql functions: regprocedure, to_regprocedure", "[sql][fn]")
+{
+    auto dbx = Database::open();
+    REQUIRE(dbx);
+    auto& db = *dbx;
+    exec(db, "CREATE SCHEMA s");
+    exec(db, "CREATE SCHEMA t2");
+    exec(db, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)");
+    exec(db, "CREATE FUNCTION s.f(a int) RETURNS int LANGUAGE sql AS 'SELECT a'");
+    exec(db, "CREATE FUNCTION s.f(a int, b text[]) RETURNS int LANGUAGE sql AS 'SELECT a'");
+    exec(db, "CREATE FUNCTION t2.f(a int) RETURNS int LANGUAGE sql AS 'SELECT a'");
+    exec(db, "CREATE FUNCTION \"Up\"(p posint, x anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    exec(db, "CREATE FUNCTION v(VARIADIC xs numeric[]) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    exec(db, "CREATE PROCEDURE pr(a int, OUT b int, INOUT c text) LANGUAGE sql AS 'SELECT 1, ''x'''");
+    CHECK(rows(db, "SELECT 's.f(int)'::regprocedure, 's.f(integer, text[])'::regprocedure, '\"Up\"(posint, anyelement)'::regprocedure")
+          == "s.f(integer)|s.f(integer,text[])|\"Up\"(posint,anyelement)");
+    CHECK(rows(db, "SELECT 'v(numeric[])'::regprocedure, 'pr(int, text)'::regprocedure, to_regprocedure('pr(int, int, text)')")
+          == "v(numeric[])|pr(integer,text)|null");
+    // Every function's text read back is the function.
+    CHECK(rows(db, "SELECT count(*), count(*) FILTER (WHERE to_regprocedure(oid::regprocedure::text) = oid) FROM pg_proc "
+                   "WHERE pronamespace <> 'pg_catalog'::regnamespace") == "6|6");
+    // Visible by the path: unqualified; the second of two of one signature: qualified.
+    exec(db, "SET search_path = s, t2, public");
+    CHECK(rows(db, "SELECT 'f(int)'::regprocedure, 't2.f(int)'::regprocedure, 'f(int, text[])'::regprocedure")
+          == "f(integer)|t2.f(integer)|f(integer,text[])");
+    CHECK(rows(db, "SELECT 'f(int)'::regprocedure = 's.f(int)'::regprocedure, 'f(int)'::regprocedure = 't2.f(int)'::regprocedure") == "t|f");
+    exec(db, "RESET search_path");
+    // Built-in input functions take a cstring.
+    CHECK(rows(db, "SELECT 'int4in(cstring)'::regprocedure, 'int4in(cstring)'::regprocedure::oid, to_regprocedure('int4in(int)')")
+          == "int4in(cstring)|42|null");
+    // NULL for no function and for a text that is not a signature; an error for a name too long.
+    CHECK(rows(db, "SELECT to_regprocedure('s.f(bigint)'), to_regprocedure('s.f'), to_regprocedure('s.f(int'), "
+                   "to_regprocedure('s.f(nosuch)'), to_regprocedure('nosuch.f()')") == "null|null|null|null|null");
+    CHECK(error_of(db, "SELECT to_regprocedure('a.b.c.f()')") == "42601: improper qualified name (too many dotted names): a.b.c.f");
+    CHECK(error_of(db, "SELECT 's.f(bigint)'::regprocedure") == "42883: function \"s.f(bigint)\" does not exist");
+    CHECK(error_of(db, "SELECT 's.f'::regprocedure") == "22P02: expected a left parenthesis");
+    CHECK(error_of(db, "SELECT 's.f(int'::regprocedure") == "22P02: expected a right parenthesis");
+    CHECK(error_of(db, "SELECT 's.f(nosuch)'::regprocedure") == "42704: type \"nosuch\" does not exist");
+    // A dropped function's OID: the number.
+    const std::string o = rows(db, "SELECT 's.f(int)'::regprocedure::oid");
+    exec(db, "DROP FUNCTION s.f(int)");
+    CHECK(rows(db, std::format("SELECT {}::regprocedure::text = '{}', to_regprocedure('s.f(int)')", o, o)) == "t|null");
+    CHECK(rows(db, "SELECT pg_typeof(to_regprocedure('v(numeric[])')), 0::regprocedure, ARRAY['v(numeric[])'::regprocedure]")
+          == "regprocedure|-|{v(numeric[])}");
+}
+
 TEST_CASE("sql functions: a reopen of a file store", "[sql][fn]")
 {
     for (auto kind: {StoreKind::memory, StoreKind::oltp}) {

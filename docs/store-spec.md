@@ -341,14 +341,17 @@ system_snapshot, removed_branch}, rooted in each superblock (store-wide, SB1).
 Invariants:
 
 - **HT1** Every snapshot the head's history container lists, and only those, is in the
-  history tree after an open (plus CP1 itself; QUEUE: CP1 only).
+  history tree after an open (plus CP1 itself; QUEUE: CP1, and CP2 when the other header
+  slot is sound, cluster CL2; a read context: CP1 only).
 - **HT2 parentage** The history is a tree; a snapshot's parent is the snapshot it began
   from (`branch_from`); eviction reparents children to the nearest non-evicted ancestor.
 - **HT3 branch head** A branch's head is its snapshot with no child on the same branch; a
   snapshot marked `removed_branch` is no branch's head. `main` always exists (BR1).
 - **HT4 head** `head_` is the last attached snapshot; `is_clean()` iff head = CP1.
-- **HT5 CP1/CP2** Attaching a CP snapshot shifts CP1 to CP2. QUEUE forgets CP2 at every
-  commit.
+- **HT5 CP1/CP2** Attaching a CP snapshot shifts CP1 to CP2, in both modes (cluster CL2,
+  docs/msqld-cluster-design.md, 2026-12-16: QUEUE forgot CP2 at every commit; a read
+  context's store still does). The store can then drop CP1 and open at CP2
+  (`SWMRParams::rollback_last_consistency_point()`, an in-doubt head's abort).
 - **HT6 transient** A transient snapshot lives while something holds it (SD1); a persistent
   one until removed (B13). A removal marks it transient in the writer's history container
   and in memory at commit.
@@ -547,7 +550,10 @@ Invariants:
   (no branches, persistent snapshots, clones or imports in QUEUE: refused, `UNSUPPORTED`
   message "An OLTP store ... has one branch").
 - **EQ2 R-durable + R-readers** An old entry S is released (freed in the map) only when S ≤
-  the oldest live sequence: min(head, CP1, every snapshot a reader uses).
+  the oldest live sequence: min(head, CP1, CP2 when there is one, every snapshot a reader
+  uses). CP2's term (cluster CL2) keeps everything CP2 reaches, its superblock included, until a
+  newer CP retires it, so the store can roll back to it; its cost is one CP interval's
+  freed blocks held longer (a synchronous store: one commit's).
 - **EQ3 young (Y1-Y3)** A committed block freed by S goes to the young entries iff it was
   committed after CP1 (in `born_since_cp_`); young entry S (after C) is released when the
   head is at S or later and no reader uses a snapshot in (C, S).
@@ -559,11 +565,18 @@ Invariants:
 - **EQ6 fits** The queue written at a CP fits its area (one entry per store block); a queue
   that does not fit is a broken invariant (the area is sized for every block).
 - **EQ7 open** After an open every loaded entry is old and at or before the CP opened; the
-  first commit releases them all; `young` is empty and `born_since_cp_` is empty.
+  first commit releases those at or before CP2 (all of them when there is no CP2); `young`
+  is empty and `born_since_cp_` is empty.
 - **EQ8 (Y5)** `open(id, true)` of a snapshot older than the oldest live sequence or than the
   last released young entry fails ("no longer readable").
-- **EQ9** QUEUE headers are always CLEAN; CP2 is never kept (a QUEUE store cannot roll back
-  to its previous CP).
+- **EQ9** QUEUE headers are always CLEAN; CP2 is kept (cluster CL2), so a QUEUE store rolls back
+  to its previous CP as a COUNTERS one does.
+- **TP1 two-phase prepare (cluster CL2, docs/msqld-cluster-design.md)** `store::internal::prepare_two_phase(writer, mark)` is a CP
+  whose parent is CP1 (CONFLICT otherwise) and whose header carries `mark`. An open of a
+  marked head asks `SWMRParams::resolve_in_doubt()`: keep (the head, its mark until the
+  next CP) or drop (as a rollback of the last CP); a writable open without one fails
+  (CONFLICT, "in doubt"); an inspection reads CP2 (an abort presumed). A superblock never
+  inherits the mark.
 
 ## A16. File growth and `max_file_size`
 
@@ -1657,6 +1670,8 @@ Store and fiber runtime:
   and then slot 1: a crash between opened the old store from slot 1 (over blocks a partition
   create had discarded). Both slots are zeroed, durable, first; a partition create zeroes them
   before its discard.
+- Cluster CL2 (2026-12-16): HT5's fix below made a QUEUE store unable to roll back to its previous CP,
+  an omission against COUNTERS; EQ2 now holds CP2's blocks, QUEUE keeps CP2, format 11.
 - HT5 (from the code): a QUEUE store's open read the other slot's snapshot superblock to make
   CP2, which QUEUE then drops; in QUEUE the queue released that block at the next CP and a
   commit may reuse it, so the open failed with CORRUPT_DATA. QUEUE skips CP2.
@@ -1846,7 +1861,8 @@ change of a law changes its row; a new test of a law adds itself here.
 | EQ5 | model/oltp_store_model_test.cpp: "model.store.oltp" | partial: by check() |
 | EQ7 | swmr_readahead_test.cpp: "OLTP copy_to() while a writer commits" | partial |
 | EQ8 | trim_test.cpp: "QUEUE: young blocks are released before the next consistency point" | |
-| EQ9 | store_relations_test.cpp: "store_relations.oltp_store" | partial |
+| EQ9 | store_relations_test.cpp: "store_relations.oltp_store"; swmr_rollback_cp_test.cpp: "CL2: a store rolls back its last consistency point" | |
+| TP1 | swmr_rollback_cp_test.cpp: "CL2: a two-phase prepare's head is in doubt until an open decides", "CL2: a two-phase prepare needs the last consistency point as its parent", "CL2: a second rollback in a row has nothing to return to" | |
 | FG1 | swmr_crash_test.cpp: "SWMR crash gate: a store that grows" | partial |
 | FG2 | model/swmr_growth_test.cpp: "model.store.growth.cow" | partial |
 | FG3 | swmr_misuse_test.cpp: "growth up to a small max_file_size"; swmr_misuse_test.cpp: "create() with file_size above max_file_size"; swmr_misuse_test.cpp: "file stores: a huge max_file_size is no bound" | partial: the step's clamp |

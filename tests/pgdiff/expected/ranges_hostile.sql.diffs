@@ -1,0 +1,4 @@
+# ranges_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R9).
+107    # COPY TO of a table with a primary key: rows in the key's order (PostgreSQL's in the heap's)
+162    # int4range @> a domain over int4: taken (PostgreSQL's polymorphic match refuses the domain)
+177    # UNION of int4range and numrange: "cannot be matched" without a position (PostgreSQL's "could not convert type numrange to int4range" at the right side)

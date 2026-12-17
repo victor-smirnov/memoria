@@ -36,6 +36,12 @@ public:
     // "<+10>-10"); 22023 for another.
     static Expected<TimeZone> parse(std::string_view text);
     static const TimeZone& utc();
+    // G9: AT TIME ZONE's zone (PostgreSQL's DecodeTimezoneName): an
+    // abbreviation (its offset near `local_us`), a zone's name, a POSIX zone
+    // ("+05:30": west); 22023 "time zone \"x\" not recognized" for another.
+    static Expected<TimeZone> named(std::string_view text, int64_t local_us);
+    // A fixed offset east of UTC, in seconds.
+    static TimeZone fixed(int32_t east);
 
     // As SHOW shows it: the database's spelling, or PostgreSQL's name of an
     // offset ("<+10>-10").

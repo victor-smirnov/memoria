@@ -780,6 +780,44 @@ TEST_CASE("sql: the transaction's status and a DML statement described before it
     CHECK(st->column(1).i == 7);
 }
 
+TEST_CASE("sql: an ON CONFLICT DO UPDATE's parameters described before it runs", "[sql]")
+{
+    // Prisma's upsert: parameters in DO UPDATE's SET and WHERE, after the
+    // VALUES' (PostgreSQL's ParameterDescription has all of them).
+    auto db = open_db();
+    exec(db, "CREATE TABLE u(k text PRIMARY KEY, v int, w int)");
+    auto st = db.prepare("INSERT INTO u VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v = $4, w = $5 "
+                         "WHERE u.k = $6 RETURNING v, w");
+    REQUIRE(st);
+    REQUIRE(st->param_count() == 6);
+    CHECK(st->param_type(3).id == TypeId::int4);
+    CHECK(st->param_type(4).id == TypeId::int4);
+    CHECK(st->param_type(5).id == TypeId::text);
+    CHECK(rows(db, "SELECT count(*) FROM u") == std::vector<std::string>{"0"});
+    for (int round = 0; round < 2; round++) {
+        REQUIRE(st->bind(1, Value::of_text(TypeId::unknown, "x")));
+        REQUIRE(st->bind(2, Value::of_int(TypeId::int4, 1)));
+        REQUIRE(st->bind(3, Value::of_int(TypeId::int4, 2)));
+        REQUIRE(st->bind(4, Value::of_int(TypeId::int4, 10)));
+        REQUIRE(st->bind(5, Value::of_int(TypeId::int4, 20)));
+        REQUIRE(st->bind(6, Value::of_text(TypeId::unknown, "x")));
+        auto r = st->step();
+        REQUIRE(r);
+        CHECK(*r);
+        CHECK(st->column(0).i == (round == 0 ? 1 : 10));
+        st->reset();
+    }
+    CHECK(rows(db, "SELECT k, v, w FROM u") == std::vector<std::string>{"x|10|20"});
+    // DO NOTHING and a parameter only in the WHERE.
+    auto nothing = db.prepare("INSERT INTO u VALUES ($1, 0, 0) ON CONFLICT DO NOTHING");
+    REQUIRE(nothing);
+    CHECK(nothing->param_count() == 1);
+    auto only_where = db.prepare("INSERT INTO u VALUES ('x', 0, 0) ON CONFLICT (k) DO UPDATE SET v = 0 WHERE u.w > $1");
+    REQUIRE(only_where);
+    REQUIRE(only_where->param_count() == 1);
+    CHECK(only_where->param_type(0).id == TypeId::int4);
+}
+
 TEST_CASE("sql: a parameter's bytes are copied when it is bound", "[sql]")
 {
     auto db = open_db();
@@ -1034,6 +1072,46 @@ TEST_CASE("sql: a CHECK after a rename and keys' names, reopened", "[sql]")
     std::filesystem::remove(path);
 }
 
+// G11 (docs/sql-pg-gaps-design.md): a materialized view's query, its
+// populated flag and its readers' links are the catalog's: kept across a
+// reopen; a rename of a relation it reads rewrites its query; a rolled back
+// REFRESH ... WITH NO DATA leaves it populated.
+TEST_CASE("sql: materialized views, reopened", "[sql]")
+{
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+                             std::format("/sql_test_g11_{}.mdb", ::getpid());
+    std::filesystem::remove(path);
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        exec(db, "CREATE TABLE mb(a int); INSERT INTO mb VALUES (1), (2)");
+        exec(db, "CREATE MATERIALIZED VIEW mm AS SELECT sum(a) AS s FROM mb");
+        exec(db, "CREATE MATERIALIZED VIEW mn AS SELECT a FROM mb WITH NO DATA");
+        exec(db, "ALTER TABLE mb RENAME TO mb2; INSERT INTO mb2 VALUES (3)");
+        exec(db, "BEGIN; REFRESH MATERIALIZED VIEW mm WITH NO DATA; ROLLBACK");
+        CHECK(rows(db, "SELECT s FROM mm") == std::vector<std::string>{"3"});
+        exec(db, "CHECKPOINT");
+    }
+    {
+        auto o = Database::open(path);
+        REQUIRE(o);
+        auto db = std::move(*o);
+        CHECK(rows(db, "SELECT s FROM mm") == std::vector<std::string>{"3"});
+        CHECK(error_of(db, "SELECT * FROM mn").first == "55000");
+        exec(db, "REFRESH MATERIALIZED VIEW mm; REFRESH MATERIALIZED VIEW mn");
+        CHECK(rows(db, "SELECT s FROM mm") == std::vector<std::string>{"6"});
+        CHECK(rows(db, "SELECT count(*) FROM mn") == std::vector<std::string>{"3"});
+        CHECK(rows(db, "SELECT relname, relkind, relispopulated FROM pg_class WHERE relname IN ('mm', 'mn') ORDER BY 1") ==
+              std::vector<std::string>{"mm|m|t", "mn|m|t"});
+        CHECK(error_of(db, "DROP TABLE mb2").first == "2BP01");
+        CHECK(error_of(db, "INSERT INTO mm VALUES (1)").first == "42809");
+        exec(db, "DROP TABLE mb2 CASCADE");
+        CHECK(rows(db, "SELECT count(*) FROM pg_class WHERE relkind = 'm'") == std::vector<std::string>{"0"});
+    }
+    std::filesystem::remove(path);
+}
+
 // P1 step 2b (docs/msqld-parallelism-design.md): a rollback goes back to the
 // committed catalog, not to the store's objects read again. A table's
 // large-value table, made in a transaction rolled back, is forgotten with it
@@ -1111,7 +1189,8 @@ TEST_CASE("sql: sessions of one database (P1 step 2c)", "[sql]")
     CHECK(rows(b, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "2", "3", "4"});
 
     // A block that read, then writes after another's commit: it writes on the
-    // head, the other's rows kept; after another's DDL: 40001.
+    // head, the other's rows kept; after another's DDL: the head's catalog
+    // taken, the statement bound again (CC7, docs/msqld-concurrency-design.md).
     exec(b, "BEGIN");
     CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"4"});
     exec(a, "INSERT INTO t VALUES (5)");
@@ -1120,7 +1199,21 @@ TEST_CASE("sql: sessions of one database (P1 step 2c)", "[sql]")
     exec(b, "BEGIN");
     CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
     exec(a, "CREATE TABLE w(q int)");
+    exec(b, "INSERT INTO t VALUES (7)");
+    CHECK(rows(b, "SELECT count(*) FROM w") == std::vector<std::string>{"0"});
+    exec(b, "ROLLBACK");
+    // A transaction that changed its own catalog (a temporary table) can
+    // not take another's: 40001.
+    exec(b, "BEGIN; CREATE TEMP TABLE tt_cc7(z int)");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+    exec(a, "ALTER TABLE w ADD COLUMN r int");
     CHECK(error_of(b, "INSERT INTO t VALUES (7)").first == "40001");
+    exec(b, "ROLLBACK");
+    // READ WRITE: the writer from the BEGIN; the other's write waits for it
+    // (one thread here: the wait is a deadlock, as above).
+    exec(b, "BEGIN READ WRITE");
+    CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+    CHECK(error_of(a, "INSERT INTO t VALUES (8)").first == "40P01");
     exec(b, "ROLLBACK");
     exec(a, "DROP TABLE w; DELETE FROM t WHERE x > 4");
     CHECK(rows(b, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "2", "3", "4"});
@@ -1223,7 +1316,7 @@ TEST_CASE("sql: a session's user or search path changed is no change of the cata
         auto o = Database::open();
         REQUIRE(o);
         auto a = std::move(*o);
-        exec(a, "CREATE TABLE t(k int)");
+        exec(a, "CREATE TABLE t(k int); CREATE ROLE bob; GRANT SELECT, INSERT ON t TO bob");   // G7: bob a role with rights
         auto b = a.session();
         exec(b, "BEGIN");
         CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"0"});

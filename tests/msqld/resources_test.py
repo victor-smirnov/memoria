@@ -56,7 +56,7 @@ def start(name, args, limits=()):
     def pre():
         for r, v in limits:
             resource.setrlimit(r, (v, v))
-    p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", "--data", os.path.join(WORK, name), *args], stdout=subprocess.PIPE,
+    p = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--data", os.path.join(WORK, name), *args], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=dict(os.environ, TMPDIR=WORK), preexec_fn=pre)
     return p, int(p.stdout.readline().split("127.0.0.1:")[1].split(",")[0])
 

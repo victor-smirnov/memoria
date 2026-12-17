@@ -264,14 +264,14 @@ TEST_CASE("sql foreign keys: the DDL's errors", "[sql][fk]")
     CHECK(error_of(db, "CREATE TABLE c (id int, x int, FOREIGN KEY (id) REFERENCES p ON DELETE SET NULL (x))") ==
           "42P10: column \"x\" referenced in ON DELETE SET action must be part of foreign key");
     exec(db, "CREATE TABLE c (id int REFERENCES p DEFERRABLE)");
-    CHECK(error_of(db, "ALTER TABLE c ADD UNIQUE (id) NOT VALID") ==
-          "0A000: NOT VALID is only supported for foreign key and check constraints");
-    CHECK(error_of(db, "ALTER TABLE c ADD CHECK (id > 0)") ==
-          "0A000: ALTER TABLE ADD PRIMARY KEY, UNIQUE or CHECK is not supported yet: use CREATE UNIQUE INDEX");
+    CHECK(error_of(db, "ALTER TABLE c ADD UNIQUE (id) NOT VALID") == "0A000: UNIQUE constraints cannot be marked NOT VALID");
+    CHECK(error_of(db, "ALTER TABLE c ADD PRIMARY KEY (id) NOT VALID") == "0A000: PRIMARY KEY constraints cannot be marked NOT VALID");
     CHECK(error_of(db, "ALTER TABLE c DROP CONSTRAINT nope") == "42704: constraint \"nope\" of relation \"c\" does not exist");
     CHECK(error_of(db, "ALTER TABLE c VALIDATE CONSTRAINT nope") == "42704: constraint \"nope\" of relation \"c\" does not exist");
     CHECK(error_of(db, "ALTER TABLE p DROP CONSTRAINT p_pkey") ==
-          "0A000: ALTER TABLE DROP CONSTRAINT of a key is not supported yet");
+          "2BP01: cannot drop constraint p_pkey on table p because other objects depend on it\n"
+          "DETAIL: constraint c_id_fkey on table c depends on index p_pkey\n"
+          "HINT: Use DROP ... CASCADE to drop the dependent objects too.");
 }
 
 TEST_CASE("sql foreign keys: ALTER TABLE ADD, NOT VALID, VALIDATE, DROP", "[sql][fk]")

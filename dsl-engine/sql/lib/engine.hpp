@@ -24,6 +24,9 @@
 #include <atomic>
 #include <mutex>
 #include <memoria/sql/ast.hpp>
+#include <memoria/sql/acl.hpp>
+#include <memoria/sql/collation.hpp>
+#include <memoria/sql/record.hpp>
 #include <memoria/sql/database.hpp>
 #include <memoria/sql/timezone.hpp>
 #include <memoria/sql/value.hpp>
@@ -35,6 +38,7 @@
 #include <functional>
 #include <set>
 #include <map>
+#include <chrono>
 #include <optional>
 #include <memory>
 #include <span>
@@ -43,6 +47,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+namespace memoria { class UUID; }
 
 namespace memoria::sql {
 namespace plpgsql {
@@ -64,7 +70,37 @@ Expected<void> check_regex(std::string_view pattern, int cflags);
 // The type a name gives, its modifiers checked as PostgreSQL's typmodin
 // (numeric(p, s): 1 <= p <= 1000, -1000 <= s <= 1000; a length at least 1):
 // 22023; an unknown name 42704.
-Expected<SqlType> type_named(const ast::TypeName& t);
+// G3 (docs/sql-pg-gaps-design.md): a name that is no built-in type is the
+// scope's (the catalog's user types; null: none).
+struct UserType;
+struct TypeScope {
+    // `schema` empty: by the search path.
+    virtual std::optional<SqlType> user_type(std::string_view schema, std::string_view name) const = 0;
+    // G3b: the user type's definition (a domain's), null when none.
+    virtual std::shared_ptr<const UserType> user_type_def(std::string_view schema, std::string_view name) const = 0;
+    virtual std::shared_ptr<const UserType> user_type_by_rid(uint64_t rid) const = 0;
+    // G15: a user collation's id (CREATE COLLATION's), none when there is none.
+    virtual std::optional<uint16_t> user_collation(std::string_view, std::string_view) const { return std::nullopt; }
+protected:
+    ~TypeScope() = default;
+};
+Expected<SqlType> type_named(const ast::TypeName& t, const TypeScope* scope = nullptr);
+// G15: a collation by its name ("schema.name" qualified; pg_catalog's the
+// built-ins, a user one's by the scope); 42704 when there is none.
+Expected<uint16_t> collation_named(std::string_view name, const TypeScope* scope = nullptr);
+// G15: a user collation (CREATE COLLATION's): its registry id, its canonical SQL.
+struct UserCollation {
+    std::string name;
+    uint64_t schema{};
+    uint64_t oid{};        // the object's RID
+    uint16_t id{};         // the registry's (SqlType::coll)
+    std::string sql;       // its CREATE COLLATION, canonical (collation_sql)
+};
+// The description a canonical CREATE COLLATION gives (not checked: the
+// catalog's).
+CollationDesc collation_of_stmt(const ast::Stmt& s);
+// G3b: the domain a type's name names (not an array's), or null.
+std::shared_ptr<const UserType> domain_named(const ast::TypeName& t, const TypeScope* scope);
 
 // PostgreSQL's check_stack_depth (Q-R9: a query of 1000 nested parentheses,
 // or 20000 `1+`, overflowed a server fiber's stack and killed the server).
@@ -137,6 +173,11 @@ RegexThreadState suspend_regex_state() noexcept;
 void resume_regex_state(RegexThreadState&& s) noexcept;
 }
 
+// Database::set_no_sync: the process's setting (storage.cpp).
+void set_store_no_sync(bool on, bool points) noexcept;
+bool store_no_sync() noexcept;
+bool store_no_sync_points() noexcept;
+
 class StackSuspend {
 public:
     StackSuspend() noexcept;
@@ -150,6 +191,7 @@ private:
     Storage* storage_;
     int float_digits_;
     bool locked_;
+    bool foreign_{};   // H-R13: another fiber's statement owns the thread's state: nothing set aside
     pgre_raw::RegexThreadState regex_;
 };
 std::pair<const Session*, Storage*> session_scope_state() noexcept;
@@ -168,6 +210,15 @@ Error repositioned(Error&& e, uint32_t pos);
 // The error with a CONTEXT line added after its own (PostgreSQL's error context
 // stack, innermost first); its position dropped.
 Error with_context(Error&& e, std::string_view context);
+// G5 (F59): the CONTEXT with an inlined SQL function's provisional lines
+// (\x03 first: kept until the call's arguments are known to be constants;
+// sql_context drops them), and the error with another CONTEXT.
+std::string sql_context_raw(const Error& e);
+Error with_context_replaced(Error&& e, std::string_view context);
+// F14: the error with its object's fields (ErrorObject's). A domain's: its
+// schema and name from its shown name (qualified outside public).
+Unexpected about(Unexpected&& e, const ErrorObject& o);
+ErrorObject domain_object(std::string_view shown, std::string_view constraint = {});
 // A nested statement's error placed in its text (`shift` bytes before the
 // position's start): the text as its internal query, the position as its
 // internal position, no position of the outer statement. None placed: as it is.
@@ -175,6 +226,8 @@ Error with_query(Error&& e, std::string_view query, int shift = 0);
 // An error PostgreSQL reports with no position (a function's, run while the
 // plan is made: a cast of a constant): with_position adds none to it.
 Error unplaced(Error&& e);
+// G2: e with no position, whatever it had (an error of another statement's text).
+Error placeless(Error&& e);
 
 // ---- the catalog
 
@@ -182,6 +235,10 @@ struct Column {
     std::string name;
     SqlType type;
     bool not_null{};
+    // H-R2: its NOT NULL constraint's name, PostgreSQL's chosen when the
+    // column became NOT NULL (its table's name then: a renamed table's keep
+    // theirs); given by name_not_nulls at each step of the table's replay.
+    std::string nn_name;
     ast::ExprP default_;
     // PostgreSQL's attnum: given when the column is made, kept when columns
     // before it are dropped (Q-R19: the later columns moved down, a client
@@ -191,6 +248,23 @@ struct Column {
     // SQ3: an identity column, GENERATED ALWAYS ('a') | BY DEFAULT ('d'); its
     // default (nextval of its sequence) is internal, never shown.
     char identity{};
+    // G3b: its domain (the type object's RID; 0: none): `type` is the domain's
+    // base type, its constraints checked with the table's. `domain_default`:
+    // default_ is the domain's (not shown as the column's).
+    uint64_t domain{};
+    bool domain_default{};
+    // H-R3: an array of a domain (`pos[]`): the domain's RID, its elements
+    // checked (`type` the base type's array; `domain` 0).
+    uint64_t domain_elem{};
+    // G4: GENERATED ALWAYS AS (expr): its value computed from the row's others
+    // at each write ('s' STORED, 'v' VIRTUAL: stored here too, shown as written).
+    ast::ExprP generated;
+    char gen_kind{};
+    // H-R4: when its expression's dependencies were recorded (pg_depend's
+    // order, ATPrepAlterColumnType's first): the CREATE's in column order,
+    // then ADD COLUMN, SET EXPRESSION, its own ALTER TYPE. A load's replay
+    // gives the same numbers.
+    uint32_t gen_seq{};
 };
 
 struct UniqueKey {
@@ -276,6 +350,19 @@ struct Trigger {
     bool fires(bool replica) const noexcept { return enabled == 'A' || enabled == (replica ? 'R' : 'O'); }
 };
 
+// G16 (docs/sql-pg-gaps-design.md): a row security policy (pg_policy's row).
+struct Policy {
+    std::string name;
+    uint64_t oid{};                    // its object in the catalog
+    char cmd{'*'};                     // polcmd: '*' ALL, 'r' SELECT, 'a' INSERT, 'w' UPDATE, 'd' DELETE
+    bool permissive{true};
+    std::vector<uint64_t> roles;       // the roles' RIDs; 0 PUBLIC
+    std::string using_, check;         // USING's, WITH CHECK's expressions as written; empty: none
+    std::vector<uint64_t> refs;        // the relations its expressions read (but its table): it depends on them
+    ast::ExprP using_expr, check_expr; // parsed
+    bool applies_to(char c) const noexcept { return cmd == '*' || cmd == c; }
+};
+
 struct Table {
     std::string name;
     uint64_t schema{};                 // its schema's OID
@@ -284,10 +371,16 @@ struct Table {
     struct Check {
         std::string name;
         ast::ExprP expr;              // over the table's row, bound per statement
+        bool validated{true};         // G2: ADD ... NOT VALID's false until VALIDATE CONSTRAINT
     };
     std::vector<Check> checks;        // CHECK constraints (docs 6.6)
     std::vector<ForeignKey> fkeys;     // FK1: its foreign keys (objects of their own)
     std::vector<Trigger> triggers;     // F5: its triggers, by name
+    std::vector<Policy> policies;      // G16: its row security policies, by name
+    bool rls{}, rls_force{};           // G16: relrowsecurity, relforcerowsecurity (its SQL's ALTERs)
+    // H-R7: its storage parameters as written (pg_class.reloptions; CREATE
+    // TABLE's WITH, its SQL's ALTER TABLE SET / RESET).
+    std::vector<std::pair<std::string, std::string>> reloptions;
     uint64_t ctr{};                    // the heap's container number
     uint64_t oid{};                    // its object in the catalog (T7)
     RowEstimate size_hint{1};          // the planner's estimate of the rows, plus 1 (a heap's next RID at the load, counted since; the sessions' together, P2); never a RID (P1)
@@ -298,7 +391,14 @@ struct Table {
     // the next one's attnum is natts + 1. Derived from the table's SQL (its
     // CREATE and ALTERs replayed), not stored.
     int16_t natts{};
+    // G11 (docs/sql-pg-gaps-design.md): a materialized view's query, its
+    // relations qualified (empty: a table), parsed; populated (relispopulated).
+    std::string mv_sql;
+    ast::QueryP mv_query;
+    bool populated{true};
 
+    bool matview() const noexcept { return !mv_sql.empty(); }
+    bool unlogged{};                   // H-R8: CREATE UNLOGGED TABLE (pg_class.relpersistence 'u'; its SQL's)
     int find(std::string_view col) const noexcept;
 };
 
@@ -346,7 +446,45 @@ struct Index {
     // (a T3 string) and the RID's.
     bool gin{};
     std::string opclass;     // gin's: jsonb_ops, jsonb_path_ops, array_ops
+    // H-R7: a btree key's operator class as written (text_pattern_ops, ...;
+    // empty: the default), by key; none: all defaults.
+    std::vector<std::string> opclasses;
+    // G10 (docs/sql-pg-gaps-design.md): its keys' expressions, parallel to
+    // `cols` (an expression's column -1; none: no expression), its keys'
+    // options (indoption: 1 DESC, 2 NULLS FIRST), its predicate (a partial
+    // index), its storage parameters (name, value).
+    std::vector<ast::ExprP> exprs;
+    std::vector<int16_t> options;
+    ast::ExprP where;
+    std::vector<std::pair<std::string, std::string>> reloptions;
+    // H-R7: NULLS NOT DISTINCT: a key with NULLs a value like another (a
+    // derived index's check, unique_check's).
+    bool nulls_not_distinct{};
+    // Its keys are computed (an expression, a predicate): index_keys'.
+    bool derived() const noexcept
+    {
+        if (where || nulls_not_distinct) return true;
+        for (const auto& e: exprs) {
+            if (e) return true;
+        }
+        return false;
+    }
 };
+
+// G10: an object's comments: (kind, key): text (Storage::set_comment).
+using ObjectComments = std::map<std::pair<char, std::string>, std::string>;
+
+class Storage;
+class TextPool;
+// G10: a derived index's key of a row of its table (database.cpp): false when
+// the row has no entry (its predicate not true).
+Expected<bool> index_keys(Storage& st, const Table& t, const Index& ix, const Row& row, Row& vals, TextPool& pool);
+// G10: an index's keys as SQL ("lower(s), b"), its columns by name.
+std::string index_key_names(const Index& ix, const Table& t);
+// G10: CREATE INDEX's text of an index, as the catalog keeps it.
+std::string index_sql(const Index& ix, const Table& t, std::string_view schema);
+// G10: an expression's text as pg_get_expr's (catalog_relations.cpp).
+std::string expr_sql_text(const ast::Expr& e);
 
 // A table's GIN index, as the planner and the writes see it.
 struct GinIndex {
@@ -359,6 +497,183 @@ struct GinIndex {
 // Columns that can have an index container: any (T3: every type has ordered bytes).
 bool indexable(const Table& t, const std::vector<int>& cols);
 
+// A user type (docs/sql-pg-gaps-design.md, G3): the catalog's object of kind
+// "type", its SQL its CREATE TYPE and the ALTER TYPEs since (replayed at a load).
+struct UserType {
+    std::string name;
+    uint64_t schema{};               // its schema's OID
+    uint64_t oid{};                  // the object's RID
+    std::string sql;
+    char kind{'e'};                  // 'e' an enum, 'd' a domain, 'c' a composite, 'r' a range (G14)
+    std::string shown;               // as format_type shows it (qualified outside public; made with `mod`)
+    // An enum's labels: order keys and labels, in their order.
+    std::vector<std::pair<int64_t, std::string>> labels;
+    // H-R3: in memory only. An enum made by this transaction (`fresh`): its new
+    // labels usable at once; else the labels it added (`pending`) are not
+    // until the commit (pending_enums_committed clears both).
+    bool fresh{};
+    std::set<std::string> pending;
+    // Its SqlType's (an enum's description: memoria/sql/enum.hpp), made when
+    // the catalog has its OIDs (Storage::create_type, the load).
+    int32_t mod{-1};
+    // A domain's (G3b): its base type (a domain's base: that domain's base,
+    // `parent` that domain's RID), NOT NULL, default, checks over VALUE.
+    SqlType base;
+    ast::TypeName base_name;         // as written (a domain's: that domain's name)
+    uint64_t parent{};
+    bool not_null{};
+    ast::ExprP default_;
+    struct Check {
+        std::string name;
+        ast::ExprP expr;
+        bool validated{true};
+    };
+    std::vector<Check> checks;
+    // A composite's (G3c): its attributes (their types resolved), a domain's
+    // RID where one is a domain's; `mod` its record shape (named by it).
+    std::vector<RecordField> attrs;
+    std::vector<uint64_t> attr_domains;
+    // A range's (G14): its subtype in `base`; its multirange's name, that
+    // name's schema as written (empty: the range's) and its OID.
+    std::string mr_name;
+    std::string mr_schema_name;
+    uint64_t mr_schema{};
+
+    SqlType type() const noexcept
+    {
+        if (kind == 'd') return base;
+        if (kind == 'r') return SqlType{TypeId::range, mod};
+        return SqlType{kind == 'c' ? TypeId::record : TypeId::enum_, mod};
+    }
+    // The type a name of it names: a range's multirange by that name.
+    SqlType type_named(std::string_view n) const noexcept
+    {
+        if (kind == 'r' && n == mr_name && n != name) return SqlType{TypeId::multirange, mod};
+        return type();
+    }
+};
+// G3: a type's definition from its CREATE TYPE and an ALTER TYPE applied to it
+// (when it runs, when the catalog is read). The SQL appended to u.sql.
+struct TypeScope;
+Expected<std::shared_ptr<UserType>> user_type_of(const ast::Stmt& create, const TypeScope* scope);
+// `scope`: the types an ADD / ALTER ATTRIBUTE names (H-R3); `skipped`: DROP
+// ATTRIBUTE IF EXISTS's missing names.
+Expected<void> apply_alter_type(UserType& u, const ast::Stmt& s, const TypeScope* scope = nullptr,
+                                std::vector<std::string>* skipped = nullptr);
+
+// G7b2: a privilege a statement needs: of a relation ('r' a table or view,
+// 's' a sequence), a function ('f'), a schema ('n'), the database ('d');
+// `privs` all of them, as the current user or (`as`) a view's owner. A
+// relation's SELECT: of the columns read (`read`, by their index; none read:
+// any column's), INSERT's and UPDATE's of the columns written (attnums).
+struct PermNeed {
+    uint64_t rid{};
+    char kind{'r'};
+    std::string what;
+    std::string name;
+    uint32_t privs{};
+    std::shared_ptr<std::vector<uint8_t>> read;
+    std::shared_ptr<const Table> table;
+    std::vector<int16_t> inserted;
+    std::vector<int16_t> updated;
+    std::optional<uint64_t> as;
+    uint32_t pos{};   // a schema's USAGE: the name's position (its error's)
+};
+
+// G7b: ALTER DEFAULT PRIVILEGES' entry (pg_default_acl's row): the privileges
+// the objects of a kind ('r' tables, 'S' sequences, 'f' functions, 'T' types,
+// 'n' schemas) a role makes (in a schema; 0 any) get.
+struct DefaultAcl {
+    uint64_t role{};
+    uint64_t schema{};
+    char kind{};
+    uint32_t pg_oid{};
+    std::vector<AclItem> items;
+};
+
+// A role (docs/sql-pg-gaps-design.md, G7): the catalog's object of kind
+// "role"; pg_authid's attributes, its members (pg_auth_members' rows of it).
+struct Role {
+    std::string name;
+    uint64_t oid{};                  // its object's RID
+    bool super{}, inherit{true}, createrole{}, createdb{}, login{}, replication{}, bypassrls{};
+    int32_t connlimit{-1};
+    std::optional<int64_t> valid_until;    // timestamptz
+    std::optional<std::string> password;   // a SCRAM-SHA-256 verifier
+    std::vector<std::string> config;       // ALTER ROLE ... SET's "name=value"
+    struct Member {
+        uint64_t member{};           // a role's RID (0: the bootstrap superuser)
+        uint64_t grantor{};
+        bool admin{}, inherit{true}, set{true};
+        uint32_t pg_oid{};           // pg_auth_members' oid
+    };
+    std::vector<Member> members;
+};
+using RoleP = std::shared_ptr<const Role>;
+
+// CL5 (docs/msqld-cluster-design.md, C1): a database's attributes, the
+// catalog's object of kind "dbattr" named by the database's OID (a cluster's
+// system database's; without a cluster the database's own catalog's):
+// pg_database's owner, ACL and limits, pg_db_role_setting's settings. None
+// stored: the defaults. OID 0: the settings of every database (ALTER ROLE
+// ALL SET, ALTER ROLE r SET's are the role's own: Role::config).
+struct DbAttrs {
+    uint32_t datoid{};
+    uint64_t owner{};                     // a role's RID (0 the bootstrap superuser)
+    std::shared_ptr<const Acl> acl;       // none: acl_default('d', owner)
+    int32_t connlimit{-1};
+    bool allowconn{true}, istemplate{};
+    std::vector<std::string> config;      // ALTER DATABASE SET's "name=value"
+    std::map<uint64_t, std::vector<std::string>> role_config;   // ALTER ROLE r IN DATABASE SET's, by r's RID
+    uint64_t rid{};                       // its object's (0: none stored)
+    bool is_default() const noexcept
+    {
+        return !owner && !acl && connlimit == -1 && allowconn && !istemplate && config.empty() && role_config.empty();
+    }
+};
+using DbAttrsP = std::shared_ptr<const DbAttrs>;
+
+// CL5: a database as an object of owner_of, acl_of, set_owner, set_acl
+// (GRANT ON DATABASE, DROP OWNED, REASSIGN OWNED): its OID in a range no
+// object's RID reaches (below TempBase).
+inline constexpr uint64_t DbRidBase = uint64_t(1) << 47;
+
+// CL7 (docs/msqld-cluster-design.md, C6): PostgreSQL 17's predefined roles,
+// every catalog's (the cluster's; the embedded engine's own), NOLOGIN, at
+// PostgreSQL's OIDs; their RIDs in a range no object's RID reaches (below
+// DbRidBase). Only their members are stored (an object of kind
+// "predefrole" when there are any).
+inline constexpr uint64_t PredefRidBase = uint64_t(1) << 46;
+constexpr uint64_t predef_rid(uint32_t pg_oid) noexcept { return PredefRidBase | pg_oid; }
+constexpr bool is_predef_rid(uint64_t rid) noexcept { return (rid >> 32) == (PredefRidBase >> 32); }
+struct PredefinedRole {
+    std::string_view name;
+    uint32_t oid;
+};
+inline constexpr PredefinedRole PredefinedRoles[] = {
+    {"pg_database_owner", 6171},       {"pg_read_all_data", 6181},        {"pg_write_all_data", 6182},
+    {"pg_monitor", 3373},              {"pg_read_all_settings", 3374},    {"pg_read_all_stats", 3375},
+    {"pg_stat_scan_tables", 3377},     {"pg_read_server_files", 4569},    {"pg_write_server_files", 4570},
+    {"pg_execute_server_program", 4571}, {"pg_signal_backend", 4200},     {"pg_checkpoint", 4544},
+    {"pg_maintain", 6337},             {"pg_use_reserved_connections", 4550}, {"pg_create_subscription", 6304},
+    // PostgreSQL 18's (H-R15): no autovacuum workers here, no effect.
+    {"pg_signal_autovacuum_worker", 6392},
+};
+inline constexpr uint64_t PgDatabaseOwner = predef_rid(6171), PgReadAllData = predef_rid(6181), PgWriteAllData = predef_rid(6182),
+    PgMonitor = predef_rid(3373), PgReadAllSettings = predef_rid(3374), PgReadAllStats = predef_rid(3375),
+    PgStatScanTables = predef_rid(3377), PgReadServerFiles = predef_rid(4569), PgWriteServerFiles = predef_rid(4570),
+    PgExecuteServerProgram = predef_rid(4571), PgSignalBackend = predef_rid(4200), PgCheckpoint = predef_rid(4544),
+    PgMaintain = predef_rid(6337);
+// The predefined role of the name (none: nullptr).
+const PredefinedRole* predefined_role(std::string_view name) noexcept;
+const PredefinedRole* predefined_role_of_oid(uint32_t oid) noexcept;
+// aclexplode(aclitem[]) (CL7): its columns; an array's rows (a privilege a
+// row, the items in order, the privileges in their bits' order).
+std::vector<RecordField> aclexplode_columns();
+Expected<std::vector<std::vector<Value>>> aclexplode_rows(const Value& acl, Ctx& ctx);
+constexpr uint64_t db_rid(uint32_t datoid) noexcept { return DbRidBase | datoid; }
+constexpr bool is_db_rid(uint64_t rid) noexcept { return (rid >> 32) == (DbRidBase >> 32); }
+
 struct View {
     std::string name;
     uint64_t schema{};               // its schema's OID
@@ -367,6 +682,21 @@ struct View {
     std::string sql;                 // its relations qualified by their schemas (T-c3)
     uint64_t oid{};                  // its object in the catalog (T7)
     std::vector<Trigger> triggers;   // F5: INSTEAD OF and statement triggers, by name
+    // H-R5: its options (WITH, ALTER VIEW SET): security_barrier,
+    // security_invoker, as written (pg_class.reloptions); its SQL's.
+    std::vector<std::pair<std::string, std::string>> options;
+    // security_invoker: its relations read with the reader's privileges
+    // (and policies), not its owner's.
+    bool security_invoker() const
+    {
+        for (const auto& [n, v]: options) {
+            if (n != "security_invoker") continue;
+            std::string w = v;
+            for (auto& c: w) c = char(std::tolower(uint8_t(c)));
+            return w == "true" || w == "on" || w == "yes" || w == "1" || w == "t" || w == "y";
+        }
+        return false;
+    }
 };
 
 // A sequence's definition (docs/sql-sequences-design.md, SQ1): the catalog's,
@@ -434,14 +764,20 @@ enum class Fn: uint8_t {
     abs, length, lower, upper, substr, coalesce, nullif, round, trunc, sign, greatest, least,
     replace, position, ltrim, rtrim, btrim, char_length, regex, regex_i, ceil, floor, sqrt, power, exp, ln, mod_fn,
     // Q6 (6.5, R6)
-    concat_fn, concat_ws, format_fn, quote_literal, quote_nullable, split_part, left, right, repeat, reverse, starts_with, lpad, rpad, initcap,
-    md5, to_hex, div_int, log, log_base, pi, chr, ascii, cbrt, degrees, radians, gcd, lcm,
+    concat_fn, concat_ws, format_fn, quote_literal, quote_nullable, split_part, left, right, repeat, reverse, starts_with, lpad, rpad, initcap, casefold, convert_enc, normalize_fn,
+    md5, hashtext, hashtextextended, sha256, translate, to_hex, div_int, log, log_base, pi, chr, ascii, cbrt, degrees, radians, gcd, lcm,
     // J0 (docs/sql-numeric-design.md): numeric's own
     scale, min_scale, trim_scale, factorial, width_bucket,
     // R5 (6.5): dates, times, intervals, bytes
     date_pli, date_mii, date_mi, ts_pl_iv, ts_mi_iv, ts_mi, date_pl_time, time_pl_iv, time_mi_iv, time_mi,
     iv_pl, iv_mi, iv_mul, iv_div, iv_neg, extract, date_part, date_trunc, now_fn, stmt_now, make_date, make_time,
-    make_timestamp, to_timestamp, to_timestamp_fmt, to_date_fmt, to_char_fn, age, justify_days, justify_hours, justify_interval,
+    make_timestamp, to_timestamp, to_timestamp_fmt, to_date_fmt, to_char_fn, age, justify_days, justify_hours, justify_interval, make_interval, date_bin,
+    // G9: timezone(zone, x) (AT TIME ZONE): args[0] the zone (text or interval),
+    // args[1] a timestamp (a timestamptz made) or a timestamptz (a timestamp);
+    // one argument (AT LOCAL): the session's zone.
+    timezone_fn,
+    isfinite_fn,   // G9: a date, timestamp, timestamptz or interval finite
+    description_fn,   // G10: obj_description, col_description, shobj_description (args[0]: which)
     bytea_concat, octet_length, encode, decode, get_byte, bytea_substr,
     // T-d: a relation's bytes in the store (args: its name, the part: RelPart)
     relation_size,
@@ -450,12 +786,23 @@ enum class Fn: uint8_t {
     array_ctor, subscript, array_slice, array_cat, array_append, array_prepend, array_contains, array_overlap,
     array_length, cardinality, array_lower, array_upper, array_ndims, array_position, array_to_string,
     string_to_array,
+    // G12: by dimension
+    array_dims, array_positions, array_remove, array_replace, array_fill, trim_array, array_reverse,
+    array_sort, array_shuffle, array_sample, width_bucket_array,   // G12
+    array_set, array_set_slice,   // an assignment's (args: base, value, indexes or (lo, hi) pairs)
     // P4: integers' bitwise operators
     bit_and, bit_or, bit_xor, bit_shl, bit_shr, bit_not,
     // P4: the session's facts (args: SessionFact, then the call's), settings
     session_fact, current_setting, set_config,
+    pg_has_role,   // G7: (user | '' the current user's, role, privilege); names or OIDs
+    has_privilege, // G7b: (what as int, user | NULL the current, object, [column,] privileges)
+    acl_default_fn, makeaclitem, aclcontains,   // G7b
     // P4: a value to a reg type (the result's), its name or OID looked up
     reg_in, to_reg, quote_ident,
+    record_set,   // G3c: args[0] a record (NULL: of NULLs), args[1] the field's index, args[2] its new value
+    domain_check, // G3b: args[0] the value (the base type's), args[1..] the domain's checks over a row of it
+                  // (items: their names' constants), flag: NOT NULL, name: the domain's
+    enum_range,   // G3a: enum_range(a, b): the labels from a to b (NULL: open), the type's (args[0]'s mod)
     // P4: the catalog's functions
     format_type, pg_get_indexdef, table_is_visible, type_is_visible, pg_get_constraintdef, pg_get_triggerdef, function_result,
     get_userbyid, get_viewdef, encoding_to_char, function_args, size_pretty, object_visible,
@@ -476,10 +823,16 @@ enum class Fn: uint8_t {
     trigger_depth, // pg_trigger_depth() (F5)
     sleep,         // pg_sleep(float8) (P-R10)
     cancel_backend, terminate_backend,   // pg_cancel_backend(pid), pg_terminate_backend(pid[, timeout]) (P-R10)
+    reload_conf,   // pg_reload_conf() (CL6)
     // Sequences (docs/sql-sequences-design.md, SQ1): args[0] the sequence's
     // OID; setval's value and is_called after.
     nextval, currval, lastval, setval, seq_last_value, serial_sequence,
     set_domains,   // msql_set_domains(text) (P3.4)
+    // Branches (docs/sql-branches-design.md, BR2): memoria_branch(name[, at]),
+    // memoria_branch_delete(name), memoria_checkout(name), memoria_active_branch().
+    branch_create, branch_delete, branch_checkout, active_branch,
+    // BR3: memoria_branch_reset(name, at), memoria_snapshot().
+    branch_reset, current_point,
     backend_thread,   // msql_backend_thread(): the server's thread running the statement (P5d)
     // PostgreSQL's regexp.c (docs/sql-regex-design.md, R2): evaluated by pg_regex.cpp
     regexp_match, regexp_replace, regexp_split, regexp_split_table, regexp_like, regexp_count, regexp_instr, regexp_substr,
@@ -489,10 +842,35 @@ enum class Fn: uint8_t {
     user,                // a user-defined function (docs/sql-functions-design.md): BExpr::ufn
     functiondef,         // pg_get_functiondef(oid)
     random,              // random(): [0, 1), volatile
+    advisory,            // G13: pg_advisory_* (flags: AdvExcl, AdvXact, AdvTry, AdvUnlock, AdvAll; key), volatile
+    uuid_random,         // gen_random_uuid(), uuidv4(): volatile (G5)
+    uuidv7,              // uuidv7([shift interval]): volatile
+    uuid_version,        // uuid_extract_version(uuid)
+    uuid_time,           // uuid_extract_timestamp(uuid)
+    // G14: args[0] the RangeFn (an int4 constant), then a range's or multirange's
+    // arguments; range_ctor (lower, upper[, flags]) and multirange_ctor (ranges...)
+    // of the result's type (its mod), not strict.
+    range_fn, range_ctor, multirange_ctor,
+};
+
+// G14: Fn::range_fn's operations; range_pred + RangePred a predicate's.
+enum class RangeFn: int32_t {
+    lower, upper, isempty, lower_inc, upper_inc, lower_inf, upper_inf,
+    merge,           // range_merge(r, r), range_merge(mr)
+    union_, intersect, minus,
+    to_multirange,   // multirange(r), the cast
+    to_array,        // a multirange's ranges as an array (unnest(multirange)'s)
+    minus_multi,     // range_minus_multi's ranges, multirange_minus_multi's multiranges, as an array
+    cmp,             // range_cmp, multirange_cmp
+    from_array,      // a multirange's constructor of VARIADIC ranges (an array)
+    range_pred = 64,
 };
 
 // Fn::session_fact's first argument.
-enum class SessionFact: uint8_t { user, database, schema, schemas, version };
+// G16: rls_applies(table RID, as) — the table's policies apply to the user
+// (as: a view owner's RID, -1 none); rls_member(as, role RIDs...) — the user is
+// a member of one (PUBLIC 0 is not asked).
+enum class SessionFact: uint8_t { user, database, schema, schemas, version, session_user, rls_applies, rls_member, rls_active };
 
 // What pg_*_size counts: the heap, the indexes, both.
 enum class RelPart: uint8_t { heap, indexes, total, table, large_count };
@@ -573,6 +951,7 @@ struct Function {
         std::string type_name;         // as PostgreSQL names it (format_type)
         std::string def_sql;           // its DEFAULT's text; empty: none
         uint64_t rowtype{};            // a table's row type: the table's RID
+        uint64_t domain{};             // G3b: a domain's RID (`type` its base's)
         // F7: a polymorphic pseudo-type ('e' anyelement, 'a' anyarray, 'n'
         // anynonarray, 'c' anycompatible, 'A' anycompatiblearray, 'N'
         // anycompatiblenonarray, '*' "any"); `type` unknown until specialized.
@@ -592,6 +971,7 @@ struct Function {
     bool returns_table{};
     bool trigger{};                    // RETURNS trigger (F5): `ret` an anonymous record
     uint64_t ret_rowtype{};            // RETURNS [SETOF] t: the table's RID (its columns `cols`)
+    uint64_t ret_domain{};             // G3b: RETURNS a domain: its RID (`ret` its base type)
     char ret_poly{};                   // F7: a polymorphic result (Arg::poly's codes)
     // F7: a specialization of a polymorphic function for a call's types (its
     // types concrete): the two families' types and their key (empty: none).
@@ -682,7 +1062,8 @@ struct RowTypeRef {
 using RowTypeLookup = std::function<std::optional<RowTypeRef> (std::string_view schema, std::string_view name)>;
 // functions.cpp: CREATE FUNCTION's definition checked (PostgreSQL's errors);
 // its canonical CREATE (`schema_name` empty: unqualified); one made from it.
-Expected<std::shared_ptr<Function>> function_of_def(const ast::Stmt& create, const RowTypeLookup& rows);
+Expected<std::shared_ptr<Function>> function_of_def(const ast::Stmt& create, const RowTypeLookup& rows,
+                                                   const TypeScope* scope = nullptr);
 // A PL/pgSQL body parsed into `f.pl` (its syntax errors placed in the body).
 Expected<void> function_compile(Function& f);
 // A LANGUAGE c function's declaration against its registration (F-L8): 42883
@@ -694,20 +1075,21 @@ bool plpgsql_condition_known(std::string_view name);
 Expected<Value> native_call(const Function& f, std::span<const Value> args, Ctx& ctx);
 Expected<std::vector<std::vector<Value>>> native_call_rows(const Function& f, std::span<const Value> args, Ctx& ctx);
 std::string function_sql(const Function& f, std::string_view schema_name);
-Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows);
+Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows, const TypeScope* scope = nullptr);
 // Its identity in its schema: name(input types).
 std::string function_identity(const Function& f);
 // F7 (docs/sql-functions-design.md 8.7): a pseudo-type's code (Function::Arg::poly);
 // a polymorphic function specialized for a call's types.
 char poly_code(std::string_view n);
-std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType common);
+std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType common, SqlType rng1 = {}, SqlType rng2 = {});
 // pg_get_function_arguments's (names, defaults, OUT ones) and
 // pg_get_function_identity_arguments's text; a message's "f(integer)".
 std::string function_args_text(const Function& f, bool with_names, bool with_defaults, bool outs);
 // pg_get_functiondef's text (`schema_name` its schema's).
 std::string function_definition(const Function& f, std::string_view schema_name);
 // An argument's type in DROP | ALTER FUNCTION's list: the type, a row type's table.
-Expected<std::pair<SqlType, uint64_t>> function_arg_type(const ast::TypeName& t, const RowTypeLookup& rows);
+Expected<std::pair<SqlType, uint64_t>> function_arg_type(const ast::TypeName& t, const RowTypeLookup& rows,
+                                                         const TypeScope* scope = nullptr);
 // plpgsql_exec.cpp: a PL/pgSQL function's call (its value; a SETOF one's rows),
 // a DO block's run.
 Expected<Value> plpgsql_call(const Function& f, std::span<const Value> args, Ctx& ctx);
@@ -736,11 +1118,16 @@ std::string trigger_def(const Storage& st, const Table& t, const Trigger& tr, bo
 // (binder.cpp; msqld's routing of a read).
 class Storage;
 bool function_may_write(const Storage& st, const Function& f, int depth = 0);
+bool function_names_branches(const Storage& st, const Function& f, int depth = 0);
 bool calls_writing_function(const Storage& st, std::string_view text, int depth = 0);
 // The names a text calls (schema, name; lower case, strings skipped).
 std::vector<std::pair<std::string, std::string>> called_names(std::string_view text);
 bool implicit_cast(SqlType from, SqlType to) noexcept;
 bool preferred_type(TypeId t) noexcept;
+
+// G15: an expression's collation's strength (PostgreSQL's CollateStrength;
+// BExpr::coll_how). 0: as its type says (implicit when collatable, else none).
+enum CollHow: uint8_t { CollFromType = 0, CollImplicit = 1, CollConflict = 2, CollExplicit = 3, CollClash = 4 };
 
 struct BExpr {
     BK kind{};
@@ -751,6 +1138,17 @@ struct BExpr {
     DlFn dl{};
     bool negated{};
     bool flag{};
+    // G15 (docs/sql-pg-gaps-design.md): the collation its function compares
+    // or maps by (PostgreSQL's inputcollid; CollIndeterminate: two implicit
+    // ones met); its own (type.coll) strength; a conflict's two collations
+    // (CollConflict, CollClash); coll_set: COLLATE's, not derived again.
+    uint8_t coll_how{};
+    bool coll_set{};
+    uint16_t coll{};
+    uint16_t coll_a{}, coll_b{};
+    // Where its collation comes from (a COLLATE's, the expression's own) and,
+    // in a conflict, where the second one does: the errors' positions.
+    uint32_t coll_pos{}, coll_pos2{};
     std::vector<BExprP> args;
     BExprP else_;
     BExprP lhs;
@@ -764,12 +1162,21 @@ struct BExpr {
 
 // SQL's aggregates, and Datalog's (5.5): count and sum of nothing are 0; min,
 // max and mean of nothing are NULL (a failure).
+// H-R3: the arguments of `e` over its own row: a domain check's checks
+// (args[1..]) read the checked value as their column 0, not the query's
+// slots, so a walker over the query's columns stops before them.
+inline size_t row_args(const BExpr& e) noexcept
+{
+    return e.kind == BK::call && e.fn == Fn::domain_check && !e.args.empty() ? 1 : e.args.size();
+}
+
 enum class AggFn: uint8_t {
     count_star, count, sum, avg, min, max,
     string_agg, bool_and, bool_or, var_samp, var_pop, stddev_samp, stddev_pop,   // Q6 (6.5, R6)
     array_agg,   // docs/sql-pg-compat-design.md, P1
     json_agg, json_object_agg,   // J2.3: json or jsonb by the result's type; arg a JSON text (arg the key, arg2 the value)
-    dl_count, dl_sum, dl_min, dl_max, dl_mean,
+    range_agg, range_intersect_agg,   // G14: of ranges or multiranges
+    dl_count, dl_sum, dl_min, dl_max, dl_mean,   // Datalog's: last (accumulate_dl from dl_count on)
 };
 
 inline constexpr uint8_t JsonAggStrict = 1, JsonAggUnique = 2;   // _strict: NULL values skipped; _unique: keys
@@ -837,6 +1244,7 @@ struct WinSpec {
     ast::FrameMode mode{ast::FrameMode::none};
     WinBound start{ast::BoundKind::unbounded_preceding, nullptr};
     WinBound end{ast::BoundKind::current, nullptr};
+    char exclude{};   // G8: 0, 'c' CURRENT ROW, 'g' GROUP, 't' TIES (ast::WindowDef's)
     SqlType type;
 };
 
@@ -916,6 +1324,7 @@ struct SrfCall {
         none,          // no rows (pg_partition_ancestors: no partitions here)
         json,          // json(b)_each, _object_keys, _array_elements (J2): `jsrf`'s rows
         regexp_matches,   // regexp_matches(string, pattern[, flags]): a text[] a match
+        aclexplode,    // aclexplode(aclitem[]) (CL7): (grantor, grantee, privilege_type, is_grantable) a privilege
         user,          // a user function's rows (docs/sql-functions-design.md): `ufn`
     };
     Kind kind{};
@@ -932,6 +1341,7 @@ struct Plan {
     std::vector<SqlType> types;
     std::vector<std::string> names;
     std::vector<ColumnOrigin> origins;   // a SELECT's: its columns' (empty: none)
+    std::vector<bool> coll_explicit;     // G15: a set operation's columns whose collation is explicit
     PlanP in, in2;
     std::shared_ptr<Table> table;
     // A table scan's columns the query reads (the binder marks them as it
@@ -1120,6 +1530,39 @@ struct NestedResult {
     bool dml{};                         // INSERT, UPDATE, DELETE (with RETURNING: query too)
 };
 
+struct SessionEntry;
+
+// G13: advisory locks (docs/sql-pg-gaps-design.md): a key is the locktag's
+// fields after the database's: (key >> 32, key & 0xffffffff, 1) of a bigint,
+// (k1, k2, 2) of two int4s. A session is its entry (an embedded one's pid is
+// the process's, shared).
+struct AdvisoryKey {
+    uint32_t f2{}, f3{};
+    uint16_t f4{};
+    auto operator<=>(const AdvisoryKey&) const = default;
+};
+
+// G13: Fn::advisory's first argument.
+inline constexpr int64_t AdvExcl = 1, AdvXact = 2, AdvTry = 4, AdvUnlock = 8, AdvAll = 16;
+
+struct AdvisoryLock {
+    struct Hold {
+        const SessionEntry* who;
+        int32_t pid;
+        bool excl;
+        uint32_t session, xact;   // the session's and its transaction's counts
+    };
+    struct Wait {
+        const SessionEntry* who;
+        int32_t pid;
+        bool excl;
+        uint64_t seq;    // the order of the waits (PostgreSQL's wait queue)
+        int64_t since;   // timestamptz (pg_locks' waitstart)
+    };
+    std::vector<Hold> holds;
+    std::vector<Wait> waits;
+};
+
 class Session {
 public:
     virtual ~Session() = default;
@@ -1204,6 +1647,28 @@ public:
     // docs/sql-functions-design.md: a user function's call, its arguments of its
     // input types: its value; a set-returning one's rows (each its columns, or
     // one value). Strings in the statement's pool (`ctx.pool`).
+    // G5 (F59): PostgreSQL would inline a call of the function (inline_function:
+    // an SQL function's one SELECT of an expression); its error's CONTEXT then
+    // says "during inlining", or nothing when the arguments are not constants.
+    virtual bool inlinable(const Function& fn) const
+    {
+        (void)fn;
+        return false;
+    }
+    // H-R4: its inlined body immutable (the plan's constant folding evaluates
+    // the functions it calls; a volatile one's error is the run's).
+    virtual bool inlined_immutable(const Function& fn) const
+    {
+        (void)fn;
+        return false;
+    }
+    // H-R5: format_procedure's qualifier of a function ("schema." when the
+    // search path would not find it by its name and types; else empty).
+    virtual std::string function_qualifier(const Function& fn) const
+    {
+        (void)fn;
+        return {};
+    }
     virtual Expected<Value> call_function(const Function& fn, std::span<const Value> args, Ctx& ctx)
     {
         (void)args; (void)ctx;
@@ -1216,8 +1681,66 @@ public:
     }
     // FK3: the transaction's deferred checks and the subtransaction now; none: checks are immediate.
     virtual FkDeferred* fk_deferred() { return nullptr; }
+    // session_replication_role = replica: the foreign keys' checks and actions
+    // do not run (PostgreSQL's RI triggers are ENABLE ORIGIN).
+    virtual bool replica_role() const { return false; }
     virtual uint64_t subtransaction() const { return 0; }
     virtual Expected<std::string> show(std::string_view name) const = 0;
+    // G7 (docs/sql-pg-gaps-design.md): the user the session started as;
+    // pg_has_role(user, role, privilege) ('m' MEMBER, 'u' USAGE, 's' SET), the
+    // users and roles by name (42704 for none).
+    virtual std::string login_user() const { return "memoria"; }
+    // CL7: whether the current user sees the activity of a session of
+    // `user` (PostgreSQL's HAS_PGSTAT_PERMISSIONS: its own, a role it has the
+    // privileges of, pg_read_all_stats'); and that user's role's OID.
+    virtual bool stats_visible(std::string_view user) const { (void)user; return true; }
+    virtual uint32_t role_oid_of(std::string_view user) const { (void)user; return 10; }
+    // pg_has_role's: `how` 'm' MEMBER, 'u' USAGE, 's' SET, 'a' MEMBER WITH
+    // ADMIN OPTION.
+    virtual Expected<bool> has_role(std::string_view user, std::string_view role, char how) const
+    {
+        (void)user; (void)role; (void)how;
+        return sql_error("0A000", "roles need a session");
+    }
+    // G7b: has_*_privilege's question. `what`: 't' table, 'c' column, 'a' any
+    // column, 's' sequence, 'n' schema, 'd' database, 'f' function, 'T' type,
+    // 'l' language, 'p' tablespace; the user (none: the current; by name or
+    // OID), the object by OID (none: by name), the column (by name or attnum),
+    // the privileges as written. nullopt: NULL (an OID of nothing).
+    struct PrivAsk {
+        char what{};
+        std::optional<std::string> user;
+        std::optional<uint32_t> user_oid;
+        std::optional<uint32_t> oid;
+        std::string name;
+        std::optional<std::string> column;
+        std::optional<int32_t> attnum;
+        std::string privs;
+    };
+    virtual Expected<std::optional<bool>> has_privilege(const PrivAsk& q) const
+    {
+        (void)q;
+        return std::optional<bool>(true);
+    }
+    // G7b2: the current user has one of `privs` on the object (42501 when not).
+    virtual Expected<void> check_privilege(uint64_t rid, char kind, uint32_t privs, std::string_view what, std::string_view name) const
+    {
+        (void)rid; (void)kind; (void)privs; (void)what; (void)name;
+        return {};
+    }
+    // G16: PostgreSQL's check_enable_rls (the table's policies apply to the
+    // current user, or to `as`, a view owner's RID; 42501 with row_security
+    // off), check_role_for_policy (the user a member of one of the roles).
+    virtual Expected<bool> rls_applies(uint64_t rid, std::optional<uint64_t> as, bool no_error = false) const
+    {
+        (void)rid; (void)as; (void)no_error;
+        return false;
+    }
+    virtual bool rls_member(std::span<const uint64_t> roles, std::optional<uint64_t> as) const
+    {
+        (void)roles; (void)as;
+        return true;
+    }
     virtual Expected<void> set(std::string_view name, std::string_view value) = 0;
     // set_config(name, value, is_local): the value it has after; a local one
     // is the transaction's, as SET LOCAL (outside a transaction block: the
@@ -1251,6 +1774,7 @@ public:
         uint32_t oid{};
         std::vector<std::shared_ptr<SessionEntry>> sessions;
         int64_t bytes{};   // pg_database_size: its file's
+        bool branch{};     // a branch's or a point's (only with_sessions lists them)
     };
     virtual std::vector<DatabaseActivity> databases(bool with_sessions) const { (void)with_sessions; return {}; }
     virtual int32_t backend_pid() const { return 0; }
@@ -1258,12 +1782,52 @@ public:
     // statement cancelled, or the session ended; false: no session has it.
     // The calling session's own: its statement's error (57014, 57P01).
     virtual Expected<bool> signal_backend(int32_t, bool) { return sql_error("0A000", "no session here"); }
+    // CL6: pg_reload_conf() (a superuser's; no server: no files, true) and
+    // pg_hba_file_rules' rows (a superuser's; no server: none).
+    virtual Expected<bool> reload_conf() { return true; }
+    virtual Expected<std::vector<Database::HbaRuleRow>> hba_file_rules() const { return std::vector<Database::HbaRuleRow>{}; }
+    // G13: advisory locks. advisory_take: taken (true); else, `wait`, the
+    // request queued (once). advisory_unwait: a queued request given up.
+    // advisory_deadlock: the waits-for cycle through the session's wait, its
+    // lines (empty: none). advisory_unlock: a session hold released (false:
+    // none). advisory_timeouts: deadlock_timeout and lock_timeout (0: none).
+    virtual Expected<bool> advisory_take(AdvisoryKey, bool excl, bool xact, bool wait)
+    {
+        (void)excl; (void)xact; (void)wait;
+        return sql_error("0A000", "advisory locks need a session");
+    }
+    virtual void advisory_unwait(AdvisoryKey) {}
+    virtual std::string advisory_deadlock(AdvisoryKey) { return {}; }
+    virtual bool advisory_unlock(AdvisoryKey, bool excl) { (void)excl; return false; }
+    virtual void advisory_unlock_all() {}
+    virtual std::map<AdvisoryKey, AdvisoryLock> advisory_locks() const { return {}; }   // pg_locks
+    // CC2: the branch's writer, its holder's and its waiters' rows of pg_locks
+    // (the holder first, granted).
+    struct WriterLock {
+        int32_t pid{};
+        bool granted{};
+        int64_t since{};   // a waiter's waitstart
+    };
+    virtual std::vector<WriterLock> writer_locks() const { return {}; }
+    virtual std::pair<std::chrono::milliseconds, std::chrono::milliseconds> advisory_timeouts() const { return {}; }
     // A server's domains (msql_domains, msql_set_domains; P3.4).
     virtual std::vector<Database::DomainRow> domains() const { return {}; }
     virtual std::vector<Database::WorkerRow> workers() const { return {}; }
     virtual std::vector<Database::CacheRow> caches() const { return {}; }
     virtual int32_t thread() const { return -1; }
     virtual Expected<std::string> set_domains(std::string_view) { return sql_error("0A000", "no session here"); }
+    // memoria_branch_delete (BR2): a server's sessions on the branch (none:
+    // the engine counts its open sessions), and the branch deleted (its
+    // database closed).
+    virtual std::optional<bool> branch_in_use(std::string_view) { return std::nullopt; }
+    virtual void branch_deleted(std::string_view) {}
+    // memoria_checkout (BR2): the session's branch becomes `branch` after
+    // the statement (a server's connection; an embedded session's is its
+    // Database's: Database::branch).
+    virtual Expected<void> checkout(std::string_view) {
+        return sql_error_detail("0A000", "memoria_checkout needs a server's session",
+                                "An embedded session's branch is its Database's: Database::branch(name) opens another.");
+    }
     virtual std::optional<store::DomainCacheStats> domain_cache_stats(int) const { return std::nullopt; }
 };
 
@@ -1328,6 +1892,13 @@ std::vector<std::string> name_parts(std::string_view text);
 // name is looked up in the statement's catalog.
 Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx);
 
+// G17: a user function's signature as regprocedure has it, its input
+// arguments' type OIDs (IN, INOUT, VARIADIC; a procedure's OUT not, as
+// PostgreSQL 19's); a domain's own OID.
+std::vector<uint32_t> fn_signature_oids(Storage& st, const Function& f);
+// H-R5: whether the search path finds the function by its name and types (format_procedure's test).
+bool function_on_path(Storage& st, const Function& f);   // eval.cpp
+
 using Sink = std::function<Expected<bool> (RowRef)>;
 
 // A row given in a loop (docs/sql-work-mem.md, W1): when the statement
@@ -1344,6 +1915,8 @@ inline Expected<bool> give(const Sink& sink, RowRef r, Ctx& ctx)
 
 // Pushes the plan's rows into the sink; false when the sink stopped it.
 Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink);
+// An expression's leftmost position (PostgreSQL's exprLocation of an operator's).
+ast::Pos leftmost_pos(const ast::Expr& x);
 Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx);
 // A predicate's value: true only for a true (NULL is false).
 Expected<bool> eval_pred(const BExpr& e, RowRef row, Ctx& ctx);
@@ -1374,13 +1947,39 @@ struct Bound {
     PlanP plan;
 };
 
+// a AND b, boolean (G16: a predicate before another).
+BExprP bool_and(BExprP a, BExprP b);
+
 class Binder {
 public:
     Binder(Storage& st, TextPool& pool, std::vector<SqlType>& params): st_(st), pool_(pool), params_(params) {}
 
     Expected<PlanP> bind_query(const ast::Query& q);
+    // H-R7: the relations and functions bound from here checked as `role`'s
+    // (REFRESH MATERIALIZED VIEW's query: its owner's, as a view's).
+    void bind_as(uint64_t role) { perm_as_.push_back(role); }
     // An expression over no tables (a DEFAULT, VALUES of an INSERT).
+    // G12: INSERT's t(a[i]...): `v` assigned at the subscripts to a NULL of `type` (array_set).
+    Expected<BExprP> bind_array_assignment(SqlType type, BExprP v, std::span<const ast::ExprP> subs, const std::string& col,
+                                           BExprP base = nullptr);
     Expected<BExprP> bind_scalar(const ast::Expr& e);
+    // G7b2 (docs/sql-pg-gaps-design.md, R4): the privileges the statement
+    // needs, as the binder finds its relations and functions; a DML
+    // statement's target's columns its expressions read (null: none kept).
+    std::vector<PermNeed> perms;
+    // G11: an unpopulated materialized view read is refused (off: a
+    // statement that does not run its query, CREATE ... WITH NO DATA).
+    bool check_populated{true};
+    // G16: tables read without their row security (a definition's binding: CREATE VIEW's).
+    bool rls_off{};
+    bool collect_relations{};   // G16: `perms` lists the relations read without roles too
+    std::shared_ptr<std::vector<uint8_t>> target_read;
+    void need_relation(uint64_t rid, char kind, std::string_view what, std::string_view name, std::shared_ptr<const Table> t,
+                       std::shared_ptr<std::vector<uint8_t>> read);
+    void need_function(const Function& f);
+    void need_schema(uint64_t schema, uint32_t pos);
+    // H-R5: a reg type's literal name's schema (its USAGE, at the literal).
+    void need_literal_schema(const BExpr& lit);
     // An expression over one table's row (UPDATE's SET and WHERE, DELETE's WHERE).
     // `used`: marked with the columns e reads.
     // `clause`: its name in errors (aggregates "are not allowed in WHERE").
@@ -1396,14 +1995,73 @@ public:
         std::vector<SqlType> types;
     };
     Expected<Returning> bind_returning(std::span<const ast::SelectItem> items, const Table& t, const std::string& alias);
+    // H-R1: a second relation RETURNING reads after the target's columns (a
+    // MERGE's INSERT: the source's).
+    struct ExtraRel {
+        std::string alias;
+        std::vector<std::string> cols;
+        std::vector<SqlType> types;
+    };
+    std::optional<ExtraRel> returning_extra;
+    // H-R2: a view's text as PostgreSQL keeps its parse tree (by OIDs and
+    // attnums): its '*' items expanded at CREATE VIEW (`stars`: each item's
+    // position, its columns' text), the references to a column RENAME COLUMN
+    // renames (`table_oid`.`col`: their positions). Only the view's own text's
+    // (not a nested view's).
+    struct ViewText {
+        bool stars{};
+        std::map<uint32_t, std::string> star_text;
+        uint32_t table_oid{};
+        std::string col;
+        std::set<uint32_t> col_refs;
+        std::set<uint32_t> named_items;   // select items of a bare column (their output names)
+    };
+    ViewText* view_text{};
     // A table's CHECK constraints over its row: (name, boolean expression).
     using Checks = std::vector<std::pair<std::string, BExprP>>;
     Expected<Checks> bind_checks(const Table& t);
+    // G16 (docs/sql-pg-gaps-design.md): row security. The predicate of the
+    // table's rows a command reads ('r' SELECT, 'w' UPDATE, 'd' DELETE; their
+    // policies ANDed); null: the table has no row security. The new rows'
+    // checks of `cmd` ('a', 'w'; `select`: the SELECT policies' USING too) appended
+    // to `out` ("\x03" and the policy's name, or none: the permissive ones').
+    Expected<BExprP> rls_filter(const Table& t, std::string_view cmds, const std::string& alias);
+    Expected<void> rls_checks(const Table& t, char cmd, bool select, Checks& out, char using_mark = 0);
+    // (using_mark: an existing row's checks, the policies' USING, named
+    // "\x03" mark ...: '\x04' ON CONFLICT DO UPDATE's, "new row ... (USING
+    // expression)"; '\x05' MERGE's, "target row ... (USING expression)".)
+    // A policy's expression over the table's row: boolean (CREATE / ALTER POLICY's check).
+    Expected<BExprP> bind_policy_expr(const ast::Expr& e, const Table& t);
+    // G3b: a check's expression over the table's row, boolean (a domain's).
+    Expected<BExprP> bind_check_over(const ast::Expr& e, const Table& t);
+    // G4: a generated column's expression over the table's row, its value of
+    // the column's type; `validate`: PostgreSQL's checks of it (no subquery,
+    // no generated column, immutable).
+    Expected<BExprP> bind_generated(const Table& t, size_t col, bool validate);
+    // G10: an index's key expression (`predicate`: its WHERE, boolean) over
+    // the table's row; `validate`: PostgreSQL's checks of it (no subquery,
+    // immutable).
+    // `at`: the place of its errors (PostgreSQL's: the key's; a predicate's none).
+    Expected<BExprP> bind_index_part(const ast::Expr& e, const Table& t, bool predicate, bool validate, ast::Pos at = {});
+    // G3b: a value of a domain's base type, the domain's constraints checked
+    // (Fn::domain_check; its base domains' too).
+    // `mode` (H-R3): 0 the value; 1 an array's elements, the array the result;
+    // 2 an array's elements, true the result (a column's check).
+    Expected<BExprP> domain_checked(BExprP v, const UserType& d, int mode = 0);
+    // H-R3: a string literal's value of an array of a domain checked now
+    // (PostgreSQL's array_in calls domain_in at the parse): its error at `pos`.
+    // (A domain's scalar literal is CoerceToDomain's, at the run: no position.)
+    // H-R3: INSERT's t(c.f.g): a value of `type` (the column's) with its
+    // field path assigned `value`, the rest NULL (`base` NULL).
+    Expected<BExprP> bind_field_assignment(SqlType type, BExprP base, const std::vector<std::string>& path, size_t k, BExprP value,
+                                           const std::string& col);
+    Expected<void> literal_domain_check(const BExprP& v, uint64_t domain, bool elements, ast::Pos pos);
     // The expression converted to a column's type, PostgreSQL's assignment.
     // `is_default`: a column's DEFAULT checked where it is declared: "default
     // expression" in the message, and a typed constant not converted (its value
     // is the insert's business, PostgreSQL's: `smallint default 100000`).
     Expected<BExprP> coerce_assign(BExprP e, SqlType to, const std::string& col, bool is_default = false);
+    Expected<BExprP> subscript_int(BExprP i);   // H-R8
     // nextval or setval bound: the statement writes (a sequence's state is
     // the snapshot's; docs/sql-sequences-design.md, W).
     bool writes_sequences{};
@@ -1420,7 +2078,54 @@ public:
     struct Scope;
     struct CteDef;
 
+    // G6 (docs/sql-pg-gaps-design.md): a statement's top-level WITH whose
+    // data-modifying CTEs run before it: their rows a work table each.
+    struct StmtCtes {
+        const std::vector<ast::Cte>* with{};
+        bool recursive{};
+        struct Dml {
+            int id{};                        // its work table's (negative); 0: a query's CTE
+            std::vector<SqlType> types;      // RETURNING's
+            std::vector<std::string> names;
+            bool returning{};
+        };
+        std::vector<Dml> dml;   // by `with`'s index
+        // H-R1: the tables the data-modifying CTEs write (keys): the
+        // statement's own reads of them see them as they were before the
+        // statement (PostgreSQL's one snapshot).
+        std::set<std::string> written;
+    };
+    // H-R1: the statement's reads of the tables its CTEs write: each a work
+    // table (its ID) of the rows the plan read before the CTEs ran.
+    std::vector<std::pair<int, PlanP>> snapshots;
+    // The statement's CTEs before the `visible`-th visible to what is bound
+    // after (an INSERT's, UPDATE's, DELETE's own parts; a data-modifying CTE's
+    // statement the ones before it).
+    void outer_ctes(const StmtCtes& c, size_t visible);
+
+    // H-R1: a DML statement's target (PostgreSQL's target RTE, in the range
+    // table, not visible to its FROM's items): its errors name it.
+    void note_target(const std::string& name, const std::string& alias, std::string key);
+
 private:
+    const std::set<std::string>* snap_keys_{};
+    // H-R1: the relations of the levels being bound (PostgreSQL's range
+    // tables up the parse states), for errorMissingRTE's messages: a level's
+    // entries removed at its end.
+    struct SeenRel {
+        std::string ref;    // its alias, else its name
+        std::string key;    // a relation's (empty: a subquery's, a function's)
+        bool aliased{};
+        bool target{};
+        int depth{};
+    };
+    std::vector<SeenRel> seen_;
+    // H-R1: a multiple-column SET's sub-SELECT, bound once for its columns.
+    std::map<const ast::Expr*, BExprP> multi_subs_;
+    int depth_ = 0;
+    std::vector<int> from_sub_;   // levels binding a FROM subquery that is not LATERAL
+    int lateral_ = 0;             // binding a LATERAL item's body
+    Unexpected missing_rte(const std::string& qual, const Scope& s) const;
     Expected<PlanP> query(const ast::Query& q, Scope* parent, std::vector<BExprP>* corr);
     Expected<PlanP> set_query(const ast::Query& q, Scope* parent, std::vector<BExprP>* corr);
     Expected<PlanP> select(const ast::Query& q, Scope* parent, std::vector<BExprP>* corr);
@@ -1431,6 +2136,22 @@ private:
     Expected<PlanP> relation_body(const ast::TableRef& t, Scope& s);
     int view_depth_ = 0;   // binding a view's query: its positions are its own text's
     std::vector<std::string> view_keys_;   // the views being bound, outermost first (a cycle: 42P17)
+    std::vector<uint64_t> perm_as_;   // G7b2: the owners of the views being bound (their relations checked as theirs)
+    // H-R5: a security_invoker view's entry: its relations the current user's,
+    // whatever view encloses it (PostgreSQL's: as if read directly).
+    static constexpr uint64_t AsInvoker = ~uint64_t(0);
+    std::optional<uint64_t> perm_as() const
+    {
+        if (perm_as_.empty() || perm_as_.back() == AsInvoker) return std::nullopt;
+        return perm_as_.back();
+    }
+    bool locking_{};   // G16: the query being bound has FOR UPDATE | SHARE
+    std::vector<uint64_t> rls_tables_;   // G16: the tables whose policies are being bound (a recursion's 42P17)
+    // G16: a policy's parts: its role gate (null: PUBLIC's) and its USING (or WITH CHECK) bound.
+    BExprP rls_applies_expr(const Table& t);
+    BExprP rls_member_expr(const Policy& pol);
+    Expected<BExprP> rls_qual(const Table& t, const Policy& pol, bool check, const std::string& alias);
+    Expected<BExprP> policy_boolean(BExprP b);
     // The string literals' positions (each kept, so that its address is not another's).
     std::unordered_map<const BExpr*, std::pair<BExprP, ast::Pos>> literal_pos_;
     Expected<PlanP> cte_plan(CteDef& c);
@@ -1458,6 +2179,10 @@ private:
     Expected<BExprP> binop(std::string_view op, BExprP a, BExprP b);
     // Arrays' operators, constructor, subscripts, quantified comparisons, functions.
     Expected<BExprP> array_binop(std::string_view op, BExprP a, BExprP b);
+    Expected<BExprP> range_binop(std::string_view op, BExprP a, BExprP b);   // G14
+    // G14: unnest(multirange), range_minus_multi, multirange_minus_multi as
+    // unnest of an array: the array's call in args, name "unnest"; false: not one.
+    Expected<bool> range_srf(std::string& name, std::vector<BExprP>& args);
     // json's and jsonb's operators (J2); nullptr when `op` is not one of theirs.
     Expected<BExprP> json_binop(std::string_view op, BExprP a, BExprP b);
     Expected<BExprP> json_func(const std::string& name, std::vector<BExprP>& args, bool& found);
@@ -1485,9 +2210,14 @@ private:
     // coerceJsonFuncExpr: a constructor's JSON as RETURNING's type.
     Expected<BExprP> json_returning(BExprP v, const ast::JsonClause& j);
     Expected<BExprP> array_expr(const ast::Expr& e, Scope& s);
+    Expected<BExprP> subscript_one(BExprP a, const ast::Expr& e, Scope& s);
+    Expected<bool> subscripts_as_series(std::vector<BExprP>& args);
+    Expected<BExprP> array_assignment(BExprP a, BExprP v, std::span<const ast::ExprP> subs, const std::string& col, Scope& s);
+    Expected<BExprP> any_all_rest(const ast::Expr& e, BExprP x, BExprP a, Scope& s);
     Expected<BExprP> array_func(const std::string& name, std::vector<BExprP>& args, bool& found);
     Expected<BExprP> coerce(BExprP e, SqlType to);
-    Expected<BExprP> boolean(BExprP e, std::string_view ctx);
+    // `pos`: where the operand is (its error's position); ~0: none.
+    Expected<BExprP> boolean(BExprP e, std::string_view ctx, ast::Pos pos = ~ast::Pos{0});
     // pos: the elements' positions, an error's (Q-R23: PostgreSQL's at the
     // element its common type fails).
     Expected<std::vector<BExprP>> unify(std::vector<BExprP> es, std::string_view ctx, std::span<const uint32_t> pos = {});
@@ -1500,10 +2230,21 @@ private:
     std::vector<SqlType>& params_;
     int next_cte_{1};
     std::vector<CteDef*> cte_env_;
+    std::vector<std::shared_ptr<CteDef>> outer_defs_;   // G6: outer_ctes' (shared: CteDef is binder.cpp's)
 };
 
+// G4, G10: an expression of immutable functions only (PostgreSQL's
+// contain_mutable_functions: no now(), random(), nextval(), a stable or
+// volatile user function, a cast that reads the session's settings).
+bool immutable_expr(const BExpr& e);
+// G5 (F59): PostgreSQL's 42883 of a call no function matches, its DETAIL by
+// PostgreSQL's functions of the name (lib/pg_builtin_procs.inc).
+Unexpected missing_function(std::string_view signature, std::string_view name, size_t nargs);
+// G3b: a domain's check (null: its NOT NULL) as an expression over a column
+// (VALUE the column).
+ast::ExprP domain_check_over(const ast::ExprP& check, const std::string& col);
 // The declared table of a CREATE TABLE.
-Expected<std::shared_ptr<Table>> table_of(const ast::Stmt& s);
+Expected<std::shared_ptr<Table>> table_of(const ast::Stmt& s, const TypeScope* scope);
 // A bound table's CHECKs without their columns' qualifiers (Q-R7).
 void unqualify_checks(Table& t);
 // The expression has a subquery (a CHECK's or DEFAULT's may not; Q-R7).
@@ -1513,7 +2254,13 @@ const ast::Expr* first_subquery(const ast::Expr& e);
 // An ALTER TABLE's change of a table's definition (T-h): applied when it runs
 // and when the catalog is read (a table's SQL is its CREATE TABLE and the
 // ALTERs since, applied in turn). The SQL is appended to t.sql.
-Expected<void> apply_alter(Table& t, const ast::Stmt& s);
+Expected<void> apply_alter(Table& t, const ast::Stmt& s, const TypeScope* scope);
+// H-R2: the NOT NULL constraints' names (Column::nn_name): a column NOT NULL
+// (or a primary key's) without one gets PostgreSQL's <table>_<column>_not_null
+// (past the table's other constraints' names); one no longer NOT NULL loses it.
+// `table` the table's name at that step (a replay's table keeps its CREATE's name
+// until its end; each ALTER of its SQL names it as it was then).
+void name_not_nulls(Table& t, std::string_view table = {});
 
 // Rebuilds the key of an expression from its parts.
 void set_key(BExpr& e);
@@ -1574,10 +2321,18 @@ struct SessionEntry {
     // ALL's values, PostgreSQL's (Q-R26: the built-in defaults), by lower-case name.
     std::map<std::string, std::string, std::less<>> reset_values;
     int64_t backend_start{}, xact_start{}, query_start{}, state_change{};
+    // CC2 (docs/msqld-concurrency-design.md): the session this one waits for
+    // (the branch's writer, a server's database: its holder) and since when,
+    // under the registry's mutex: an edge of the waits-for graph.
+    const SessionEntry* waits_for{};
+    int64_t waits_since{};
 };
 
 struct SessionRegistry {
     std::mutex mutex;   // P3.2: sessions of several threads
+    // G13: the database's advisory locks held and waited for (under `mutex`).
+    std::map<AdvisoryKey, AdvisoryLock> advisory;
+    uint64_t advisory_seq{};
     std::vector<std::weak_ptr<SessionEntry>> sessions;
     void add(const std::shared_ptr<SessionEntry>& s)
     {
@@ -1632,18 +2387,19 @@ struct ParamScope {
     }
 };
 
-class Storage {
+class Storage: public TypeScope {
 public:
     // The function body being bound, its parameters' names (none: not in one).
     const ParamScope* param_scope{};
-    // A new database: in a memory store, or with `oltp_path` an OLTP store
-    // made at it (`oltp_temp`: its file removed at the end; P0).
-    static Expected<std::unique_ptr<Storage>> create(std::string oltp_path = {}, bool oltp_temp = false);
+    // A new database: in a memory store, or with `path` a store of `kind`
+    // (oltp, swmr) made at it (`temp`: its file removed at the end; P0).
+    static Expected<std::unique_ptr<Storage>> create(std::string path = {}, bool temp = false,
+                                                     StoreKind kind = StoreKind::oltp);
     // The database of the file (a memory store's image), or a new one written
     // there by save() (T-i).
-    // `oltp`: a new file is made an OLTP store (an existing one is opened as
-    // the kind it is).
-    static Expected<std::unique_ptr<Storage>> open(std::string path, bool oltp = false);
+    // `kind`: what a new file is made (an existing one is opened as the kind
+    // it is).
+    static Expected<std::unique_ptr<Storage>> open(std::string path, StoreKind kind = StoreKind::memory);
     ~Storage();
 
     // The store to its file (written aside, then renamed over it); outside a
@@ -1728,13 +2484,85 @@ public:
     // How long a write waits for the branch's writer (lock_timeout, bounded
     // by statement_timeout; 0: no limit).
     void set_lock_timeout(std::chrono::milliseconds lock, std::chrono::milliseconds statement) noexcept;
-    // Called with true when a statement starts waiting for the writer, false
-    // when it stops (the session's pg_stat_activity entry).
-    void set_wait_hook(std::function<void (bool)> fn);
+    // A session's waits for the branch's writer (CC2, docs/msqld-concurrency-design.md).
+    struct WaitHooks {
+        // A statement starts waiting (true, the writer's holder: its tag),
+        // the holder changes (true again), it stops (false, null): the
+        // session's pg_stat_activity entry and its edge in the waits-for graph.
+        std::function<void (bool, const void*)> waiting;
+        // The cycle through the session's wait, PostgreSQL's DETAIL lines
+        // (empty: none); looked for once deadlock_after() has passed, and
+        // again when the holder changes.
+        std::function<std::string ()> deadlock;
+        std::function<std::chrono::milliseconds ()> deadlock_after;
+        // The session (its registry's entry): a writer's holder as the
+        // others' waits see it.
+        std::function<const void* ()> tag;
+    };
+    void set_wait_hooks(WaitHooks hooks);
+    // The holder of the branch's writer (its tag; null: none), for pg_locks.
+    const void* writer_holder() const;
+    // G16: a key's values are not shown in errors about the table (its
+    // policies apply to the user: BuildIndexValueDescription's, ri_ReportViolation's).
+    std::function<bool (uint64_t)> keys_hidden;
+    bool hides_keys(uint64_t rid) const { return keys_hidden && keys_hidden(rid); }
     // The session's interrupt: a wait for the writer ends at its request (57014).
     void set_interrupt(Interrupt* i) noexcept;
     // The database is in an OLTP store (P0).
     bool oltp() const noexcept;
+    // The kind of the store (docs/sql-branches-design.md: swmr has branches).
+    StoreKind kind() const noexcept;
+
+    // Branches (docs/sql-branches-design.md, BR2): of a store of branches.
+    bool has_branches() const noexcept;
+    // The transaction is a server's implicit one (msqld's around a batch):
+    // a branch's operation runs in it while it has not written (G-R1).
+    void set_implicit(bool on) noexcept { implicit_ = on && explicit_; }
+    // In a transaction block for a branch's operation (25001).
+    bool in_block() const noexcept;
+    // The branch the session's database is ("main" of a store without).
+    const std::string& branch() const noexcept;
+    // A session of the branch `name` (its own catalog; one shared state a
+    // branch: a branch opened again is joined). 3D000: no such branch.
+    Expected<std::unique_ptr<Storage>> open_branch(std::string_view name) const;
+    // A branch made at `from`'s head (none: the session's branch), a point
+    // at once. Outside a transaction block (25001); 42710: the name taken.
+    Expected<void> create_branch(std::string_view name, std::string_view at);
+    // A branch removed (its snapshots go with the history's eviction): not
+    // main, not the session's, none with sessions (55006; `in_use`: a
+    // server's sessions of it).
+    Expected<void> delete_branch(std::string_view name, std::optional<bool> in_use = std::nullopt);
+    // memoria_branch_reset (BR3): the branch made again at `at` (its later
+    // points go with it); as delete_branch's refusals.
+    Expected<void> reset_branch(std::string_view name, std::string_view at, std::optional<bool> in_use = std::nullopt);
+    struct BranchRow {
+        std::string name;
+        std::string head;        // the head's point (a snapshot's ID)
+        uint64_t sequence{};
+        std::string made_from;   // the branch it was made from, and the point
+        std::string made_at;
+        int64_t time{};          // the head's commit (timestamptz; 0: unknown)
+    };
+    Expected<std::vector<BranchRow>> branches();
+
+    // History (docs/sql-branches-design.md, BR3): the points (memoria_log:
+    // `ancestry`, what the session reads and its ancestors, newest first;
+    // memoria_points: all, newest first).
+    struct PointRow {
+        std::string point, parent, branch;
+        uint64_t sequence{};
+        int64_t time{};          // timestamptz; 0: unknown
+    };
+    Expected<std::vector<PointRow>> points(bool ancestry);
+    // The point the session reads (memoria_snapshot()); none: no history.
+    std::optional<std::string> current_point() const;
+    // A session of the point `at` (a point's ID, a branch's name, a time on
+    // the session's branch): read only (25006), its catalog the point's.
+    Expected<std::unique_ptr<Storage>> open_point(std::string_view at) const;
+    bool pinned() const noexcept;
+    const std::string& point() const noexcept;
+    // How long the points are kept (0: no history).
+    void set_history_retention(std::chrono::seconds s) noexcept;
     Expected<void> end_statement(bool ok, bool wrote = true);
     // A statement of the transaction block may have changed the store: its
     // COMMIT commits the branch (a block that only read drops it).
@@ -1767,7 +2595,14 @@ public:
     // A failed statement in a transaction aborts it (PostgreSQL's): until
     // ROLLBACK or ROLLBACK TO, statements fail with 25P02, and COMMIT rolls back.
     bool aborted() const noexcept { return aborted_; }
-    void abort() noexcept { aborted_ = explicit_; }
+    // The transaction failed: only its end runs now. With no savepoint to go
+    // back to, its writes are rolled back at once and the branch's writer
+    // released (CC2: PostgreSQL's AbortTransaction releases the locks at the
+    // error; a session waiting for this one, a deadlock's other side, goes
+    // on), the block left open, aborted.
+    void abort() noexcept;
+    // Failed, its writes rolled back, no savepoint: only its end is left.
+    bool aborted_released() const noexcept;
 
     // The catalog: changes bump the version (plans bound before rebind). The
     // relations are by key (rel_key): resolve() gives it.
@@ -1794,6 +2629,7 @@ public:
         std::vector<std::pair<uint64_t, std::shared_ptr<const External>>> externals;   // schema, relation
         std::vector<std::shared_ptr<const Sequence>> sequences;
         std::vector<FunctionP> functions;   // docs/sql-functions-design.md
+        std::vector<std::shared_ptr<const UserType>> types;   // G3
     };
     Contents contents() const;
     const Index* index(std::string_view key) const;
@@ -1806,6 +2642,40 @@ public:
     // first unless the path names it.
     std::optional<uint64_t> schema_oid(std::string_view name) const;
     std::string schema_name(uint64_t oid) const;
+
+    // User types (docs/sql-pg-gaps-design.md, G3). TypeScope's: by the search
+    // path (`schema` empty) or in the schema.
+    std::optional<SqlType> user_type(std::string_view schema, std::string_view name) const override;
+    std::shared_ptr<const UserType> user_type_named(std::string_view schema, std::string_view name) const;
+    std::shared_ptr<const UserType> user_type_def(std::string_view schema, std::string_view name) const override
+    {
+        return user_type_named(schema, name);
+    }
+    std::shared_ptr<const UserType> user_type_by_rid(uint64_t rid) const override;
+    std::shared_ptr<const UserType> user_type_in(uint64_t schema, std::string_view name) const;
+    std::shared_ptr<const UserType> user_type_of_pg_oid(uint32_t oid) const;
+    // The type of a PostgreSQL OID: a built-in one's, a user type's or its array's.
+    std::optional<SqlType> type_of_pg_oid(uint32_t oid) const;
+    std::vector<std::shared_ptr<const UserType>> user_types() const;
+    // A new type (its object; `u->oid`, `u->mod` set); one changed (its SQL and
+    // description anew, its object kept; the tables' columns of it retyped).
+    Expected<void> create_type(std::shared_ptr<UserType> u);
+    Expected<void> redefine_type(std::shared_ptr<UserType> u);
+    // H-R3: an enum made or given a label by this transaction (UserType::fresh,
+    // pending): the commit's pending_enums_committed looks (else it costs nothing).
+    bool enums_pending{};
+    Expected<void> drop_type(uint64_t rid);
+
+    // G15: user collations, by the search path (`schema` empty) or in the schema.
+    std::optional<uint16_t> user_collation(std::string_view schema, std::string_view name) const override;
+    std::shared_ptr<const UserCollation> user_collation_named(std::string_view schema, std::string_view name) const;
+    std::shared_ptr<const UserCollation> user_collation_by_rid(uint64_t rid) const;
+    std::vector<std::shared_ptr<const UserCollation>> user_collations() const;
+    // A new one (its object, `uc->oid` and `uc->id` set; `d` its description);
+    // one renamed or moved to another schema; one dropped.
+    Expected<void> create_collation(std::shared_ptr<UserCollation> uc, CollationDesc d);
+    Expected<void> move_collation(uint64_t rid, std::string_view name, uint64_t schema);
+    Expected<void> drop_collation(uint64_t rid);
 
     // PostgreSQL's OIDs (docs/sql-pg-compat-design.md, P4): an object's, 32
     // bits, apart from its RID (the catalog's key, the `oid` members here). 0: none.
@@ -1868,10 +2738,100 @@ public:
 
     Expected<void> create_table(std::shared_ptr<Table> t);
     Expected<void> drop_table(std::string_view key);
+    // G11: a materialized view populated (REFRESH) or not (WITH NO DATA).
+    Expected<void> set_populated(std::string_view key, bool populated);
     // Every row removed: the table's containers made anew (TRUNCATE).
     Expected<void> truncate(Table& t);
     Expected<void> create_index(Index ix);
     Expected<void> drop_index(std::string_view key);
+    // H-R7: ALTER INDEX ... SET | RESET (options): its storage parameters.
+    Expected<void> set_index_options(std::string_view key, std::vector<std::pair<std::string, std::string>> opts);
+    // G7: roles, by name (the catalog's), and owners. An object's owner is a
+    // role's RID, 0 the bootstrap superuser (an object without one); the
+    // objects made take the creator's (set_creator, the current user's).
+    RoleP role(std::string_view name) const;
+    RoleP role_by_rid(uint64_t rid) const;
+    std::vector<RoleP> roles() const;
+    bool has_roles() const noexcept;
+    Expected<uint64_t> create_role(Role r);
+    // CL8 (docs/msqld-cluster-design.md, section 5): a joined database's own
+    // roles and attributes, read past the cluster (its file's from before it
+    // was joined): its roles but the predefined ones with no members stored;
+    // the objects' owners (RID, owner's RID); the own roles' and attributes'
+    // objects removed (taken into the cluster).
+    std::vector<RoleP> own_roles() const;
+    std::vector<DbAttrsP> own_db_attrs() const;
+    std::vector<std::pair<uint64_t, uint64_t>> owners() const;
+    Expected<void> forget_own_roles();
+    // Its attributes, members or name anew (its object kept).
+    Expected<void> replace_role(Role r);
+    Expected<void> drop_role(uint64_t rid);
+    // CL3 (docs/msqld-cluster-design.md, C2, C3): the cluster's system
+    // database. With one set, this storage's sessions read and write roles
+    // there (the functions above keep their signatures); a transaction that
+    // writes both commits in two phases (the cluster prepared, this
+    // database's commit recording the decision). Set outside a transaction,
+    // before the sessions are made; `cluster` a storage of a file store
+    // (Storage::open_cluster), this one too.
+    Expected<void> set_cluster(const Storage& cluster);
+    bool has_cluster() const noexcept;
+    // The cluster's system database at `path` (made when there is none); a
+    // head in doubt (a crash between C3's steps 1 and 2) kept when
+    // `decided(mark)`, else dropped.
+    static Expected<std::unique_ptr<Storage>> open_cluster(std::string path, std::function<bool (const UUID&)> decided);
+    // Whether this database's last commit recorded `mark` as its two-phase
+    // decision (the resolver's question; the mark's high half is the
+    // database's OID, database_oid()).
+    bool decided(const UUID& mark) const;
+    static void set_two_phase_hook(std::function<void (int step)> fn);
+    // CL4: see Database's.
+    void set_cluster_runner(std::function<void (const std::function<void ()>&)> run);
+    Expected<void> set_cluster_superuser(std::string name);
+    std::string cluster_superuser() const;
+    // CL5: a role's PostgreSQL OID (10: the bootstrap superuser's, RID 0)
+    // and the role of one (none: 10, or no role): the cluster's catalog's
+    // when there is one (a role's RID is the cluster's object's, not this
+    // database's: pg_oid would read another object's).
+    uint32_t role_oid(uint64_t rid) const;
+    RoleP role_of_oid(uint32_t oid) const;
+    size_t role_references(uint64_t rid) const;
+    // H-R12: the references to the role in the other databases joined to
+    // this one's cluster in this process (their names: their files' stems).
+    std::vector<std::pair<std::string, size_t>> joined_role_references(uint64_t rid) const;
+    // The bootstrap superuser's name (RID 0): the cluster's; without one the
+    // login user's unless a role has that name ("postgres" then; R1).
+    std::string bootstrap_name(std::string_view login) const;
+    // CL4: the cluster's writer taken for the transaction (DROP ROLE before
+    // its checks of references); nothing without a cluster.
+    Expected<void> lock_roles();
+    // CL5: a database's attributes (nullptr: the defaults), the cluster's
+    // when there is one; all of them; set (the defaults: removed).
+    DbAttrsP db_attrs(uint32_t datoid) const;
+    std::vector<DbAttrsP> all_db_attrs() const;
+    Expected<void> set_db_attrs(DbAttrs a);
+    // An object's owner and ACL; a database's (db_rid) its attributes'.
+    uint64_t owner_of(uint64_t rid) const;
+    Expected<void> set_owner(uint64_t rid, uint64_t role);
+    // The objects a role owns (their RIDs).
+    std::vector<uint64_t> owned_by(uint64_t role) const;
+    void set_creator(uint64_t role) noexcept;
+    uint64_t creator() const noexcept;
+    // An object's kind and name ("table", "t") by its RID; nullopt: none.
+    std::optional<std::pair<std::string, std::string>> object_named(uint64_t rid);
+    // G7b: an object's privileges (none: its defaults and no column's; RID 1
+    // the database's); the objects with ACLs; the default privileges. An
+    // object made gets the defaults' ACL of its owner (and schema).
+    std::shared_ptr<const Acl> acl_of(uint64_t rid) const;
+    Expected<void> set_acl(uint64_t rid, Acl a);
+    // G10: COMMENT ON: an object's comment (kind 'o' the object's, key empty;
+    // 'c' a column's, key its attnum; 'k' a constraint's, key its name); none
+    // or empty: removed. All of them, by object.
+    Expected<void> set_comment(uint64_t rid, char kind, std::string key, std::optional<std::string> text);
+    std::vector<std::pair<uint64_t, std::shared_ptr<const ObjectComments>>> comments() const;
+    std::vector<uint64_t> acl_objects() const;
+    const std::vector<DefaultAcl>& default_acls() const;
+    Expected<void> set_default_acls(std::vector<DefaultAcl> d);
+
     // FK1: a foreign key of the table `key` (its object made); one dropped by name.
     Expected<void> create_fkey(std::string_view key, ForeignKey fk);
     Expected<void> drop_fkey(std::string_view key, std::string_view name);
@@ -1881,6 +2841,10 @@ public:
     Expected<void> create_trigger(std::string_view key, Trigger tr, std::string sql);
     Expected<void> drop_trigger(std::string_view key, std::string_view name);
     Expected<void> replace_trigger(std::string_view key, std::string_view name, Trigger tr, std::string sql);
+    // G16: the table's policies: made, dropped, replaced (ALTER POLICY's; a rename's).
+    Expected<void> create_policy(std::string_view key, Policy pol, std::string sql);
+    Expected<void> drop_policy(std::string_view key, std::string_view name);
+    Expected<void> replace_policy(std::string_view key, std::string_view name, Policy pol, std::string sql);
     // FK1: the foreign keys that reference the table of RID `parent`: their
     // tables (a pointer into each: the table's fkeys).
     std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> referencing(uint64_t parent) const;
@@ -1890,6 +2854,9 @@ public:
     // CREATE OR REPLACE VIEW's: the view's definition anew, its object (its OID,
     // the views that read it) kept.
     Expected<void> replace_view(std::string_view key, View v);
+    // H-R7: a materialized view's query text (a column it reads renamed),
+    // its references as they were.
+    Expected<void> set_matview_sql(std::string_view key, std::string sql);
     Expected<void> drop_view(std::string_view key);
 
     // Sequences (docs/sql-sequences-design.md). The definition is the
@@ -1955,6 +2922,9 @@ public:
                          const std::vector<uint8_t>* used = nullptr);
     // A table's indexes: (container, columns), the unique keys' first.
     std::vector<std::pair<uint64_t, std::vector<int>>> indexes_of(const Table& t);
+    // H-R7: its derived UNIQUE indexes (expressions, predicates), in their
+    // creation's order: ON CONFLICT's arbiters.
+    std::vector<const Index*> derived_unique_indexes(const Table& t);
     // GIN (docs/sql-gin-design.md): the table's GIN indexes; the RIDs of the rows having
     // all (any) of the entries, ascending.
     std::vector<GinIndex> gin_indexes_of(const Table& t);
@@ -1990,6 +2960,8 @@ public:
     Expected<void> remove(const Table& t, int64_t rowid, const Row& old);
     // The row ids whose columns of the index are `key` (none when a value is NULL).
     Expected<std::vector<int64_t>> lookup(uint64_t ctr, std::span<const Value> key);
+    // H-R7: a NULLS NOT DISTINCT index's: a NULL equal to a NULL.
+    Expected<std::vector<int64_t>> lookup_nulls_equal(uint64_t ctr, std::span<const Value> key);
     // The row ids whose leading columns of the index are `eq` and whose next
     // column is within the bounds (nullptr: unbounded; a NULL bound: none).
     Expected<std::vector<int64_t>> lookup(uint64_t ctr, std::span<const Value> eq, const Value* lo, bool lo_strict,
@@ -2001,11 +2973,26 @@ private:
 
     Storage() = default;
     friend class Inspection;
+public:
+    // Opaque (storage.cpp's): named by its helpers there.
     struct Shared;
+    struct StoreHost;   // what the branches of one store share (BR2)
     struct Impl;
+private:
     Expected<int64_t> put(Table& t, std::optional<int64_t> rid, const Row& row, const Row* old);
+    // CL3: the statement's end with the cluster's writer held; the
+    // cluster's session joined for a write (its writer taken); the commit's
+    // check of the roles the transaction newly refers to.
+    Expected<void> end_statement_local(bool ok, bool wrote);
+    Expected<void> end_with_cluster(bool ok, bool wrote);
+    Expected<Storage*> cluster_writing();
+    // CL4: fn on the cluster's thread (its runner's), the cluster session's
+    // writers made that fiber's.
+    Expected<void> on_cluster(const std::function<Expected<void> ()>& fn);
+    Expected<void> check_new_role_refs();
     std::unique_ptr<Impl> impl_;
     bool explicit_{};
+    bool implicit_{};   // the transaction is a server's implicit one (set_implicit)
     bool aborted_{};
     uint64_t version_{1};
     mutable std::shared_ptr<void> catalog_cache_;
@@ -2109,6 +3096,10 @@ const std::vector<SqlKeyword>& sql_keywords();
 // pg_get_indexdef(oid[, column]): CREATE INDEX's text, or a column's name (1-based);
 // nothing for an OID of no index.
 std::optional<std::string> index_definition(Storage& st, uint64_t oid, int column);
+// G10: a comment (COMMENT ON) by PostgreSQL's OIDs (classoid 0: any catalog); a view's columns.
+std::optional<std::string> description_of(Storage& st, int64_t objoid, int64_t classoid, int64_t subid, bool shared);
+struct View;
+std::optional<std::vector<std::string>> view_column_names(Storage& st, const View& v);
 // pg_get_constraintdef(oid): PRIMARY KEY (a), UNIQUE (a, b), CHECK ((expr)).
 std::optional<std::string> constraint_definition(Storage& st, uint64_t oid);
 // pg_get_viewdef: a view's query as its SQL has it (by its PostgreSQL OID).

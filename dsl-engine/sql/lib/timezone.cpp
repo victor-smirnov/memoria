@@ -232,6 +232,32 @@ Expected<TimeZone> TimeZone::parse(std::string_view text)
     return invalid(text);
 }
 
+TimeZone TimeZone::fixed(int32_t east)
+{
+    TimeZone z;
+    auto [name, abbrev] = offset_name(east);
+    z.name_ = std::move(name);
+    z.abbrev_ = std::move(abbrev);
+    z.east_ = east;
+    return z;
+}
+
+Expected<TimeZone> TimeZone::named(std::string_view text, int64_t local_us)
+{
+    int32_t east = 0;
+    if (!text.empty() && zone_abbrev_prefix(text, local_us, east) == text.size()) return fixed(east);
+    if (const auto* tz = find_zone(text)) {
+        TimeZone z;
+        z.zone_ = tz;
+        z.name_ = zone_names().at(lower(text));
+        return z;
+    }
+    int64_t e = 0;
+    std::string abbrev;
+    if (!text.empty() && text[0] != ':' && posix_zone(upper(text), abbrev, e)) return fixed(int32_t(e));
+    return sql_error("22023", std::format("time zone \"{}\" not recognized", text));
+}
+
 const TimeZone& TimeZone::utc()
 {
     static const TimeZone z = [] {

@@ -222,9 +222,9 @@ TEST_CASE("SS6c: the writers stay the session's", "[sql][producer]")
         CHECK(rows == 30000);
         CHECK(db->spills_made() > 0);
         CHECK(db->spills_alive() == 0);
-        // Savepoints where the store has them (not OLTP: ctest's oltp.sql).
+        // Savepoints where the store has them (not OLTP or SWMR: ctest's oltp.sql, swmr.sql).
         const char* kind = std::getenv("MEMORIA_SQL_STORE");
-        const bool savepoints = !(kind && std::string_view(kind) == "oltp");
+        const bool savepoints = !(kind && (std::string_view(kind) == "oltp" || std::string_view(kind) == "swmr"));
         if (savepoints) exec(*db, "SAVEPOINT p");
         exec(*db, "INSERT INTO d VALUES (2)");
         exec(*db, "INSERT INTO t VALUES (2)");

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memoria/sql/dense_key.hpp>
+#include <memoria/sql/range.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/datetime.hpp>
 #include <memoria/sql/json.hpp>
@@ -32,6 +33,12 @@ constexpr uint8_t NumericCode = 0x40;
 constexpr uint8_t StringCode = 0x20;
 constexpr uint8_t ArrayCode = 0x50;   // docs/sql-gin-design.md, G1
 constexpr uint8_t JsonbCode = 0x60;
+// G14: a range: 0x01 empty, else 0x02, its lower bound (0x01 -inf, 0x02 the
+// value's key and 0x01 inclusive / 0x02 exclusive), its upper bound (0x02 the
+// value's key and 0x01 exclusive / 0x02 inclusive, 0x03 +inf): compare_ranges'
+// order. A multirange: its ranges so (each from its 0x02), then 0x01.
+constexpr uint8_t RangeCode = 0xA0;
+constexpr uint8_t MultirangeCode = 0xA8;
 
 // A numeric's classes, in order.
 constexpr uint8_t NumNInf = 0x10;
@@ -159,6 +166,37 @@ void key_append(const Value& v, std::string& out)
         jsonb_key_append(v.s, out);
         return;
     }
+    if (v.type == TypeId::range || v.type == TypeId::multirange) {
+        auto one = [&](std::string_view bytes) {
+            const Range r = range_of(bytes);
+            if (r.empty) {
+                out.push_back(0x01);
+                return;
+            }
+            out.push_back(0x02);
+            if (r.lo.inf) out.push_back(0x01);
+            else {
+                out.push_back(0x02);
+                key_append(r.lo.v, out);
+                out.push_back(r.lo.inc ? 0x01 : 0x02);
+            }
+            if (r.hi.inf) out.push_back(0x03);
+            else {
+                out.push_back(0x02);
+                key_append(r.hi.v, out);
+                out.push_back(r.hi.inc ? 0x02 : 0x01);
+            }
+        };
+        if (v.type == TypeId::range) {
+            out.push_back(char(RangeCode));
+            one(v.s);
+            return;
+        }
+        out.push_back(char(MultirangeCode));
+        for (auto r: multirange_ranges(v.s)) one(r);
+        out.push_back(0x01);
+        return;
+    }
     if (v.type == TypeId::array) {
         // The elements' keys (NULL after every value), then 0x00: a prefix first.
         out.push_back(char(ArrayCode));
@@ -241,6 +279,38 @@ size_t key_column_size(std::string_view key, size_t at) noexcept
     if (c == JsonbCode) {
         const size_t n = jsonb_value_size(key, at + 1, 0);
         return n ? 1 + n : 0;
+    }
+    if (c == RangeCode || c == MultirangeCode) {
+        size_t p = at + 1;
+        // One range's key from p (its 0x01 or 0x02): its end, 0 when it is not one.
+        auto one = [&](size_t q) -> size_t {
+            if (q >= key.size()) return 0;
+            if (key[q] == 0x01) return q + 1;
+            if (key[q] != 0x02) return 0;
+            q++;
+            for (int side = 0; side < 2; side++) {
+                if (q >= key.size()) return 0;
+                const auto t = uint8_t(key[q]);
+                if (t == (side ? 0x03 : 0x01)) {
+                    q++;
+                    continue;
+                }
+                if (t != 0x02) return 0;
+                const size_t n = key_column_size(key, q + 1);
+                if (!n || q + 1 + n >= key.size()) return 0;
+                q += 2 + n;
+            }
+            return q;
+        };
+        if (c == RangeCode) {
+            const size_t e = one(p);
+            return e ? e - at : 0;
+        }
+        while (p < key.size() && key[p] == 0x02) {
+            p = one(p);
+            if (!p) return 0;
+        }
+        return p < key.size() && key[p] == 0x01 ? p + 1 - at : 0;
     }
     if (c == ArrayCode) {
         size_t p = at + 1;

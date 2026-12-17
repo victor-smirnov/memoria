@@ -38,6 +38,32 @@ if (MSQLD_PYTHON)
   add_test(NAME msqld.protocol_threads
     COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol_threads)
   set_tests_properties(msqld.protocol_threads PROPERTIES LABELS msqld TIMEOUT 300 ENVIRONMENT "MSQLD_ARGS=--threads 4")
+  # The same on stores of branches (docs/sql-branches-design.md, BR1), on
+  # four threads: a SWMR database's statements run on its own thread.
+  add_test(NAME msqld.protocol_swmr
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msqld_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/protocol_swmr)
+  set_tests_properties(msqld.protocol_swmr PROPERTIES LABELS "msqld;branches" TIMEOUT 300 ENVIRONMENT "MSQLD_ARGS=--threads 4;MSQLD_STORE=swmr")
+  # Branches (docs/sql-branches-design.md, BR2): db/branch, memoria_checkout,
+  # BR-L6 to L8 with sessions on four threads.
+  add_test(NAME msqld.branches
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/branches_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/branches)
+  set_tests_properties(msqld.branches PROPERTIES LABELS "msqld;branches" TIMEOUT 300)
+  # The cluster's system database (docs/msqld-cluster-design.md, CL4):
+  # roles across databases, logins, CONNECT, DROP ROLE's references.
+  add_test(NAME msqld.cluster
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/cluster_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/cluster)
+  set_tests_properties(msqld.cluster PROPERTIES LABELS msqld TIMEOUT 300)
+  # Series 13 H-R13: the cluster under concurrent role statements, DROP ROLE
+  # races, login bursts past CONNECTION LIMIT, SIGKILL under two-phase commits.
+  add_test(NAME msqld.cluster_hostile
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/cluster_hostile_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/cluster_hostile)
+  set_tests_properties(msqld.cluster_hostile PROPERTIES LABELS msqld TIMEOUT 600)
+  # Concurrent transactions as PostgreSQL's clients expect them
+  # (docs/msqld-concurrency-design.md): a COMMIT never waits for another
+  # session's open transaction (CC1), on the OLTP, SWMR and memory stores.
+  add_test(NAME msqld.concurrency
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/concurrency_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/concurrency)
+  set_tests_properties(msqld.concurrency PROPERTIES LABELS msqld TIMEOUT 600)
   # Mixed load: spills, streams, cancels and terminates on six threads
   # (docs/system-review.md, X-R3); on build/tsan, no data race.
   add_test(NAME msqld.stress

@@ -101,7 +101,7 @@ public:
             // has them once it runs.
             auto describe = [&] {
                 n = st->column_count();
-                rs.has_rows = n > 0;
+                rs.has_rows = st->returns_rows();
                 for (size_t c = 0; c < n; c++) {
                     rs.names.push_back(st->column_name(c));
                     rs.types.push_back(sql::pg_type_oid(st->column_type(c)));

@@ -61,13 +61,51 @@ bool is_float_type(TypeId t) noexcept { return t == TypeId::float4 || t == TypeI
 
 }
 
+namespace {
+
+// The header's end (the count's offset), the shape read; 0: not an array's header.
+size_t read_header(std::string_view b, ArrayShape* shape) noexcept
+{
+    if (b.size() < Header) return 0;
+    if (!(uint8_t(b[0]) & ArrayShapedBit)) return 1;
+    if (b.size() < 2) return 0;
+    const int nd = uint8_t(b[1]);
+    if (nd < 1 || nd > MaxArrayDims) return 0;
+    const size_t at = 2 + size_t(nd) * 8;
+    if (b.size() < at + 4) return 0;
+    if (shape) {
+        shape->ndim = nd;
+        for (int d = 0; d < nd; d++) {
+            shape->dims[d] = load<uint32_t>(b.data() + 2 + d * 4);
+            shape->lbs[d] = load<int32_t>(b.data() + 2 + nd * 4 + d * 4);
+        }
+    }
+    return at;
+}
+
+}
+
 bool valid_array(std::string_view b) noexcept
 {
-    if (b.size() < Header) return false;
-    const auto elem = uint8_t(b[0]);
-    if (elem > uint8_t(TypeId::jsonpath) || TypeId(elem) == TypeId::array) return false;
-    const uint32_t n = load<uint32_t>(b.data() + 1);
-    size_t pos = Header;
+    ArrayShape shape;
+    const size_t at = read_header(b, &shape);
+    if (!at) return false;
+    const auto elem = uint8_t(uint8_t(b[0]) & ~ArrayShapedBit);
+    if (elem > uint8_t(TypeId::regprocedure) || TypeId(elem) == TypeId::array) return false;
+    const uint32_t n = load<uint32_t>(b.data() + at);
+    if (at != 1) {
+        // A shape: canonical (not P1's), its count n, within the limits.
+        if (shape.plain()) return false;
+        uint64_t c = 1;
+        for (int d = 0; d < shape.ndim; d++) {
+            if (!shape.dims[d]) return false;
+            c *= shape.dims[d];
+            if (c > MaxArrayItems) return false;
+            if (int64_t(shape.lbs[d]) + int64_t(shape.dims[d]) - 1 > INT32_MAX) return false;
+        }
+        if (c != n) return false;
+    }
+    size_t pos = at + 4;
     for (uint32_t i = 0; i < n; i++) {
         if (pos >= b.size()) return false;
         if (b[pos] == 0) {
@@ -107,8 +145,19 @@ bool valid_array(std::string_view b) noexcept
 
 std::optional<ArrayView> ArrayView::of(std::string_view b) noexcept
 {
-    if (b.size() < Header) return std::nullopt;
-    return ArrayView(b, TypeId(uint8_t(b[0])), load<uint32_t>(b.data() + 1));
+    if (b.size() < Header) [[unlikely]] return std::nullopt;
+    if (!(uint8_t(b[0]) & ArrayShapedBit)) [[likely]] return ArrayView(b, TypeId(uint8_t(b[0])), load<uint32_t>(b.data() + 1), Header);
+    const size_t at = read_header(b, nullptr);
+    if (!at) return std::nullopt;
+    return ArrayView(b, TypeId(uint8_t(b[0]) & ~ArrayShapedBit), load<uint32_t>(b.data() + at), at + 4);
+}
+
+ArrayShape ArrayView::shape() const noexcept
+{
+    if (!shaped()) return ArrayShape::linear(n_);
+    ArrayShape s;
+    (void)read_header(bytes_, &s);
+    return s;
 }
 
 Value ArrayView::read(size_t pos, size_t& next) const noexcept
@@ -173,7 +222,7 @@ Value detail::get_value(std::string_view bytes, size_t pos, TypeId elem_, size_t
 
 Value ArrayView::operator[](size_t i) const noexcept
 {
-    size_t pos = Header, next = 0;
+    size_t pos = start_, next = 0;
     for (size_t k = 0; k < i; k++) {
         (void)read(pos, next);
         pos = next;
@@ -253,7 +302,329 @@ void detail::put_value(std::string& out_, TypeId elem_, const Value& v)
 std::string ArrayBuilder::finish() &&
 {
     std::memcpy(out_.data() + 1, &n_, 4);
-    return std::move(out_);
+    if (!has_shape_ || shape_.plain() || n_ == 0) return std::move(out_);
+    return reshape_array(out_, shape_);
+}
+
+std::string reshape_array(std::string_view bytes, const ArrayShape& s)
+{
+    auto a = ArrayView::of(bytes);
+    std::string out;
+    const auto elems = a ? a->elements() : std::string_view();
+    const auto elem = a ? a->elem() : TypeId::text;
+    const uint32_t n = a ? uint32_t(a->size()) : 0;
+    if (s.plain() || n == 0) {
+        out.reserve(Header + elems.size());
+        out.push_back(char(uint8_t(elem)));
+        store<uint32_t>(out, n);
+    }
+    else {
+        out.reserve(2 + size_t(s.ndim) * 8 + 4 + elems.size());
+        out.push_back(char(uint8_t(elem) | ArrayShapedBit));
+        out.push_back(char(s.ndim));
+        for (int d = 0; d < s.ndim; d++) store<uint32_t>(out, s.dims[d]);
+        for (int d = 0; d < s.ndim; d++) store<int32_t>(out, s.lbs[d]);
+        store<uint32_t>(out, n);
+    }
+    out.append(elems);
+    return out;
+}
+
+std::optional<Value> array_element(const ArrayView& a, std::span<const int64_t> idx) noexcept
+{
+    if (!a.shaped()) [[likely]] {
+        if (idx.size() != 1 || idx[0] < 1 || uint64_t(idx[0]) > a.size()) return std::nullopt;
+        return a[size_t(idx[0] - 1)];
+    }
+    const ArrayShape s = a.shape();
+    if (int(idx.size()) != s.ndim) return std::nullopt;
+    size_t off = 0;
+    for (int d = 0; d < s.ndim; d++) {
+        const int64_t k = idx[d] - s.lbs[d];
+        if (k < 0 || k >= int64_t(s.dims[d])) return std::nullopt;
+        off = off * s.dims[d] + size_t(k);
+    }
+    return a[off];
+}
+
+std::string array_slice(const ArrayView& a, std::span<const int64_t> lo, std::span<const int64_t> hi)
+{
+    const ArrayShape s = a.shape();
+    ArrayBuilder b(a.elem());
+    if (s.ndim == 0 || int(lo.size()) > s.ndim) return std::move(b).finish();
+    int64_t from[MaxArrayDims], to[MaxArrayDims];
+    ArrayShape r;
+    r.ndim = s.ndim;
+    for (int d = 0; d < s.ndim; d++) {
+        const int64_t lb = s.lbs[d], ub = lb + int64_t(s.dims[d]) - 1;
+        from[d] = size_t(d) < lo.size() ? std::max(lo[d], lb) : lb;
+        to[d] = size_t(d) < hi.size() ? std::min(hi[d], ub) : ub;
+        if (from[d] > to[d]) return std::move(b).finish();
+        r.dims[d] = uint32_t(to[d] - from[d] + 1);
+        r.lbs[d] = 1;
+    }
+    int64_t at[MaxArrayDims];
+    for (int d = 0; d < s.ndim; d++) at[d] = s.lbs[d];
+    for (Value v: a) {
+        bool in = true;
+        for (int d = 0; d < s.ndim && in; d++) in = at[d] >= from[d] && at[d] <= to[d];
+        if (in) b.push(v);
+        for (int d = s.ndim - 1; d >= 0; d--) {
+            if (++at[d] < s.lbs[d] + int64_t(s.dims[d])) break;
+            at[d] = s.lbs[d];
+        }
+    }
+    b.set_shape(r);
+    return std::move(b).finish();
+}
+
+Expected<std::string> concat_arrays(std::string_view x, std::string_view y)
+{
+    auto a = ArrayView::of(x), b = ArrayView::of(y);
+    if (!a || !b) return sql_error("XX000", "not an array's bytes");
+    if (b->size() == 0) return std::string(x);
+    if (a->size() == 0) return std::string(y);
+    const ArrayShape p = a->shape(), q = b->shape();
+    ArrayShape r;
+    auto incompatible = [](std::string detail) {
+        return sql_error_detail("2202E", "cannot concatenate incompatible arrays", std::move(detail));
+    };
+    if (p.ndim == q.ndim) {
+        for (int d = 1; d < p.ndim; d++) {
+            if (p.dims[d] != q.dims[d] || p.lbs[d] != q.lbs[d]) {
+                return incompatible("Arrays with differing element dimensions are not compatible for concatenation.");
+            }
+        }
+        r = p;
+        r.dims[0] = p.dims[0] + q.dims[0];
+    }
+    else if (p.ndim == q.ndim - 1 || p.ndim == q.ndim + 1) {
+        const bool left_outer = p.ndim > q.ndim;
+        const ArrayShape& outer = left_outer ? p : q;
+        const ArrayShape& inner = left_outer ? q : p;
+        r = outer;
+        r.dims[0] += 1;
+        for (int d = 0; d < inner.ndim; d++) {
+            if (inner.dims[d] != outer.dims[d + 1] || inner.lbs[d] != outer.lbs[d + 1]) {
+                return incompatible("Arrays with differing dimensions are not compatible for concatenation.");
+            }
+        }
+    }
+    else {
+        return incompatible(std::format("Arrays of {} and {} dimensions are not compatible for concatenation.", p.ndim, q.ndim));
+    }
+    if (uint64_t(a->size()) + b->size() > MaxArrayItems) {
+        return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+    }
+    std::string out;
+    out.push_back(char(uint8_t(a->elem())));
+    store<uint32_t>(out, uint32_t(a->size() + b->size()));
+    out.append(a->elements());
+    out.append(b->elements());
+    return reshape_array(out, r);
+}
+
+Expected<std::string> push_array(std::string_view bytes, const Value& v, bool front)
+{
+    auto a = ArrayView::of(bytes);
+    if (!a) return sql_error("XX000", "not an array's bytes");
+    if (a->ndim() > 1) return sql_error("22000", "argument must be empty or one-dimensional array");
+    ArrayShape s = a->shape();
+    if (s.ndim == 1 && (front ? s.lbs[0] == INT32_MIN : int64_t(s.lbs[0]) + s.dims[0] > INT32_MAX)) {
+        return sql_error("22003", "integer out of range");
+    }
+    ArrayBuilder b(a->elem());
+    if (front) b.push(v);
+    for (Value w: *a) b.push(w);
+    if (!front) b.push(v);
+    if (s.ndim == 0) s = ArrayShape::linear(1);
+    else s.dims[0]++;
+    b.set_shape(s);
+    return std::move(b).finish();
+}
+
+Expected<std::string> stack_arrays(TypeId elem, std::span<const Value> subs)
+{
+    const auto mismatch = [] {
+        return sql_error("2202E", "multidimensional arrays must have array expressions with matching dimensions");
+    };
+    bool empty = false, full = false;
+    ArrayShape first;
+    size_t n = 0;
+    for (const auto& v: subs) {
+        auto a = v.null ? std::nullopt : ArrayView::of(v.s);
+        if (!a || a->size() == 0) {
+            empty = true;
+            continue;
+        }
+        const ArrayShape s = a->shape();
+        if (!full) first = s;
+        else if (!(s == first)) return mismatch();
+        full = true;
+        n += a->size();
+    }
+    if (!full) return empty_array(elem);
+    if (empty) return mismatch();
+    if (first.ndim + 1 > MaxArrayDims) {
+        return sql_error("54000", std::format("number of array dimensions ({}) exceeds the maximum allowed ({})", first.ndim + 1, MaxArrayDims));
+    }
+    if (n > MaxArrayItems) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+    ArrayShape r;
+    r.ndim = first.ndim + 1;
+    r.dims[0] = uint32_t(subs.size());
+    r.lbs[0] = 1;
+    for (int d = 0; d < first.ndim; d++) r.dims[d + 1] = first.dims[d], r.lbs[d + 1] = first.lbs[d];
+    std::string out;
+    out.push_back(char(uint8_t(elem)));
+    store<uint32_t>(out, uint32_t(n));
+    for (const auto& v: subs) out.append(ArrayView::of(v.s)->elements());
+    return reshape_array(out, r);
+}
+
+Expected<std::optional<std::string>> assign_array(const Value& base, TypeId elem, bool slice, std::span<const int64_t> lo,
+                                                  std::span<const int64_t> hi, const Value& v)
+{
+    std::optional<ArrayView> a;
+    if (!base.null) a = ArrayView::of(base.s);
+    const ArrayShape S = a ? a->shape() : ArrayShape{};
+    const int k = int(lo.size());
+    const auto out_of_range = [] { return sql_error("2202E", "array subscript out of range"); };
+    const auto wrong_count = [] { return sql_error("2202E", "wrong number of array subscripts"); };
+    if (k > MaxArrayDims) {
+        return sql_error("54000", std::format("number of array dimensions ({}) exceeds the maximum allowed ({})", k, MaxArrayDims));
+    }
+    for (int d = 0; d < k; d++) {
+        if (!slice && lo[d] == ArrayNoBound) return sql_error("22004", "array subscript in assignment must not be null");
+    }
+    if (slice && v.null) return std::optional<std::string>();   // the array kept
+    std::vector<Value> src;
+    if (slice) {
+        auto sv = ArrayView::of(v.s);
+        if (sv) {
+            src.reserve(sv->size());
+            for (Value x: *sv) src.push_back(x);
+        }
+    }
+    // The new shape and the region assigned.
+    ArrayShape N;
+    int64_t from[MaxArrayDims], to[MaxArrayDims];
+    if (S.ndim == 0) {
+        N.ndim = k;
+        for (int d = 0; d < k; d++) {
+            int64_t l = lo[d], h = slice ? hi[d] : lo[d];
+            if (slice && (l == ArrayNoBound || h == ArrayNoBound)) {
+                return sql_error_detail("2202E", "array slice subscript must provide both boundaries",
+                                        "When assigning to a slice of an empty array value, slice boundaries must be fully specified.");
+            }
+            if (h < l) return sql_error("2202E", "upper bound cannot be less than lower bound");
+            // ArrayCheckBounds': INT_MAX is not an upper bound.
+            if (h >= INT32_MAX) return sql_error("54000", std::format("array upper bound is too large: {}", h));
+            if (h - l + 1 > int64_t(MaxArrayItems)) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+            from[d] = l, to[d] = h;
+            N.dims[d] = uint32_t(h - l + 1);
+            N.lbs[d] = int32_t(l);
+        }
+    }
+    else {
+        if (slice ? S.ndim < k : S.ndim != k) return wrong_count();
+        N = S;
+        for (int d = 0; d < S.ndim; d++) {
+            const int64_t lb = S.lbs[d], ub = lb + int64_t(S.dims[d]) - 1;
+            int64_t l = d < k ? lo[d] : lb, h = d < k ? (slice ? hi[d] : lo[d]) : ub;
+            if (l == ArrayNoBound) l = lb;
+            if (h == ArrayNoBound) h = ub;
+            if (slice && h < l) return sql_error("2202E", "upper bound cannot be less than lower bound");
+            from[d] = l, to[d] = h;
+            if (S.ndim == 1) {
+                const int64_t nl = std::min(lb, l), nu = std::max(ub, h);
+                if (nl < INT32_MIN || nu >= INT32_MAX) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+                N.lbs[0] = int32_t(nl);
+                N.dims[0] = uint32_t(nu - nl + 1);
+            }
+            else if (l < lb || h > ub) {
+                return out_of_range();
+            }
+        }
+    }
+    for (int d = 0; d < N.ndim; d++) {
+        if (int64_t(N.lbs[d]) + N.dims[d] - 1 >= INT32_MAX) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+    }
+    uint64_t total = 1, region = 1;
+    for (int d = 0; d < N.ndim; d++) {
+        total *= N.dims[d];
+        region *= uint64_t(to[d] - from[d] + 1);
+        if (total > MaxArrayItems) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+    }
+    if (slice && src.size() < region) return sql_error("2202E", "source array too small");
+    std::vector<Value> old;
+    if (a) {
+        old.reserve(a->size());
+        for (Value x: *a) old.push_back(x);
+    }
+    ArrayBuilder b(elem);
+    int64_t at[MaxArrayDims];
+    for (int d = 0; d < N.ndim; d++) at[d] = N.lbs[d];
+    size_t next = 0;
+    for (uint64_t c = 0; c < total; c++) {
+        bool in = true, inside_old = S.ndim > 0;
+        size_t off = 0;
+        for (int d = 0; d < N.ndim; d++) {
+            in = in && at[d] >= from[d] && at[d] <= to[d];
+            if (inside_old) {
+                const int64_t r = at[d] - S.lbs[d];
+                if (r < 0 || r >= int64_t(S.dims[d])) inside_old = false;
+                else off = off * S.dims[d] + size_t(r);
+            }
+        }
+        if (in) b.push(slice ? src[next++] : v);
+        else if (inside_old) b.push(old[off]);
+        else b.push(Value::null_of(elem));
+        for (int d = N.ndim - 1; d >= 0; d--) {
+            if (++at[d] < N.lbs[d] + int64_t(N.dims[d])) break;
+            at[d] = N.lbs[d];
+        }
+    }
+    b.set_shape(N);
+    return std::optional<std::string>(std::move(b).finish());
+}
+
+Expected<void> array_agg_array_push(std::string& state, const Value& v)
+{
+    if (v.null) return sql_error("22004", "cannot accumulate null arrays");
+    auto a = ArrayView::of(v.s);
+    if (!a || a->size() == 0) return sql_error("2202E", "cannot accumulate empty arrays");
+    const ArrayShape in = a->shape();
+    if (state.empty()) {
+        if (in.ndim + 1 > MaxArrayDims) {
+            return sql_error("54000", std::format("number of array dimensions ({}) exceeds the maximum allowed ({})", in.ndim + 1, MaxArrayDims));
+        }
+        ArrayShape r;
+        r.ndim = in.ndim + 1;
+        r.dims[0] = 1;
+        r.lbs[0] = 1;
+        for (int d = 0; d < in.ndim; d++) r.dims[d + 1] = in.dims[d], r.lbs[d + 1] = in.lbs[d];
+        state = reshape_array(v.s, r);
+        return {};
+    }
+    ArrayShape cur;
+    const size_t at = read_header(state, &cur);
+    bool same = cur.ndim == in.ndim + 1;
+    for (int d = 0; same && d < in.ndim; d++) same = cur.dims[d + 1] == in.dims[d] && cur.lbs[d + 1] == in.lbs[d];
+    if (!same) return sql_error("2202E", "cannot accumulate arrays of different dimensionality");
+    const uint64_t n = uint64_t(load<uint32_t>(state.data() + at)) + a->size();
+    if (n > MaxArrayItems) return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
+    state.append(a->elements());
+    const uint32_t d0 = cur.dims[0] + 1, nn = uint32_t(n);
+    std::memcpy(state.data() + 2, &d0, 4);
+    std::memcpy(state.data() + at, &nn, 4);
+    return {};
+}
+
+std::string array_dims_text(const ArrayShape& s)
+{
+    std::string r;
+    for (int d = 0; d < s.ndim; d++) r += std::format("[{}:{}]", s.lbs[d], int64_t(s.lbs[d]) + s.dims[d] - 1);
+    return r;
 }
 
 Value ArrayBuilder::value(TextPool& pool) &&
@@ -266,70 +637,189 @@ std::string empty_array(TypeId elem)
     return ArrayBuilder(elem).finish();
 }
 
+namespace {
+
+void format_element(std::string& r, const Value& v)
+{
+    if (v.null) {
+        r += "NULL";
+        return;
+    }
+    const std::string t = format(v).value_or("");
+    bool quote = t.empty() || (t.size() == 4 && (t[0] == 'n' || t[0] == 'N') && (t[1] == 'u' || t[1] == 'U') &&
+                               (t[2] == 'l' || t[2] == 'L') && (t[3] == 'l' || t[3] == 'L'));
+    for (char c: t) quote |= c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || std::isspace(uint8_t(c));
+    if (!quote) {
+        r += t;
+        return;
+    }
+    r += '"';
+    for (char c: t) {
+        if (c == '"' || c == '\\') r += '\\';
+        r += c;
+    }
+    r += '"';
+}
+
+}
+
 std::string format_array(std::string_view bytes)
 {
     auto a = ArrayView::of(bytes);
     if (!a) return "?";
-    std::string r = "{";
-    bool first = true;
-    for (Value v: *a) {
-        if (!first) r += ',';
-        first = false;
-        if (v.null) {
-            r += "NULL";
-            continue;
+    if (!a->shaped()) [[likely]] {
+        std::string r = "{";
+        bool first = true;
+        for (Value v: *a) {
+            if (!first) r += ',';
+            first = false;
+            format_element(r, v);
         }
-        const std::string t = format(v).value_or("");
-        bool quote = t.empty() || (t.size() == 4 && (t[0] == 'n' || t[0] == 'N') && (t[1] == 'u' || t[1] == 'U') &&
-                                   (t[2] == 'l' || t[2] == 'L') && (t[3] == 'l' || t[3] == 'L'));
-        for (char c: t) quote |= c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || std::isspace(uint8_t(c));
-        if (!quote) {
-            r += t;
-            continue;
-        }
-        r += '"';
-        for (char c: t) {
-            if (c == '"' || c == '\\') r += '\\';
-            r += c;
-        }
-        r += '"';
+        return r + "}";
     }
-    return r + "}";
+    // G12: the bounds when one is not 1, then the braces by dimension (array_out's).
+    const ArrayShape sh = a->shape();
+    std::string r;
+    for (int d = 0; d < sh.ndim; d++) {
+        if (sh.lbs[d] != 1) {
+            r = array_dims_text(sh) + "=";
+            break;
+        }
+    }
+    uint32_t at[MaxArrayDims]{};   // the index in each dimension
+    for (int d = 0; d < sh.ndim; d++) r += '{';
+    for (Value v: *a) {
+        format_element(r, v);
+        // Close the dimensions this element ends, open the next ones.
+        int d = sh.ndim - 1;
+        while (d >= 0 && ++at[d] == sh.dims[d]) {
+            at[d] = 0;
+            r += '}';
+            d--;
+        }
+        if (d < 0) break;
+        r += ',';
+        for (int e = d + 1; e < sh.ndim; e++) r += '{';
+    }
+    return r;
 }
 
 Expected<Value> parse_array(std::string_view text, SqlType elem, TextPool& pool)
 {
-    // PostgreSQL's message (its DETAIL, the why, is not kept: the engine's
-    // errors have none).
+    // PostgreSQL's array_in (ReadArrayDimensions, ReadArrayStr) and its errors.
     auto malformed = [&](std::string_view why) {
-        (void)why;
-        return sql_error("22P02", std::format("malformed array literal: \"{}\"", text));
+        return sql_error_detail("22P02", std::format("malformed array literal: \"{}\"", text), why);
     };
+    auto unexpected = [&](char c) { return malformed(std::format("Unexpected \"{}\" character.", c)); };
+    const auto dims_error = [&] { return malformed("Multidimensional arrays must have sub-arrays with matching dimensions."); };
     size_t i = 0;
     auto skip = [&] {
         while (i < text.size() && std::isspace(uint8_t(text[i]))) i++;
     };
+    // [lb:ub]... = : the dimensions given.
+    int given = 0;
+    int64_t given_lb[MaxArrayDims]{}, given_ub[MaxArrayDims]{};
     skip();
-    if (i < text.size() && text[i] == '[') {
-        return sql_error("0A000", "Memoria SQL's arrays have lower bound 1: dimension decorations are not supported");
-    }
-    if (i >= text.size() || text[i] != '{') return malformed("Array value must start with \"{\" or dimension information.");
-    i++;
-    ArrayBuilder b(elem.id);
-    skip();
-    if (i < text.size() && text[i] == '}') {
+    while (i < text.size() && text[i] == '[') {
         i++;
         skip();
-        if (i != text.size()) return malformed("Junk after closing right brace.");
-        return std::move(b).value(pool);
+        auto number = [&](int64_t& out) -> bool {
+            size_t b = i;
+            if (i < text.size() && (text[i] == '-' || text[i] == '+')) i++;
+            size_t digits = i;
+            while (i < text.size() && std::isdigit(uint8_t(text[i]))) i++;
+            if (i == digits) {
+                i = b;
+                return false;
+            }
+            int64_t v = 0;
+            for (size_t k = digits; k < i; k++) {
+                v = v * 10 + (text[k] - '0');
+                if (v > int64_t(INT32_MAX) + 2) v = int64_t(INT32_MAX) + 2;
+            }
+            out = text[b] == '-' ? -v : v;
+            return true;
+        };
+        if (given >= MaxArrayDims) {
+            return sql_error("54000", std::format("number of array dimensions exceeds the maximum allowed ({})", MaxArrayDims));
+        }
+        int64_t lb = 1, ub = 0;
+        if (!number(ub)) return malformed("\"[\" must introduce explicitly-specified array dimensions.");
+        skip();
+        if (i < text.size() && text[i] == ':') {
+            i++;
+            skip();
+            lb = ub;
+            if (!number(ub)) return malformed("Missing array dimension value.");
+            skip();
+        }
+        if (i >= text.size() || text[i] != ']') return malformed("Missing \"]\" after array dimensions.");
+        i++;
+        if (lb < INT32_MIN || lb > INT32_MAX || ub < INT32_MIN || ub > INT32_MAX) {
+            return sql_error("54000", "array bound is out of integer range");
+        }
+        if (ub < lb) return sql_error("2202E", "upper bound cannot be less than lower bound");
+        // ArrayCheckBounds': INT_MAX is not an upper bound.
+        if (ub == INT32_MAX) return sql_error("54000", std::format("array upper bound is too large: {}", ub));
+        given_lb[given] = lb;
+        given_ub[given] = ub;
+        given++;
+        skip();
     }
+    if (given) {
+        if (i >= text.size() || text[i] != '=') return malformed("Missing \"=\" after array dimensions.");
+        i++;
+        skip();
+    }
+    if (i >= text.size() || text[i] != '{') return malformed("Array value must start with \"{\" or dimension information.");
+    ArrayBuilder b(elem.id);
+    int ndim = 0, nest = 0;
+    bool frozen = false, expect_delim = false;
+    uint32_t dims[MaxArrayDims]{};
+    bool dim_known[MaxArrayDims]{};
+    uint32_t nelems[MaxArrayDims]{};
     while (true) {
         skip();
         if (i >= text.size()) return malformed("Unexpected end of input.");
-        if (text[i] == '{') return sql_error("0A000", "Memoria SQL's arrays have one dimension");
+        const char c = text[i];
+        if (c == '{') {
+            if (expect_delim) return unexpected('{');
+            if (nest >= MaxArrayDims) {
+                return sql_error("54000", std::format("number of array dimensions exceeds the maximum allowed ({})", MaxArrayDims));
+            }
+            nelems[nest] = 0;
+            nest++;
+            if (nest > ndim) {
+                if (frozen) return dims_error();
+                ndim = nest;
+            }
+            i++;
+            continue;
+        }
+        if (c == '}') {
+            if (nest == 0) return unexpected('}');
+            if (nelems[nest - 1] > 0 && !expect_delim) return unexpected('}');
+            nest--;
+            frozen = true;
+            if (!dim_known[nest]) dim_known[nest] = true, dims[nest] = nelems[nest];
+            else if (nelems[nest] != dims[nest]) return dims_error();
+            i++;
+            if (nest == 0) break;
+            nelems[nest - 1]++;
+            expect_delim = true;
+            continue;
+        }
+        if (c == ',') {
+            if (!expect_delim) return unexpected(',');
+            expect_delim = false;
+            i++;
+            continue;
+        }
+        // An element.
+        if (expect_delim) return malformed("Unexpected array element.");
         std::string item;
-        bool quoted = false;
-        if (text[i] == '"') {
+        bool quoted = false, escaped = false;
+        if (c == '"') {
             quoted = true;
             i++;
             while (i < text.size() && text[i] != '"') {
@@ -338,17 +828,22 @@ Expected<Value> parse_array(std::string_view text, SqlType elem, TextPool& pool)
             }
             if (i >= text.size()) return malformed("Unexpected end of input.");
             i++;
-            skip();
+            // PostgreSQL 19's: after the quote only white space to a delimiter or a brace.
+            size_t k = i;
+            while (k < text.size() && std::isspace(uint8_t(text[k]))) k++;
+            if (k >= text.size()) return malformed("Unexpected end of input.");
+            if (text[k] != ',' && text[k] != '}' && text[k] != '{') return malformed("Incorrectly quoted array element.");
         }
         else {
-            // Unquoted: to the delimiter or the brace, trailing white space
-            // dropped (an escaped character kept).
+            // Unquoted: to the delimiter or a brace, trailing white space dropped
+            // (an escaped character kept).
             size_t keep = 0;
-            while (i < text.size() && text[i] != ',' && text[i] != '}') {
-                if (text[i] == '"' || text[i] == '{') return malformed("Unexpected \"" + std::string(1, text[i]) + "\" character.");
+            while (i < text.size() && text[i] != ',' && text[i] != '}' && text[i] != '{') {
+                if (text[i] == '"') return malformed("Incorrectly quoted array element.");
                 if (text[i] == '\\' && i + 1 < text.size()) {
                     item += text[++i];
                     keep = item.size();
+                    escaped = true;
                 }
                 else {
                     item += text[i];
@@ -356,30 +851,56 @@ Expected<Value> parse_array(std::string_view text, SqlType elem, TextPool& pool)
                 }
                 i++;
             }
+            if (i < text.size() && text[i] == '{') return unexpected('{');
             item.resize(keep);
-            if (item.empty()) return malformed("Unexpected \"" + std::string(1, i < text.size() ? text[i] : ' ') + "\" character.");
         }
-        if (i >= text.size()) return malformed("Unexpected end of input.");
-        if (!quoted && item.size() == 4 && (item == "NULL" || item == "null" || item == "Null" ||
-                                            std::equal(item.begin(), item.end(), "NULL", [](char a, char b) { return std::toupper(uint8_t(a)) == b; }))) {
+        if (nest != ndim) return dims_error();
+        frozen = true;
+        if (!quoted && !escaped && item.size() == 4 && std::equal(item.begin(), item.end(), "NULL", [](char a, char z) { return std::toupper(uint8_t(a)) == z; })) {
             b.push(Value::null_of(elem.id));
         }
         else {
             LOGOS_TRY(auto v, parse_value(item, elem, pool));
             b.push(v);
         }
-        if (text[i] == ',') {
-            i++;
-            continue;
+        if (b.size() > MaxArrayItems) {
+            return sql_error("54000", std::format("array size exceeds the maximum allowed ({})", MaxArrayItems));
         }
-        i++;   // '}'
-        skip();
-        if (i != text.size()) return malformed("Junk after closing right brace.");
-        return std::move(b).value(pool);
+        nelems[nest - 1]++;
+        expect_delim = true;
     }
+    skip();
+    if (i != text.size()) return malformed("Junk after closing right brace.");
+    ArrayShape sh;
+    if (b.size() > 0) {
+        sh.ndim = ndim;
+        for (int d = 0; d < ndim; d++) sh.dims[d] = dims[d], sh.lbs[d] = 1;
+    }
+    if (given) {
+        if (given != ndim && b.size() > 0) return malformed("Specified array dimensions do not match array contents.");
+        for (int d = 0; d < given && b.size() > 0; d++) {
+            if (given_ub[d] - given_lb[d] + 1 != int64_t(dims[d])) {
+                return malformed("Specified array dimensions do not match array contents.");
+            }
+            sh.lbs[d] = int32_t(given_lb[d]);
+        }
+        if (b.size() == 0) {
+            // '[1:0]={}' only: dimensions of no elements.
+            for (int d = 0; d < given; d++) {
+                if (given_ub[d] >= given_lb[d]) return malformed("Specified array dimensions do not match array contents.");
+            }
+        }
+    }
+    b.set_shape(sh);
+    return std::move(b).value(pool);
 }
 
 int compare_arrays(std::string_view a, std::string_view b) noexcept
+{
+    return compare_arrays(a, b, 0);
+}
+
+int compare_arrays(std::string_view a, std::string_view b, uint16_t coll) noexcept
 {
     auto x = ArrayView::of(a);
     auto y = ArrayView::of(b);
@@ -391,9 +912,18 @@ int compare_arrays(std::string_view a, std::string_view b) noexcept
             if (u.null && v.null) continue;
             return u.null ? 1 : -1;   // NULL after every value
         }
-        if (int c = compare(u, v)) return c;
+        if (int c = coll ? compare(u, v, coll) : compare(u, v)) return c;
     }
-    return x->size() < y->size() ? -1 : x->size() > y->size();
+    if (x->size() != y->size()) return x->size() < y->size() ? -1 : 1;
+    if (!x->shaped() && !y->shaped()) [[likely]] return 0;
+    // G12: then the shapes (array_cmp's: ndim, each dimension's length and lower bound).
+    const ArrayShape p = x->shape(), q = y->shape();
+    if (p.ndim != q.ndim) return p.ndim < q.ndim ? -1 : 1;
+    for (int d = 0; d < p.ndim; d++) {
+        if (p.dims[d] != q.dims[d]) return p.dims[d] < q.dims[d] ? -1 : 1;
+        if (p.lbs[d] != q.lbs[d]) return p.lbs[d] < q.lbs[d] ? -1 : 1;
+    }
+    return 0;
 }
 
 uint64_t hash_array(std::string_view a) noexcept
@@ -424,6 +954,7 @@ Expected<Value> cast_array(std::string_view bytes, SqlType to_elem, TextPool& po
         LOGOS_TRY(auto c, cast(v, to_elem, pool, assignment));
         b.push(c);
     }
+    b.set_shape(a->shape());
     return std::move(b).value(pool);
 }
 
@@ -453,9 +984,13 @@ uint32_t pg_array_oid(TypeId elem) noexcept
         case TypeId::regproc: return 1008;
         case TypeId::regtype: return 2211;
         case TypeId::regnamespace: return 4090;
+        case TypeId::regprocedure: return 2207;
         case TypeId::json: return 199;
         case TypeId::jsonb: return 3807;
         case TypeId::jsonpath: return 4073;
+        case TypeId::uuid: return 2951;
+        case TypeId::aclitem: return 1034;
+        case TypeId::char_: return 1002;
         default: return 0;
     }
 }
@@ -465,7 +1000,7 @@ std::optional<TypeId> elem_of_array_oid(uint32_t oid) noexcept
     for (TypeId t: {TypeId::boolean, TypeId::bytea, TypeId::int2, TypeId::int4, TypeId::text, TypeId::bpchar, TypeId::varchar,
                     TypeId::int8, TypeId::float4, TypeId::float8, TypeId::oid, TypeId::name, TypeId::date, TypeId::time,
                     TypeId::timestamp, TypeId::timestamptz, TypeId::interval, TypeId::numeric, TypeId::regclass,
-                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace, TypeId::json, TypeId::jsonb, TypeId::jsonpath}) {
+                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace, TypeId::regprocedure, TypeId::json, TypeId::jsonb, TypeId::jsonpath, TypeId::uuid, TypeId::aclitem, TypeId::char_}) {
         if (pg_array_oid(t) == oid) return t;
     }
     return std::nullopt;

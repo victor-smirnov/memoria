@@ -1,0 +1,15 @@
+# collate.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G15;
+# src/test/regress/sql/collate.sql as it is).
+37    # information_schema.views.view_definition: the engine's deparsed text - D
+68    # a set operation's collation conflict: no error position (PostgreSQL's points at the column) - D
+70    # as 68 - D
+71    # as 68 - D
+76    # a recursive CTE's collation check (its recursive term's against the non-recursive) is not made - D
+78    # a row NOT IN over a subquery of conflicting collations: the conflict is not reported - D
+97    # pg_get_indexdef of an expression: the constant's ::text cast is not shown - D
+114   # EXPLAIN's plan text is the engine's own - D
+115   # EXPLAIN's plan text is the engine's own - D
+135   # a view's definition: the engine keeps the view's text, not a deparse - D
+146   # EXPLAIN's plan text is the engine's own - D
+147   # EXPLAIN's plan text is the engine's own - D
+148   # DROP SCHEMA CASCADE: types and collations are not listed in the NOTICE's DETAIL - D

@@ -45,6 +45,10 @@ struct TypeName {
     std::string name;   // lower case, words joined by one space ("double precision")
     int32_t m1{-1};       // -1: none
     int32_t m2{NoMod};
+    Pos pos{};          // where it is written (0: unknown)
+    // G15: a column's, a domain's COLLATE (its name as written; empty: none).
+    std::string collation;
+    Pos coll_pos{};
 };
 
 enum class EK: uint8_t {
@@ -97,6 +101,7 @@ enum class BoundKind: uint8_t { unbounded_preceding, preceding, current, followi
 struct FrameBound {
     BoundKind kind{BoundKind::current};
     std::shared_ptr<Expr> n;
+    uint32_t pos{};   // H-R6: the bound's (gram.y's frame_bound location, its errors')
 };
 
 enum class FrameMode: uint8_t { none, rows, range, groups };
@@ -108,11 +113,19 @@ struct WindowDef {
     FrameMode mode{FrameMode::none};
     FrameBound start{BoundKind::unbounded_preceding, nullptr};
     FrameBound end{BoundKind::current, nullptr};
+    // G8: EXCLUDE: 0 NO OTHERS, 'c' CURRENT ROW, 'g' GROUP, 't' TIES.
+    char exclude{};
+    bool between{};   // H-R6: BETWEEN start AND end (gram.y's checks differ)
+    // G8: a named window's: OVER (ref ...) copies it, OVER ref (bare) is it.
+    std::string ref;
+    bool bare{};
+    Pos pos{};   // PostgreSQL's location: OVER's '(', a bare name's, a WINDOW entry's name
 };
 
 struct Expr {
     EK kind{};
     Pos pos{};
+    Pos op_pos{};          // a cast's own place (its ::, CAST's), PostgreSQL's errors' of the cast (G3c)
     Lit lit{};
     std::string text;      // literal's text (a string without quotes), the column's name
     std::string qual;      // a column's qualifier
@@ -126,6 +139,7 @@ struct Expr {
     bool star{};
     bool negated{};
     bool symmetric{};
+    bool parens{};       // written in parentheses: (a[i])[j] is two subscripts, not a[i][j] (G12)
     std::shared_ptr<WindowDef> over;   // a window function's
     std::shared_ptr<Expr> filter;      // an aggregate's FILTER (WHERE ...)
     std::shared_ptr<JsonClause> json;  // EK::json_ctor's, EK::is_json's
@@ -177,6 +191,7 @@ struct SelectItem {
     std::string alias;
     bool star{};
     std::string star_qual;   // a relation's name or alias; schema.table for a qualified one
+    Pos pos{};               // a star's (its errors')
 };
 
 enum class JoinKind: uint8_t { inner, cross, left, right, full };
@@ -235,6 +250,10 @@ struct Cte {
     std::string name;
     std::vector<std::string> cols;
     QueryP query;
+    // G6 (docs/sql-pg-gaps-design.md): a data-modifying statement's (INSERT,
+    // UPDATE, DELETE; `query` none): its RETURNING's rows.
+    std::shared_ptr<struct Stmt> dml;
+    Pos pos{};
 };
 
 enum class SetOp: uint8_t { none, union_, intersect, except };
@@ -258,6 +277,8 @@ struct Query {
     // concatenations already crossed; empty: a plain GROUP BY.
     std::vector<std::vector<int>> grouping_sets;
     ExprP having;
+    // G8: WINDOW name AS (...), in order.
+    std::vector<std::pair<std::string, std::shared_ptr<WindowDef>>> windows;
 
     std::vector<OrderItem> order;
     ExprP limit, offset;
@@ -303,6 +324,9 @@ struct ColumnDef {
     // SQ3: GENERATED ALWAYS ('a') | BY DEFAULT ('d') AS IDENTITY, its sequence's options.
     char identity{};
     std::vector<SeqOpt> identity_opts;
+    // G4: GENERATED ALWAYS AS (expr) STORED ('s') | VIRTUAL ('v', PostgreSQL 18's default).
+    ExprP generated;
+    char gen_kind{};
 };
 
 enum class SK: uint8_t {
@@ -353,6 +377,100 @@ enum class SK: uint8_t {
     create_trigger,  // CREATE [OR REPLACE] TRIGGER: trig, or_replace
     drop_trigger,    // DROP TRIGGER [IF EXISTS] name ON table: column (the trigger), if_exists, cascade
     alter_trigger,   // ALTER TRIGGER name ON table RENAME TO target: column, target
+    // User types (docs/sql-pg-gaps-design.md, G3): schema, name
+    create_type,     // CREATE TYPE name AS ENUM (labels): object_kind "enum", values (the labels);
+                     // CREATE DOMAIN (G3b): object_kind "domain", columns[0] (its base type, NOT NULL, DEFAULT),
+                     // checks, values {"null"} when NULL was written
+    alter_type,      // ALTER TYPE name ADD VALUE [IF NOT EXISTS] v [BEFORE | AFTER n]: alter_op "add_value",
+                     // values {v}, column "before" | "after" (none: ""), target n, if_not_exists;
+                     // RENAME VALUE v TO n: alter_op "rename_value", values {v}, target n;
+                     // ALTER DOMAIN (G3b): object_kind "domain", alter_op "set_default" (columns[0].default_),
+                     // "drop_default", "set_not_null", "drop_not_null", "add" (checks[0], not_valid),
+                     // "drop_constraint" (target, if_exists, cascade), "validate" (target),
+                     // "rename_constraint" (target, values {new name})
+    drop_type,       // DROP TYPE | DOMAIN: object_kind "type" | "domain", names, schemas, if_exists, cascade
+    merge,           // G6: MERGE INTO name [alias] USING from[0] ON where merge_whens [RETURNING]
+    // Roles (docs/sql-pg-gaps-design.md, G7). A role's name as written; CURRENT_USER,
+    // CURRENT_ROLE, SESSION_USER and PUBLIC unquoted: "\x01current_user", "\x01session_user",
+    // "\x01public".
+    create_role,     // CREATE ROLE | USER | GROUP name options: object_kind ("role", "user", "group"), name, role_opts
+    alter_role,      // ALTER ROLE name options: name, role_opts; RENAME TO target; SET / RESET: inner (an SK::set)
+    drop_role,       // DROP ROLE [IF EXISTS] names
+    grant_role,      // GRANT names TO values [WITH role_opts] [GRANTED BY target]
+    revoke_role,     // REVOKE [alter_op ("admin", "inherit", "set") OPTION FOR] names FROM values [GRANTED BY target] [CASCADE]
+    alter_owner,     // ALTER object_kind ("table", "view", "sequence", "type", "domain", "schema",
+                     // "materialized view", "database") [IF EXISTS] schema.name OWNER TO target
+    reassign_owned,  // REASSIGN OWNED BY names TO target
+    drop_owned,      // DROP OWNED BY names [CASCADE]
+    // G7b: GRANT privs ON object_kind (""/"table", "sequence", "schema", "database", "type", "domain",
+    // "language", "function", "procedure", "routine"; "all tables" ... "all routines": IN SCHEMA names)
+    // names (schemas) | fn_refs TO values [WITH GRANT OPTION: grant_option] [GRANTED BY target];
+    // REVOKE [GRANT OPTION FOR: alter_op "grant option"] ... FROM values [cascade].
+    grant_priv,
+    revoke_priv,
+    // ALTER DEFAULT PRIVILEGES [FOR ROLE names] [IN SCHEMA schemas] inner (a grant_priv | revoke_priv
+    // of object_kind "tables", "sequences", "functions", "routines", "types", "schemas").
+    alter_default_privs,
+    // G10: COMMENT ON object_kind ("table", "column", "index", "view", "sequence", "type",
+    // "domain", "schema", "database", "role", "function", "procedure", "routine",
+    // "constraint", "trigger") schema.name | names (a column's: its dotted name) | fn_refs
+    // [ON table_schema.table (a constraint's, a trigger's; alter_op "domain": a domain's)]
+    // IS values[0] (none: NULL).
+    comment_on,
+    refresh_matview,   // G11: REFRESH MATERIALIZED VIEW [CONCURRENTLY] schema.name [WITH [NO] DATA: no_data]
+    // G15: collations. alter_op "create" (CREATE COLLATION [IF NOT EXISTS: if_not_exists]
+    // schema.name (options: reloptions, their places option_pos)), "from" (... FROM
+    // table_schema.table), "rename" | "owner" | "schema" (ALTER COLLATION schema.name ... target),
+    // "refresh" (REFRESH VERSION), "refresh_db" (ALTER DATABASE name REFRESH COLLATION VERSION),
+    // "drop" (DROP COLLATION [IF EXISTS] names, schemas [CASCADE]).
+    collation,
+    // G16: row security policies. alter_op "create" | "alter" | "rename" | "drop";
+    // the table schema.name, the policy's name and parts in `policy`; rename's
+    // target; drop's if_exists, cascade.
+    policy,
+    // H-R5: ALTER VIEW ... SET | RESET (options): alter_op "set" | "reset", reloptions.
+    alter_view_opts,
+    // LOCK [TABLE] names, schemas [IN alter_op ("access share" ... "access exclusive",
+    // the default) MODE] [NOWAIT]: a no-op (docs/msqld-concurrency-design.md, CC4).
+    lock_table,
+};
+
+// G7: a role's option (CREATE / ALTER ROLE's, GRANT role WITH's): its word lower
+// case ("superuser", "password", "connection", "valid", "in", "role", "user",
+// "admin", "sysid", "inherit", ...; GRANT's "admin", "inherit", "set"), its value
+// (a string's, a number's; GRANT's "option", "true", "false" or a word), `null`
+// PASSWORD NULL's, the roles of IN ROLE, ROLE, ADMIN.
+// G7b: a privilege of GRANT and REVOKE: its word ("select", ...; "all"), its columns.
+struct PrivSpec {
+    std::string word;
+    std::vector<std::string> cols;
+    Pos pos{};
+};
+
+struct RoleOpt {
+    std::string word;
+    std::string value;
+    bool null{};
+    std::vector<std::string> roles;
+    Pos pos{};
+};
+
+// G6: a MERGE's WHEN clause. `match`: 'm' MATCHED, 's' NOT MATCHED BY SOURCE,
+// 't' NOT MATCHED [BY TARGET]; `action`: 'u' UPDATE SET sets, 'd' DELETE,
+// 'i' INSERT [(cols)] [OVERRIDING] VALUES (values) | DEFAULT VALUES (values
+// empty, default_values), 'n' DO NOTHING.
+struct MergeWhen {
+    char match{};
+    std::shared_ptr<struct Expr> cond;
+    char action{};
+    std::vector<std::pair<std::string, std::shared_ptr<struct Expr>>> sets;
+    std::vector<Pos> set_pos;
+    std::vector<std::string> cols;
+    std::vector<Pos> col_pos;
+    std::vector<std::shared_ptr<struct Expr>> values;
+    bool default_values{};
+    char overriding{};
+    Pos pos{};
 };
 
 // A COPY option, PostgreSQL's DefElem: its name lower-cased (the old syntax's as
@@ -403,7 +521,7 @@ struct TableLike {
     std::string bad_option;    // a word not of PostgreSQL's options
     Pos bad_pos{};             // its position
 };
-inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4, LikeIdentity = 8;
+inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4, LikeIdentity = 8, LikeGenerated = 16;
 
 struct CheckDef {
     std::string name;
@@ -505,6 +623,18 @@ struct TriggerDef {
     Pos pos{}, when_pos{}, referencing_pos{};
 };
 
+// G16: CREATE / ALTER POLICY's parts (as written; an ALTER's absent ones unchanged).
+struct PolicyDef {
+    std::string name;
+    std::optional<bool> permissive;       // AS PERMISSIVE | RESTRICTIVE
+    char cmd{'*'};                        // FOR: '*' ALL, 'r' SELECT, 'a' INSERT, 'w' UPDATE, 'd' DELETE (pg_policy's polcmd)
+    std::optional<std::vector<std::string>> roles;   // TO's (role_spec's form)
+    ExprP using_, check;                  // USING (...), WITH CHECK (...)
+    std::string using_text, check_text;   // their texts as written
+    Pos using_pos{}, check_pos{}, as_pos{};
+    std::string as_word;                  // AS's word as written
+};
+
 // A function named by DROP or ALTER: its name, and its arguments' types when given.
 struct FnRef {
     std::string schema, name;
@@ -517,6 +647,10 @@ struct FnRef {
 // every unique key), DO NOTHING or DO UPDATE SET ... WHERE (docs 6.6).
 struct OnConflict {
     std::vector<std::string> cols;
+    // H-R7: gram.y's index_params: a key's expression (its `cols` entry
+    // empty), the inference's WHERE (a partial index's predicate).
+    std::vector<ExprP> exprs;
+    ExprP index_where;
     std::string constraint;
     bool update{};
     std::vector<std::pair<std::string, ExprP>> sets;
@@ -544,6 +678,7 @@ struct Stmt {
     bool cascade{};                // DROP ... CASCADE
     bool or_replace{};             // CREATE OR REPLACE VIEW
     bool temp{};                   // CREATE TEMP TABLE | VIEW
+    bool unlogged{};               // H-R8: CREATE UNLOGGED TABLE
     Pos name_pos{};                // CREATE TABLE | VIEW's name
     char on_commit{};              // CREATE TEMP TABLE ... ON COMMIT: 'p' PRESERVE ROWS, 'd' DELETE ROWS, 'x' DROP
     bool local{};                  // SET LOCAL
@@ -551,6 +686,12 @@ struct Stmt {
     std::shared_ptr<FnDef> fn;     // CREATE FUNCTION's, ALTER FUNCTION's options, DO's
     std::vector<FnRef> fn_refs;    // DROP FUNCTION's, ALTER FUNCTION's
     std::shared_ptr<TriggerDef> trig;   // CREATE TRIGGER's (F5)
+    std::shared_ptr<PolicyDef> policy;  // G16: CREATE / ALTER POLICY's
+    bool merge_action{};                // G16: a MERGE's UPDATE or DELETE (run_merge's): its rows' policies are errors
+    // H-R1: a MERGE's INSERT: its query's last `merge_pass` columns are the
+    // source's, not inserted, its RETURNING's (qualified `merge_pass_qual`).
+    size_t merge_pass{};
+    std::string merge_pass_qual;
     ExprP call;                    // CALL's
     std::string object_kind;       // rename's: "table", "view", "index"
     std::string target;            // rename's new name
@@ -565,9 +706,46 @@ struct Stmt {
     std::vector<TableLike> likes;        // CREATE TABLE's LIKE sources
     bool has_pk{};
     bool multiple_pk{};
+    Pos multiple_pk_pos{};   // H-R4: the second PRIMARY KEY's
     std::vector<std::string> cols;       // insert's columns, index's columns, view's columns
     std::vector<std::string> opclasses;  // index's columns' operator classes (empty: the default)
+    // G10: an index's key expressions (null: the column of `cols`, then empty),
+    // its keys' options (PostgreSQL's indoption: 1 DESC, 2 NULLS FIRST), its
+    // predicate in `where`; CREATE INDEX's and CREATE TABLE's WITH (name, value
+    // as written; no value: empty), names lowercased, `toast.` kept.
+    std::vector<ExprP> index_exprs;
+    std::vector<int16_t> index_options;
+    std::vector<Pos> index_pos;          // each key's place (an expression's errors')
+    bool nulls_not_distinct{};           // H-R7: CREATE UNIQUE INDEX ... NULLS NOT DISTINCT
+    std::vector<Pos> option_pos;         // G15: CREATE COLLATION's options' places
+    std::vector<std::pair<std::string, std::string>> reloptions;
+    Pos reloptions_pos{};
+    uint32_t query_at{};       // H-R5: CREATE VIEW's query's offset in its text
+    // G11: CREATE MATERIALIZED VIEW (a create_table with `query`), REFRESH
+    // MATERIALIZED VIEW (refresh_matview: schema, name): WITH NO DATA,
+    // CONCURRENTLY.
+    bool matview{};
+    bool no_data{};
+    bool concurrently{};
+    // G12: INSERT's t(a[i], ...): each column's subscripts (EK::subscript of
+    // {lo[, hi]}, star a slice's), parallel to `cols`; empty: none anywhere.
+    std::vector<std::vector<ExprP>> col_subs;
+    std::vector<std::vector<std::string>> col_fields;   // H-R3: INSERT's t(c.f.g): a column's field path
+    std::vector<Pos> col_pos;                           // H-R3: INSERT's columns' positions
+    // G13: EXPLAIN EXECUTE name(args), CREATE TABLE ... AS EXECUTE name(args): the
+    // prepared statement's name (its arguments in `args`).
+    std::string exec_name;
     std::vector<std::pair<std::string, ExprP>> sets;
+    std::vector<Pos> set_pos;            // UPDATE's SET items' names' positions
+    // G2: an ALTER TABLE's actions after its first, each a statement of its
+    // own; the action's text in the table's SQL (empty: `text`).
+    std::vector<std::shared_ptr<Stmt>> more;
+    std::string alter_text;
+    std::string constraint_text;   // ADD CONSTRAINT's constraint as written (G2)
+    bool not_valid{};              // ADD CONSTRAINT ... NOT VALID (a CHECK's, G2)
+    ExprP using_expr;              // ALTER COLUMN TYPE's USING (G2)
+    Pos type_pos{};                // ALTER COLUMN TYPE's, CREATE DOMAIN's type's position (G2, G3b)
+    std::vector<TableRefP> from;         // UPDATE's FROM, DELETE's USING (G1)
     std::string alias;
     ExprP where;
     std::shared_ptr<OnConflict> on_conflict;
@@ -587,6 +765,13 @@ struct Stmt {
     // SYSTEM ('s') | USER ('u') VALUE.
     char identity{};
     char overriding{};
+    // G6: WITH before an INSERT, UPDATE, DELETE, MERGE; a MERGE's WHEN clauses.
+    std::vector<Cte> with;
+    bool with_recursive{};
+    std::vector<MergeWhen> merge_whens;
+    std::vector<RoleOpt> role_opts;      // G7
+    std::vector<PrivSpec> privs;         // G7b: GRANT's, REVOKE's
+    bool grant_option{};
 };
 
 using StmtP = std::shared_ptr<Stmt>;

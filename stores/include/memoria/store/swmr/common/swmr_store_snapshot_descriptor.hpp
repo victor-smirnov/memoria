@@ -83,6 +83,9 @@ private:
     uint64_t superblock_ptr_;
     bool transient_{true};
     bool system_snapshot_{false};
+    // Its commit's time (microseconds since the epoch; 0: before they were
+    // written), the history's metadata's (docs/sql-branches-design.md, BR3).
+    uint64_t timestamp_{};
     SequenceID sequence_id_{};
     SequenceID consistency_point_sequence_id_{};
     SnapshotID snapshot_id_{};
@@ -320,6 +323,9 @@ public:
     bool is_transient() const  {
         return transient_;
     }
+
+    uint64_t timestamp() const noexcept { return timestamp_; }
+    void set_timestamp(uint64_t ts) noexcept { timestamp_ = ts; }
 
     void set_transient(bool transient)  {
         transient_ = transient;

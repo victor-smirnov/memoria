@@ -25,6 +25,7 @@
 #include <memoria/sql/numeric.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -54,6 +55,13 @@ constexpr int64_t TS_NOBEGIN = INT64_MIN;
 constexpr int64_t TS_NOEND = INT64_MAX;
 constexpr bool date_finite(int64_t days) noexcept { return days != DATE_NOBEGIN && days != DATE_NOEND; }
 constexpr bool ts_finite(int64_t us) noexcept { return us != TS_NOBEGIN && us != TS_NOEND; }
+// G9: -infinity and infinity of interval (PostgreSQL 17's INTERVAL_NOBEGIN,
+// INTERVAL_NOEND): every field at its extreme; a finite value is never one.
+constexpr Interval IV_NOBEGIN{INT64_MIN, INT32_MIN, INT32_MIN};
+constexpr Interval IV_NOEND{INT64_MAX, INT32_MAX, INT32_MAX};
+constexpr bool iv_nobegin(Interval v) noexcept { return v == IV_NOBEGIN; }
+constexpr bool iv_noend(Interval v) noexcept { return v == IV_NOEND; }
+constexpr bool iv_finite(Interval v) noexcept { return !iv_nobegin(v) && !iv_noend(v); }
 // A value of the type: in PostgreSQL's range, or infinite (a binary input's check).
 bool date_valid(int64_t days) noexcept;
 bool ts_valid(int64_t us) noexcept;
@@ -82,6 +90,11 @@ std::string format_time(int64_t us);
 std::string format_timestamp(int64_t us, bool tz);
 std::string format_interval(Interval v);
 std::string format_bytea(std::string_view bytes);
+// G5: a uuid's text (8-4-4-4-12, lower case) and its 16 bytes from a text
+// (PostgreSQL's string_to_uuid: braces, upper case, no hyphens, a hyphen
+// after any group of four digits); none: not a uuid.
+std::string format_uuid(std::string_view bytes);
+std::optional<std::string> parse_uuid(std::string_view text);
 
 // An interval's span for comparisons: a month 30 days, a day 24 hours.
 __int128 interval_span(Interval v) noexcept;

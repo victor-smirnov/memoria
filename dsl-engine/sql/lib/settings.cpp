@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -52,6 +54,7 @@ constexpr std::array<std::string_view, 1> C{"C"};
 constexpr std::array<std::string_view, 4> Isolation{"serializable", "repeatable read", "read committed", "read uncommitted"};
 constexpr std::array<std::string_view, 9> MessageLevels{"debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"};
 constexpr std::array<std::string_view, 3> Exclusion{"partition", "on", "off"};
+constexpr std::array<std::string_view, 10> IcuValidation{"disabled", "debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error"};
 constexpr std::array<std::string_view, 3> PlanCacheModes{"auto", "force_generic_plan", "force_custom_plan"};
 constexpr std::array<std::string_view, 3> VariableConflicts{"error", "use_variable", "use_column"};
 constexpr std::array<std::string_view, 2> Compressions{"pglz", "lz4"};
@@ -78,6 +81,7 @@ constexpr std::array Params{
     ParamDef{"cpu_operator_cost", "0.0025", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"cpu_tuple_cost", "0.01", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"DateStyle", "ISO, MDY", K::one_of, true, DateStyles},
+    ParamDef{"deadlock_timeout", "1s", K::integer, false, {}, U::ms, 1, IntMax},   // G13: an advisory lock's wait
     ParamDef{"default_statistics_target", "100", K::integer, false, {}, U::none, 1, 10000},
     ParamDef{"default_toast_compression", "pglz", K::enumeration, false, Compressions},
     ParamDef{"default_transaction_deferrable", "off", K::boolean, false},
@@ -111,6 +115,7 @@ constexpr std::array Params{
     ParamDef{"extra_float_digits", "1", K::integer, false, {}, U::none, -15, 3},
     ParamDef{"from_collapse_limit", "8", K::integer, false, {}, U::none, 1, IntMax},
     ParamDef{"geqo_threshold", "12", K::integer, false, {}, U::none, 2, IntMax},
+    ParamDef{"icu_validation_level", "warning", K::enumeration, false, IcuValidation},   // G15
     ParamDef{"idle_in_transaction_session_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
     ParamDef{"in_hot_standby", "off", K::fixed, true},
     ParamDef{"integer_datetimes", "on", K::fixed, true},
@@ -146,6 +151,8 @@ constexpr std::array Params{
     ParamDef{"plpgsql.variable_conflict", "error", K::enumeration, false, VariableConflicts},
     ParamDef{"random_page_cost", "4", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"restrict_nonsystem_relation_kind", "", K::any, false},
+    // G7: SET ROLE's (none: the session user's).
+    ParamDef{"role", "none", K::any, false},
     ParamDef{"row_security", "on", K::boolean, false},
     ParamDef{"scram_iterations", "4096", K::fixed, true},
     ParamDef{"seq_page_cost", "1", K::real, false, {}, U::none, 0, DblMax},
@@ -296,12 +303,71 @@ void set_server_default(std::string_view name, std::string value)
     if (const ParamDef* p = find_param(name)) server_defaults()[std::string(p->name)] = std::move(value);
 }
 
+namespace {
+
+// G16: custom options (PostgreSQL's placeholder variables, "class.name"):
+// each made by its first SET, then known to every session (pointers stable).
+struct CustomParams {
+    std::mutex m;
+    std::map<std::string, std::unique_ptr<std::pair<std::string, ParamDef>>, std::less<>> by_name;
+};
+
+CustomParams& customs()
+{
+    static CustomParams c;
+    return c;
+}
+
+}
+
 const ParamDef* find_param(std::string_view name)
 {
     for (const auto& p: Params) {
         if (iequal(p.name, name)) return &p;
     }
-    return nullptr;
+    if (name.find('.') == std::string_view::npos) return nullptr;
+    std::string key(name);
+    for (auto& ch: key) ch = char(std::tolower(uint8_t(ch)));
+    auto& c = customs();
+    std::lock_guard lock(c.m);
+    auto it = c.by_name.find(key);
+    return it == c.by_name.end() ? nullptr : &it->second->second;
+}
+
+bool valid_custom_name(std::string_view name)
+{
+    // PostgreSQL's valid_custom_variable_name: identifiers joined by dots, at least one dot.
+    bool dot = false, start = true;
+    for (char ch: name) {
+        if (ch == '.') {
+            if (start) return false;
+            dot = start = true;
+            continue;
+        }
+        const auto b = uint8_t(ch);
+        const bool letter = std::isalpha(b) || ch == '_' || b >= 0x80;
+        if (!letter && !(std::isdigit(b) && !start) && !(ch == '$' && !start)) return false;
+        start = false;
+    }
+    return dot && !start;
+}
+
+const ParamDef* custom_param(std::string_view name)
+{
+    if (const ParamDef* p = find_param(name)) return p;
+    if (!valid_custom_name(name)) return nullptr;
+    std::string key(name);
+    for (auto& ch: key) ch = char(std::tolower(uint8_t(ch)));
+    auto& c = customs();
+    std::lock_guard lock(c.m);
+    auto& slot = c.by_name[key];
+    if (!slot) {
+        slot = std::make_unique<std::pair<std::string, ParamDef>>(key, ParamDef{});
+        slot->second.name = slot->first;
+        slot->second.value = "";
+        slot->second.kind = ParamDef::Kind::any;
+    }
+    return &slot->second;
 }
 
 std::string clean_application_name(std::string_view value)

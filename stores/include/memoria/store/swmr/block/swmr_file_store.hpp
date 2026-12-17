@@ -97,6 +97,39 @@ public:
     const U8String& file_name() const noexcept { return file_name_; }
 
     using Base::init_store;
+    using Base::reader_hub;
+
+    // A store of branches as an OLTP store (docs/sql-branches-design.md
+    // 5.0): IOLTPStore's operations, OLTPStoreImpl's for a QUEUE store.
+    std::shared_ptr<OLTPReaderHub> reader_hub() override {
+        return Base::reader_hub(file_name_.to_std_string());
+    }
+
+    void set_cache_bounds(const OLTPCacheBounds& bounds) override
+    {
+        if (bounds.writer && this->is_attached()) {
+            auto& cache = this->block_cache();
+            cache.set_bound(swmr_cache_bound(bounds.writer));
+            if (auto r = cache.shrink(); !r) {
+                throw_error(std::move(r.error()));
+            }
+        }
+        if (bounds.reader || bounds.domain) {
+            reader_hub()->set_cache_bounds(bounds.reader, bounds.domain);
+        }
+    }
+
+    uint64_t cache_resident_bytes() override
+    {
+        const uint64_t own = this->is_attached() ? this->block_cache().resident_bytes() : 0;
+        return own + (this->reader_hub_ ? this->reader_hub_->resident_bytes() : 0);
+    }
+
+    uint64_t device_reads() override
+    {
+        const uint64_t own = this->is_attached() ? this->block_cache().stats().misses : 0;
+        return own + (this->reader_hub_ ? this->reader_hub_->device_reads() : 0);
+    }
 
     FileSWMRStore(U8String file_name, const SWMRParams& params, CreateFileStore):
         file_name_(file_name),
@@ -131,6 +164,7 @@ public:
     {
         read_only_ = params.is_inspection();
         this->read_context_ = params.is_read_context();
+        this->set_open_options(params);   // CL2
 
         if (!read_only_) {
             acquire_lock(file_name.data(), false);
@@ -219,12 +253,18 @@ public:
     {
         auto name = file_name.to_std_string();
 
-        if (std::filesystem::exists(name)){
-            if (std::filesystem::file_size(name) > BASIC_BLOCK_SIZE * 2)
+        // A raw partition is a store's too (docs/raw-device-design.md): a
+        // block device has no file size, its first block is read as a file's.
+        std::error_code ec;
+        const auto st = std::filesystem::status(name, ec);
+        const bool device = !ec && std::filesystem::is_block_file(st);
+        if (!ec && std::filesystem::exists(st)){
+            if (device || std::filesystem::file_size(name) > BASIC_BLOCK_SIZE * 2)
             {
                 auto memblock = allocate_system<uint8_t>(BASIC_BLOCK_SIZE);
 
                 int fd = ::open(name.c_str(), O_RDONLY);
+                if (fd < 0) return false;
                 int rr = ::read(fd, memblock.get(), BASIC_BLOCK_SIZE);
                 ::close(fd);
 

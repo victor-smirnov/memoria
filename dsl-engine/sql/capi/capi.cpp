@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <format>
 #include <optional>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,23 @@ struct ErrorState {
     std::string sqlstate;
     std::string detail;
     int position{};
+    // F14: the other fields, by their letters ('H', 'W', 's', 't', 'c', 'd', 'n').
+    std::array<std::string, 7> fields;
+
+    const char* field(char f) const noexcept
+    {
+        switch (f) {
+            case 'C': return sqlstate.c_str();
+            case 'M': return message.c_str();
+            case 'D': return detail.c_str();
+            default: {
+                for (size_t i = 0; i < 7; i++) {
+                    if (std::string_view("HWstcdn")[i] == f) return fields[i].c_str();
+                }
+                return "";
+            }
+        }
+    }
 
     void clear() noexcept
     {
@@ -46,6 +64,7 @@ struct ErrorState {
         sqlstate.clear();
         detail.clear();
         position = 0;
+        for (auto& f: fields) f.clear();
     }
 
     int set(const Error& e, std::string_view text, size_t offset = 0)
@@ -54,15 +73,16 @@ struct ErrorState {
         sqlstate = sql::sqlstate(e);
         detail = sql::sql_detail(e);
         position = sql::pg_error_position(e, text, offset);
+        fields[0] = sql::sql_hint(e);
+        fields[1] = sql::sql_context(e);
+        for (size_t i = 2; i < 7; i++) fields[i] = sql::sql_error_object(e, std::string_view("HWstcdn")[i]);
         return MSQL_ERROR;
     }
 
     int misuse(std::string m)
     {
+        clear();
         message = std::move(m);
-        sqlstate.clear();
-        detail.clear();
-        position = 0;
         return MSQL_MISUSE;
     }
 };
@@ -416,7 +436,7 @@ int msql_prepare_typed(msql_db* h, const char* sql, size_t len, int ntypes, cons
             }
             auto st = h->db->prepare(first.text, declared);
             if (!st) return h->err.set(st.error(), text, at + first.pos);
-            auto* m = new msql_stmt{std::move(*st), {}, h->busy, h->home};
+            auto* m = new msql_stmt{std::move(*st), ErrorState{}, h->busy, h->home};
             capture(m);
             *out = m;
             if (tail) *tail = sql + end;
@@ -466,6 +486,16 @@ int msql_error_position(const msql_db* h) noexcept
 const char* msql_errdetail(const msql_db* h) noexcept
 {
     return h ? h->err.detail.c_str() : "";
+}
+
+const char* msql_errfield(const msql_db* h, char field) noexcept
+{
+    return h ? h->err.field(field) : "";
+}
+
+const char* msql_stmt_errfield(const msql_stmt* s, char field) noexcept
+{
+    return s ? s->err.field(field) : "";
 }
 
 const char* msql_stmt_errmsg(const msql_stmt* s) noexcept

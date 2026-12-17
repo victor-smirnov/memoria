@@ -193,10 +193,10 @@ are what they found):
 | F8 | V2 | G | `E'...'` strings not parsed (psql's `\dn+`, `\dp` send them) | fixed V2 |
 | F9 | V2 | G | psql's describe queries: catalogs (pg_policy, pg_statistic_ext, pg_rewrite, pg_trigger, pg_inherits, pg_publication*, pg_opclass, pg_opfamily, `pg_database.datlocale`), functions (`pg_size_pretty`, `pg_get_function_arguments`, `pg_*_is_visible`, `pg_relation_is_publishable`, `pg_get_statisticsobjdef_columns` and the other definitions of absent objects, `pg_available_extensions()`), PostgreSQL 18's NOT NULL constraints in pg_constraint, `rolreplication`, the public schema's owner | fixed V2 |
 | F10 | V2 | G | a table's column of an array type is refused | fixed V3: stored as the array's bytes; a key or an index over one is refused (0A000) |
-| F11 | V2 | G | an index's `DESC` is not kept (`\d` shows `btree (amount)`) | open, low |
+| F11 | V2 | G | an index's `DESC` is not kept (`\d` shows `btree (amount)`) | done (G10, 2026-12-16) |
 | F12 | V2 | D | a CHECK's and a view's text as written, not deparsed as PostgreSQL's ruleutils does (`CHECK ((amount > 0))` vs `CHECK (amount > 0::numeric)`) | listed |
-| F13 | V0 | G | `EXPLAIN EXECUTE`, `CREATE TABLE ... AS EXECUTE` | open, low |
-| F14 | V0 | G | errors have no SCHEMA/TABLE/COLUMN/CONSTRAINT NAME fields (psycopg's `diag`, pgjdbc's `ServerErrorMessage` read them) | open, medium |
+| F13 | V0 | G | `EXPLAIN EXECUTE`, `CREATE TABLE ... AS EXECUTE` | done (G13, 2026-12-16) |
+| F14 | V0 | G | errors have no SCHEMA/TABLE/COLUMN/CONSTRAINT NAME fields (psycopg's `diag`, pgjdbc's `ServerErrorMessage` read them) | fixed (G5, docs/sql-pg-gaps-design.md): the constraint violations', as PostgreSQL's errtable* set them; msqld's ErrorResponse, GET STACKED DIAGNOSTICS, `msql_errfield` |
 | F15 | V0 | G | the C API (and the Python, Node, Java packages) give no error's DETAIL | fixed V4: `msql_errdetail`, `msql_stmt_errdetail`; psycopg's `diag.message_detail`, node-postgres's `detail`, pgjdbc's `Detail:` line |
 | F16 | V3 | B | a recursive CTE whose recursive term does not read it looped forever (with.sql hung msqld) | fixed V3: bound as a plain UNION |
 | F17 | V3 | B | `t.*` of a join `USING (k)` gave the merged columns, not t's own | fixed V3 |
@@ -209,15 +209,15 @@ are what they found):
 | F24 | V3 | G | the planner's settings (`enable_*`, costs, `work_mem`, parallelism, `jit_above_cost`, ...) unknown | fixed V3: kept and shown, not read |
 | F25 | V3 | G | partitioned tables (`PARTITION BY`), inheritance | open, medium |
 | F26 | V3 | G | `CREATE FUNCTION` / procedures, triggers, `CREATE TYPE`, domains, sequences and serial | open, high (sequences and serial: ORMs' schemas), the rest medium |
-| F27 | V3 | G | `ALTER TABLE` beyond ADD / DROP / RENAME COLUMN: `ADD CONSTRAINT`, `ALTER COLUMN TYPE / SET DEFAULT / SET NOT NULL`, ... | open, high |
-| F28 | V3 | G | window functions' `WINDOW` clause and frame `EXCLUDE` | open, medium |
-| F29 | V3 | G | `UPDATE ... FROM`, `DELETE ... USING` | open, high |
+| F27 | V3 | G | `ALTER TABLE` beyond ADD / DROP / RENAME COLUMN: `ADD CONSTRAINT`, `ALTER COLUMN TYPE / SET DEFAULT / SET NOT NULL`, ... | fixed 2026-12-16 (docs/sql-pg-gaps-design.md, G2): several actions, SET / DROP NOT NULL, ADD / DROP / VALIDATE CONSTRAINT of keys and checks, ALTER COLUMN TYPE [USING]; pgdiff alter_table_g2, alter_constraints_g2, alter_type_g2 |
+| F28 | V3 | G | window functions' `WINDOW` clause and frame `EXCLUDE` | done (G8, 2026-12-16) |
+| F29 | V3 | G | `UPDATE ... FROM`, `DELETE ... USING` | fixed 2026-12-16 (docs/sql-pg-gaps-design.md, G1): the join a planned query; pgdiff update_from.sql equal |
 | F30 | V3 | G | TEMP tables shadowing permanent ones (pg_temp): many files' later statements read the permanent table | open, high (a session-private schema in msqld needs a design) |
-| F31 | V3 | G | `to_char` / `to_number`, `format()`, `random()`, `string_to_table`, `scale`, `min_scale`, `trim_scale`, `isfinite`, `pg_input_is_valid`, `pg_input_error_info` | open, medium; `scale`, `min_scale`, `trim_scale` done J0 |
+| F31 | V3 | G | `to_char` / `to_number`, `format()`, `random()`, `string_to_table`, `scale`, `min_scale`, `trim_scale`, `isfinite`, `pg_input_is_valid`, `pg_input_error_info` | open, medium; `scale`, `min_scale`, `trim_scale` done J0; `string_to_table` G12 |
 | F32 | V3 | G | special inputs: `'today'`, `'now'`, `'epoch'`, `'infinity'` of dates and timestamps; `NaN` / `Infinity` of numeric; integer literals `0x`, `0o`, `0b`, `1_000` | open, medium; numeric's and the integer literals done J0 (`0x1F` was `0 AS x1F`, silently), `'infinity'` V4, `'epoch'`; `'today'`, `'now'` open |
-| F33 | V3 | G | `AT TIME ZONE`, interval qualifiers (`INTERVAL '1' DAY TO SECOND`), the `"char"` type | open, medium |
-| F34 | V3 | G | multidimensional arrays and arrays' lower bounds | open, low |
-| F35 | V3 | G | `COMMENT ON`, `CREATE INDEX` on expressions and partial (WHERE), zero-column tables, `WITH (storage parameters)` | open, low |
+| F33 | V3 | G | `AT TIME ZONE`, interval qualifiers (`INTERVAL '1' DAY TO SECOND`), the `"char"` type | done (G9, 2026-12-16; time AT TIME ZONE: no timetz) |
+| F34 | V3 | G | multidimensional arrays and arrays' lower bounds | done (G12, 2026-12-16) |
+| F35 | V3 | G | `COMMENT ON`, `CREATE INDEX` on expressions and partial (WHERE), zero-column tables, `WITH (storage parameters)` | done (G10, 2026-12-16) |
 | F36 | V3 | D | errors with other messages than PostgreSQL's (out-of-range inputs reported as "invalid input syntax", ...) | listed; the SQLSTATE is compared where it matters |
 | F37 | V3 | B | the USING column of a RIGHT or FULL join was the left's copy (NULL for the right's unmatched rows) | fixed V3: the right's; COALESCE of both for FULL |
 | F38 | V3 | B | a WITH RECURSIVE query reading itself outside a recursive UNION (no UNION, a LIMIT, ORDER BY, the non-recursive term) recursed in the binder until the stack overflowed: msqld crashed | fixed V3: PostgreSQL's errors (42P19, 0A000) |
@@ -228,20 +228,20 @@ are what they found):
 | F43 | V3 | B | a CTE over an outer query's column, read in a subquery deeper than its WITH, crashed (the correlation frame was the subquery's) | fixed V3: refused (0A000); reading it there is a G, low |
 | F44 | V4 | B | `''::bytea` into a bytea column: "cannot cast type bytea to bytea" (the assignment's cast of a bytea) | fixed V4 |
 | F45 | V4 | G+B | infinite dates and timestamps refused (0A000); msqld read a binary date or timestamp outside the range as a value (asyncpg writes `date.min` as `-infinity`: stored as 5877612 BC) | fixed V4: PostgreSQL's values and rules (docs/sql-engine-design.md 6.5), binary range checked (22008) |
-| F46 | V4 | G | infinite intervals (PostgreSQL 17); `age` and a difference with an infinite timestamp are errors here | open, low |
+| F46 | V4 | G | infinite intervals (PostgreSQL 17); `age` and a difference with an infinite timestamp are errors here | done (G9, 2026-12-16; extract's numeric Infinity refused) |
 | F47 | V4 | B | `3.4028235e38::real`, `5e-324::float8`: the literal is numeric and past its 38 digits (22003); float8 to real refused `FLT_MAX` (its check before rounding) | fixed V4: such a literal is a float8 (a D, docs/sql-pg-compat-design.md), float84's checks; J0 (2026-12-11): a numeric, as PostgreSQL's (F48), the D removed |
 | F48 | V4 | G | numeric past 38 significant digits, numeric `NaN` and `±Infinity` | fixed J0 (2026-12-11, docs/sql-numeric-design.md): PostgreSQL's range and special values, its numeric.c ported |
-| F49 | V4 | G | arrays of more than one dimension (`'{{1,2},{3,4}}'`) | open, medium |
-| F50 | V4 | G | the types `uuid`, `json`, `jsonb` | `json`, `jsonb` fixed (J1, docs/sql-json-design.md); `uuid` open, high |
+| F49 | V4 | G | arrays of more than one dimension (`'{{1,2},{3,4}}'`) | done (G12, 2026-12-16) |
+| F50 | V4 | G | the types `uuid`, `json`, `jsonb` | `json`, `jsonb` fixed (J1, docs/sql-json-design.md); `uuid` fixed (G5) |
 | F51 | V4 | B | a zone with seconds (`+00:00:00`), and a zone after the era: pgjdbc's BC dates (`0001-12-31 BC -05`) refused (22007) | fixed V4 |
 | F52 | V4 | B | msql's aligned output printed a tab and control characters as they are (psql: a tab to the next 8 columns, `\r`, `\xNN`) | fixed V4 |
 | F53 | V4 | B | Python package: a `real` as its float's double (0.10000000149011612); text where psycopg raises `DataError` (BC, after 9999, infinite dates, `24:00:00`, an interval past timedelta's range) | fixed V4 |
 | F54 | V4 | B | Node package: an interval a plain object (written back: 22007), not postgres-interval's; a `real` as its float's double | fixed V4 |
 | F55 | V4 | B | Java package: BC, after 9999 and infinite dates and timestamps refused (22007); a timestamptz before 1582 two days off (no Julian calendar); a `Time` parameter's milliseconds dropped; `24:00:00` refused; `Integer[]` for an `int2[]` | fixed V4: pgjdbc's readings |
-| F56 | V4 | G | Java package: an interval's `getObject` is a `String` (pgjdbc's `PGInterval` is pgjdbc's class) | open, low |
+| F56 | V4 | G | Java package: an interval's `getObject` is a `String` (pgjdbc's `PGInterval` is pgjdbc's class); a uuid's, json's, jsonb's too (pgjdbc's `UUID`, `PGobject`; seen since G5's uuid) | open, low |
 | F57 | V4 | G | dollar-quoted strings (`$q$...$q$`) | fixed 2026-12-11: a `$tag$` string is parsed masked as `$$xx..$$` of its length (the generated lexer has no back-references), its value from the original text; an identifier's `$` starts none; scan.l's unterminated string / identifier / dollar-quoted / comment errors (tests/pgdiff/inputs/dollar_quotes.sql, 16/16) |
 | F58 | J0 | G | `COPY ... FROM stdin` / `TO stdout` (psql's `\copy`, pg_dump's output, the regression files' data) | fixed (docs/sql-copy-design.md): C1 COPY TO in text, CSV, json (copy_to.sql 66/66); C2 COPY FROM in text and CSV, msqld's CopyIn, msql's `\copy` (copy_from.sql 40/40); C3 FORMAT binary both ways, bytes as PostgreSQL's (copy_binary.sql 53/53); C4 server files, the regression files (F79–F84), the C API and the packages' COPY; C5 costs; done 2026-12-11 |
-| F59 | J0 | G | an error's CONTEXT (SQL functions, COPY's line); "function ... does not exist" has no DETAIL / HINT | errors carry HINT and CONTEXT (J1: json's CONTEXT, "operator does not exist"'s DETAIL and HINT); the rest open, low |
+| F59 | J0 | G | an error's CONTEXT (SQL functions, COPY's line); "function ... does not exist" has no DETAIL / HINT | errors carry HINT and CONTEXT (J1: json's CONTEXT, "operator does not exist"'s DETAIL and HINT); G5: "function does not exist"'s DETAIL and HINT by PostgreSQL's pg_proc, an inlined SQL function's "during inlining" |
 | F60 | J0 | G | `SET LOCAL` (a setting until the transaction ends) | open, medium |
 | F61 | V6 | B | PostgreSQL's precedences: `x IS NULL <= y`, `x IS NULL NOT IN (...)`, `a = NOT b`, `x BETWEEN a < b AND c`, `x < ANY (...) >= y` refused; `a < b < c`, `a LIKE b NOT IN (...)`, `a IS DISTINCT FROM b IS NULL` accepted (PostgreSQL: syntax errors) | fixed V6: the grammar's levels as gram.y's, the non-associative checks in the lowering (tests/pgdiff/inputs/precedence.sql) |
 | F62 | V6 | B | `x IN (SELECT 'a')`: a sublink's unknown column not resolved as text ("operator does not exist: text = unknown") | fixed V6 |
@@ -267,6 +267,7 @@ are what they found):
 | F82 | F58 C4 | P | a default too long for its column's modifier failed CREATE TABLE, and COPY bound every column's default | fixed: the modifier when the default is used; COPY prepares the defaults copyfrom.c does |
 | F83 | F58 C4 | G | `TABLE name` (SELECT * FROM name) was not parsed | fixed |
 | F84 | F58 C4 | P | COPY FREEZE's rule (the table created or truncated in the current subtransaction) was not checked | fixed (copy_more.sql) |
+| F85 | V4 | G | Python package: a `dict` parameter is passed as json, psycopg refuses it (needs `Json()`): more permissive, kept | open, by design |
 
 D findings of V2 normalized by the expected-differences files (tests/pgdiff/expected): sizes
 (the engine's pages), ACLs and comments, the catalog's relations being the engine's views

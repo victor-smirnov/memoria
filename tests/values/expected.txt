@@ -1,107 +1,7 @@
 # V4: the differences known (docs/sql-testing-plan.md, findings F46-F56): "CLIENT KEY  -- finding".
 # tests/values/run.py fails on a difference not listed here, and on a line listed that is now the same.
-psycopg-text #109 interval in  -- F46 infinite interval
-psycopg-text #109 interval out  -- F46 infinite interval
-psycopg-text #109 interval back  -- F46 infinite interval
-psycopg-text #113 integer[] in  -- F49 arrays of more dimensions
-psycopg-text #113 integer[] out  -- F49 arrays of more dimensions
-psycopg-text #113 integer[] back  -- F49 arrays of more dimensions
-psycopg-text #130 uuid in  -- F50 uuid
-psycopg-text #130 uuid out  -- F50 uuid
-psycopg-text #130 uuid back  -- F50 uuid
-psycopg-text uuid oid  -- F50 uuid
-psycopg-text uuid create  -- F50 uuid
-psycopg-binary #109 interval in  -- F46 infinite interval
-psycopg-binary #109 interval out  -- F46 infinite interval
-psycopg-binary #113 integer[] in  -- F49 arrays of more dimensions
-psycopg-binary #113 integer[] out  -- F49 arrays of more dimensions
-psycopg-binary #113 integer[] back  -- F49 arrays of more dimensions
-psycopg-binary #130 uuid in  -- F50 uuid
-psycopg-binary #130 uuid out  -- F50 uuid
-psycopg-binary #130 uuid back  -- F50 uuid
-psycopg-binary uuid oid  -- F50 uuid
-psycopg-binary uuid create  -- F50 uuid
-psycopg-raw #109 interval in  -- F46 infinite interval
-psycopg-raw #109 interval out  -- F46 infinite interval
-psycopg-raw #109 interval back  -- F46 infinite interval
-psycopg-raw #113 integer[] in  -- F49 arrays of more dimensions
-psycopg-raw #113 integer[] out  -- F49 arrays of more dimensions
-psycopg-raw #113 integer[] back  -- F49 arrays of more dimensions
-psycopg-raw #130 uuid in  -- F50 uuid
-psycopg-raw #130 uuid out  -- F50 uuid
-psycopg-raw #130 uuid back  -- F50 uuid
-psycopg-raw uuid oid  -- F50 uuid
-psycopg-raw uuid create  -- F50 uuid
-asyncpg #109 interval in  -- F46 infinite interval
-asyncpg #109 interval out  -- F46 infinite interval
-asyncpg #113 integer[] in  -- F49 arrays of more dimensions
-asyncpg #113 integer[] out  -- F49 arrays of more dimensions
-asyncpg #113 integer[] back  -- F49 arrays of more dimensions
-asyncpg #130 uuid in  -- F50 uuid
-asyncpg #130 uuid out  -- F50 uuid
-asyncpg #130 uuid back  -- F50 uuid
-asyncpg uuid oid  -- F50 uuid
-asyncpg uuid create  -- F50 uuid
-python-package #109 interval in  -- F46 infinite interval
-python-package #109 interval out  -- F46 infinite interval
-python-package #109 interval back  -- F46 infinite interval
-python-package #113 integer[] in  -- F49 arrays of more dimensions
-python-package #113 integer[] out  -- F49 arrays of more dimensions
-python-package #113 integer[] back  -- F49 arrays of more dimensions
-python-package #130 uuid in  -- F50 uuid
-python-package #130 uuid out  -- F50 uuid
-python-package #130 uuid back  -- F50 uuid
-python-package uuid oid  -- F50 uuid
-python-package #131 json back  -- F50 uuid
-python-package #132 jsonb back  -- F50 uuid
-python-package uuid create  -- F50 uuid
-capi #109 interval in  -- F46 infinite interval
-capi #109 interval out  -- F46 infinite interval
-capi #109 interval back  -- F46 infinite interval
-capi #113 integer[] in  -- F49 arrays of more dimensions
-capi #113 integer[] out  -- F49 arrays of more dimensions
-capi #113 integer[] back  -- F49 arrays of more dimensions
-capi #130 uuid in  -- F50 uuid
-capi #130 uuid out  -- F50 uuid
-capi #130 uuid back  -- F50 uuid
-capi uuid oid  -- F50 uuid
-capi uuid create  -- F50 uuid
-node-pg #109 interval in  -- F46 infinite interval
-node-pg #109 interval out  -- F46 infinite interval
-node-pg #109 interval back  -- F46 infinite interval
-node-pg #113 integer[] in  -- F49 arrays of more dimensions
-node-pg #113 integer[] out  -- F49 arrays of more dimensions
-node-pg #113 integer[] back  -- F49 arrays of more dimensions
-node-pg #130 uuid in  -- F50 uuid
-node-pg #130 uuid out  -- F50 uuid
-node-pg #130 uuid back  -- F50 uuid
-node-pg uuid oid  -- F50 uuid
-node-pg uuid create  -- F50 uuid
-node-package #109 interval in  -- F46 infinite interval
-node-package #109 interval out  -- F46 infinite interval
-node-package #109 interval back  -- F46 infinite interval
-node-package #113 integer[] in  -- F49 arrays of more dimensions
-node-package #113 integer[] out  -- F49 arrays of more dimensions
-node-package #113 integer[] back  -- F49 arrays of more dimensions
-node-package #130 uuid in  -- F50 uuid
-node-package #130 uuid out  -- F50 uuid
-node-package #130 uuid back  -- F50 uuid
-node-package uuid oid  -- F50 uuid
-node-package uuid create  -- F50 uuid
-pgjdbc #109 interval in  -- F46 infinite interval
-pgjdbc #109 interval out  -- F46 infinite interval
-pgjdbc #109 interval str  -- F46 infinite interval
-pgjdbc #109 interval back  -- F46 infinite interval
-pgjdbc #113 integer[] in  -- F49 arrays of more dimensions
-pgjdbc #113 integer[] out  -- F49 arrays of more dimensions
-pgjdbc #113 integer[] str  -- F49 arrays of more dimensions
-pgjdbc #113 integer[] back  -- F49 arrays of more dimensions
-pgjdbc #130 uuid in  -- F50 uuid
-pgjdbc #130 uuid out  -- F50 uuid
-pgjdbc #130 uuid str  -- F50 uuid
-pgjdbc uuid jdbc  -- F50 uuid
-pgjdbc #130 uuid back  -- F50 uuid
-pgjdbc uuid create  -- F50 uuid
+python-package #131 json back  -- F85 Python package: a dict is passed as json (psycopg needs Json())
+python-package #132 jsonb back  -- F85 Python package: a dict is passed as json (psycopg needs Json())
 java-package #100 interval out  -- F56 Java package: interval as String
 java-package #101 interval out  -- F56 Java package: interval as String
 java-package #102 interval out  -- F56 Java package: interval as String
@@ -111,51 +11,10 @@ java-package #105 interval out  -- F56 Java package: interval as String
 java-package #106 interval out  -- F56 Java package: interval as String
 java-package #107 interval out  -- F56 Java package: interval as String
 java-package #108 interval out  -- F56 Java package: interval as String
-java-package #109 interval in  -- F56 Java package: interval as String
 java-package #109 interval out  -- F56 Java package: interval as String
-java-package #109 interval str  -- F56 Java package: interval as String
 java-package #109 interval back  -- F56 Java package: interval as String
-java-package #113 integer[] in  -- F49 arrays of more dimensions
-java-package #113 integer[] out  -- F49 arrays of more dimensions
-java-package #113 integer[] str  -- F49 arrays of more dimensions
-java-package #113 integer[] back  -- F49 arrays of more dimensions
 java-package #129 interval[] out  -- F56 Java package: interval as String
-java-package #130 uuid in  -- F50 uuid
-java-package #130 uuid out  -- F50 uuid
-java-package #130 uuid str  -- F50 uuid
-java-package uuid jdbc  -- F50 uuid
-java-package #130 uuid back  -- F50 uuid
-java-package #131 json out  -- F50 uuid
-java-package #132 jsonb out  -- F50 uuid
-java-package jsonb jdbc  -- F50 uuid
-java-package uuid create  -- F50 uuid
-psql #109 interval in  -- F46 infinite interval
-psql #109 interval out  -- F46 infinite interval
-psql #109 interval back  -- F46 infinite interval
-psql #113 integer[] in  -- F49 arrays of more dimensions
-psql #113 integer[] out  -- F49 arrays of more dimensions
-psql #113 integer[] back  -- F49 arrays of more dimensions
-psql uuid create  -- F50 uuid
-psql #130 uuid in  -- F50 uuid
-psql #130 uuid out  -- F50 uuid
-psql #130 uuid back  -- F50 uuid
-msql #109 interval in  -- F46 infinite interval
-msql #109 interval out  -- F46 infinite interval
-msql #109 interval back  -- F46 infinite interval
-msql #113 integer[] in  -- F49 arrays of more dimensions
-msql #113 integer[] out  -- F49 arrays of more dimensions
-msql #113 integer[] back  -- F49 arrays of more dimensions
-msql uuid create  -- F50 uuid
-msql #130 uuid in  -- F50 uuid
-msql #130 uuid out  -- F50 uuid
-msql #130 uuid back  -- F50 uuid
-msql-embedded #109 interval in  -- F46 infinite interval
-msql-embedded #109 interval out  -- F46 infinite interval
-msql-embedded #109 interval back  -- F46 infinite interval
-msql-embedded #113 integer[] in  -- F49 arrays of more dimensions
-msql-embedded #113 integer[] out  -- F49 arrays of more dimensions
-msql-embedded #113 integer[] back  -- F49 arrays of more dimensions
-msql-embedded uuid create  -- F50 uuid
-msql-embedded #130 uuid in  -- F50 uuid
-msql-embedded #130 uuid out  -- F50 uuid
-msql-embedded #130 uuid back  -- F50 uuid
+java-package #130 uuid out  -- F56 Java package: uuid, json, jsonb as String
+java-package #131 json out  -- F56 Java package: uuid, json, jsonb as String
+java-package #132 jsonb out  -- F56 Java package: uuid, json, jsonb as String
+java-package jsonb jdbc  -- F56 Java package: uuid, json, jsonb as String

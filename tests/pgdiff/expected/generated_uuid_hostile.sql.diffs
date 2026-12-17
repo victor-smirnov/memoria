@@ -1,0 +1,4 @@
+# generated_uuid_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R4).
+114    # pg_get_expr deparses the written expression: a string constant without its resolved type ('n', PostgreSQL's 'n'::text)
+123    # \d's generation expression and index key: no pretty mode's dropped parentheses, no domain's implicit cast (a::integer)
+218    # a single-row VALUES in FROM is not pulled up to constants: the inlined body is not folded at plan time, no "during inlining"

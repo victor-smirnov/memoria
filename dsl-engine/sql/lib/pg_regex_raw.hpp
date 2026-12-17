@@ -26,8 +26,19 @@ struct Span {
     long so, eo;   // in characters; -1: the group took no part
 };
 
-// pg_regcomp: OKAY and the regex (freed by release), or the error's code.
-int compile(const char32_t* pattern, size_t len, int cflags, Regex*& out) noexcept;
+// G15: a collation's classes and case (regc_pg_locale.c's ctype methods), by
+// kind: CtypeC the C locale's (ASCII), CtypePosix the builtin provider's
+// POSIX-compatible ones (pg_c_utf8), CtypeUnicode its full Unicode ones
+// (pg_unicode_fast), CtypeIcu ICU's (u_isalpha, ...).
+enum Ctype : int { CtypeC = 0, CtypePosix = 1, CtypeUnicode = 2, CtypeIcu = 3, CtypeKinds = 4 };
+// The classes ctype_is answers.
+enum CtypeClass : int { IsDigit, IsAlpha, IsAlnum, IsUpper, IsLower, IsGraph, IsPrint, IsPunct, IsSpace };
+// collation.cpp's: c in the class under the kind (not CtypeC's), its simple case mapping.
+bool ctype_is(int kind, int cls, char32_t c) noexcept;
+char32_t ctype_case(int kind, bool upper, char32_t c) noexcept;
+
+// pg_regcomp under a ctype kind: OKAY and the regex (freed by release), or the error's code.
+int compile(const char32_t* pattern, size_t len, int cflags, int ctype, Regex*& out) noexcept;
 // pg_regexec from `start`; `nmatch` spans (the whole match first).
 int exec(Regex& re, const char32_t* text, size_t len, size_t start, size_t nmatch, Span* spans) noexcept;
 // With pg_regexec's eflags and its details (REG_EXPECT's rm_extend).

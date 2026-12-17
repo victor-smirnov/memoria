@@ -41,6 +41,9 @@ struct WriterAccess {
     static void prepare(Ptr&& w, ConsistencyPoint cp) { w->prepare_writer(cp); }
 
     template <typename Ptr>
+    static void prepare_two_phase(Ptr&& w, const UUID& mark) { w->prepare_writer_two_phase(mark); }
+
+    template <typename Ptr>
     static void rollback(Ptr&& w) { w->rollback_writer(); }
 
     template <typename Ptr>

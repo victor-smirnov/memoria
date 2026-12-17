@@ -183,6 +183,10 @@ public:
         store_->flush(FlushType::DEFAULT);
     }
 
+    bool flush_head() override {
+        return store_->flush_head();
+    }
+
     uint64_t set_cp_snapshot_threshold(uint64_t commits) override {
         return store_->set_cp_snapshot_threshold(commits);
     }
@@ -318,38 +322,58 @@ class OLTPReadContextImpl final: public IOLTPReadContext<ApiProfileT> {
         domain_ = std::move(d);   // the one before let go after
     }
 
-    // The head to open: announced with the snapshots in use, then checked
-    // to be still the published one (else announced again).
-    OLTPReaderHub::Head announce()
+    // The head to open (the last published; of a store of branches, the
+    // branch's): announced with the snapshots in use, then checked to be
+    // still published (else announced again). A store of branches' writer
+    // evicts no snapshot announced or published (RC-L1,
+    // docs/sql-branches-design.md 5.0).
+    OLTPReaderHub::Head announce(std::string_view branch = {})
     {
-        const uint64_t in_use = store_ ? store_->oldest_in_use() : OLTPReaderHub::NONE;
+        const auto in_use = store_ ? store_->in_use_sequences() : std::vector<uint64_t>{};
         for (;;) {
-            const auto head = hub_->head();
-            slot_->oldest.store(std::min(in_use, head.sequence), std::memory_order_seq_cst);
-            if (hub_->published_sequence() == head.sequence) {
+            OLTPReaderHub::Head head;
+            uint64_t published;
+            if (branch.empty()) {
+                head = hub_->head();
+                published = head.sequence;
+            }
+            else {
+                auto h = hub_->head(branch);
+                if (!h) {
+                    MEMORIA_MAKE_GENERIC_ERROR("The store has no durable head of branch {}", branch).do_throw();
+                }
+                head = h->first;
+                published = h->second;
+            }
+            auto held = in_use;
+            held.push_back(head.sequence);
+            hub_->announce(*slot_, std::move(held));
+            if (hub_->published_sequence() == published) {
                 return head;
             }
         }
     }
 
-    // To `head`: the positions the writer freed since the head followed
-    // leave the cache first (one of them may hold a block of `head`).
+    // To `head`: the positions the writer freed before it leave the cache
+    // first (one of them may hold a block of `head`). A store of branches'
+    // heads come in any order: the log is taken up to the latest followed.
     void follow(const OLTPReaderHub::Head& head, bool restart = false)
     {
-        if (head.sequence == followed_) {
-            return;
+        if (head.sequence > followed_) {
+            std::vector<OLTPReaderHub::Run> runs;
+            hub_->for_each_freed(followed_, head.sequence, [&](const OLTPReaderHub::Run& r) { runs.push_back(r); });
+            store_->discard_cached(runs);
         }
-        std::vector<OLTPReaderHub::Run> runs;
-        hub_->for_each_freed(followed_, head.sequence, [&](const OLTPReaderHub::Run& r) { runs.push_back(r); });
-        store_->discard_cached(runs);
         if (restart) {
             store_->restart_at_consistency_point(head.superblock_pos, head.file_size);
         }
         else {
             store_->follow_consistency_point(head.superblock_pos, head.file_size);
         }
-        followed_ = head.sequence;
-        slot_->followed.store(followed_, std::memory_order_seq_cst);
+        if (head.sequence > followed_) {
+            followed_ = head.sequence;
+            slot_->followed.store(followed_, std::memory_order_seq_cst);
+        }
     }
 
 public:
@@ -364,9 +388,6 @@ public:
         inspect.read_context();
         store_ = MakeShared<StoreT>(U8String(hub_->path()), inspect);
         store_->do_open_store();
-        if (MMA_UNLIKELY(!store_->is_queue_mode())) {
-            MEMORIA_MAKE_GENERIC_ERROR("{} is not an OLTP store", hub_->path()).do_throw();
-        }
         followed_ = store_->head_sequence_id();
         slot_->followed.store(std::min(followed_, head.sequence), std::memory_order_seq_cst);
         domain_bound_ = params.domain_cache_size();
@@ -414,10 +435,18 @@ public:
         return store_->open();
     }
 
+    ReadOnlySnapshotPtr open(U8StringView branch) override
+    {
+        apply_cache_bounds();
+        if (domain_bound_ && domain_key() != domain_key_) take_domain();
+        const auto head = announce(std::string_view(branch.data(), branch.size()));
+        follow(head);
+        return store_->open();
+    }
+
     void release() override
     {
-        const uint64_t in_use = store_->oldest_in_use();
-        slot_->oldest.store(in_use, std::memory_order_seq_cst);
+        hub_->announce(*slot_, store_->in_use_sequences());
     }
 
     uint64_t sequence() const override {

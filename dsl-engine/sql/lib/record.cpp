@@ -14,6 +14,7 @@
 
 #include <memoria/sql/record.hpp>
 #include <memoria/sql/array.hpp>
+#include <memoria/sql/database.hpp>
 
 #include <cctype>
 #include <cstring>
@@ -118,7 +119,15 @@ uint64_t hash_record(std::string_view a) noexcept
     return h;
 }
 
-int32_t record_shape(std::span<const RecordField> fields)
+namespace {
+
+std::unordered_map<int32_t, RecordName>& shape_names()
+{
+    static std::unordered_map<int32_t, RecordName> m;
+    return m;
+}
+
+int32_t intern_shape(std::span<const RecordField> fields, const RecordName* name)
 {
     static std::unordered_map<std::string, int32_t> ids;
     std::string key;
@@ -126,11 +135,97 @@ int32_t record_shape(std::span<const RecordField> fields)
         key += std::format("{}:{}:{}:{};", f.name.size(), f.name, int(f.type.id), int(f.type.elem));
         key += std::to_string(f.type.mod) + ";";
     }
+    if (name) key += std::format("#{}:{}:{}", name->oid, name->array_oid, name->name);
     std::lock_guard lock(shapes_mutex());
     auto& all = detail_shapes();
     auto [it, made] = ids.try_emplace(std::move(key), int32_t(all.size()));
-    if (made) all.emplace_back(fields.begin(), fields.end());
+    if (made) {
+        all.emplace_back(fields.begin(), fields.end());
+        if (name) shape_names().emplace(it->second, *name);
+    }
     return it->second;
+}
+
+}
+
+int32_t record_shape(std::span<const RecordField> fields)
+{
+    return intern_shape(fields, nullptr);
+}
+
+int32_t record_shape(std::span<const RecordField> fields, const RecordName& name)
+{
+    return intern_shape(fields, &name);
+}
+
+const RecordName* record_shape_name(int32_t id)
+{
+    if (id < 0) return nullptr;
+    std::lock_guard lock(shapes_mutex());
+    auto& m = shape_names();
+    auto it = m.find(id);
+    return it == m.end() ? nullptr : &it->second;   // an unordered_map's elements do not move
+}
+
+Expected<std::vector<std::optional<std::string>>> parse_record_text(std::string_view text)
+{
+    auto bad = [&](std::string_view detail) -> Expected<std::vector<std::optional<std::string>>> {
+        return sql_error_detail("22P02", std::format("malformed record literal: \"{}\"", text), detail);
+    };
+    size_t i = 0;
+    auto ws = [&] {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) i++;
+    };
+    ws();
+    if (i >= text.size() || text[i] != '(') return bad("Missing left parenthesis.");
+    i++;
+    std::vector<std::optional<std::string>> r;
+    for (;;) {
+        // One field: up to an unquoted ',' or ')'.
+        std::string f;
+        bool quoted = false;
+        while (i < text.size() && text[i] != ',' && text[i] != ')') {
+            const char c = text[i];
+            if (c == '\\') {
+                if (++i >= text.size()) return bad("Unexpected end of input.");
+                f.push_back(text[i++]);
+            }
+            else if (c == '"') {
+                quoted = true;
+                i++;
+                for (;;) {
+                    if (i >= text.size()) return bad("Unexpected end of input.");
+                    if (text[i] == '\\') {
+                        if (++i >= text.size()) return bad("Unexpected end of input.");
+                        f.push_back(text[i++]);
+                    }
+                    else if (text[i] == '"') {
+                        if (i + 1 < text.size() && text[i + 1] == '"') {
+                            f.push_back('"');
+                            i += 2;
+                        }
+                        else {
+                            i++;
+                            break;
+                        }
+                    }
+                    else {
+                        f.push_back(text[i++]);
+                    }
+                }
+            }
+            else {
+                f.push_back(c);
+                i++;
+            }
+        }
+        if (i >= text.size()) return bad("Unexpected end of input.");
+        r.push_back(f.empty() && !quoted ? std::nullopt : std::optional<std::string>(std::move(f)));
+        if (text[i++] == ')') break;
+    }
+    ws();
+    if (i != text.size()) return bad("Junk after right parenthesis.");
+    return r;
 }
 
 std::span<const RecordField> record_shape_fields(int32_t id)

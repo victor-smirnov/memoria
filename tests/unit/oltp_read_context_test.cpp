@@ -209,7 +209,9 @@ TEST_CASE("oltp read context: published heads on another thread (P3.1)", "[oltp]
         REQUIRE(reads.load() > 0);
         write_version(*store, id, base + 66, true);
         write_version(*store, id, base + 67, true);
-        CHECK(store->eviction_queue_blocks() < 200);
+        // Two versions' blocks (about 180 each): the last consistency
+        // point's predecessor and the one before (CL2: CP2 is kept).
+        CHECK(store->eviction_queue_blocks() < 400);
         // The freed log is kept back to the slowest context only.
         CHECK(hub->freed_entries() <= 50);
     }
@@ -277,9 +279,9 @@ TEST_CASE("oltp read context: a context keeps the blocks its snapshots reach (P3
     REQUIRE(failure.empty());
     INFO("held " << held << ", after the release " << released);
     // Six commits each rewrote every leaf: all six versions held while the
-    // snapshot was open (one version's when nothing is: the last
-    // consistency point's predecessor).
-    CHECK(held >= 5 * released);
+    // snapshot was open (two versions' when nothing is: what the last
+    // consistency point and the one before it no longer reach, CL2).
+    CHECK(held >= 2 * released + released / 2);
     store->close();
 }
 

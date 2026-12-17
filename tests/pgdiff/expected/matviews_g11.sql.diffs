@@ -1,0 +1,2 @@
+# matviews_g11.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G11).
+49   # a materialized view's definition is its text as written, its relations qualified (PostgreSQL deparses it) - D

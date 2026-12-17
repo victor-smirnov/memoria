@@ -1,0 +1,225 @@
+# collate_icu_utf8.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G15;
+# src/test/regress/sql/collate.icu.utf8.sql as it is).
+81    # information_schema.views.view_definition: the engine's deparsed text - D
+115   # a set operation's collation conflict: no error position (PostgreSQL's points at the column) - D
+117   # as 115 - D
+118   # as 115 - D
+123   # a recursive CTE's collation check (its recursive term's against the non-recursive) is not made - D
+152   # pg_get_indexdef of an expression: the constant's ::text cast is not shown - D
+154   # EXPLAIN's plan text is the engine's own - D
+156   # EXPLAIN's plan text is the engine's own - D
+205   # DROP COLLATION CASCADE of a collation in use is refused (the catalog keeps the objects' SQL) - D
+206   # the column the CASCADE (205) would have dropped is there - D
+207   # a composite type is not a relation (no pg_class row): \d does not find it - D
+322   # EXPLAIN's plan text is the engine's own - D
+324   # EXPLAIN's plan text is the engine's own - D
+326   # EXPLAIN's plan text is the engine's own - D
+328   # EXPLAIN's plan text is the engine's own - D
+330   # EXPLAIN's plan text is the engine's own - D
+332   # EXPLAIN's plan text is the engine's own - D
+334   # EXPLAIN's plan text is the engine's own - D
+336   # EXPLAIN's plan text is the engine's own - D
+338   # EXPLAIN's plan text is the engine's own - D
+363   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+364   # the unique key was refused (nondeterministic collation), so this differs - D
+365   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+368   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+370   # the unique key was refused (nondeterministic collation), so this differs - D
+371   # the unique key was refused (nondeterministic collation), so this differs - D
+372   # the unique key was refused (nondeterministic collation), so this differs - D
+373   # the unique key was refused (nondeterministic collation), so this differs - D
+383   # EXPLAIN's plan text is the engine's own - D
+384   # the unique key was refused (nondeterministic collation), so this differs - D
+387   # EXPLAIN's plan text is the engine's own - D
+388   # the unique key was refused (nondeterministic collation), so this differs - D
+396   # EXPLAIN's plan text is the engine's own - D
+402   # as 401 - D
+403   # as 401 - D
+404   # the transaction was aborted by 401's refusal - D
+405   # the transaction was aborted by 401's refusal - D
+406   # the transaction was aborted by 401's refusal - D
+407   # the transaction was aborted by 401's refusal - D
+408   # the transaction was aborted by 401's refusal - D
+409   # the transaction was aborted by 401's refusal - D
+410   # the transaction was aborted by 401's refusal - D
+411   # the transaction was aborted by 401's refusal - D
+412   # the transaction was aborted by 401's refusal - D
+413   # as 401 - D
+414   # as 401 - D
+418   # EXPLAIN's plan text is the engine's own - D
+419   # EXPLAIN's plan text is the engine's own - D
+422   # EXPLAIN's plan text is the engine's own - D
+424   # EXPLAIN's plan text is the engine's own - D
+426   # EXPLAIN's plan text is the engine's own - D
+428   # EXPLAIN's plan text is the engine's own - D
+430   # EXPLAIN's plan text is the engine's own - D
+432   # EXPLAIN's plan text is the engine's own - D
+433   # GROUP BY x, HAVING upper(x COLLATE c): a COLLATE over the grouped column is not matched to it - D
+434   # EXPLAIN's plan text is the engine's own - D
+436   # EXPLAIN's plan text is the engine's own - D
+438   # EXPLAIN's plan text is the engine's own - D
+440   # EXPLAIN's plan text is the engine's own - D
+442   # EXPLAIN's plan text is the engine's own - D
+444   # EXPLAIN's plan text is the engine's own - D
+446   # EXPLAIN's plan text is the engine's own - D
+449   # EXPLAIN's plan text is the engine's own - D
+451   # EXPLAIN's plan text is the engine's own - D
+453   # EXPLAIN's plan text is the engine's own - D
+454   # EXPLAIN's plan text is the engine's own - D
+456   # EXPLAIN's plan text is the engine's own - D
+460   # EXPLAIN's plan text is the engine's own - D
+462   # EXPLAIN's plan text is the engine's own - D
+464   # EXPLAIN's plan text is the engine's own - D
+466   # EXPLAIN's plan text is the engine's own - D
+470   # EXPLAIN's plan text is the engine's own - D
+472   # EXPLAIN's plan text is the engine's own - D
+474   # EXPLAIN's plan text is the engine's own - D
+476   # EXPLAIN's plan text is the engine's own - D
+478   # EXPLAIN's plan text is the engine's own - D
+480   # EXPLAIN's plan text is the engine's own - D
+507   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+508   # the unique key was refused (nondeterministic collation), so this differs - D
+509   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+534   # a row NOT IN over a nondeterministic collation: the row's items are compared by their bytes - D
+573   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+574   # the unique key was refused (nondeterministic collation), so this differs - D
+585   # the unique key was refused (nondeterministic collation), so this differs - D
+587   # the unique key was refused (nondeterministic collation), so this differs - D
+593   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+595   # the unique key was refused (nondeterministic collation), so this differs - D
+596   # the unique key was refused (nondeterministic collation), so this differs - D
+597   # the unique key was refused (nondeterministic collation), so this differs - D
+598   # the unique key was refused (nondeterministic collation), so this differs - D
+599   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+600   # the unique key was refused (nondeterministic collation), so this differs - D
+601   # the unique key was refused (nondeterministic collation), so this differs - D
+602   # the unique key was refused (nondeterministic collation), so this differs - D
+603   # the unique key was refused (nondeterministic collation), so this differs - D
+604   # the unique key was refused (nondeterministic collation), so this differs - D
+605   # the unique key was refused (nondeterministic collation), so this differs - D
+606   # the unique key was refused (nondeterministic collation), so this differs - D
+607   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+608   # the unique key was refused (nondeterministic collation), so this differs - D
+609   # the unique key was refused (nondeterministic collation), so this differs - D
+610   # the unique key was refused (nondeterministic collation), so this differs - D
+611   # the unique key was refused (nondeterministic collation), so this differs - D
+612   # the unique key was refused (nondeterministic collation), so this differs - D
+613   # the unique key was refused (nondeterministic collation), so this differs - D
+614   # the unique key was refused (nondeterministic collation), so this differs - D
+615   # a unique key of a nondeterministic collation is refused (keys compare bytes; G15b's gap) - D
+616   # the unique key was refused (nondeterministic collation), so this differs - D
+617   # the unique key was refused (nondeterministic collation), so this differs - D
+618   # the unique key was refused (nondeterministic collation), so this differs - D
+619   # the unique key was refused (nondeterministic collation), so this differs - D
+620   # the unique key was refused (nondeterministic collation), so this differs - D
+621   # the unique key was refused (nondeterministic collation), so this differs - D
+622   # the unique key was refused (nondeterministic collation), so this differs - D
+623   # PARTITION BY / PARTITION OF: out of scope - D
+624   # PARTITION BY / PARTITION OF: out of scope - D
+625   # the partitioned table was refused - D
+626   # the partitioned table was refused - D
+627   # the partitioned table was refused - D
+628   # PARTITION BY / PARTITION OF: out of scope - D
+629   # PARTITION BY / PARTITION OF: out of scope - D
+630   # the partitioned table was refused - D
+631   # the partitioned table was refused - D
+632   # the partitioned table was refused - D
+633   # PARTITION BY / PARTITION OF: out of scope - D
+634   # PARTITION BY / PARTITION OF: out of scope - D
+635   # PARTITION BY / PARTITION OF: out of scope - D
+636   # the partitioned table was refused - D
+637   # the partitioned table was refused - D
+638   # the partitioned table was refused - D
+639   # PARTITION BY / PARTITION OF: out of scope - D
+640   # PARTITION BY / PARTITION OF: out of scope - D
+641   # PARTITION BY / PARTITION OF: out of scope - D
+642   # the partitioned table was refused - D
+643   # the partitioned table was refused - D
+644   # the partitioned table was refused - D
+645   # PARTITION BY / PARTITION OF: out of scope - D
+646   # PARTITION BY / PARTITION OF: out of scope - D
+647   # PARTITION BY / PARTITION OF: out of scope - D
+648   # the partitioned table was refused - D
+649   # the partitioned table was refused - D
+650   # the partitioned table was refused - D
+651   # PARTITION BY / PARTITION OF: out of scope - D
+652   # PARTITION BY / PARTITION OF: out of scope - D
+653   # PARTITION BY / PARTITION OF: out of scope - D
+654   # the partitioned table was refused - D
+655   # the partitioned table was refused - D
+656   # the partitioned table was refused - D
+657   # PARTITION BY / PARTITION OF: out of scope - D
+658   # PARTITION BY / PARTITION OF: out of scope - D
+659   # the partitioned table was refused - D
+660   # the partitioned table was refused - D
+661   # the partitioned table was refused - D
+662   # PARTITION BY / PARTITION OF: out of scope - D
+663   # PARTITION BY / PARTITION OF: out of scope - D
+664   # the partitioned table was refused - D
+665   # the partitioned table was refused - D
+666   # the partitioned table was refused - D
+667   # PARTITION BY / PARTITION OF: out of scope - D
+668   # PARTITION BY / PARTITION OF: out of scope - D
+669   # PARTITION BY / PARTITION OF: out of scope - D
+670   # the partitioned table was refused - D
+671   # the partitioned table was refused - D
+672   # the partitioned table was refused - D
+673   # PARTITION BY / PARTITION OF: out of scope - D
+674   # PARTITION BY / PARTITION OF: out of scope - D
+675   # PARTITION BY / PARTITION OF: out of scope - D
+676   # the partitioned table was refused - D
+677   # the partitioned table was refused - D
+678   # the partitioned table was refused - D
+681   # PARTITION BY / PARTITION OF: out of scope - D
+682   # PARTITION BY / PARTITION OF: out of scope - D
+683   # PARTITION BY / PARTITION OF: out of scope - D
+684   # the partitioned table was refused - D
+685   # the partitioned table was refused - D
+687   # EXPLAIN's plan text is the engine's own - D
+688   # the partitioned table was refused - D
+690   # EXPLAIN's plan text is the engine's own - D
+691   # the partitioned table was refused - D
+692   # EXPLAIN's plan text is the engine's own - D
+693   # the partitioned table was refused - D
+695   # EXPLAIN's plan text is the engine's own - D
+696   # the partitioned table was refused - D
+698   # EXPLAIN's plan text is the engine's own - D
+699   # the partitioned table was refused - D
+700   # EXPLAIN's plan text is the engine's own - D
+701   # the partitioned table was refused - D
+703   # EXPLAIN's plan text is the engine's own - D
+704   # the partitioned table was refused - D
+706   # PARTITION BY / PARTITION OF: out of scope - D
+707   # PARTITION BY / PARTITION OF: out of scope - D
+708   # PARTITION BY / PARTITION OF: out of scope - D
+709   # the partitioned table was refused - D
+710   # the partitioned table was refused - D
+711   # EXPLAIN's plan text is the engine's own - D
+712   # the partitioned table was refused - D
+713   # PARTITION BY / PARTITION OF: out of scope - D
+714   # PARTITION BY / PARTITION OF: out of scope - D
+715   # PARTITION BY / PARTITION OF: out of scope - D
+716   # the partitioned table was refused - D
+717   # the partitioned table was refused - D
+718   # the partitioned table was refused - D
+719   # PARTITION BY / PARTITION OF: out of scope - D
+720   # PARTITION BY / PARTITION OF: out of scope - D
+721   # PARTITION BY / PARTITION OF: out of scope - D
+722   # the partitioned table was refused - D
+723   # the partitioned table was refused - D
+724   # the partitioned table was refused - D
+725   # EXPLAIN's plan text is the engine's own - D
+726   # the partitioned table was refused - D
+728   # EXPLAIN's plan text is the engine's own - D
+729   # the partitioned table was refused - D
+730   # the partitioned table was refused - D
+731   # the partitioned table was refused - D
+732   # the partitioned table was refused - D
+733   # the partitioned table was refused - D
+744   # EXPLAIN's plan text is the engine's own - D
+746   # EXPLAIN's plan text is the engine's own - D
+753   # EXPLAIN's plan text is the engine's own - D
+769   # JSON_VALUE's DEFAULT: its collation's conflict with RETURNING's is not checked - D
+770   # as 769 - D
+773   # as 769 - D
+774   # as 769 - D

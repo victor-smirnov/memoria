@@ -2,27 +2,12 @@
 # test/regress/sql/triggers.sql its first 1224 lines).
 3     # C trigger functions (F5 open)
 48    # timeofday(): not in the engine
-60    # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
-61    # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
-62    # follows 60 (a unique key kept)
-63    # COMMENT ON: not in the engine
-64    # COMMENT ON: not in the engine
-65    # COMMENT ON: not in the engine
 72    # transition tables (F5 open)
-74    # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
-75    # follows 74
 76    # follows 74
-77    # follows 74
 93    # system columns in triggers: not in the engine
-102   # follows 60 (two rows fewer)
-103   # follows 60
 153   # DISABLE TRIGGER ALL does not disable foreign keys (F5 open)
 193   # C trigger functions (F5 open)
 195   # suppress_redundant_updates_trigger (C, F5 open)
-228   # ALTER TABLE DROP CONSTRAINT of a key: not in the engine
-230   # follows 228
-233   # follows 228
-235   # follows 228
 241   # a view's definition as written, not deparsed
 266   # UPDATE with an alias without AS or FROM: not in the engine
 270   # follows 266

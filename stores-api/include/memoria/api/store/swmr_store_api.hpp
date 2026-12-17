@@ -73,7 +73,9 @@ struct ISWMRStoreSnapshotBase: virtual IROStoreSnapshotCtrOps<Profile> {
 
     virtual bool is_transient() = 0;
     virtual bool is_system_snapshot() = 0;
-
+    // Its place in the store's history (a SWMR store's; 0: none): a
+    // point's name in SQL (docs/sql-branches-design.md, BR3).
+    virtual uint64_t sequence_id() { return 0; }
 };
 
 template <typename Profile>
@@ -93,6 +95,13 @@ protected:
     friend struct WriterAccess;
     virtual void prepare_writer(ConsistencyPoint cp) = 0;
     virtual void rollback_writer() = 0;
+    // CL2 (docs/msqld-cluster-design.md): a prepare that is a consistency
+    // point over the last one, its header marked with the transaction: the
+    // store reopens it in doubt until resolved (SWMRParams::resolve_in_doubt()).
+    virtual void prepare_writer_two_phase(const UUID& mark) {
+        (void)mark;
+        MEMORIA_MAKE_GENERIC_ERROR("This store has no two-phase prepare").do_throw();
+    }
 };
 
 // Called by a scoped check before the checks of each part of what is checked:
@@ -335,6 +344,19 @@ using StoreCheckScopeFn = std::function<void (
     const Optional<ApiProfileCtrID<Profile>>&
 )>;
 
+// What an OLTP store shares with its read contexts on other threads
+// (stores/include/memoria/store/swmr/common/oltp_reader_hub.hpp).
+class OLTPReaderHub;
+
+// An OLTP store's cache bounds, in bytes (docs/msqld-cache-budget-design.md):
+// its own block cache, each domain's second level of its read contexts, and
+// each read context's first level. 0: unchanged.
+struct OLTPCacheBounds {
+    uint64_t writer{};
+    uint64_t domain{};
+    uint64_t reader{};
+};
+
 template <typename Profile>
 struct ISWMRStore: IBasicSWMRStore<Profile> {
     using Base = IBasicSWMRStore<Profile>;
@@ -451,8 +473,30 @@ struct ISWMRStore: IBasicSWMRStore<Profile> {
     // The snapshot history in preorder, the root first.
     virtual std::vector<SWMRSnapshotInfo<Profile>> history_info() = 0;
 
+    // Retention (docs/sql-branches-design.md, BR3): the persistent
+    // snapshots committed before `before_us` (microseconds since the epoch),
+    // oldest first, at most `max`: not the root, not a branch's head (what a
+    // writer's remove_snapshot() takes).
+    virtual std::vector<SnapshotID> expired_snapshots(uint64_t before_us, size_t max) {
+        (void)before_us; (void)max;
+        return {};
+    }
+
     // The block cache's counters; empty for a store without one (memory).
     virtual Optional<SWMRCacheStats> cache_stats() { return {}; }
+
+    // A store of branches as an OLTP store (docs/sql-branches-design.md 5.0):
+    // its read contexts on other threads (IOLTPStore::reader_hub()), its
+    // caches' bounds, its device reads and resident bytes (IOLTPStore's).
+    // A writable file store's; the others refuse.
+    virtual std::shared_ptr<OLTPReaderHub> reader_hub() {
+        MEMORIA_MAKE_GENERIC_ERROR("Read contexts are not supported by this store").do_throw();
+    }
+    virtual void set_cache_bounds(const OLTPCacheBounds& bounds) {
+        MEMORIA_MAKE_GENERIC_ERROR("Cache bounds are not supported by this store").do_throw();
+    }
+    virtual uint64_t device_reads() { return 0; }
+    virtual uint64_t cache_resident_bytes() { return 0; }
 
     // check() with every finding attributed, see StoreCheckScopeFn.
     virtual Optional<SequenceID> check_scoped(const CheckResultConsumerFn& consumer, const StoreCheckScopeFn<Profile>& scope) = 0;
@@ -621,6 +665,39 @@ public:
     bool is_shared_lock() const noexcept {
         return shared_lock_;
     }
+
+    // CL2 (docs/msqld-cluster-design.md): a writable open drops the last
+    // consistency point and opens the one before it (its header slot made
+    // invalid, durably), as if the last one's header had never been
+    // written. CONFLICT when there is no previous one (a single sound slot).
+    SWMRParams& rollback_last_consistency_point(bool on = true) noexcept {
+        rollback_last_cp_ = on;
+        return *this;
+    }
+
+    bool is_rollback_last_consistency_point() const noexcept {
+        return rollback_last_cp_;
+    }
+
+    // CL2: the decision on a head a two-phase prepare left (its mark: the
+    // transaction's ID): true keeps it, false drops it as
+    // rollback_last_consistency_point() does. A writable open of such a head
+    // without one fails (CONFLICT, "in doubt"); an inspection reads the
+    // consistency point before it (an abort presumed).
+    using InDoubtResolver = std::function<bool (const UUID& mark)>;
+
+    SWMRParams& resolve_in_doubt(InDoubtResolver fn) {
+        in_doubt_ = std::move(fn);
+        return *this;
+    }
+
+    const InDoubtResolver& in_doubt_resolver() const noexcept {
+        return in_doubt_;
+    }
+
+private:
+    bool rollback_last_cp_{false};
+    InDoubtResolver in_doubt_;
 };
 
 std::unique_ptr<SWMRStoreGraphVisitor<CoreApiProfile>> create_graphviz_dot_visitor(U8StringView path);
@@ -672,19 +749,6 @@ bool is_lmdb_store(U8StringView path);
 
 
 
-// What an OLTP store shares with its read contexts on other threads
-// (stores/include/memoria/store/swmr/common/oltp_reader_hub.hpp).
-class OLTPReaderHub;
-
-// An OLTP store's cache bounds, in bytes (docs/msqld-cache-budget-design.md):
-// its own block cache, each domain's second level of its read contexts, and
-// each read context's first level. 0: unchanged.
-struct OLTPCacheBounds {
-    uint64_t writer{};
-    uint64_t domain{};
-    uint64_t reader{};
-};
-
 // A read context (docs/msqld-parallelism-design.md, P3.1): an OLTP store's
 // reads on another thread. Opened on its thread (open_oltp_read_context())
 // and used there only: its cache, its IO ring and its fibers are that
@@ -700,6 +764,10 @@ struct IOLTPReadContext {
     // context's snapshots still open, are not reused by the writer while
     // they are open.
     virtual ReadOnlySnapshotPtr open() = 0;
+
+    // Of a store of branches (docs/sql-branches-design.md 5.0): the branch's
+    // head at the last consistency point published.
+    virtual ReadOnlySnapshotPtr open(U8StringView branch) = 0;
 
     // The context's snapshots that were closed let the writer reuse what
     // only they reached (called between statements; open() does it too).
@@ -738,6 +806,12 @@ struct IOLTPStore: IBasicSWMRStore<Profile> {
 
     // A consistency point, if the head is not one.
     virtual void flush(bool force = true) = 0;
+
+    // CC1 (docs/msqld-concurrency-design.md): the head made a consistency
+    // point without the writer's lock: an open writer stays open, and the
+    // call waits only for its own I/O (and for a writer between its prepare
+    // and its commit). False: the head was one already.
+    virtual bool flush_head() = 0;
 
     // modify(fn) is gone: write(fn) is the writer as a function
     // (docs/write-transactions.md).

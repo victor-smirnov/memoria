@@ -75,7 +75,7 @@ def run(server, host, port, user, db):
 
 
 def against_msqld():
-    cmd = [MSQLD, "--listen", "127.0.0.1:0"]
+    cmd = [MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0"]
     if DRIVER == "pgjdbc-meta":
         # A database named as PostgreSQL's: the dumps name it (TABLE_CAT).
         db = os.path.join(WORK, "app.mdb")

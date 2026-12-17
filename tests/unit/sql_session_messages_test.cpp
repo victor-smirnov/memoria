@@ -564,6 +564,9 @@ TEST_CASE("sql session: a server's databases", "[sql][session][databases]")
     };
     db.set_server_hooks(std::move(hooks));
     db.set_name("postgres");
+    // CL5: OWNER a role (an unknown one refused).
+    CHECK(failure(db, "CREATE DATABASE n3 OWNER me").state == "42704");
+    REQUIRE(db.exec("CREATE ROLE me"));
     REQUIRE(db.exec("CREATE DATABASE \"New\" WITH TEMPLATE = two OWNER me; CREATE DATABASE n2 TEMPLATE template0"));
     REQUIRE(db.exec("DROP DATABASE two (FORCE); ALTER DATABASE a RENAME TO b"));
     CHECK(notices_of(db, "DROP DATABASE IF EXISTS gone") == "NOTICE 00000: database \"gone\" does not exist, skipping");

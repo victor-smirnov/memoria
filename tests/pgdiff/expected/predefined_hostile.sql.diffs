@@ -1,0 +1,2 @@
+# predefined_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R15).
+197  # no regrole type

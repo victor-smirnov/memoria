@@ -11,6 +11,8 @@
 #include "pg_regex_raw.hpp"
 
 #include <cstdio>
+#include <iterator>
+#include <mutex>
 #include <new>
 
 static_assert(memoria::sql::pgre_raw::ADVANCED == REG_ADVANCED && memoria::sql::pgre_raw::QUOTE == REG_QUOTE);
@@ -34,11 +36,35 @@ static_assert(r::UBBS == REG_UBBS && r::UNONPOSIX == REG_UNONPOSIX && r::UUNSPEC
 }
 static_assert(sizeof(pg_wchar) == sizeof(char32_t));
 
-// The C locale: regc_pg_locale.c's ctype_is_c branch everywhere.
-pg_locale_t pg_newlocale_from_collation(Oid) noexcept
+namespace {
+
+// G15: the ctype methods of a kind, collation.cpp's ctype_is and ctype_case.
+template <int Kind>
+struct KindMethods {
+    template <int Cls>
+    static bool is(pg_wchar c, pg_locale_t) { return memoria::sql::pgre_raw::ctype_is(Kind, Cls, char32_t(c)); }
+    static pg_wchar upper(pg_wchar c, pg_locale_t) { return pg_wchar(memoria::sql::pgre_raw::ctype_case(Kind, true, char32_t(c))); }
+    static pg_wchar lower(pg_wchar c, pg_locale_t) { return pg_wchar(memoria::sql::pgre_raw::ctype_case(Kind, false, char32_t(c))); }
+    static constexpr ctype_methods methods{
+        is<r::IsDigit>, is<r::IsAlpha>, is<r::IsAlnum>, is<r::IsUpper>, is<r::IsLower>,
+        is<r::IsGraph>, is<r::IsPrint>, is<r::IsPunct>, is<r::IsSpace>, upper, lower,
+    };
+};
+
+// Immutable, one of each kind: regc_pg_locale.c's class caches are keyed by
+// them, filled for all of them once (prewarm) and then only read by every thread.
+pg_locale_struct locales[r::CtypeKinds] = {
+    {true, true, nullptr},
+    {true, false, &KindMethods<r::CtypePosix>::methods},
+    {true, false, &KindMethods<r::CtypeUnicode>::methods},
+    {true, false, &KindMethods<r::CtypeIcu>::methods},
+};
+
+}
+
+pg_locale_t pg_newlocale_from_collation(Oid collation) noexcept
 {
-    static pg_locale_struct c_locale{true, true, nullptr};
-    return &c_locale;
+    return collation >= 1 && collation <= Oid(r::CtypeKinds) ? &locales[collation - 1] : &locales[0];
 }
 
 [[noreturn]] void pg_regex_unreachable(const char* what) noexcept
@@ -71,11 +97,32 @@ struct Regex {
     pg_regex_t re;
 };
 
-int compile(const char32_t* pattern, size_t len, int cflags, Regex*& out) noexcept
+namespace {
+
+// regc_pg_locale.c's class caches (a process's list, PostgreSQL's single
+// thread's) filled for every kind before any regex compiles: afterwards the
+// threads only read them (G15).
+void prewarm() noexcept
 {
+    static constexpr char32_t classes[] = U"[[:print:][:alnum:][:alpha:][:word:][:digit:][:punct:][:space:][:lower:][:upper:][:graph:]]";
+    for (int k = 0; k < CtypeKinds; k++) {
+        pg_regex_t re{};
+        if (pg_regcomp(&re, reinterpret_cast<const pg_wchar*>(classes), std::size(classes) - 1, REG_ADVANCED, Oid(k + 1)) == REG_OKAY) {
+            pg_regfree(&re);
+        }
+    }
+}
+
+}
+
+int compile(const char32_t* pattern, size_t len, int cflags, int ctype, Regex*& out) noexcept
+{
+    static std::once_flag warm;
+    std::call_once(warm, prewarm);
     auto* r = new (std::nothrow) Regex{};
     if (!r) return REG_ESPACE;
-    const int rc = pg_regcomp(&r->re, reinterpret_cast<const pg_wchar*>(pattern), len, cflags, 950 /* C_COLLATION_OID: the C locale */);
+    const int rc = pg_regcomp(&r->re, reinterpret_cast<const pg_wchar*>(pattern), len, cflags,
+                              Oid((ctype >= 0 && ctype < CtypeKinds ? ctype : 0) + 1));
     if (rc != REG_OKAY) {
         delete r;   // pg_regcomp freed what it made
         return rc;

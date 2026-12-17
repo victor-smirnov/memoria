@@ -182,6 +182,7 @@ TEST_CASE("claims: \"$user\" in the search path", "[sql][claims]")
     exec(db, "CREATE TABLE memoria.y(c int)");
     CHECK(rows(db, "SELECT * FROM y") == Lines{});
     CHECK(db.prepare("SELECT c FROM y"));   // memoria.y, first
+    exec(db, "CREATE ROLE bob");   // G7: a role to be
     exec(db, "SET session_authorization = 'bob'");
     CHECK(rows(db, "SELECT current_schema") == Lines{"public"});
     CHECK(db.prepare("SELECT b FROM y"));   // public.y now

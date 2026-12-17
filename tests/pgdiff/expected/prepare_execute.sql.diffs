@@ -1,4 +1,3 @@
 # prepare_execute.sql: the units known to differ from PostgreSQL (docs/sql-testing-plan.md).
 31   # pg_prepared_statements.statement: the statement's text, not the whole query string (with its ';') - D
-58   # EXPLAIN EXECUTE (F13)
-59   # CREATE TABLE ... AS EXECUTE (F13)
+58   # EXPLAIN's text is the engine's plan, not PostgreSQL's (G13: EXPLAIN EXECUTE shows the prepared statement's) - D

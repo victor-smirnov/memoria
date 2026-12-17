@@ -35,6 +35,9 @@
 
 #include <logos/writ/stringify.hpp>
 
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/mutex.hpp>
+
 #include <mutex>
 #include <deque>
 #include <bit>
@@ -132,6 +135,22 @@ protected:
     // An OLTP store's read context's (SWMRParams::read_context()).
     bool read_context_{false};
 
+    // CL2 (docs/msqld-cluster-design.md): the open drops the last
+    // consistency point (SWMRParams::rollback_last_consistency_point()), and
+    // the decision on a head a two-phase prepare left
+    // (SWMRParams::resolve_in_doubt()).
+    bool open_rollback_last_cp_{false};
+    SWMRParams::InDoubtResolver in_doubt_resolver_;
+
+public:
+    // CL2: the options of an open (before do_open_store()).
+    void set_open_options(const SWMRParams& params)
+    {
+        open_rollback_last_cp_ = params.is_rollback_last_consistency_point();
+        in_doubt_resolver_ = params.in_doubt_resolver();
+    }
+protected:
+
     // P3.1 (docs/msqld-parallelism-design.md): the read contexts of other
     // threads; made at the first ask (reader_hub()). The writer publishes
     // its consistency points there and keeps their announcements.
@@ -221,6 +240,15 @@ protected:
     // O7: the blocks committed since the last consistency point, by raw
     // allocation metadata. Empty after an open: every block is old then.
     std::unordered_set<uint64_t> born_since_cp_;
+
+    // CC1 (docs/msqld-concurrency-design.md): a writer between the start
+    // of its prepare and its commit or rollback, and a flush_head()
+    // running. Neither starts while the other runs: both write consistency
+    // points, and a writer's prepare reads the last one.
+    bool writer_preparing_{false};
+    bool head_flushing_{false};
+    fibers::mutex cp_wait_mutex_;
+    fibers::condition_variable cp_wait_cv_;
 
     // ConsistencyPoint::AUTO makes every commit a consistency point
     // (IOLTPStore::set_async(false)).
@@ -342,9 +370,9 @@ public:
     std::shared_ptr<OLTPReaderHub> reader_hub(std::string path)
     {
         check_if_open();
-        if (MMA_UNLIKELY(!is_queue_mode() || read_only_)) {
+        if (MMA_UNLIKELY(read_only_)) {
             throw_error(make_error(ErrorCode::UNSUPPORTED,
-                "Read contexts are of a writable OLTP store (QUEUE reclamation)"));
+                "Read contexts are of a writable store"));
         }
         if (!reader_hub_) {
             LockGuard lock(history_mutex_);
@@ -352,8 +380,27 @@ public:
             reader_hub_ = std::make_shared<OLTPReaderHub>(std::move(path), OLTPReaderHub::Head{
                 cp->sequence_id(), cp->superblock_ptr(), buffer_size()
             });
+            // A store of branches: the heads durable now (at or before the
+            // consistency point).
+            if (!is_queue_mode()) {
+                reader_hub_->publish(OLTPReaderHub::Head{cp->sequence_id(), cp->superblock_ptr(), buffer_size()},
+                                     published_branch_heads(cp->sequence_id()));
+            }
         }
         return reader_hub_;
+    }
+
+    // The branches' heads at or before `through` (a consistency point's
+    // sequence): what a store of branches publishes. Under the history mutex.
+    std::vector<std::pair<std::string, OLTPReaderHub::Head>> published_branch_heads(uint64_t through)
+    {
+        std::vector<std::pair<std::string, OLTPReaderHub::Head>> heads;
+        history_tree_.for_each_branch_head([&](const U8String& name, const CDescrPtr& d) {
+            if (d && uint64_t(d->sequence_id()) <= through) {
+                heads.emplace_back(name.to_std_string(), OLTPReaderHub::Head{uint64_t(d->sequence_id()), d->superblock_ptr(), buffer_size()});
+            }
+        });
+        return heads;
     }
 
     // A read context's store (an inspection open of a QUEUE store): the
@@ -362,9 +409,9 @@ public:
     void follow_consistency_point(uint64_t superblock_pos, uint64_t file_size)
     {
         check_if_open();
-        if (MMA_UNLIKELY(!read_only_ || !is_queue_mode())) {
+        if (MMA_UNLIKELY(!read_only_ || !read_context_)) {
             throw_error(make_error(ErrorCode::UNSUPPORTED,
-                "Only a read context's store (an inspection of an OLTP store) follows consistency points"));
+                "Only a read context's store follows consistency points"));
         }
         follow_file_size(file_size);
         LockGuard lock(history_mutex_);
@@ -373,6 +420,14 @@ public:
             return;
         }
         auto sb = get_superblock(superblock_pos);
+        // A store of branches' context goes between the branches' heads: one
+        // it followed before is in its history still (or gone, if evicted).
+        if (auto known = history_tree_.get(sb->snapshot_id())) {
+            history_tree_.make_head(known);
+            history_tree_.prepare_eviction([](const auto&) {});
+            cleanup_eviction_queue();
+            return;
+        }
         auto descr = history_tree_.new_snapshot_descriptor(superblock_pos, sb.get(), "main");
         descr->set_parent(head.get());
         history_tree_.prepare_eviction([](const auto&) {});
@@ -387,15 +442,24 @@ public:
     void restart_at_consistency_point(uint64_t superblock_pos, uint64_t file_size)
     {
         check_if_open();
-        if (MMA_UNLIKELY(!read_only_ || !is_queue_mode())) {
+        if (MMA_UNLIKELY(!read_only_ || !read_context_)) {
             throw_error(make_error(ErrorCode::UNSUPPORTED,
-                "Only a read context's store (an inspection of an OLTP store) follows consistency points"));
+                "Only a read context's store follows consistency points"));
         }
         follow_file_size(file_size);
         LockGuard lock(history_mutex_);
         auto sb = get_superblock(superblock_pos);
         auto descr = history_tree_.new_snapshot_descriptor(superblock_pos, sb.get(), "main");
         history_tree_.restart_at(descr);
+    }
+
+    // The sequences of the snapshots in use (a read context's announcement).
+    std::vector<uint64_t> in_use_sequences() const
+    {
+        LockGuard lock(history_mutex_);
+        std::vector<uint64_t> r;
+        history_tree_.for_each_in_use([&](SequenceID seq) { r.push_back(seq); });
+        return r;
     }
 
     // The least sequence of a snapshot in use; OLTPReaderHub::NONE if none.
@@ -712,6 +776,139 @@ public:
         else {
             return ReadOnlySnapshotPtr{};
         }
+    }
+
+    // CC1 (docs/msqld-concurrency-design.md): the last commit made durable
+    // without the writer's lock, an open writer staying open. It writes
+    // what a consistency point at that commit would have: the dirty blocks
+    // and a barrier, the head's superblock with the next consistency point
+    // sequence and the eviction queue's committed entries, into the next
+    // header slot. False: the head is a consistency point already. Waits
+    // while a writer prepares (to its commit or rollback). QUEUE only: in
+    // COUNTERS mode the frees deferred to a consistency point are done by
+    // a commit that makes one.
+    bool flush_head()
+    {
+        check_if_open();
+        throw_if_read_only();
+        if (MMA_UNLIKELY(!is_queue_mode())) {
+            throw_error(make_error(ErrorCode::UNSUPPORTED,
+                "flush_head() is of a store with QUEUE reclamation; flush() makes a consistency point here"));
+        }
+        auto head_is_cp = [&] {
+            LockGuard lock(history_mutex_);
+            auto head = history_tree_.head();
+            return !head || head == history_tree_.consistency_point1();
+        };
+        if (head_is_cp()) {
+            return false;
+        }
+        {
+            std::unique_lock lk(cp_wait_mutex_);
+            cp_wait_cv_.wait(lk, [&]{ return !writer_preparing_ && !head_flushing_; });
+            head_flushing_ = true;
+        }
+        struct Done {
+            SWMRStoreBase& s;
+            ~Done() {
+                {
+                    std::lock_guard lk(s.cp_wait_mutex_);
+                    s.head_flushing_ = false;
+                }
+                s.cp_wait_cv_.notify_all();
+            }
+        } done{*this};
+
+        CDescrPtr head, cp1;
+        {
+            LockGuard lock(history_mutex_);
+            head = history_tree_.head();
+            cp1 = history_tree_.consistency_point1();
+        }
+        if (!head || head == cp1) {
+            return false;
+        }
+        if (MMA_UNLIKELY(!writer_refusal_.empty())) {
+            throw_error(make_error(ErrorCode::CONFLICT, "The store takes no writers: {}", writer_refusal_));
+        }
+
+        try {
+            auto sb = get_superblock(head->superblock_ptr());
+            SequenceID seq = sb->consistency_point_sequence_id();
+            if (cp1) {
+                auto cp_sb = get_superblock(cp1->superblock_ptr());
+                seq = std::max(seq, cp_sb->consistency_point_sequence_id());
+            }
+            sb->set_consistency_point_sequence_id(seq + 1);
+            head->refresh_descriptor(sb.get());
+
+            const uint64_t sb_slot = sb->consistency_point_sequence_id() % 2;
+            store_committed_evictions(sb.get(), sb_slot);
+            sb->set_clean_status();
+            sb->build_superblock_description();
+            sb.flush();
+
+            flush_data();
+
+            auto sb0 = copy_superblock(sb.get());
+            sb0->set_metadata_doc(store_params_);
+            store_superblock(sb0.get(), sb_slot);
+
+            flush_header();
+        }
+        catch (const std::exception& ex) {
+            // The header may or may not have landed: the blocks the
+            // writers would reuse now may be the ones it reaches.
+            refuse_writers(fmt::format("a consistency point of the head failed ({}); open the store again", ex.what()));
+            throw;
+        }
+
+        // The blocks committed up to the head are durable: none is young.
+        born_since_cp_.clear();
+        {
+            LockGuard lock(history_mutex_);
+            history_tree_.make_consistency_point(head);
+            if (reader_hub_) {
+                reader_hub_->publish(OLTPReaderHub::Head{head->sequence_id(), head->superblock_ptr(), buffer_size()});
+            }
+        }
+        return true;
+    }
+
+    // CC1: a writer's prepare waits for a flush_head() running and holds
+    // the next one off until its commit or rollback.
+    void begin_preparing()
+    {
+        std::unique_lock lk(cp_wait_mutex_);
+        cp_wait_cv_.wait(lk, [&]{ return !head_flushing_; });
+        writer_preparing_ = true;
+    }
+
+    void end_preparing() noexcept
+    {
+        {
+            std::lock_guard lk(cp_wait_mutex_);
+            writer_preparing_ = false;
+        }
+        cp_wait_cv_.notify_all();
+    }
+
+    // The sequence of the last consistency point: a writer's prepare
+    // starts its superblock's from it.
+    SequenceID last_cp_sequence()
+    {
+        CDescrPtr cp1;
+        {
+            LockGuard lock(history_mutex_);
+            cp1 = history_tree_.consistency_point1();
+        }
+        return cp1 ? get_superblock(cp1->superblock_ptr())->consistency_point_sequence_id() : 0;
+    }
+
+    CDescrPtr last_consistency_point()
+    {
+        LockGuard lock(history_mutex_);
+        return history_tree_.consistency_point1();
     }
 
     virtual Optional<std::vector<SnapshotID>> snapshots(U8StringView branch) override
@@ -1330,16 +1527,22 @@ public:
             // the queue.
             cleanup_eviction_queue();
 
+            // QUEUE keeps CP2 as SWMR does (CL2): its blocks wait in the
+            // eviction queue until a newer consistency point retires it.
             history_tree_.attach_snapshot(snapshot_descriptor, do_consistency_point);
-            if (is_queue_mode()) {
-                history_tree_.forget_consistency_point2();
-            }
             // A consistency point is durable (do_prepare()): the read
             // contexts may open it (P3.1).
             if (do_consistency_point && reader_hub_) {
-                reader_hub_->publish(OLTPReaderHub::Head{
+                const OLTPReaderHub::Head head{
                     snapshot_descriptor->sequence_id(), snapshot_descriptor->superblock_ptr(), buffer_size()
-                });
+                };
+                if (is_queue_mode()) {
+                    reader_hub_->publish(head);
+                }
+                else {
+                    // Every branch's head (each durable: the point wrote them).
+                    reader_hub_->publish(head, published_branch_heads(head.sequence));
+                }
             }
 
             for (const auto& snapshot_id: snapshot->removing_snapshots())
@@ -1506,6 +1709,39 @@ public:
         }
 
         return info;
+    }
+
+    std::vector<SnapshotID> expired_snapshots(uint64_t before_us, size_t max) override
+    {
+        check_if_open();
+        LockGuard lock(history_mutex_);
+        // A branch's newest snapshot that is no system one (a flush's
+        // consistency point over it is the head) is its last commit: kept
+        // (G-R4: removed, the branch had no point left and was not listed).
+        // A point a branch was made at is kept while the branch is (Neon's:
+        // a parent's history at a child's branch point; G-R4: removed, its
+        // children went to its parent and the branch's made_at was wrong).
+        std::unordered_map<U8String, const SnapshotDescriptorT*> last;
+        std::unordered_set<const SnapshotDescriptorT*> bases;
+        history_tree_.for_each_snapshot([&](const CDescrPtr& d) {
+            if (auto* p = d->parent(); p && p->branch() != d->branch()) bases.insert(p);
+            if (d->is_system_snapshot()) return;
+            auto& l = last[d->branch()];
+            if (!l || l->sequence_id() < d->sequence_id()) l = d.get();
+        });
+        std::vector<std::pair<uint64_t, SnapshotID>> found;
+        history_tree_.for_each_snapshot([&](const CDescrPtr& d) {
+            if (!d->is_transient() && d->parent() && d->timestamp() < before_us && !history_tree_.is_branch_head(d.get())
+                && !(last.contains(d->branch()) && last[d->branch()] == d.get()) && !bases.contains(d.get())) {
+                found.emplace_back(d->timestamp(), d->snapshot_id());
+            }
+        });
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (found.size() > max) found.resize(max);
+        std::vector<SnapshotID> r;
+        r.reserve(found.size());
+        for (auto& f: found) r.push_back(f.second);
+        return r;
     }
 
     std::vector<SWMRSnapshotInfo<ApiProfileT>> history_info() override
@@ -2025,9 +2261,16 @@ protected:
         LockGuard lock(history_mutex_);
         std::vector<UpdateOp> data;
 
+        // A store of branches with read contexts: what they announced or
+        // may open stays (RC-L1, docs/sql-branches-design.md 5.0).
+        std::vector<uint64_t> keep;
+        const bool keeping = reader_hub_ && !is_queue_mode();
+        if (keeping) {
+            keep = reader_hub_->protected_sequences();
+        }
         history_tree_.prepare_eviction([&](const UpdateOp& op){
             data.push_back(op);
-        });
+        }, keeping ? &keep : nullptr);
 
         return data;
     }
@@ -2099,6 +2342,49 @@ protected:
     // area of its header slot (as SWMR's counters, A10).
     void store_evictions(SuperblockT* superblock, WritableSnapshotT* snapshot, uint64_t sb_slot)
     {
+        store_evictions_of(superblock, sb_slot, [&](auto&& add) {
+            for (size_t c = snapshot->evc_released(); c < evc_queue_.size(); c++) {
+                for (const auto& alc: evc_queue_[c].blocks.span()) {
+                    add(alc);
+                }
+            }
+            for (const auto& alc: snapshot->evc_queued().span()) {
+                add(alc);
+            }
+            // O7: the young entries a commit after the consistency point would
+            // release; after an open they are entries like the others.
+            for (size_t c = snapshot->evc_young_released(); c < evc_young_.size(); c++) {
+                for (const auto& alc: evc_young_[c].blocks.span()) {
+                    add(alc);
+                }
+            }
+            for (const auto& alc: snapshot->evc_young_queued().span()) {
+                add(alc);
+            }
+        });
+    }
+
+    // CC1: a consistency point of the head (flush_head()): the committed
+    // entries, every one (no prepared writer released any).
+    void store_committed_evictions(SuperblockT* superblock, uint64_t sb_slot)
+    {
+        store_evictions_of(superblock, sb_slot, [&](auto&& add) {
+            for (auto& e: evc_queue_) {
+                for (const auto& alc: e.blocks.span()) {
+                    add(alc);
+                }
+            }
+            for (auto& e: evc_young_) {
+                for (const auto& alc: e.blocks.span()) {
+                    add(alc);
+                }
+            }
+        });
+    }
+
+    template <typename EachFn>
+    void store_evictions_of(SuperblockT* superblock, uint64_t sb_slot, EachFn&& each)
+    {
         const uint64_t start = counters_area_pos(superblock, sb_slot);
         const uint64_t end = start + superblock->global_block_counters_blocks() / 2 * BASIC_BLOCK_SIZE;
         uint64_t pos = start;
@@ -2130,24 +2416,7 @@ protected:
             size++;
         };
 
-        for (size_t c = snapshot->evc_released(); c < evc_queue_.size(); c++) {
-            for (const auto& alc: evc_queue_[c].blocks.span()) {
-                add(alc);
-            }
-        }
-        for (const auto& alc: snapshot->evc_queued().span()) {
-            add(alc);
-        }
-        // O7: the young entries a commit after the consistency point would
-        // release; after an open they are entries like the others.
-        for (size_t c = snapshot->evc_young_released(); c < evc_young_.size(); c++) {
-            for (const auto& alc: evc_young_[c].blocks.span()) {
-                add(alc);
-            }
-        }
-        for (const auto& alc: snapshot->evc_young_queued().span()) {
-            add(alc);
-        }
+        each(add);
 
         if (last) {
             last.flush();
@@ -2276,7 +2545,54 @@ protected:
         else if (!problem1.is_empty()) {
             sb1 = sb0;
         }
-        const bool one_slot = !problem0.is_empty() || !problem1.is_empty();
+        bool one_slot = !problem0.is_empty() || !problem1.is_empty();
+
+        // CL2 (docs/msqld-cluster-design.md): the last consistency point
+        // dropped, by the open's option or by the decision on a head a
+        // two-phase prepare left in doubt. The older slot's point is
+        // protected (format 11: SWMR's history keeps CP2, QUEUE's eviction
+        // queue releases nothing it reaches), so the store opens there as
+        // if the newer header had never been written.
+        {
+            const bool newer0 = sb0->consistency_point_sequence_id() > sb1->consistency_point_sequence_id();
+            SharedSBPtr<SuperblockT>& newer = newer0 ? sb0 : sb1;
+            SharedSBPtr<SuperblockT>& older = newer0 ? sb1 : sb0;
+            const bool has_older = !one_slot && older->snapshot_id().is_set();
+            bool drop = false;
+            if (!read_context_ && newer->snapshot_id().is_set() && newer->prepared_mark().is_set()) {
+                if (read_only_) {
+                    // An inspection presumes the abort: it reads what is surely committed.
+                    if (!has_older) {
+                        throw_error(make_error(ErrorCode::CONFLICT,
+                            "The store's last consistency point is in doubt (a two-phase prepare, transaction {}) "
+                            "and there is no consistency point before it to read", newer->prepared_mark()));
+                    }
+                    drop = true;
+                }
+                else if (in_doubt_resolver_) {
+                    drop = !in_doubt_resolver_(newer->prepared_mark());
+                }
+                else {
+                    throw_error(make_error(ErrorCode::CONFLICT,
+                        "The store's last consistency point is in doubt (a two-phase prepare, transaction {}): "
+                        "open it with SWMRParams::resolve_in_doubt()", newer->prepared_mark()));
+                }
+            }
+            if (open_rollback_last_cp_ && !read_only_) {
+                drop = true;
+            }
+            if (drop) {
+                if (!has_older) {
+                    throw_error(make_error(ErrorCode::CONFLICT,
+                        "The store has no consistency point before its last one to roll back to"));
+                }
+                if (!read_only_) {
+                    invalidate_header_slot(newer0 ? 0 : 1);
+                }
+                newer = older;
+                one_slot = true;
+            }
+        }
 
         if (sb0->snapshot_id().is_null() && sb1->snapshot_id().is_null())
         {
@@ -2321,9 +2637,12 @@ protected:
 
             store_params_ = sb0->metadata_doc();
 
-            // QUEUE keeps CP1 only (HT5): the other slot's superblock may
-            // be in a block the queue released and a commit reused.
-            if (!one_slot && sb1->snapshot_id().is_set() && !main_sb->is_queue_reclamation())
+            // QUEUE keeps CP2 as well (CL2: format 11 protects it); a read
+            // context its consistency point only.
+            // A copy_to() copy's other slot is a stand-in of the same
+            // snapshot: one descriptor of a snapshot (two leaked one).
+            if (!one_slot && sb1->snapshot_id().is_set() && sb1->snapshot_id() != sb0->snapshot_id() &&
+                !(main_sb->is_queue_reclamation() && read_context_))
             {
                 consistency_point2_ptr = history_tree_.new_snapshot_descriptor(
                             sb1->superblock_file_pos(),
@@ -2343,9 +2662,10 @@ protected:
 
             store_params_ = sb1->metadata_doc();
 
-            // QUEUE keeps CP1 only (HT5): the other slot's superblock may
-            // be in a block the queue released and a commit reused.
-            if (!one_slot && sb0->snapshot_id().is_set() && !main_sb->is_queue_reclamation())
+            // QUEUE keeps CP2 as well (CL2: format 11 protects it); a read
+            // context its consistency point only.
+            if (!one_slot && sb0->snapshot_id().is_set() && sb0->snapshot_id() != sb1->snapshot_id() &&
+                !(main_sb->is_queue_reclamation() && read_context_))
             {
                 consistency_point2_ptr = history_tree_.new_snapshot_descriptor(
                             sb0->superblock_file_pos(),
@@ -2367,13 +2687,28 @@ protected:
                 buffer_size(), cp1_sb->file_size()));
         }
 
+        // A read context of a store of branches (docs/sql-branches-design.md
+        // 5.0): as QUEUE's, the consistency point only; it follows the heads
+        // the writer publishes and reads no counters (their area is the
+        // writer's, rewritten at its points).
+        if (read_context_ && !main_sb->is_queue_reclamation())
+        {
+            set_reclamation(SWMRReclamation::COUNTERS);
+            has_block_counters_ = false;
+            consistency_point1_ptr->set_branch("main");   // the context's own chain: it opens heads by position
+            history_tree_.load_consistency_point(consistency_point1_ptr.get());
+            needs_recovery_ = false;
+            return;
+        }
+
         if (main_sb->is_queue_reclamation())
         {
             // No history container and no counters: the consistency point,
             // the queue it left and the pool.
             set_reclamation(SWMRReclamation::QUEUE);
             consistency_point1_ptr->set_branch("main");
-            history_tree_.load_consistency_point(consistency_point1_ptr.get());
+            if (consistency_point2_ptr) consistency_point2_ptr->set_branch("main");
+            history_tree_.load_consistency_point(consistency_point1_ptr.get(), consistency_point2_ptr.get());
             // The queue is the writer's: a read context's store frees
             // nothing. Its chain is in the header slot's counters area,
             // which a live writer's consistency point two after rewrites: a

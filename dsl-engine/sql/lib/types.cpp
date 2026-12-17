@@ -14,6 +14,9 @@
 
 #include <memoria/sql/types.hpp>
 #include <memoria/sql/array.hpp>
+#include <memoria/sql/enum.hpp>
+#include <memoria/sql/range.hpp>
+#include <memoria/sql/record.hpp>
 #include <cstring>
 #include <array>
 
@@ -67,16 +70,26 @@ std::string type_name(SqlType t)
         }
         case TypeId::bytea: return "bytea";
         case TypeId::array: return type_name(t.element()) + "[]";
-        case TypeId::record: return "record";
+        case TypeId::record: {
+            const auto* n = record_shape_name(t.mod);   // G3c: a composite type's
+            return n ? n->name : std::string("record");
+        }
         case TypeId::oid: return "oid";
         case TypeId::name: return "name";
         case TypeId::regclass: return "regclass";
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
+        case TypeId::regprocedure: return "regprocedure";
         case TypeId::json: return "json";
         case TypeId::jsonb: return "jsonb";
         case TypeId::jsonpath: return "jsonpath";
+        case TypeId::enum_: return t.mod < 0 ? std::string("anyenum") : enum_desc(t.mod).name;
+        case TypeId::uuid: return "uuid";
+        case TypeId::aclitem: return "aclitem";
+        case TypeId::char_: return "\"char\"";
+        case TypeId::range: return t.mod < 0 ? std::string("anyrange") : range_desc(t.mod).name;
+        case TypeId::multirange: return t.mod < 0 ? std::string("anymultirange") : range_desc(t.mod).mr_name;
     }
     return "?";
 }
@@ -129,9 +142,14 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
     if (n == "regproc") return SqlType{TypeId::regproc};
     if (n == "regtype") return SqlType{TypeId::regtype};
     if (n == "regnamespace") return SqlType{TypeId::regnamespace};
+    if (n == "regprocedure") return SqlType{TypeId::regprocedure};
     if (n == "json") return SqlType{TypeId::json};
     if (n == "jsonb") return SqlType{TypeId::jsonb};
     if (n == "jsonpath") return SqlType{TypeId::jsonpath};
+    if (n == "uuid") return SqlType{TypeId::uuid};
+    if (n == "aclitem") return SqlType{TypeId::aclitem};
+    if (n == "\"char\"") return SqlType{TypeId::char_};
+    if (auto r = builtin_range_named(n)) return *r;   // G14
     // PostgreSQL's names of array types: _int4, int4[] (the binder's [] too).
     if (n.size() > 2 && n.ends_with("[]")) {
         auto e = type_of_name(std::string_view(n).substr(0, n.size() - 2), m1, m2);
@@ -170,6 +188,17 @@ int rank(TypeId t) noexcept
 std::optional<SqlType> common_type(SqlType a, SqlType b)
 {
     if (a.id == TypeId::unknown && b.id == TypeId::unknown) return SqlType{TypeId::text};
+    // G14: a range or multirange type meets itself and an unknown literal only.
+    const auto ranged = [](SqlType t) {
+        const TypeId x = t.id == TypeId::array ? t.elem : t.id;
+        return x == TypeId::range || x == TypeId::multirange;
+    };
+    if (ranged(a) || ranged(b)) {
+        if (a.id == TypeId::unknown) return b;
+        if (b.id == TypeId::unknown) return a;
+        if (a == b) return a;
+        return std::nullopt;
+    }
     if (a.id == TypeId::array || b.id == TypeId::array) {
         // Arrays meet when their elements do; an unknown literal takes the
         // array's type.
@@ -197,12 +226,19 @@ std::optional<SqlType> common_type(SqlType a, SqlType b)
     if (is_string(a.id) && is_string(b.id)) {
         return SqlType{TypeId::text};
     }
+    // G9: "char" meets a string as text (its implicit cast).
+    if ((a.id == TypeId::char_ && is_string(b.id)) || (b.id == TypeId::char_ && is_string(a.id))) return SqlType{TypeId::text};
     if (auto t = datetime_common(a.id, b.id)) return SqlType{*t};
     return std::nullopt;
 }
 
 std::optional<SqlType> result_common_type(SqlType a, SqlType b)
 {
+    // G3a: an enum with its own type's values only (one type: one OID).
+    if (a.id == TypeId::enum_ || b.id == TypeId::enum_) {
+        if (a.id == b.id && enum_desc(a.mod).oid == enum_desc(b.mod).oid) return a;
+        return std::nullopt;
+    }
     const auto oidlike = [](TypeId t) { return t == TypeId::oid || is_reg(t); };
     // pg_cast: int2, int4 and int8 to oid and the reg types implicitly; oid
     // and the reg types to int8 implicitly, to int4 by assignment only; oid
@@ -254,9 +290,16 @@ uint32_t pg_type_oid(TypeId t) noexcept
         case TypeId::regproc: return 24;
         case TypeId::regtype: return 2206;
         case TypeId::regnamespace: return 4089;
+        case TypeId::regprocedure: return 2202;
         case TypeId::json: return 114;
         case TypeId::jsonb: return 3802;
         case TypeId::jsonpath: return 4072;
+        case TypeId::enum_: return 3500;   // anyenum: pg_type_oid(SqlType) has the type's
+        case TypeId::uuid: return 2950;
+        case TypeId::aclitem: return 1033;
+        case TypeId::char_: return 18;
+        case TypeId::range: return 3831;        // anyrange: pg_type_oid(SqlType) has the type's
+        case TypeId::multirange: return 4537;   // anymultirange
     }
     return 705;
 }
@@ -264,8 +307,20 @@ uint32_t pg_type_oid(TypeId t) noexcept
 uint32_t pg_type_oid(SqlType t) noexcept
 {
     if (t.id == TypeId::array) {
+        if (t.elem == TypeId::enum_ && t.mod >= 0) return enum_desc(t.mod).array_oid;
+        if (t.elem == TypeId::range && t.mod >= 0) return range_desc(t.mod).array_oid;
+        if (t.elem == TypeId::multirange && t.mod >= 0) return range_desc(t.mod).mr_array_oid;
+        if (t.elem == TypeId::record) {
+            if (const auto* n = record_shape_name(t.mod)) return n->array_oid;
+        }
         const uint32_t a = pg_array_oid(t.elem);
         return a ? a : 2277;
+    }
+    if (t.id == TypeId::enum_ && t.mod >= 0) return enum_desc(t.mod).oid;
+    if (t.id == TypeId::range && t.mod >= 0) return range_desc(t.mod).oid;
+    if (t.id == TypeId::multirange && t.mod >= 0) return range_desc(t.mod).mr_oid;
+    if (t.id == TypeId::record) {
+        if (const auto* n = record_shape_name(t.mod)) return n->oid;
     }
     return pg_type_oid(t.id);
 }
@@ -276,10 +331,12 @@ int16_t pg_type_len(TypeId t) noexcept
         case TypeId::boolean: return 1;
         case TypeId::int2: return 2;
         case TypeId::int4: case TypeId::float4: case TypeId::date: case TypeId::oid:
-        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: return 4;
+        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
+        case TypeId::regprocedure: return 4;
+        case TypeId::char_: return 1;
         case TypeId::name: return 64;
         case TypeId::int8: case TypeId::float8: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: return 8;
-        case TypeId::interval: return 16;
+        case TypeId::interval: case TypeId::uuid: case TypeId::aclitem: return 16;
         default: return -1;
     }
 }
@@ -325,8 +382,12 @@ constexpr TypeInput Inputs[] = {
     {TypeId::interval, {1160, "interval_in"}}, {TypeId::numeric, {1701, "numeric_in"}},
     {TypeId::record, {2290, "record_in"}},  {TypeId::regclass, {2218, "regclassin"}},
     {TypeId::regtype, {2220, "regtypein"}}, {TypeId::regnamespace, {4084, "regnamespacein"}},
+    {TypeId::regprocedure, {2212, "regprocedurein"}},
     {TypeId::array, {750, "array_in"}},     {TypeId::json, {321, "json_in"}},
     {TypeId::jsonb, {3806, "jsonb_in"}},     {TypeId::jsonpath, {4001, "jsonpath_in"}},
+    {TypeId::enum_, {3504, "enum_in"}},      {TypeId::uuid, {2952, "uuid_in"}},
+    {TypeId::aclitem, {1031, "aclitemin"}},  {TypeId::char_, {1245, "charin"}},
+    {TypeId::range, {3834, "range_in"}},     {TypeId::multirange, {4231, "multirange_in"}},
 };
 
 constexpr auto procs_of_inputs()
@@ -359,6 +420,8 @@ std::span<const PseudoType> pseudo_types() noexcept
         {2283, "anyelement", "anyelement"}, {2776, "anynonarray", "anynonarray"}, {5077, "anycompatible", "anycompatible"},
         {5078, "anycompatiblearray", "anycompatiblearray"}, {5079, "anycompatiblenonarray", "anycompatiblenonarray"},
         {2275, "cstring", "cstring"}, {2281, "internal", "internal"},
+        {3831, "anyrange", "anyrange"}, {4537, "anymultirange", "anymultirange"},   // G14
+        {5080, "anycompatiblerange", "anycompatiblerange"}, {4538, "anycompatiblemultirange", "anycompatiblemultirange"},
     };
     return ps;
 }
@@ -386,6 +449,14 @@ std::optional<SqlType> type_of_oid(uint32_t oid) noexcept
     }
     if (oid == 705) return SqlType{TypeId::unknown};
     if (auto e = elem_of_array_oid(oid)) return SqlType::array_of(SqlType{*e});
+    // G14: the built-in ranges, multiranges and their arrays.
+    for (int32_t r = 0; r < BuiltinRanges; r++) {
+        const auto& d = range_desc(r);
+        if (d.oid == oid) return SqlType{TypeId::range, r};
+        if (d.mr_oid == oid) return SqlType{TypeId::multirange, r};
+        if (d.array_oid == oid) return SqlType{TypeId::array, r, TypeId::range};
+        if (d.mr_array_oid == oid) return SqlType{TypeId::array, r, TypeId::multirange};
+    }
     return std::nullopt;
 }
 

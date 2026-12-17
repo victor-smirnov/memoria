@@ -1,0 +1,4 @@
+# time_g9.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G9).
+30    # time AT TIME ZONE makes a timetz: the engine has no time with time zone
+31    # timetz: not a type of the engine
+62    # extract of an infinite interval is numeric Infinity: the engine's numeric has no infinities (date_part's float8 is equal)

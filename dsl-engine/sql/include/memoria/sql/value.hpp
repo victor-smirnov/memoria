@@ -70,6 +70,9 @@ int extra_float_digits() noexcept;
 // The order of two non-null values of one type (text: bytes, the C
 // collation; float: NaN after everything, as PostgreSQL).
 int compare(const Value& a, const Value& b) noexcept;
+// G15: under a collation (memoria/sql/collation.hpp's id): a string's by it,
+// any other value's as above.
+int compare(const Value& a, const Value& b, uint16_t coll) noexcept;
 // Equal values of one type hash equal (1.0 = 1.00, -0.0 = 0.0, char(n)'s pads).
 uint64_t hash(const Value& v) noexcept;
 // Equality of grouping and DISTINCT: nulls equal each other.

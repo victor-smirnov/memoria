@@ -13,10 +13,15 @@
 // limitations under the License.
 
 #include <memoria/sql/value.hpp>
+#include <memoria/sql/collation.hpp>
 #include <memoria/sql/datetime.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
+#include <memoria/sql/enum.hpp>
+#include <memoria/sql/range.hpp>
 #include <memoria/sql/json.hpp>
+#include <memoria/sql/acl.hpp>
+#include <memoria/sql/database.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -158,9 +163,16 @@ const char* type_word(TypeId t)
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
+        case TypeId::regprocedure: return "regprocedure";
         case TypeId::json: return "json";
         case TypeId::jsonb: return "jsonb";
         case TypeId::jsonpath: return "jsonpath";
+        case TypeId::enum_: return "anyenum";
+        case TypeId::uuid: return "uuid";
+        case TypeId::aclitem: return "aclitem";
+        case TypeId::char_: return "char";
+        case TypeId::range: return "anyrange";
+        case TypeId::multirange: return "anymultirange";
         default: return "text";
     }
 }
@@ -322,6 +334,7 @@ std::optional<IvRange> iv_range_named(std::string_view name) noexcept
 
 Interval iv_restrict(Interval v, int32_t mod) noexcept
 {
+    if (!iv_finite(v)) return v;   // G9: infinity kept
     const IvRange r = iv_range_of(mod);
     if (r != IvRange::none) {
         switch (lowest_field(r)) {
@@ -357,6 +370,30 @@ std::string iv_text_for(std::string_view text, int32_t mod)
     if (i == t.size() && i > d0) {
         static constexpr std::string_view units[] = {"", " years", " months", " days", " hours", " minutes", " seconds"};
         return std::string(t) + std::string(units[lowest_field(r)]);
+    }
+    // G9: DAY TO HOUR | MINUTE | SECOND's `D N`: days, then the lowest field.
+    if (r == IvRange::day_hour || r == IvRange::day_minute || r == IvRange::day_second) {
+        auto bare = [](std::string_view x) {
+            size_t k = 0;
+            if (k < x.size() && (x[k] == '+' || x[k] == '-')) k++;
+            const size_t d = k;
+            while (k < x.size() && std::isdigit(static_cast<unsigned char>(x[k]))) k++;
+            if (k < x.size() && x[k] == '.') {
+                k++;
+                while (k < x.size() && std::isdigit(static_cast<unsigned char>(x[k]))) k++;
+            }
+            return k == x.size() && k > d;
+        };
+        const size_t sp = t.find(' ');
+        if (sp != std::string_view::npos) {
+            const std::string_view d = t.substr(0, sp);
+            std::string_view n = t.substr(sp);
+            while (!n.empty() && n.front() == ' ') n.remove_prefix(1);
+            if (bare(d) && bare(n)) {
+                static constexpr std::string_view units[] = {"", " years", " months", " days", " hours", " minutes", " seconds"};
+                return std::string(d) + " days " + std::string(n) + std::string(units[lowest_field(r)]);
+            }
+        }
     }
     // MINUTE TO SECOND's m:s
     if (r == IvRange::minute_second && std::count(t.begin(), t.end(), ':') == 1) {
@@ -414,9 +451,22 @@ std::optional<std::string> format(const Value& v)
             auto t = jsonpath_out(v.s);
             return t ? std::optional<std::string>(std::move(*t)) : std::nullopt;
         }
-        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: {
+        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
+        case TypeId::regprocedure: {
             const auto n = reg_name(v.s);
             return n.empty() ? std::to_string(reg_oid(v.s)) : std::string(n);
+        }
+        case TypeId::enum_: return std::string(enum_label(v.s));
+        case TypeId::range: return format_range(v.s);
+        case TypeId::multirange: return format_multirange(v.s);
+        case TypeId::uuid: return format_uuid(v.s);
+        case TypeId::aclitem: return std::string(v.s);
+        case TypeId::char_: {
+            // charout: a byte past ASCII as \ooo (PostgreSQL 15's).
+            if (v.s.empty()) return std::string();
+            const auto c = static_cast<unsigned char>(v.s[0]);
+            if (c < 0x80) return std::string(1, char(c));
+            return std::format("\\{}{}{}", c >> 6, (c >> 3) & 7, c & 7);
         }
     }
     return std::nullopt;
@@ -461,9 +511,12 @@ int compare(const Value& a, const Value& b) noexcept
         case TypeId::numeric: return compare(a.n, b.n);
         case TypeId::oid: return a.i < b.i ? -1 : a.i > b.i;
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
+        case TypeId::regprocedure:
             return compare_regs(a.s, b.s);
         case TypeId::array: return compare_arrays(a.s, b.s);
         case TypeId::record: return compare_records(a.s, b.s);
+        case TypeId::range: return compare_ranges(a.s, b.s);
+        case TypeId::multirange: return compare_multiranges(a.s, b.s);
         case TypeId::jsonb: return jsonb_compare(a.s, b.s);
         case TypeId::bpchar: {
             const int c = rtrim_spaces(a.s).compare(rtrim_spaces(b.s));
@@ -474,6 +527,15 @@ int compare(const Value& a, const Value& b) noexcept
             return c < 0 ? -1 : c > 0;
         }
     }
+}
+
+int compare(const Value& a, const Value& b, uint16_t coll) noexcept
+{
+    if (coll == 0 || coll == CollIndeterminate || collation_desc(coll).bytes_order()) return compare(a, b);
+    if (a.type == TypeId::array && b.type == TypeId::array && !a.null && !b.null) return compare_arrays(a.s, b.s, coll);
+    if (!is_string(a.type)) return compare(a, b);
+    if (a.type == TypeId::bpchar) return collate_compare(coll, rtrim_spaces(a.s), rtrim_spaces(b.s));
+    return collate_compare(coll, a.s, b.s);
 }
 
 uint64_t hash(const Value& v) noexcept
@@ -516,6 +578,8 @@ uint64_t hash(const Value& v) noexcept
             // hash (sql_bench's group, +13 instructions a call).
             if (is_reg(v.type)) [[unlikely]] return hash_reg(v.s);
             if (v.type == TypeId::jsonb) [[unlikely]] return mix(jsonb_hash(v.s));
+            if (v.type == TypeId::range) [[unlikely]] return mix(hash_range(v.s));
+            if (v.type == TypeId::multirange) [[unlikely]] return mix(hash_multirange(v.s));
             const std::string_view s = v.type == TypeId::bpchar ? rtrim_spaces(v.s) : v.s;
             uint64_t h = 0xcbf29ce484222325ull;
             for (unsigned char c: s) {
@@ -550,6 +614,21 @@ std::string_view name_of(std::string_view s) noexcept
 Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
 {
     switch (t.id) {
+        case TypeId::range: return parse_range(text, t.mod, pool);
+        case TypeId::multirange: return parse_multirange(text, t.mod, pool);
+        case TypeId::enum_: {
+            // enum_in's: the label as written (no trimming), the type's.
+            const auto& d = enum_desc(t.mod);
+            if (const auto* l = d.find(text)) {
+                if (l->pending) [[unlikely]] {
+                    return sql_error_detail_hint("55P04", std::format("unsafe use of new value \"{}\" of enum type {}", l->label, d.name), "",
+                                                 "New enum values must be committed before they can be used.");
+                }
+                return Value::of_text(TypeId::enum_, l->value);
+            }
+            return make_error(ErrorCode::INVALID_ARGUMENT, "invalid input value for enum {}: \"{}\" (SQLSTATE 22P02)",
+                              d.name, text);
+        }
         case TypeId::boolean: {
             std::string s(trim(text));
             for (auto& c: s) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -715,15 +794,57 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             LOGOS_TRY(auto image, jsonpath_in(text));
             return Value::of_text(t.id, pool.keep(std::move(image)));
         }
-        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: {
+        case TypeId::uuid: {
+            auto b = parse_uuid(text);
+            if (!b) return invalid_input(t.id, text);
+            return Value::of_text(t.id, pool.keep(std::move(*b)));
+        }
+        case TypeId::char_: {
+            // charin: \ooo a byte, else the first byte (none: \0).
+            auto octal = [](char c) { return c >= '0' && c <= '7'; };
+            if (text.size() == 4 && text[0] == '\\' && octal(text[1]) && octal(text[2]) && octal(text[3])) {
+                const int b = (text[1] - '0') * 64 + (text[2] - '0') * 8 + (text[3] - '0');
+                if (b > 255) return Value::of_text(t.id, pool.keep(std::string(1, char(b & 255))));
+                return Value::of_text(t.id, b ? pool.keep(std::string(1, char(b))) : std::string_view());
+            }
+            if (text.empty() || text[0] == '\0') return Value::of_text(t.id, std::string_view());
+            return Value::of_text(t.id, pool.keep(std::string(1, text[0])));
+        }
+        case TypeId::aclitem: {
+            // G7b: its form checked (aclitemin); its roles looked up where it is shown.
+            LOGOS_TRY(auto a, parse_aclitem_text(text));
+            return Value::of_text(t.id, pool.keep(std::move(a)));
+        }
+        case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
+        case TypeId::regprocedure: {
             // A number only: a name is looked up in the catalog where the
             // statement runs (the binder's Fn::reg_in).
             LOGOS_TRY(auto o, parse_value(text, SqlType{TypeId::oid}, pool));
             return Value::of_text(t.id, pool.keep(make_reg(uint32_t(o.i), {})));
         }
         case TypeId::array: return parse_array(text, t.element(), pool);
-        case TypeId::record:
-            return make_error(ErrorCode::INVALID_ARGUMENT, "input of anonymous composite types is not implemented (SQLSTATE 0A000)");
+        case TypeId::record: {
+            // G3c: a composite type's text, its fields read as their types'.
+            const auto fields = record_shape_fields(t.mod);
+            if (!record_shape_name(t.mod)) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "input of anonymous composite types is not implemented (SQLSTATE 0A000)");
+            }
+            LOGOS_TRY(auto texts, parse_record_text(text));
+            if (texts.size() != fields.size()) {
+                return sql_error_detail("22P02", std::format("malformed record literal: \"{}\"", text),
+                                        texts.size() < fields.size() ? "Too few columns." : "Too many columns.");
+            }
+            std::vector<Value> vs;
+            for (size_t i = 0; i < texts.size(); i++) {
+                if (!texts[i]) {
+                    vs.push_back(Value::null_of(fields[i].type.id));
+                    continue;
+                }
+                LOGOS_TRY(auto v, parse_value(pool.keep(std::move(*texts[i])), fields[i].type, pool));
+                vs.push_back(v);
+            }
+            return Value::of_text(TypeId::record, pool.keep(make_record(vs)));
+        }
         case TypeId::ubigint: break;
     }
     return invalid_input(t.id, text);
@@ -737,6 +858,24 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
     const TypeId from = v.type;
     if (from == TypeId::unknown) {
         return parse_value(v.s, to, pool);
+    }
+    // G9: "char" and the integers (i4tochar, chartoi4: the byte signed).
+    if (to.id == TypeId::char_ && is_integer(from)) {
+        if (v.i < -128 || v.i > 127) return make_error(ErrorCode::INVALID_ARGUMENT, "\"char\" out of range (SQLSTATE 22003)");
+        if (v.i == 0) return Value::of_text(to.id, std::string_view());
+        return Value::of_text(to.id, pool.keep(std::string(1, char(int8_t(v.i)))));
+    }
+    if (from == TypeId::char_ && is_integer(to.id)) {
+        return Value::of_int(to.id, v.s.empty() ? 0 : int64_t(int8_t(v.s[0])));
+    }
+    if (from == TypeId::char_ && to.id == TypeId::char_) return v;
+    // H-R4: PostgreSQL 19's uuid_bytea and bytea_uuid: the 16 bytes.
+    if (from == TypeId::uuid && to.id == TypeId::bytea) return Value::of_text(TypeId::bytea, v.s);
+    if (from == TypeId::bytea && to.id == TypeId::uuid) {
+        if (v.s.size() != 16) {
+            return sql_error_detail("22P03", "invalid input length for type uuid", std::format("Expected 16 bytes, got {}.", v.s.size()));
+        }
+        return Value::of_text(TypeId::uuid, v.s);
     }
     if (to.id == TypeId::name) {
         if (is_string(from)) return Value::of_text(to.id, name_of(from == TypeId::bpchar ? rtrim_spaces(v.s) : v.s));
@@ -759,6 +898,29 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
     }
     if (is_string(from)) {
         return parse_value(from == TypeId::bpchar ? rtrim_spaces(v.s) : v.s, to, pool);
+    }
+    if (from == TypeId::enum_ && to.id == TypeId::enum_) return v;   // one type's (the binder's)
+    if (from == TypeId::range && to.id == TypeId::range) return v;   // G14: one type's (the binder's)
+    if (from == TypeId::multirange && to.id == TypeId::multirange) return v;
+    if (from == TypeId::range && to.id == TypeId::multirange) {
+        // The range's multirange (PostgreSQL's cast by the multirange's constructor).
+        const std::string r(v.s);
+        return Value::of_text(to.id, pool.keep(make_multirange(range_subtype(v.s), range_discrete(v.s), std::span(&r, 1))));
+    }
+    if (from == TypeId::record && to.id == TypeId::record) {
+        // G3c: a record to a composite type: field by field (PostgreSQL's
+        // record to composite cast), its count the type's.
+        const auto fields = record_shape_fields(to.mod);
+        if (!record_shape_name(to.mod)) return v;
+        auto vs = record_fields(v.s);
+        if (vs.size() != fields.size()) {
+            return sql_error_detail("42846", std::format("cannot cast type record to {}", type_name(to)),
+                                    std::format("Input has too {} columns.", vs.size() < fields.size() ? "few" : "many"));
+        }
+        for (size_t i = 0; i < vs.size(); i++) {
+            LOGOS_TRY(vs[i], cast(vs[i], fields[i].type, pool, assignment));
+        }
+        return Value::of_text(TypeId::record, pool.keep(make_record(vs)));
     }
     if (to.id == TypeId::array) {
         if (from == TypeId::array) return cast_array(v.s, to.element(), pool, assignment);
@@ -919,7 +1081,11 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
         default:
             break;
     }
-    if ((from == TypeId::bytea || from == TypeId::json || from == TypeId::jsonb || from == TypeId::jsonpath) && to.id == from) return v;
+    if ((from == TypeId::bytea || from == TypeId::json || from == TypeId::jsonb || from == TypeId::jsonpath || from == TypeId::uuid
+         || from == TypeId::aclitem)
+        && to.id == from) {
+        return v;
+    }
     if (from == TypeId::json && to.id == TypeId::jsonb) return parse_value(v.s, to, pool);
     if (from == TypeId::jsonb && to.id == TypeId::json) {
         LOGOS_TRY(auto t, jsonb_out(v.s));

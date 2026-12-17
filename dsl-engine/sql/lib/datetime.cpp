@@ -18,6 +18,7 @@
 // Howard Hinnant's.
 
 #include <memoria/sql/datetime.hpp>
+#include <memoria/sql/timezone.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -236,6 +237,9 @@ struct Fields {
     int64_t zone{};
     bool has_time{};   // a time after the date
     bool iso_t{};      // separated by 'T'
+    // H-R6: a zone's name or abbreviation ("EST", "Asia/Kathmandu",
+    // "PST8PDT"), as written; resolved at the local time (TimeZone::named).
+    std::string zone_name;
 };
 
 // date [T| ] [time] [zone] [bc|ad]
@@ -296,6 +300,20 @@ Expected<Fields> datetime_of(std::string_view text, std::string_view type)
         c.spaces();
         if (!era && c.word("bc")) era = bc = true;
         else if (!era && c.word("ad")) era = true;
+        else if (!f.has_zone && std::isalpha(static_cast<unsigned char>(c.peek()))) {
+            // The token as written (datetime_text made '_' a space, the
+            // letters lower case): its place in `text` past the leading spaces.
+            size_t lead = 0;
+            while (lead < text.size() && (std::isspace(static_cast<unsigned char>(text[lead]))
+                                          || std::string_view("'\",;!?()[]{}<>|`~=#$%&*^\\@").find(text[lead]) != std::string_view::npos)) {
+                lead++;
+            }
+            size_t e = c.p + lead;
+            while (e < text.size() && !std::isspace(static_cast<unsigned char>(text[e]))) e++;
+            f.zone_name = std::string(text.substr(c.p + lead, e - c.p - lead));
+            c.p = e - lead;
+            f.has_zone = true;
+        }
     }
     c.spaces();
     if (!c.end()) return bad();
@@ -626,6 +644,20 @@ Expected<int64_t> parse_timestamp(std::string_view text, bool tz)
     if (s == "infinity" || s == "+infinity") return TS_NOEND;
     if (s == "-infinity") return TS_NOBEGIN;
     LOGOS_TRY(auto f, datetime_of(text, tz ? "timestamp with time zone" : "timestamp"));
+    if (!f.zone_name.empty()) {
+        // H-R6: PostgreSQL's DecodeTimezoneName: the zone's offset at the
+        // local time (a timestamp's is checked, then ignored); a name with a
+        // '/' not known: 22023, another word: the input's syntax.
+        const int64_t local = days_of(f.y, f.m, f.d) * USECS_PER_DAY + f.time;
+        auto z = TimeZone::named(f.zone_name, local);
+        if (!z) {
+            if (f.zone_name.find('/') != std::string::npos) {
+                return err("22023", std::format("time zone \"{}\" not recognized", lower_trim(f.zone_name)));
+            }
+            return err("22007", std::format("invalid input syntax for type {}: \"{}\"", tz ? "timestamp with time zone" : "timestamp", text));
+        }
+        f.zone = int64_t(z->offset_for_local(local)) * USECS_PER_SEC;
+    }
     const __int128 ts = __int128(days_of(f.y, f.m, f.d)) * USECS_PER_DAY + f.time - (tz && f.has_zone ? f.zone : 0);
     if (ts < INT64_MIN || ts > INT64_MAX || !ts_ok(int64_t(ts))) {
         return err("22008", std::format("timestamp out of range: \"{}\"", text));
@@ -636,6 +668,14 @@ Expected<int64_t> parse_timestamp(std::string_view text, bool tz)
 Expected<Interval> parse_interval(std::string_view text)
 {
     const std::string s = datetime_text(text);
+    {
+        // G9: infinity, +infinity, -infinity (PostgreSQL 17's).
+        std::string_view w = s;
+        while (!w.empty() && w.front() == ' ') w.remove_prefix(1);
+        while (!w.empty() && w.back() == ' ') w.remove_suffix(1);
+        if (w == "infinity" || w == "+infinity") return IV_NOEND;
+        if (w == "-infinity") return IV_NOBEGIN;
+    }
     auto bad = [&] { return err("22007", std::format("invalid input syntax for type interval: \"{}\"", text)); };
     __int128 months = 0, days = 0, us = 0;
     // A number's whole part and fraction applied with a unit.
@@ -839,7 +879,9 @@ Expected<Interval> parse_interval(std::string_view text)
     if (months < INT32_MIN || months > INT32_MAX || days < INT32_MIN || days > INT32_MAX || us < INT64_MIN || us > INT64_MAX) {
         return err("22015", std::format("interval field value out of range: \"{}\"", text));
     }
-    return Interval{int64_t(us), int32_t(days), int32_t(months)};
+    const Interval r{int64_t(us), int32_t(days), int32_t(months)};
+    if (!iv_finite(r)) return err("22008", "interval out of range");
+    return r;
 }
 
 Expected<std::string> parse_bytea(std::string_view text)
@@ -877,6 +919,8 @@ std::string format_timestamp(int64_t us, bool tz)
 
 std::string format_interval(Interval v)
 {
+    if (iv_noend(v)) return "infinity";
+    if (iv_nobegin(v)) return "-infinity";
     std::string r;
     bool is_zero = true, is_before = false;
     auto part = [&](int64_t x, std::string_view unit) {
@@ -898,6 +942,47 @@ std::string format_interval(Interval v)
         r += std::format("{:02}:{:02}:", a / uint64_t(USECS_PER_HOUR), a / uint64_t(USECS_PER_MINUTE) % 60);
         r += seconds_text(int64_t(a / uint64_t(USECS_PER_SEC) % 60), int64_t(a % uint64_t(USECS_PER_SEC)));
     }
+    return r;
+}
+
+std::string format_uuid(std::string_view bytes)
+{
+    static const char hex[] = "0123456789abcdef";
+    std::string r;
+    r.reserve(36);
+    for (size_t i = 0; i < bytes.size(); i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) r.push_back('-');
+        r.push_back(hex[uint8_t(bytes[i]) >> 4]);
+        r.push_back(hex[uint8_t(bytes[i]) & 15]);
+    }
+    return r;
+}
+
+std::optional<std::string> parse_uuid(std::string_view s)
+{
+    auto digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    size_t p = 0;
+    const bool braces = !s.empty() && s[0] == '{';
+    if (braces) p++;
+    std::string r(16, '\0');
+    for (size_t i = 0; i < 16; i++) {
+        if (p + 1 >= s.size()) return std::nullopt;
+        const int hi = digit(s[p]), lo = digit(s[p + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        r[i] = char(hi << 4 | lo);
+        p += 2;
+        if (p < s.size() && s[p] == '-' && i % 2 == 1 && i < 15) p++;
+    }
+    if (braces) {
+        if (p >= s.size() || s[p] != '}') return std::nullopt;
+        p++;
+    }
+    if (p != s.size()) return std::nullopt;
     return r;
 }
 
@@ -940,6 +1025,15 @@ uint64_t hash_interval(Interval v) noexcept
 
 Expected<int64_t> timestamp_plus(int64_t ts, Interval v)
 {
+    // G9: PostgreSQL 17's timestamp_pl_interval: an infinite interval makes
+    // the timestamp infinite; the opposite infinity: out of range.
+    if (!iv_finite(v)) {
+        if (!ts_finite(ts)) {
+            if ((iv_nobegin(v) && ts == TS_NOEND) || (iv_noend(v) && ts == TS_NOBEGIN)) return ts_range();
+            return ts;
+        }
+        return iv_nobegin(v) ? TS_NOBEGIN : TS_NOEND;
+    }
     if (!ts_finite(ts)) return ts;
     if (v.months) {
         const int64_t days = fdiv(ts, USECS_PER_DAY);
@@ -959,9 +1053,31 @@ Expected<int64_t> timestamp_plus(int64_t ts, Interval v)
     return int64_t(r);
 }
 
+// G9: the infinite timestamps' difference (PostgreSQL 17's timestamp_mi,
+// timestamp_age): infinite, or out of range for two of one sign.
+static Expected<Interval> infinite_difference(int64_t a, int64_t b)
+{
+    if (a == TS_NOBEGIN) {
+        if (b == TS_NOBEGIN) return iv_range();
+        return IV_NOBEGIN;
+    }
+    if (a == TS_NOEND) {
+        if (b == TS_NOEND) return iv_range();
+        return IV_NOEND;
+    }
+    return b == TS_NOBEGIN ? IV_NOEND : IV_NOBEGIN;
+}
+
+// A finite result that is one of the infinite ones: out of range.
+static Expected<Interval> finite_result(Interval r)
+{
+    if (!iv_finite(r)) return iv_range();
+    return r;
+}
+
 Expected<Interval> timestamp_minus(int64_t a, int64_t b)
 {
-    if (!ts_finite(a) || !ts_finite(b)) return err("22008", "cannot subtract infinite timestamps");
+    if (!ts_finite(a) || !ts_finite(b)) return infinite_difference(a, b);
     const __int128 d = __int128(a) - b;
     const __int128 days = d / USECS_PER_DAY;
     if (days < INT32_MIN || days > INT32_MAX) return iv_range();
@@ -970,14 +1086,26 @@ Expected<Interval> timestamp_minus(int64_t a, int64_t b)
 
 Expected<Interval> interval_plus(Interval a, Interval b)
 {
+    // G9: PostgreSQL 17's interval_pl: infinity of either; of both signs, none.
+    if (iv_nobegin(a)) {
+        if (iv_noend(b)) return iv_range();
+        return IV_NOBEGIN;
+    }
+    if (iv_noend(a)) {
+        if (iv_nobegin(b)) return iv_range();
+        return IV_NOEND;
+    }
+    if (!iv_finite(b)) return b;
     const int64_t m = int64_t(a.months) + b.months, d = int64_t(a.days) + b.days;
     const __int128 t = __int128(a.us) + b.us;
     if (m < INT32_MIN || m > INT32_MAX || d < INT32_MIN || d > INT32_MAX || t < INT64_MIN || t > INT64_MAX) return iv_range();
-    return Interval{int64_t(t), int32_t(d), int32_t(m)};
+    return finite_result(Interval{int64_t(t), int32_t(d), int32_t(m)});
 }
 
 Expected<Interval> interval_neg(Interval a)
 {
+    if (iv_nobegin(a)) return IV_NOEND;
+    if (iv_noend(a)) return IV_NOBEGIN;
     if (a.months == INT32_MIN || a.days == INT32_MIN || a.us == INT64_MIN) return iv_range();
     return Interval{-a.us, -a.days, -a.months};
 }
@@ -985,6 +1113,17 @@ Expected<Interval> interval_neg(Interval a)
 Expected<Interval> interval_mul(Interval a, double f)
 {
     if (std::isnan(f)) return iv_range();
+    // G9: PostgreSQL 17's interval_mul: an infinite interval by a sign, a
+    // finite one by an infinite factor infinite (by its sign); zero: none.
+    if (!iv_finite(a)) {
+        if (f == 0) return iv_range();
+        return f < 0 ? interval_neg(a) : Expected<Interval>(a);
+    }
+    if (std::isinf(f)) {
+        const int sign = compare_intervals(a, Interval{}) ;
+        if (sign == 0) return iv_range();
+        return (f > 0) == (sign > 0) ? IV_NOEND : IV_NOBEGIN;
+    }
     const double rm = double(a.months) * f, rd = double(a.days) * f;
     if (!fits32(rm) || !fits32(rd)) return iv_range();
     Interval r;
@@ -1007,6 +1146,12 @@ Expected<Interval> interval_div(Interval a, double f)
 {
     if (f == 0) return err("22012", "division by zero");
     if (std::isnan(f)) return iv_range();
+    // G9: PostgreSQL 17's interval_div.
+    if (!iv_finite(a)) {
+        if (std::isinf(f)) return iv_range();
+        return f < 0 ? interval_neg(a) : Expected<Interval>(a);
+    }
+    if (std::isinf(f)) return Interval{};
     Interval r;
     const double rm = double(a.months) / f, rd = double(a.days) / f;
     if (!fits32(rm) || !fits32(rd)) return iv_range();
@@ -1034,7 +1179,7 @@ int64_t time_plus(int64_t t, Interval v) noexcept
 
 Expected<Interval> age(int64_t a, int64_t b)
 {
-    if (!ts_finite(a) || !ts_finite(b)) return err("22008", "cannot subtract infinite timestamps");
+    if (!ts_finite(a) || !ts_finite(b)) return infinite_difference(a, b);
     struct Tm {
         int64_t y;
         int m, d;
@@ -1093,6 +1238,7 @@ bool add32(int32_t& x, int64_t d) noexcept
 
 Expected<Interval> justify_days(Interval v)
 {
+    if (!iv_finite(v)) return v;
     const int32_t wholemonth = v.days / 30;
     v.days -= wholemonth * 30;
     if (!add32(v.months, wholemonth)) return iv_range();
@@ -1109,6 +1255,7 @@ Expected<Interval> justify_days(Interval v)
 
 Expected<Interval> justify_hours(Interval v)
 {
+    if (!iv_finite(v)) return v;
     const int64_t wholeday = v.us / USECS_PER_DAY;
     v.us -= wholeday * USECS_PER_DAY;
     if (!add32(v.days, wholeday)) return iv_range();
@@ -1125,6 +1272,7 @@ Expected<Interval> justify_hours(Interval v)
 
 Expected<Interval> justify_interval(Interval v)
 {
+    if (!iv_finite(v)) return v;
     // Pre-justify days when they and the time have the same sign: the days
     // part can then only grow by the time's whole days.
     if ((v.days > 0 && v.us > 0) || (v.days < 0 && v.us < 0)) {
@@ -1254,6 +1402,14 @@ Expected<int> infinite_part(std::string_view field, char kind, bool negative)
     LOGOS_TRY(auto checked, extract_field(field, kind, 0, Interval{}));
     (void)checked;
     const std::string u = unit_of(field);
+    if (kind == 'i') {
+        // G9: PostgreSQL 17's NonFiniteIntervalPart: the units that grow with
+        // the interval infinite, the oscillating ones NULL.
+        for (std::string_view w: {"epoch", "hour", "day", "year", "decade", "century", "millennium"}) {
+            if (u == w) return negative ? -1 : 1;
+        }
+        return 0;
+    }
     for (std::string_view w: {"epoch", "julian", "year", "decade", "century", "millennium", "isoyear"}) {
         if (u == w) return negative ? -1 : 1;
     }
@@ -1291,6 +1447,7 @@ Expected<Interval> trunc_interval(std::string_view field, Interval v)
 {
     const std::string u = unit_of(field);
     if (u.empty()) return not_recognized(field, 'i');
+    if (!iv_finite(v)) return v;   // G9
     Interval r{};
     if (u == "millennium") r.months = v.months / 12000 * 12000;
     else if (u == "century") r.months = v.months / 1200 * 1200;

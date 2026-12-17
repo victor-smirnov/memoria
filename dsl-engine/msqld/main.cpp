@@ -20,7 +20,8 @@
 //   msqld --make-verifier        a password from stdin -> its SCRAM verifier
 //
 // It prints "msqld: listening on HOST:PORT" when it takes connections (PORT 0:
-// a free port, the line says which). SIGINT and SIGTERM end it, the databases
+// a free port, the line says which). SIGHUP reads pg_hba.conf again (CL6).
+// SIGINT and SIGTERM end it, the databases
 // written to their files. --data DIR: the directory's databases
 // (docs/msqld-databases-design.md), a client naming one at its connection.
 
@@ -64,6 +65,24 @@ std::atomic<bool> the_stop_signal{false};
 extern "C" void on_stop_signal(int)
 {
     the_stop_signal.store(true);
+}
+
+// CL6: SIGHUP (pg_hba.conf read again), as the stop signals.
+std::atomic<bool> the_reload_signal{false};
+
+extern "C" void on_reload_signal(int)
+{
+    the_reload_signal.store(true);
+}
+
+bool reload_signal_pending()
+{
+    if (the_reload_signal.exchange(false)) return true;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGHUP);
+    timespec zero{0, 0};
+    return sigtimedwait(&set, nullptr, &zero) > 0;
 }
 
 bool stop_signal_pending()
@@ -126,6 +145,8 @@ int serve()
         so.cache_budget = uint64_t(mib) << 20;
     }
     so.lock_timeout = std::chrono::milliseconds(opts["lock-timeout"].as<int64_t>());
+    so.superuser = opts["superuser"].as<std::string>();
+    so.superuser_for_unknown = opts.count("superuser-for-unknown") > 0;
     so.checkpoint_interval = std::chrono::seconds(opts["checkpoint-interval"].as<int64_t>());
 
     // The sessions' stores (docs/session-store-design.md, SS-1): --temp-dir,
@@ -163,8 +184,12 @@ int serve()
         }
         so.users = std::move(*users);
     }
-    else if (!loopback(host) && !opts.count("trust")) {
-        std::cerr << "msqld: a non-loopback address needs --passwords FILE (or --trust)\n";
+    // CL6: pg_hba.conf (--hba FILE, else DIR/pg_hba.conf) decides who logs in how.
+    if (opts.count("hba")) so.hba = opts["hba"].as<std::string>();
+    const bool hba_file = !so.hba.empty() ||
+        (!so.data.empty() && std::filesystem::exists(std::filesystem::path(so.data) / "pg_hba.conf"));
+    if (!opts.count("passwords") && !hba_file && !loopback(host) && !opts.count("trust")) {
+        std::cerr << "msqld: a non-loopback address needs --passwords FILE, a pg_hba.conf (--hba FILE) or --trust\n";
         return 2;
     }
     if (opts.count("tls-cert") || opts.count("tls-key")) {
@@ -188,11 +213,17 @@ int serve()
     // store by default, each commit durable; an existing file is opened as
     // the kind it is.
     const std::string store = opts["store"].as<std::string>();
-    if (store != "oltp" && store != "memory") {
-        std::cerr << "msqld: --store oltp or memory, not " << store << "\n";
+    if (store != "oltp" && store != "memory" && store != "swmr") {
+        std::cerr << "msqld: --store oltp, swmr or memory, not " << store << "\n";
         return 2;
     }
-    so.store = store == "oltp" ? sql::StoreKind::oltp : sql::StoreKind::memory;
+    so.store = store == "oltp" ? sql::StoreKind::oltp : store == "swmr" ? sql::StoreKind::swmr : sql::StoreKind::memory;
+    // A store of branches' history (docs/sql-branches-design.md, BR3).
+    so.history_retention = std::chrono::seconds(opts["history-retention"].as<int64_t>());
+    if (so.history_retention.count() < 0) {
+        std::cerr << "msqld: --history-retention is seconds, 0 or more\n";
+        return 2;
+    }
     auto ip = parse_ipv4(U8StringView(host));
     if (!ip) {
         std::cerr << "msqld: not an IPv4 address: " << host << "\n";
@@ -240,9 +271,16 @@ int serve()
         std::cerr << "msqld: --max-active " << so.max_active << ": 0 (no cap) or more\n";
         return 2;
     }
+    // --no-sync: with threads besides the databases' own, each commit a
+    // consistency point (their readers open the points only).
+    if (opts.count("no-sync")) sql::Database::set_no_sync(true, engine().cpu_num() > 1);
     msqld::Server server(std::move(so));
     if (auto o = server.open(); !o) {
         std::cerr << "msqld: " << to_string(o.error()) << "\n";
+        return 1;
+    }
+    if (auto h = server.load_hba(); !h) {
+        std::cerr << to_string(h.error()) << "\n";
         return 1;
     }
     // P3.4: the threads bound to their domains.
@@ -329,6 +367,7 @@ int serve()
         fibers::this_fiber::sleep_for(std::chrono::milliseconds(100));
         server.tick_epoch();
         check_clients_if_due(server, checked);
+        if (reload_signal_pending()) (void)server.reload_hba();
         if (std::chrono::steady_clock::now() - last >= std::chrono::seconds(1)) {
             server.tick();
             last = std::chrono::steady_clock::now();
@@ -380,12 +419,18 @@ int main(int argc, char** argv)
     sigemptyset(&stop_set);
     sigaddset(&stop_set, SIGINT);
     sigaddset(&stop_set, SIGTERM);
+    sigaddset(&stop_set, SIGHUP);
     struct sigaction sa{};
     sa.sa_handler = on_stop_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    struct sigaction hup{};
+    hup.sa_handler = on_reload_signal;
+    sigemptyset(&hup.sa_mask);
+    hup.sa_flags = SA_RESTART;
+    sigaction(SIGHUP, &hup, nullptr);
     pthread_sigmask(SIG_BLOCK, &stop_set, nullptr);
 
     boost::program_options::options_description options("msqld: a Memoria SQL database over PostgreSQL's protocol");
@@ -394,12 +439,24 @@ int main(int argc, char** argv)
         ("data", boost::program_options::value<std::string>(),
          "a directory of databases, NAME.mdb each (made when missing, with the database postgres); clients name one at their connection")
         ("store", boost::program_options::value<std::string>()->default_value("oltp"),
-         "a new database file's store (CREATE DATABASE's too): oltp (each commit durable, no savepoints) or memory (written at checkpoints)")
+         "a new database file's store (CREATE DATABASE's too): oltp (each commit durable), swmr (oltp's and branches and history: "
+         "docs/sql-branches-design.md) or memory (written at checkpoints)")
+        ("history-retention", boost::program_options::value<int64_t>()->default_value(7 * 24 * 3600),
+         "seconds a swmr database keeps each commit as a point of its history (0: none)")
         ("listen", boost::program_options::value<std::string>()->default_value("127.0.0.1:5433"), "HOST:PORT (IPv4; port 0: a free one)")
         ("passwords", boost::program_options::value<std::string>(), "a file of user:SCRAM-SHA-256$... lines; none: trust")
         ("trust", "trust (no passwords) on a non-loopback address")
+        ("hba", boost::program_options::value<std::string>(),
+         "pg_hba.conf: who logs in from where and how (PostgreSQL's format; read again at SIGHUP and pg_reload_conf()); "
+         "none: a --data directory's pg_hba.conf if there is one, else role passwords and --passwords (none: trust)")
+        ("superuser", boost::program_options::value<std::string>()->default_value("postgres"),
+         "the bootstrap superuser's name (a --data directory's cluster takes it when it is made: initdb's -U)")
+        ("superuser-for-unknown",
+         "a user that is no role logs in as the bootstrap superuser (the behaviour before the cluster; "
+         "else such a login fails: role does not exist)")
         ("tls-cert", boost::program_options::value<std::string>(), "TLS: the certificate chain (PEM)")
         ("tls-key", boost::program_options::value<std::string>(), "TLS: the private key (PEM)")
+        ("no-sync", "no fdatasync and FUA writes: a commit is not durable (PostgreSQL's fsync = off); for measurements")
         ("lock-timeout", boost::program_options::value<int64_t>()->default_value(30000), "ms a statement waits for another session's transaction (a session's lock_timeout overrides)")
         ("checkpoint-interval", boost::program_options::value<int64_t>()->default_value(60), "s between writes of a changed database file")
         ("temp-dir", boost::program_options::value<std::string>(),

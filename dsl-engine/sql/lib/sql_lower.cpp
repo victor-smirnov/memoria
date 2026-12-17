@@ -324,6 +324,8 @@ private:
         if (t.starts_with("$$")) return std::string(t.substr(2, t.size() - 4));   // dollar-quoted: as written
         const bool esc = !t.empty() && (t[0] == 'e' || t[0] == 'E');
         if (esc) t.remove_prefix(1);
+        const bool uni = t.size() > 1 && (t[0] == 'u' || t[0] == 'U') && t[1] == '&';
+        if (uni) t.remove_prefix(2);
         std::string s;
         auto utf8 = [&](uint32_t c) {
             if (c < 0x80) s.push_back(char(c));
@@ -362,6 +364,44 @@ private:
             if (c == '\'') {
                 s.push_back(c);
                 i++;
+                continue;
+            }
+            if (uni && c == '\\') {
+                // U&'...': \\ a backslash, \XXXX or \+XXXXXX a code point (a surrogate pair combined).
+                const size_t at = i;
+                if (i + 1 < t.size() - 1 && t[i + 1] == '\\') {
+                    s.push_back('\\');
+                    i++;
+                    continue;
+                }
+                const bool plus = i + 1 < t.size() - 1 && t[i + 1] == '+';
+                if (plus) i++;
+                auto [v, k] = digits(i, plus ? 6 : 4, 16);
+                if (k != (plus ? 6u : 4u)) {
+                    fail("42601", "invalid Unicode escape", at, 0,
+                         "Unicode escapes must be \\XXXX or \\+XXXXXX.");
+                    continue;
+                }
+                if (v >= 0xD800 && v <= 0xDBFF) {
+                    size_t j = i;
+                    uint32_t lo = 0;
+                    if (j + 2 < t.size() - 1 && t[j + 1] == '\\') {
+                        j++;
+                        auto [w, kk] = digits(j, 4, 16);
+                        if (kk == 4) lo = w;
+                    }
+                    if (lo < 0xDC00 || lo > 0xDFFF) {
+                        fail("42601", "invalid Unicode surrogate pair", at, 0);
+                        continue;
+                    }
+                    i = j;
+                    v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                else if ((v >= 0xDC00 && v <= 0xDFFF) || v > 0x10FFFF || v == 0) {
+                    fail("42601", v == 0 || v > 0x10FFFF ? "invalid Unicode escape value" : "invalid Unicode surrogate pair", at, 0);
+                    continue;
+                }
+                utf8(v);
                 continue;
             }
             if (!esc || c != '\\' || i + 2 >= t.size()) {
@@ -471,6 +511,40 @@ private:
 
     // A name: an IDENTIFIER node or a token; unquoted names in lower case.
     // A setting's name: a word, or a custom one's "class.name".
+    // G7: a role as written: CURRENT_USER, CURRENT_ROLE, SESSION_USER, PUBLIC
+    // unquoted marked ("\x01current_user", ...).
+    static std::string role_spec(AnyVal n)
+    {
+        if (code_of(n) == T::ROLE_SPEC) n = get(n, T::VALUE);
+        const auto t = text_of(code_of(n) == T::IDENTIFIER ? get(n, T::VALUE) : n);
+        auto r = ident(n);
+        if (t.empty() || t.front() != '"') {
+            if (r == "current_user" || r == "current_role") return "\x01current_user";
+            if (r == "session_user") return "\x01session_user";
+            if (r == "public") return "\x01public";
+        }
+        return r;
+    }
+
+    RoleOpt role_opt(AnyVal o)
+    {
+        RoleOpt x;
+        x.pos = pos(o);
+        x.word = lower(text_of(get(o, T::OP)));
+        if (x.word == "encrypted") x.word = "password";
+        x.null = has(o, T::NEG);
+        if (has(o, T::VALUE)) {
+            const AnyVal v = get(o, T::VALUE);
+            switch (code_of(v)) {
+                case T::LIT_STR: x.value = str_value(v); break;
+                case T::LIST: x.value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE))); break;   // a signed number
+                default: x.value = lower(std::string(text_of(code_of(v) == T::IDENTIFIER ? get(v, T::VALUE) : v))); break;
+            }
+        }
+        for (AnyVal r: items_of(get(o, T::ITEMS))) x.roles.push_back(role_spec(r));
+        return x;
+    }
+
     static std::string guc_name(AnyVal n)
     {
         if (code_of(n) != T::LIST) return ident(n);
@@ -539,8 +613,14 @@ private:
             return t;
         }
         TypeName t;
+        t.pos = pos(n);
         AnyVal nm = get(n, T::NAME);
         t.name = code_of(nm) == T::IDENTIFIER ? ident(nm) : std::string(text_of(nm));
+        // G9: "char" quoted (or qualified) is PostgreSQL's one-byte type, char
+        // bare is char(1).
+        if (t.name == "char" && (has(n, T::SCHEMA) || (code_of(nm) == T::IDENTIFIER && text_of(get(nm, T::VALUE)).starts_with('"')))) {
+            t.name = "\"char\"";
+        }
         if (has(n, T::SCHEMA)) {
             // pg_catalog.int4: the engine's types are pg_catalog's.
             const auto schema = ident(get(n, T::SCHEMA));
@@ -589,6 +669,63 @@ private:
     }
 
     ExprP opt_expr(AnyVal n) { return n.is_null() ? nullptr : expr(n); }
+
+    // G12: an assignment's subscript ([i] or [lo:hi]): EK::subscript of its bounds.
+    // H-R3: `base` with its field path[k] assigned `value` (the binder's
+    // "\x01field_set"); a deeper path's: (base).path[k] with the rest assigned.
+    ExprP field_assignment(ExprP base, const std::vector<std::string>& path, size_t k, ExprP value, Pos at)
+    {
+        auto e = node(EK::func, at);
+        e->op = "\x01field_set";
+        e->text = path[k];
+        if (k + 1 < path.size()) {
+            auto sel = node(EK::field, at);
+            sel->text = path[k];
+            sel->args = {base};
+            value = field_assignment(sel, path, k + 1, std::move(value), at);
+        }
+        e->args = {std::move(base), std::move(value)};
+        return e;
+    }
+
+    ExprP subscript_spec(AnyVal n)
+    {
+        auto e = node(EK::subscript, pos(n));
+        e->args.push_back(opt_expr(get(n, T::LHS)));
+        if (has(n, T::OP)) {
+            e->star = true;
+            e->args.push_back(opt_expr(get(n, T::RHS)));
+        }
+        return e;
+    }
+
+    // A drop_kind's word: "materialized view" (G11) or the keyword's, lower case.
+    std::string kind_word(AnyVal k)
+    {
+        if (code_of(k) == T::WORD) return "materialized view";
+        return lower(text_of(k));
+    }
+
+    // G10: WITH (storage parameters): (name, value as PostgreSQL's
+    // reloptions show it: a string's value, a number's text, a word lowercased).
+    void rel_options(Stmt& s, AnyVal list)
+    {
+        if (list.is_null()) return;
+        s.reloptions_pos = pos(list);
+        for (AnyVal o: items_of(list)) {
+            std::string name = ident(get(o, T::NAME));
+            if (has(o, T::SCHEMA)) name = ident(get(o, T::SCHEMA)) + "." + name;
+            std::string value;
+            if (has(o, T::VALUE)) {
+                AnyVal v = get(o, T::VALUE);
+                if (code_of(v) == T::LIT_STR) value = str_value(v);
+                else if (code_of(v) == T::LIST) value =   // signed_number
+                    (has(v, T::OP) ? std::string(text_of(get(v, T::OP))) : "") + std::string(text_of(get(v, T::VALUE)));
+                else value = ident(v);
+            }
+            s.reloptions.emplace_back(std::move(name), std::move(value));
+        }
+    }
 
     // A call's arguments (call_args): named ones' names, the VARIADIC one's index.
     std::vector<ExprP> call_args(AnyVal list, std::vector<std::string>& names, std::vector<Pos>& name_pos, int& variadic)
@@ -839,6 +976,7 @@ private:
             auto x = expr(get(n, T::VALUE));
             // x::type at the operand's place, CAST(...) and type 'text' at their first token.
             auto e = node(EK::cast, std::min(p, x->pos));
+            e->op_pos = has(n, T::OP) ? op_pos(get(n, T::VALUE), p) : p;   // ::, after the operand
             e->type = type(get(n, T::TYPE));
             interval_fields(e->type, get(n, T::RHS));
             e->args.push_back(std::move(x));
@@ -851,7 +989,10 @@ private:
         }
         case T::PAREN: {
             auto xs = exprs(get(n, T::ITEMS));
-            if (xs.size() == 1) return xs[0];
+            if (xs.size() == 1) {
+                xs[0]->parens = true;
+                return xs[0];
+            }
             auto e = node(EK::row, xs[0]->pos);
             e->args = std::move(xs);
             return e;
@@ -877,7 +1018,20 @@ private:
             auto base = expr(get(n, T::VALUE));
             auto e = node(EK::field, base->pos);
             e->args.push_back(std::move(base));
-            e->text = ident(get(n, T::NAME));
+            if (has(n, T::OP)) e->star = true;   // (x).*: the select list's (G3c)
+            else e->text = ident(get(n, T::NAME));
+            return e;
+        }
+        case T::AT_TIME_ZONE: {
+            // G9: timezone(zone, x), AT LOCAL's timezone(x) (PostgreSQL's
+            // rewrite), at AT.
+            auto base = expr(get(n, T::VALUE));
+            const Pos at = op_pos(get(n, T::VALUE), base->pos);
+            std::vector<ExprP> args;
+            if (has(n, T::RHS)) args.push_back(expr(get(n, T::RHS)));
+            args.push_back(std::move(base));
+            auto e = func("timezone", at, std::move(args));
+            e->qual = "pg_catalog";   // its errors name pg_catalog.timezone
             return e;
         }
         case T::COLLATE: {
@@ -885,8 +1039,7 @@ private:
             // At COLLATE, PostgreSQL's errors' position.
             auto e = node(EK::collate, op_pos(get(n, T::VALUE), base->pos));
             e->args.push_back(std::move(base));
-            AnyVal c = get(n, T::NAME);
-            e->text = ident(code_of(c) == T::QNAME ? get(c, T::NAME) : c);
+            e->text = collation_text(get(n, T::NAME));
             return e;
         }
         case T::ROW: {
@@ -1173,6 +1326,7 @@ private:
         // functions, or the binder's 42883).
         auto [schema, name] = qname(get(n, T::NAME));
         if (!schema.empty() && schema != "pg_catalog") name = schema + "." + name;
+        if (name == "collation" && schema.empty()) name = "pg_collation_for";   // G15: COLLATION FOR (x)
         std::vector<std::string> arg_names;
         std::vector<Pos> arg_name_pos;
         int variadic = -1;
@@ -1200,6 +1354,11 @@ private:
             // Not a form of SQL's: a function of that name never takes it.
             return func(name + " " + kw, p, std::move(args));
         }
+        if (name == "normalize" && schema.empty() && args.size() == 2 && args[1]->kind == EK::column && args[1]->qual.empty()) {
+            // G15: NORMALIZE(s, form): the form a word (gram.y's unicode_normal_form).
+            const std::string f = lower(args[1]->text);
+            if (f == "nfc" || f == "nfd" || f == "nfkc" || f == "nfkd") args[1] = literal(Lit::string, args[1]->pos, f);
+        }
         auto e = func(std::move(name), p, std::move(args));
         e->arg_names = std::move(arg_names);
         e->arg_name_pos = std::move(arg_name_pos);
@@ -1215,6 +1374,13 @@ private:
     std::shared_ptr<WindowDef> window(AnyVal n)
     {
         auto w = std::make_shared<WindowDef>();
+        w->pos = pos(n);
+        if (has(n, T::TARGET)) {
+            w->ref = ident(get(n, T::TARGET));
+            w->bare = true;
+            return w;
+        }
+        if (has(n, T::NAME)) w->ref = ident(get(n, T::NAME));
         w->partition = exprs(get(n, T::PARTITION));
         w->order = order(get(n, T::ORDER));
         AnyVal f = get(n, T::FRAME);
@@ -1222,7 +1388,14 @@ private:
             const auto mode = lower(text_of(get(f, T::OP)));
             w->mode = mode == "rows" ? FrameMode::rows : mode == "range" ? FrameMode::range : FrameMode::groups;
             w->start = bound(get(f, T::LHS));
-            if (has(f, T::RHS)) w->end = bound(get(f, T::RHS));
+            if (has(f, T::RHS)) {
+                w->end = bound(get(f, T::RHS));
+                w->between = true;
+            }
+            if (has(f, T::KIND)) {   // EXCLUDE's
+                const auto x = lower(text_of(get(get(f, T::KIND), T::VALUE)));
+                w->exclude = x == "current" ? 'c' : x == "group" ? 'g' : x == "ties" ? 't' : 0;
+            }
         }
         return w;
     }
@@ -1231,11 +1404,12 @@ private:
     {
         const auto op = lower(text_of(get(n, T::OP)));
         const bool preceding = lower(text_of(get(n, T::KIND))) == "preceding";
-        if (op == "current") return FrameBound{BoundKind::current, nullptr};
+        const uint32_t at = uint32_t(pos(n));
+        if (op == "current") return FrameBound{BoundKind::current, nullptr, at};
         if (op == "unbounded") {
-            return FrameBound{preceding ? BoundKind::unbounded_preceding : BoundKind::unbounded_following, nullptr};
+            return FrameBound{preceding ? BoundKind::unbounded_preceding : BoundKind::unbounded_following, nullptr, at};
         }
-        return FrameBound{preceding ? BoundKind::preceding : BoundKind::following, expr(get(n, T::VALUE))};
+        return FrameBound{preceding ? BoundKind::preceding : BoundKind::following, expr(get(n, T::VALUE)), at};
     }
 
     std::vector<OrderItem> order(AnyVal list)
@@ -1285,6 +1459,21 @@ private:
         }
     }
 
+    // A WITH clause's CTEs; a data-modifying statement's as a statement (G6).
+    std::vector<Cte> ctes(AnyVal with)
+    {
+        std::vector<Cte> r;
+        for (AnyVal c: items_of(get(with, T::ITEMS))) {
+            const AnyVal body = get(c, T::QUERY);
+            const auto k = code_of(body);
+            Cte x{ident(get(c, T::NAME)), names(get(c, T::COLS)), nullptr, nullptr, pos(c)};
+            if (k == T::INSERT || k == T::UPDATE || k == T::DELETE || k == T::MERGE) x.dml = stmt(body);
+            else x.query = query(body);
+            r.push_back(std::move(x));
+        }
+        return r;
+    }
+
     QueryP query_expr(AnyVal n)
     {
         auto q = query(get(n, T::BODY));
@@ -1308,9 +1497,7 @@ private:
         }
         if (!with.is_null()) {
             q->recursive = has(with, T::RECURSIVE);
-            for (AnyVal c: items_of(get(with, T::ITEMS))) {
-                q->with.push_back(Cte{ident(get(c, T::NAME)), names(get(c, T::COLS)), query(get(c, T::QUERY))});
-            }
+            q->with = ctes(with);
         }
         q->order = order(get(n, T::ORDER));
         for (AnyVal l: limits) {
@@ -1336,12 +1523,17 @@ private:
             q->distinct = true;
             q->distinct_on = exprs(get(d, T::ARGS));
         }
-        if (has(n, T::ITEMS)) q->items = select_items(get(n, T::ITEMS));
-        else q->items.push_back(SelectItem{nullptr, {}, true, {}});   // TABLE name
+        // TABLE name: SELECT *; SELECT with no items (G2): no columns.
+        if (has(n, T::STAR)) q->items.push_back(SelectItem{nullptr, {}, true, {}});
+        else q->items = select_items(get(n, T::ITEMS));
         for (AnyVal t: items_of(get(n, T::FROM))) q->from.push_back(table(t));
         q->where = opt_expr(get(n, T::WHERE));
         group_by(*q, get(n, T::GROUP));
         q->having = opt_expr(get(n, T::HAVING));
+        for (AnyVal wn: items_of(get(n, T::TARGET))) {
+            auto w = window(get(wn, T::VALUE));   // its place: its '(' (PostgreSQL's)
+            q->windows.emplace_back(ident(get(wn, T::NAME)), std::move(w));
+        }
         return q;
     }
 
@@ -1352,11 +1544,11 @@ private:
             if (code_of(i) == T::STAR_ITEM) {
                 std::string q = has(i, T::QUAL) ? ident(get(i, T::QUAL)) : std::string{};
                 if (has(i, T::SCHEMA)) q = ident(get(i, T::SCHEMA)) + "." + q;
-                r.push_back(SelectItem{nullptr, {}, true, std::move(q)});
+                r.push_back(SelectItem{nullptr, {}, true, std::move(q), pos(i)});
             }
             else if (AnyVal v = get(i, T::VALUE); code_of(v) == T::COLUMN && has(v, T::STAR)) {
                 // t.*: its columns (PostgreSQL's target list expansion).
-                r.push_back(SelectItem{nullptr, {}, true, ident(get(v, T::NAME))});
+                r.push_back(SelectItem{nullptr, {}, true, ident(get(v, T::NAME)), pos(i)});
             }
             else {
                 r.push_back(SelectItem{expr(get(i, T::VALUE)), has(i, T::ALIAS) ? ident(get(i, T::ALIAS)) : std::string{},
@@ -1562,6 +1754,188 @@ private:
         return s;
     }
 
+    // An ALTER TABLE's action (T-h; G2: one of several).
+    void alter_action(Stmt& st, AnyVal a)
+    {
+        Stmt* s = &st;
+        switch (code_of(a)) {
+            case T::ADD_COLUMN: {
+                s->alter_op = "add";
+                s->column_if = has(a, T::IF_EXISTS);
+                Constraints cs;
+                s->columns.push_back(column(cs, get(a, T::VALUE), s->name));
+                s->unique_keys = std::move(cs.keys);
+                s->key_names = std::move(cs.key_names);
+                s->checks = std::move(cs.checks);
+                s->has_pk = cs.has_pk;
+                s->fkeys = std::move(cs.fkeys);
+                break;
+            }
+            case T::ADD_CONSTRAINT: {
+                // FK1: ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY.
+                s->alter_op = "add_constraint";
+                Constraints cs;
+                table_constraint(cs, get(a, T::VALUE));
+                if (has(a, T::NAME)) cs.name_last(ident(get(a, T::NAME)));
+                for (auto& f: cs.fkeys) f.not_valid = f.not_valid || has(a, T::NEG);
+                if (has(a, T::NEG) && cs.fkeys.empty() && cs.checks.empty()) {
+                    // gram.y's processCASbits: at NOT VALID.
+                    const auto at = text(a);
+                    size_t off = size_t(pos(get(a, T::VALUE)) - pos(a)) + text(get(a, T::VALUE)).size();
+                    while (off < at.size() && std::isspace(uint8_t(at[off]))) off++;
+                    lowering_error("0A000", std::format("{} constraints cannot be marked NOT VALID", cs.has_pk ? "PRIMARY KEY" : "UNIQUE"),
+                                   Pos(size_t(pos(a)) + off));
+                }
+                s->unique_keys = std::move(cs.keys);
+                s->key_names = std::move(cs.key_names);
+                s->checks = std::move(cs.checks);
+                s->has_pk = cs.has_pk;
+                s->fkeys = std::move(cs.fkeys);
+                s->constraint_text = std::string(text(get(a, T::VALUE)));
+                s->not_valid = has(a, T::NEG);
+                break;
+            }
+            case T::DROP_CONSTRAINT:
+                s->alter_op = "drop_constraint";
+                s->column_if = has(a, T::IF_EXISTS);
+                s->column = ident(get(a, T::NAME));
+                s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
+                break;
+            case T::VALIDATE_CONSTRAINT:
+                s->alter_op = "validate_constraint";
+                s->column = ident(get(a, T::NAME));
+                break;
+            case T::ALTER_CONSTRAINT: {
+                // FK3: its deferrability (PostgreSQL's: an attribute not
+                // given is NOT DEFERRABLE, INITIALLY IMMEDIATE).
+                s->alter_op = "alter_constraint";
+                s->column = ident(get(a, T::NAME));
+                FkDef f;
+                f.pos = pos(a);
+                CasSeen seen;
+                for (AnyVal o: items_of(get(a, T::ITEMS))) {
+                    const auto op = lower(text_of(get(o, T::OP)));
+                    if (op == "valid") lowering_error("0A000", "constraints cannot be altered to be NOT VALID", pos(o));
+                    if (op == "inherit") s->alter_op = "alter_constraint_inherit";
+                    else cas_attr(f, o, seen, true);
+                }
+                if (f.deferred) f.deferrable = true;
+                s->fkeys.push_back(std::move(f));
+                break;
+            }
+            case T::ROW_SECURITY:
+                // G16: ENABLE | DISABLE | [NO] FORCE ROW LEVEL SECURITY: target
+                // "enable", "disable", "force", "no_force".
+                s->alter_op = "row_security";
+                s->target = lower(text_of(get(a, T::OP)));
+                if (has(a, T::NEG)) s->target = "no_force";
+                break;
+            case T::SET_REL_OPTIONS:
+                // SET | RESET (storage parameters): alter_op "set_reloptions" or
+                // "reset_reloptions"; RESET's names only (gram.y's error).
+                s->alter_op = lower(text_of(get(a, T::OP))) + "_reloptions";
+                rel_options(*s, get(a, T::WITH));
+                if (s->alter_op == "reset_reloptions") {
+                    for (AnyVal o: items_of(get(a, T::WITH))) {
+                        // PostgreSQL's message has no place.
+                        if (has(o, T::VALUE) && !literal_error) {
+                            literal_error = LiteralError{"42601", "RESET must not include values for parameters", {}, std::nullopt};
+                        }
+                    }
+                }
+                break;
+            case T::ENABLE_TRIGGER: {
+                // F5: ENABLE [ALWAYS | REPLICA] | DISABLE TRIGGER name | ALL | USER:
+                // target the state, pg_trigger's tgenabled ('O', 'D', 'A', 'R');
+                // column the trigger (empty: all of them).
+                s->alter_op = "enable_trigger";
+                const bool enable = lower(text_of(get(a, T::OP))) == "enable";
+                const auto k = has(a, T::KIND) ? lower(text_of(get(a, T::KIND))) : std::string();
+                s->target = !enable ? "D" : k == "always" ? "A" : k == "replica" ? "R" : "O";
+                if (has(a, T::NAME)) {
+                    s->column = ident(get(a, T::NAME));
+                    if (s->column == "user" && text_of(get(get(a, T::NAME), T::VALUE)).front() != '"') s->column.clear();
+                }
+                break;
+            }
+            case T::DROP_COLUMN:
+                s->alter_op = "drop";
+                s->column_if = has(a, T::IF_EXISTS);
+                s->column = ident(get(a, T::NAME));
+                s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
+                break;
+            case T::ALTER_COLUMN_TYPE: {
+                // G2: the new type in a column's definition (columns[0]).
+                s->alter_op = "type";
+                s->column = ident(get(a, T::NAME));
+                ColumnDef c;
+                c.name = s->column;
+                c.type = type(get(a, T::TYPE));
+                if (has(a, T::RHS)) {   // G15
+                    c.type.collation = collation_text(get(get(a, T::RHS), T::NAME));
+                    c.type.coll_pos = pos(get(a, T::RHS));
+                }
+                s->type_pos = pos(get(a, T::TYPE));
+                s->columns.push_back(std::move(c));
+                s->using_expr = opt_expr(get(a, T::VALUE));
+                break;
+            }
+            case T::ALTER_NOT_NULL:
+                // G2: SET | DROP NOT NULL.
+                s->alter_op = lower(text_of(get(a, T::OP))) == "set" ? "set_not_null" : "drop_not_null";
+                // H-R7: SET STATISTICS n (the planner's; none here).
+                if (lower(text_of(get(a, T::OP))) == "statistics") s->alter_op = "set_statistics";
+                s->column = ident(get(a, T::NAME));
+                break;
+            case T::ALTER_GEN_EXPR:
+                // G4: DROP EXPRESSION [IF EXISTS], SET EXPRESSION AS (expr).
+                s->column = ident(get(a, T::NAME));
+                if (has(a, T::VALUE)) {
+                    s->alter_op = "set_expression";
+                    s->default_ = expr(get(a, T::VALUE));
+                }
+                else {
+                    s->alter_op = "drop_expression";
+                    s->if_exists = has(a, T::IF_EXISTS);
+                }
+                break;
+            case T::ALTER_DEFAULT:
+                s->alter_op = "default";
+                s->column = ident(get(a, T::NAME));
+                if (has(a, T::VALUE)) s->default_ = expr(get(a, T::VALUE));
+                break;
+            case T::ALTER_IDENTITY: {
+                // SQ3: ADD GENERATED ... AS IDENTITY [(options)], DROP IDENTITY
+                // [IF EXISTS], SET GENERATED | SET option | RESTART together.
+                s->column = ident(get(a, T::NAME));
+                const auto op = has(a, T::OP) ? lower(text_of(get(a, T::OP))) : std::string();
+                if (op == "add") {
+                    s->alter_op = "identity_add";
+                    const AnyVal c = get(a, T::VALUE);
+                    s->identity = identity_kind(c);
+                    for (AnyVal o: items_of(get(c, T::ITEMS))) s->seq.push_back(seq_opt(o));
+                }
+                else if (op == "drop") {
+                    s->alter_op = "identity_drop";
+                    s->column_if = has(a, T::IF_EXISTS);
+                }
+                else {
+                    s->alter_op = "identity_set";
+                    for (AnyVal o: items_of(get(a, T::ITEMS))) {
+                        if (code_of(o) == T::IDENTITY_COL) s->identity = identity_kind(o);
+                        else s->seq.push_back(seq_opt(o));
+                    }
+                }
+                break;
+            }
+            default:
+                s->alter_op = has(a, T::OP) ? "rename_constraint" : "rename";   // H-R2
+                s->column = ident(get(a, T::NAME));
+                s->target = ident(get(a, T::TARGET));
+                break;
+        }
+    }
+
     StmtP make(SK kind, AnyVal n)
     {
         auto s = std::make_shared<Stmt>();
@@ -1581,7 +1955,13 @@ private:
                 if (v.size() >= 2 && v.front() == '\'') v = string_value(v);
                 s->values.push_back(lower(text_of(get(o, T::NAME))) + "=" + lower(v));
             }
-            s->query = query(get(n, T::QUERY));
+            if (has(n, T::NAME)) {   // G13: EXPLAIN EXECUTE name(args)
+                s->exec_name = ident(get(n, T::NAME));
+                if (has(n, T::ARGS)) s->args = exprs(get(n, T::ARGS));
+            }
+            else {
+                s->query = query(get(n, T::QUERY));
+            }
             return s;
         }
         case T::MAINTENANCE: {
@@ -1591,6 +1971,8 @@ private:
             if (has(n, T::NAME)) {
                 // REINDEX TABLE | INDEX name: the relation; SCHEMA, DATABASE, SYSTEM: not one.
                 const auto k = lower(text_of(get(n, T::VALUE)));
+                s->target = k;
+                if (k == "schema") s->name = ident(get(n, T::NAME));
                 if (k == "table" || k == "index") {
                     auto [sch, nm] = qname(get(n, T::NAME));
                     s->schemas.push_back(std::move(sch));
@@ -1630,7 +2012,40 @@ private:
             // qualified, another schema's none (42704 of its name).
             if (has(n, T::OP)) s->object_kind = ident(get(n, T::OP));
             for (AnyVal c: items_of(get(n, T::COLS))) {
-                s->cols.push_back(ident(get(c, T::NAME)));
+                // G10: an expression's key: its `cols` entry empty.
+                if (has(c, T::RHS)) {
+                    // G15: a key's COLLATE: the column's or the expression's under it.
+                    ExprP base;
+                    if (has(c, T::VALUE)) base = expr(get(c, T::VALUE));
+                    else {
+                        base = node(EK::column, pos(get(c, T::NAME)));
+                        base->text = ident(get(c, T::NAME));
+                    }
+                    auto e = node(EK::collate, base->pos);   // PostgreSQL's error points at the key
+                    e->args.push_back(std::move(base));
+                    e->text = collation_text(get(get(c, T::RHS), T::NAME));
+                    s->cols.emplace_back();
+                    s->index_exprs.push_back(std::move(e));
+                    s->index_pos.resize(s->index_exprs.size() - 1);
+                    s->index_pos.push_back(pos(c));
+                }
+                else if (has(c, T::VALUE)) {
+                    s->cols.emplace_back();
+                    s->index_exprs.push_back(expr(get(c, T::VALUE)));
+                    s->index_pos.resize(s->index_exprs.size() - 1);
+                    s->index_pos.push_back(pos(c));
+                }
+                else {
+                    s->cols.push_back(ident(get(c, T::NAME)));
+                    s->index_exprs.push_back(nullptr);
+                    s->index_pos.resize(s->index_exprs.size() - 1);   // H-R7: a column's errors' place
+                    s->index_pos.push_back(pos(c));
+                }
+                // PostgreSQL's indoption: DESC 1, NULLS FIRST 2 (DESC's default).
+                const bool desc = has(c, T::DESC) && lower(text_of(get(c, T::DESC))) == "desc";
+                bool nulls_first = desc;
+                if (has(c, T::NULLS)) nulls_first = lower(text_of(get(get(c, T::NULLS), T::OP))) == "first";
+                s->index_options.push_back(int16_t((desc ? 1 : 0) | (nulls_first ? 2 : 0)));
                 std::string oc;
                 if (has(c, T::OP)) {
                     const AnyVal o = get(c, T::OP);
@@ -1643,16 +2058,40 @@ private:
                 }
                 s->opclasses.push_back(std::move(oc));
             }
+            rel_options(*s, get(n, T::WITH));
+            s->where = opt_expr(get(n, T::WHERE));
+            s->nulls_not_distinct = has(n, T::NULLS) && has(get(n, T::NULLS), T::NEG);   // H-R7
             return s;
         }
         case T::CREATE_VIEW: {
             auto s = make(SK::create_view, n);
             s->or_replace = has(n, T::OP);
             s->temp = has(n, T::KIND);
+            if (s->temp && lower(text_of(get(n, T::KIND))) == "unlogged" && !literal_error) {   // H-R8: gram.y's
+                literal_error = LiteralError{"0A000", "views cannot be unlogged because they do not have storage", {}, std::nullopt};
+            }
             s->name_pos = pos(get(n, T::NAME));
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->cols = names(get(n, T::COLS));
+            rel_options(*s, get(n, T::WITH));   // H-R5
+            if (auto qt = text(get(n, T::QUERY)); qt.data()) s->query_at = uint32_t(qt.data() - src_.data());
             s->query = query(get(n, T::QUERY));
+            return s;
+        }
+        case T::ALTER_VIEW_OPTS: {   // H-R5
+            auto s = make(SK::alter_view_opts, n);
+            if (has(n, T::KIND)) s->object_kind = "index";   // H-R7: ALTER INDEX
+            s->if_exists = has(n, T::IF_EXISTS);
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->alter_op = lower(text_of(get(n, T::OP)));
+            rel_options(*s, get(n, T::WITH));
+            if (s->alter_op == "reset") {
+                for (AnyVal o: items_of(get(n, T::WITH))) {
+                    if (has(o, T::VALUE) && !literal_error) {
+                        literal_error = LiteralError{"42601", "RESET must not include values for parameters", {}, std::nullopt};
+                    }
+                }
+            }
             return s;
         }
         case T::CREATE_SEQUENCE:
@@ -1667,8 +2106,182 @@ private:
             for (AnyVal o: items_of(get(n, T::ITEMS))) s->seq.push_back(seq_opt(o));
             return s;
         }
+        case T::CREATE_ENUM: {
+            auto s = make(SK::create_type, n);
+            s->object_kind = "enum";
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            for (AnyVal l: items_of(get(n, T::ITEMS))) s->values.push_back(str_value(l));
+            return s;
+        }
+        case T::CREATE_RANGE: {
+            // G14: the options as columns (NAME the option's, TYPE its value).
+            auto s = make(SK::create_type, n);
+            s->object_kind = "range";
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            for (AnyVal a: items_of(get(n, T::ITEMS))) {
+                ColumnDef c;
+                c.name = ident(get(a, T::NAME));
+                if (has(a, T::TYPE)) c.type = type(get(a, T::TYPE));
+                else c.type.name = "\x01value";   // H-R9: a number or a string: no option takes one
+                s->columns.push_back(std::move(c));
+            }
+            return s;
+        }
+        case T::CREATE_COMPOSITE: {
+            auto s = make(SK::create_type, n);
+            s->object_kind = "composite";
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            for (AnyVal a: items_of(get(n, T::ITEMS))) {
+                ColumnDef c;
+                c.name = ident(get(a, T::NAME));
+                c.type = type(get(a, T::TYPE));
+                if (has(a, T::RHS)) {
+                    // G15: an attribute's COLLATE
+                    c.type.collation = collation_text(get(get(a, T::RHS), T::NAME));
+                    c.type.coll_pos = pos(get(a, T::RHS));
+                }
+                s->columns.push_back(std::move(c));
+            }
+            return s;
+        }
+        case T::CREATE_DOMAIN: {
+            auto s = make(SK::create_type, n);
+            s->object_kind = "domain";
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            ColumnDef c;
+            c.type = type(get(n, T::TYPE));
+            s->type_pos = pos(get(n, T::TYPE));
+            bool null = false;
+            for (AnyVal it: items_of(get(n, T::ITEMS))) {
+                const auto op = std::string(text_of(get(it, T::OP)));
+                if (op == "default") {
+                    if (c.default_) lowering_error("42601", "multiple default expressions", pos(it));
+                    c.default_ = expr(get(it, T::VALUE));
+                }
+                else if (op == "collate") {   // G15
+                    if (!c.type.collation.empty()) lowering_error("42601", "multiple COLLATE clauses not allowed", pos(it));
+                    c.type.collation = collation_text(get(it, T::NAME));
+                    c.type.coll_pos = pos(it);
+                }
+                else if (op == "not_null" || op == "null") {
+                    if ((op == "null" && c.not_null) || (op == "not_null" && null)) {
+                        lowering_error("42601", "conflicting NULL/NOT NULL constraints", pos(it));
+                    }
+                    (op == "null" ? null : c.not_null) = true;
+                }
+                else {
+                    CheckDef d;
+                    if (has(it, T::NAME)) d.name = ident(get(it, T::NAME));
+                    d.expr = expr(get(it, T::VALUE));
+                    s->checks.push_back(std::move(d));
+                }
+            }
+            s->columns.push_back(std::move(c));
+            return s;
+        }
+        case T::ALTER_DOMAIN: {
+            auto s = make(SK::alter_type, n);
+            s->object_kind = "domain";
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->alter_op = std::string(text_of(get(n, T::OP)));
+            if (s->alter_op == "set_default") {
+                ColumnDef c;
+                c.default_ = expr(get(n, T::VALUE));
+                s->columns.push_back(std::move(c));
+            }
+            else if (s->alter_op == "add") {
+                AnyVal it = get(n, T::VALUE);
+                CheckDef d;
+                if (has(it, T::NAME)) d.name = ident(get(it, T::NAME));
+                d.expr = expr(get(it, T::VALUE));
+                s->checks.push_back(std::move(d));
+                s->not_valid = has(it, T::NEG);
+            }
+            if (has(n, T::TARGET)) s->target = ident(get(n, T::TARGET));
+            if (has(n, T::RHS)) s->values.push_back(ident(get(n, T::RHS)));
+            s->if_exists = has(n, T::IF_EXISTS);
+            s->cascade = has(n, T::KIND) && lower(text_of(get(n, T::KIND))) == "cascade";
+            return s;
+        }
+        case T::ALTER_TYPE_ATTR: {
+            // H-R3: the first command the statement's, the rest in `more`.
+            std::shared_ptr<Stmt> first;
+            if (has(n, T::OP)) {   // RENAME ATTRIBUTE
+                auto s = make(SK::alter_type, n);
+                s->name_pos = pos(get(n, T::NAME));
+                std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+                s->alter_op = "rename_attribute";
+                s->column = ident(get(n, T::VALUE));
+                s->target = ident(get(n, T::TARGET));
+                return s;
+            }
+            for (AnyVal a: items_of(get(n, T::ITEMS))) {
+                auto s = make(SK::alter_type, n);
+                s->name_pos = pos(get(n, T::NAME));
+                std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+                const auto op = lower(text_of(get(a, T::OP)));
+                s->alter_op = op + "_attribute";
+                s->if_exists = has(a, T::IF_EXISTS);
+                ColumnDef c;
+                AnyVal attr = op == "add" ? get(a, T::VALUE) : a;
+                c.name = ident(get(attr, T::NAME));
+                if (op == "add" || op == "type") {
+                    c.type = type(get(attr, T::TYPE));
+                    if (has(attr, T::RHS)) {
+                        c.type.collation = collation_text(get(get(attr, T::RHS), T::NAME));
+                        c.type.coll_pos = pos(get(attr, T::RHS));
+                    }
+                }
+                s->column = c.name;
+                if (op == "rename") s->target = ident(get(a, T::TARGET));
+                s->columns.push_back(std::move(c));
+                if (!first) first = s;
+                else first->more.push_back(std::move(s));
+            }
+            return first;
+        }
+        case T::ALTER_TYPE_VALUE: {
+            auto s = make(SK::alter_type, n);
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            const bool add = lower(text_of(get(n, T::OP))) == "add";
+            s->alter_op = add ? "add_value" : "rename_value";
+            s->values.push_back(str_value(get(n, T::VALUE)));
+            if (add) {
+                s->if_not_exists = has(n, T::IF_EXISTS);
+                if (AnyVal k = get(n, T::KIND); !k.is_null()) {
+                    s->column = lower(text_of(get(k, T::OP)));
+                    s->target = str_value(get(k, T::VALUE));
+                }
+            }
+            else {
+                s->target = str_value(get(n, T::TARGET));
+            }
+            return s;
+        }
         case T::DROP: {
-            const auto k = lower(text_of(get(n, T::KIND)));
+            const auto k = kind_word(get(n, T::KIND));
+            if (k == "materialized view") {   // G11
+                auto s = make(SK::drop_table, n);
+                s->matview = true;
+                s->if_exists = has(n, T::IF_EXISTS);
+                qnames(get(n, T::COLS), *s);
+                s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+                return s;
+            }
+            if (k == "type" || k == "domain") {
+                auto s = make(SK::drop_type, n);
+                s->object_kind = k;
+                s->if_exists = has(n, T::IF_EXISTS);
+                qnames(get(n, T::COLS), *s);
+                s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+                return s;
+            }
             auto s = make(k == "table" ? SK::drop_table : k == "index" ? SK::drop_index : k == "sequence" ? SK::drop_sequence
                           : k == "schema" ? SK::drop_schema : SK::drop_view, n);
             s->if_exists = has(n, T::IF_EXISTS);
@@ -1678,7 +2291,7 @@ private:
         }
         case T::ALTER_RENAME: {
             auto s = make(SK::rename, n);
-            s->object_kind = lower(text_of(get(n, T::KIND)));
+            s->object_kind = kind_word(get(n, T::KIND));
             s->if_exists = has(n, T::IF_EXISTS);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->target = ident(get(n, T::TARGET));
@@ -1686,128 +2299,210 @@ private:
         }
         case T::ALTER_TABLE: {
             auto s = make(SK::alter_table, n);
+            s->matview = has(n, T::KIND);   // G11: ALTER MATERIALIZED VIEW ... RENAME COLUMN
             s->if_exists = has(n, T::IF_EXISTS);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
-            AnyVal a = get(n, T::VALUE);
-            switch (code_of(a)) {
-                case T::ADD_COLUMN: {
-                    s->alter_op = "add";
-                    s->column_if = has(a, T::IF_EXISTS);
-                    Constraints cs;
-                    s->columns.push_back(column(cs, get(a, T::VALUE), s->name));
-                    s->unique_keys = std::move(cs.keys);
-                    s->key_names = std::move(cs.key_names);
-                    s->checks = std::move(cs.checks);
-                    s->has_pk = cs.has_pk;
-                    s->fkeys = std::move(cs.fkeys);
-                    break;
+            alter_action(*s, get(n, T::VALUE));
+            // G2: several actions, each an ALTER TABLE of its own in the table's SQL.
+            const auto rest = tom::elements(get(n, T::ITEMS));
+            if (!rest.empty()) {
+                const auto head = "ALTER TABLE " + std::string(text(get(n, T::NAME))) + " ";
+                s->alter_text = head + std::string(text(get(n, T::VALUE)));
+                for (AnyVal a: rest) {
+                    auto m = make(SK::alter_table, n);
+                    m->if_exists = s->if_exists;
+                    m->schema = s->schema;
+                    m->name = s->name;
+                    alter_action(*m, a);
+                    m->alter_text = head + std::string(text(a));
+                    s->more.push_back(std::move(m));
                 }
-                case T::ADD_CONSTRAINT: {
-                    // FK1: ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY.
-                    s->alter_op = "add_constraint";
-                    Constraints cs;
-                    table_constraint(cs, get(a, T::VALUE));
-                    if (has(a, T::NAME)) cs.name_last(ident(get(a, T::NAME)));
-                    for (auto& f: cs.fkeys) f.not_valid = f.not_valid || has(a, T::NEG);
-                    if (has(a, T::NEG) && cs.fkeys.empty() && cs.checks.empty()) {
-                        lowering_error("0A000", "NOT VALID is only supported for foreign key and check constraints", pos(a));
-                    }
-                    s->unique_keys = std::move(cs.keys);
-                    s->key_names = std::move(cs.key_names);
-                    s->checks = std::move(cs.checks);
-                    s->has_pk = cs.has_pk;
-                    s->fkeys = std::move(cs.fkeys);
-                    break;
-                }
-                case T::DROP_CONSTRAINT:
-                    s->alter_op = "drop_constraint";
-                    s->column_if = has(a, T::IF_EXISTS);
-                    s->column = ident(get(a, T::NAME));
-                    s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
-                    break;
-                case T::VALIDATE_CONSTRAINT:
-                    s->alter_op = "validate_constraint";
-                    s->column = ident(get(a, T::NAME));
-                    break;
-                case T::ALTER_CONSTRAINT: {
-                    // FK3: its deferrability (PostgreSQL's: an attribute not
-                    // given is NOT DEFERRABLE, INITIALLY IMMEDIATE).
-                    s->alter_op = "alter_constraint";
-                    s->column = ident(get(a, T::NAME));
-                    FkDef f;
-                    f.pos = pos(a);
-                    CasSeen seen;
-                    for (AnyVal o: items_of(get(a, T::ITEMS))) {
-                        const auto op = lower(text_of(get(o, T::OP)));
-                        if (op == "valid") lowering_error("0A000", "constraints cannot be altered to be NOT VALID", pos(o));
-                        if (op == "inherit") s->alter_op = "alter_constraint_inherit";
-                        else cas_attr(f, o, seen, true);
-                    }
-                    if (f.deferred) f.deferrable = true;
-                    s->fkeys.push_back(std::move(f));
-                    break;
-                }
-                case T::ENABLE_TRIGGER: {
-                    // F5: ENABLE [ALWAYS | REPLICA] | DISABLE TRIGGER name | ALL | USER:
-                    // target the state, pg_trigger's tgenabled ('O', 'D', 'A', 'R');
-                    // column the trigger (empty: all of them).
-                    s->alter_op = "enable_trigger";
-                    const bool enable = lower(text_of(get(a, T::OP))) == "enable";
-                    const auto k = has(a, T::KIND) ? lower(text_of(get(a, T::KIND))) : std::string();
-                    s->target = !enable ? "D" : k == "always" ? "A" : k == "replica" ? "R" : "O";
-                    if (has(a, T::NAME)) {
-                        s->column = ident(get(a, T::NAME));
-                        if (s->column == "user" && text_of(get(get(a, T::NAME), T::VALUE)).front() != '"') s->column.clear();
-                    }
-                    break;
-                }
-                case T::DROP_COLUMN:
-                    s->alter_op = "drop";
-                    s->column_if = has(a, T::IF_EXISTS);
-                    s->column = ident(get(a, T::NAME));
-                    s->cascade = has(a, T::OP) && lower(text_of(get(a, T::OP))) == "cascade";
-                    break;
-                case T::ALTER_DEFAULT:
-                    s->alter_op = "default";
-                    s->column = ident(get(a, T::NAME));
-                    if (has(a, T::VALUE)) s->default_ = expr(get(a, T::VALUE));
-                    break;
-                case T::ALTER_IDENTITY: {
-                    // SQ3: ADD GENERATED ... AS IDENTITY [(options)], DROP IDENTITY
-                    // [IF EXISTS], SET GENERATED | SET option | RESTART together.
-                    s->column = ident(get(a, T::NAME));
-                    const auto op = has(a, T::OP) ? lower(text_of(get(a, T::OP))) : std::string();
-                    if (op == "add") {
-                        s->alter_op = "identity_add";
-                        const AnyVal c = get(a, T::VALUE);
-                        s->identity = identity_kind(c);
-                        for (AnyVal o: items_of(get(c, T::ITEMS))) s->seq.push_back(seq_opt(o));
-                    }
-                    else if (op == "drop") {
-                        s->alter_op = "identity_drop";
-                        s->column_if = has(a, T::IF_EXISTS);
-                    }
-                    else {
-                        s->alter_op = "identity_set";
-                        for (AnyVal o: items_of(get(a, T::ITEMS))) {
-                            if (code_of(o) == T::IDENTITY_COL) s->identity = identity_kind(o);
-                            else s->seq.push_back(seq_opt(o));
-                        }
-                    }
-                    break;
-                }
-                default:
-                    s->alter_op = "rename";
-                    s->column = ident(get(a, T::NAME));
-                    s->target = ident(get(a, T::TARGET));
-                    break;
             }
             return s;
         }
         case T::CREATE_SCHEMA: {
             auto s = make(SK::create_schema, n);
             s->if_not_exists = has(n, T::IF_EXISTS);
-            s->name = ident(get(n, T::NAME));
+            if (has(n, T::TARGET)) s->target = role_spec(get(n, T::TARGET));   // G7: AUTHORIZATION
+            // CREATE SCHEMA AUTHORIZATION r: the schema named as the role.
+            s->name = has(n, T::NAME) ? ident(get(n, T::NAME)) : s->target;
+            if (!has(n, T::NAME) && s->name.starts_with('\x01')) s->name.clear();   // the engine's: the role's name
+            return s;
+        }
+        case T::CREATE_ROLE: case T::ALTER_ROLE: case T::DROP_ROLE: {
+            const auto k = code_of(n);
+            auto s = make(k == T::CREATE_ROLE ? SK::create_role : k == T::ALTER_ROLE ? SK::alter_role : SK::drop_role, n);
+            s->object_kind = lower(text_of(get(get(n, T::KIND), T::VALUE)));
+            if (k == T::DROP_ROLE) {
+                s->if_exists = has(n, T::IF_EXISTS);
+                for (AnyVal r: items_of(get(n, T::ITEMS))) s->names.push_back(role_spec(r));
+                return s;
+            }
+            // CL5: ALTER ROLE ALL ... SET: no name.
+            if (k != T::ALTER_ROLE || !has(n, T::OP)) {
+                s->name = k == T::CREATE_ROLE ? ident(get(n, T::NAME)) : role_spec(get(n, T::NAME));
+                s->name_pos = pos(get(n, T::NAME));
+            }
+            if (has(n, T::TARGET)) {
+                s->alter_op = "rename";
+                s->target = ident(get(n, T::TARGET));
+            }
+            if (has(n, T::VALUE)) {
+                s->alter_op = "set";
+                s->inner = stmt(get(n, T::VALUE));
+            }
+            for (AnyVal o: items_of(get(n, T::ITEMS))) s->role_opts.push_back(role_opt(o));
+            return s;
+        }
+        case T::GRANT_ROLE: case T::REVOKE_ROLE: {
+            const bool grant = code_of(n) == T::GRANT_ROLE;
+            auto s = make(grant ? SK::grant_role : SK::revoke_role, n);
+            for (AnyVal r: items_of(get(n, T::COLS))) s->names.push_back(ident(r));
+            for (AnyVal r: items_of(get(n, T::ITEMS))) s->values.push_back(role_spec(r));
+            if (has(n, T::TARGET)) s->target = role_spec(get(n, T::TARGET));
+            if (grant) {
+                for (AnyVal o: items_of(get(n, T::VALUE))) s->role_opts.push_back(role_opt(o));
+            }
+            else {
+                if (has(n, T::OP)) s->alter_op = lower(text_of(get(get(n, T::OP), T::VALUE)));
+                s->cascade = has(n, T::KIND) && lower(text_of(get(n, T::KIND))) == "cascade";
+            }
+            return s;
+        }
+        case T::GRANT_PRIV: case T::REVOKE_PRIV: {
+            const bool grant = code_of(n) == T::GRANT_PRIV;
+            auto s = make(grant ? SK::grant_priv : SK::revoke_priv, n);
+            for (AnyVal p: items_of(get(n, T::ITEMS))) {
+                PrivSpec x;
+                x.pos = pos(p);
+                if (has(p, T::VALUE)) {
+                    const AnyVal w = get(p, T::VALUE);
+                    x.word = code_of(w) == T::WORD ? std::string(text_of(get(w, T::VALUE))) : ident(w);
+                }
+                else {
+                    x.word = "all";
+                }
+                for (AnyVal c: items_of(get(p, T::COLS))) x.cols.push_back(ident(c));
+                s->privs.push_back(std::move(x));
+            }
+            const AnyVal k = get(n, T::KIND);
+            s->object_kind = has(k, T::OP) ? lower(text_of(get(k, T::OP))) : "table";
+            if (has(k, T::NAME)) s->object_kind = "all " + s->object_kind;
+            for (AnyVal o: items_of(get(k, T::ITEMS))) {
+                if (code_of(o) == T::FN_SIG) {
+                    s->fn_refs.push_back(fn_ref(o));
+                }
+                else if (code_of(o) == T::QNAME) {
+                    auto [sc, nm] = qname(o);
+                    s->schemas.push_back(std::move(sc));
+                    s->names.push_back(std::move(nm));
+                }
+                else {
+                    s->schemas.emplace_back();
+                    s->names.push_back(ident(o));
+                }
+            }
+            for (AnyVal r: items_of(get(n, T::VALUE))) s->values.push_back(role_spec(r));
+            if (has(n, T::TARGET)) s->target = role_spec(get(n, T::TARGET));
+            if (grant) s->grant_option = has(n, T::OP);
+            else {
+                if (has(n, T::OP)) s->alter_op = "grant option";
+                s->cascade = has(n, T::NAME) && lower(text_of(get(n, T::NAME))) == "cascade";
+            }
+            return s;
+        }
+        case T::ALTER_DEFAULT_PRIVS: {
+            auto s = make(SK::alter_default_privs, n);
+            for (AnyVal o: items_of(get(n, T::ITEMS))) {
+                const bool role = text_of(get(o, T::OP)) == "role";
+                for (AnyVal r: items_of(get(o, T::ITEMS))) {
+                    if (role) s->names.push_back(role_spec(r));
+                    else s->schemas.push_back(ident(r));
+                }
+            }
+            s->inner = stmt(get(n, T::VALUE));
+            return s;
+        }
+        case T::REASSIGN_OWNED: case T::DROP_OWNED: {
+            const bool re = code_of(n) == T::REASSIGN_OWNED;
+            auto s = make(re ? SK::reassign_owned : SK::drop_owned, n);
+            for (AnyVal r: items_of(get(n, T::ITEMS))) s->names.push_back(role_spec(r));
+            if (re) s->target = role_spec(get(n, T::TARGET));
+            else s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+            return s;
+        }
+        case T::CREATE_MATVIEW: {
+            if (has(n, T::KIND)) {   // H-R7: CREATE UNLOGGED MATERIALIZED VIEW
+                const auto w = std::string(text_of(get(n, T::KIND)));
+                if (lower(w) != "unlogged") {   // gram.y's: at MATERIALIZED
+                    lowering_error("42601", std::format("syntax error at or near \"{}\"", text_of(get(n, T::OP))),
+                                   token_pos(n, get(n, T::OP), 0));
+                }
+                else if (!literal_error) literal_error = LiteralError{"0A000", "materialized views cannot be unlogged", {}, std::nullopt};
+                return make(SK::create_table, n);
+            }
+            // G11: a CREATE TABLE ... AS of a materialized view.
+            auto s = make(SK::create_table, n);
+            s->matview = true;
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            s->if_not_exists = has(n, T::IF_EXISTS);
+            s->names = names(get(n, T::COLS));
+            rel_options(*s, get(n, T::WITH));
+            s->query = query(get(n, T::QUERY));
+            s->no_data = has(n, T::OP) && lower(text_of(get(get(n, T::OP), T::VALUE))) == "no";
+            return s;
+        }
+        case T::REFRESH_MATVIEW: {
+            auto s = make(SK::refresh_matview, n);
+            s->concurrently = has(n, T::OP);
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            s->no_data = has(n, T::VALUE) && lower(text_of(get(get(n, T::VALUE), T::VALUE))) == "no";
+            return s;
+        }
+        case T::COMMENT_ON: {
+            // G10: the object, then the text (NULL: none).
+            auto s = make(SK::comment_on, n);
+            const AnyVal t = get(n, T::OP);
+            s->object_kind = lower(text_of(get(t, T::OP)));
+            if (s->object_kind == "materialized") s->object_kind = "materialized view";   // G11
+            if (has(t, T::COLS)) {
+                s->names = names(get(t, T::COLS));
+                s->name_pos = pos(get(t, T::COLS));
+            }
+            else if (has(t, T::VALUE)) {
+                s->fn_refs.push_back(fn_ref(get(t, T::VALUE)));
+            }
+            else if (has(t, T::TABLE)) {
+                s->name = ident(get(t, T::NAME));
+                std::tie(s->table_schema, s->table) = qname(get(t, T::TABLE));
+                s->name_pos = pos(get(t, T::TABLE));
+                if (has(t, T::KIND)) s->alter_op = "domain";
+            }
+            else if (code_of(get(t, T::NAME)) == T::QNAME || s->object_kind == "table" || s->object_kind == "index"
+                     || s->object_kind == "materialized view"
+                     || s->object_kind == "view" || s->object_kind == "sequence" || s->object_kind == "type" || s->object_kind == "domain"
+                     || s->object_kind == "collation") {
+                std::tie(s->schema, s->name) = qname(get(t, T::NAME));
+                s->name_pos = pos(get(t, T::NAME));
+            }
+            else {
+                s->name = ident(get(t, T::NAME));
+                s->name_pos = pos(get(t, T::NAME));
+            }
+            const AnyVal txt = get(n, T::RHS);
+            if (code_of(txt) == T::LIT_STR) s->values.push_back(str_value(txt));
+            return s;
+        }
+        case T::ALTER_OWNER: {
+            auto s = make(SK::alter_owner, n);
+            const AnyVal k = get(n, T::KIND);
+            s->object_kind = (has(k, T::OP) ? "materialized " : "") + lower(text_of(get(k, T::VALUE)));
+            s->if_exists = has(n, T::IF_EXISTS);
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            s->target = role_spec(get(n, T::TARGET));
             return s;
         }
         case T::CREATE_FUNCTION: {
@@ -1957,6 +2652,8 @@ private:
         case T::SET_VAR: {
             auto s = make(SK::set, n);
             s->name = lower(guc_name(get(n, T::NAME)));
+            if (s->name == "authorization") s->name = "session_authorization";   // G7: SET SESSION AUTHORIZATION
+            if (has(n, T::TARGET)) s->target = ident(get(get(n, T::TARGET), T::VALUE));   // CL5: ALTER ROLE's IN DATABASE
             s->local = has(n, T::OP);
             const bool time_zone = s->name == "time";   // SET TIME ZONE
             if (time_zone) s->name = "timezone";
@@ -1982,10 +2679,144 @@ private:
             }
             return s;
         }
+        case T::POLICY_STMT: {
+            // G16: CREATE / ALTER / DROP POLICY.
+            auto s = make(SK::policy, n);
+            s->alter_op = std::string(text_of(get(n, T::OP)));
+            auto d = std::make_shared<PolicyDef>();
+            d->name = ident(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::TABLE));
+            s->name_pos = pos(get(n, T::TABLE));
+            if (s->alter_op == "drop") {
+                s->if_exists = has(n, T::IF_EXISTS);
+                s->cascade = has(n, T::DESC) && lower(text_of(get(n, T::DESC))) == "cascade";
+            }
+            if (s->alter_op == "rename") s->target = ident(get(n, T::TARGET));
+            if (has(n, T::KIND)) {
+                const AnyVal w = get(get(n, T::KIND), T::VALUE);
+                d->as_word = ident(w);
+                d->as_pos = pos(w);
+                if (d->as_word == "permissive") d->permissive = true;
+                else if (d->as_word == "restrictive") d->permissive = false;
+                else if (!literal_error) {
+                    literal_error = LiteralError{"42601", std::format("unrecognized row security option \"{}\"", d->as_word),
+                                                 "Only PERMISSIVE or RESTRICTIVE policies are supported currently.", size_t(pos(w))};
+                }
+            }
+            if (has(n, T::VALUE)) {
+                const auto c = lower(text_of(get(get(n, T::VALUE), T::VALUE)));
+                d->cmd = c == "select" ? 'r' : c == "insert" ? 'a' : c == "update" ? 'w' : c == "delete" ? 'd' : '*';
+            }
+            if (has(n, T::ITEMS)) {
+                std::vector<std::string> roles;
+                for (AnyVal r: items_of(get(get(n, T::ITEMS), T::VALUE))) roles.push_back(role_spec(r));
+                d->roles = std::move(roles);
+            }
+            if (has(n, T::WHERE)) {
+                const AnyVal e = get(get(n, T::WHERE), T::VALUE);
+                d->using_ = expr(e);
+                d->using_text = std::string(text(e));
+                d->using_pos = pos(e);
+            }
+            if (has(n, T::ELSE)) {
+                const AnyVal e = get(get(n, T::ELSE), T::VALUE);
+                d->check = expr(e);
+                d->check_text = std::string(text(e));
+                d->check_pos = pos(e);
+            }
+            s->policy = std::move(d);
+            return s;
+        }
+        case T::COLLATION_STMT: {
+            // G15: CREATE / ALTER / DROP COLLATION.
+            const std::string op(text_of(get(n, T::OP)));
+            if (op == "owner") {
+                // ALTER COLLATION ... OWNER TO: the other objects' statement.
+                auto s = make(SK::alter_owner, n);
+                s->object_kind = "collation";
+                std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+                s->name_pos = pos(get(n, T::NAME));
+                s->target = role_spec(get(n, T::TARGET));
+                return s;
+            }
+            auto s = make(SK::collation, n);
+            s->alter_op = op;
+            if (s->alter_op == "refresh_db") {
+                s->name = ident(get(n, T::NAME));
+                if (lower(text_of(get(n, T::TARGET))) != "version") lowering_error("42601", "syntax error at or near \"" + std::string(text_of(get(n, T::TARGET))) + "\"", pos(get(n, T::TARGET)));
+                return s;
+            }
+            if (s->alter_op == "drop") {
+                s->if_exists = has(n, T::IF_EXISTS);
+                s->cascade = has(n, T::KIND) && lower(text_of(get(n, T::KIND))) == "cascade";
+                for (AnyVal q: items_of(get(n, T::ITEMS))) {
+                    auto [sc, nm] = qname(q);
+                    s->schemas.push_back(std::move(sc));
+                    s->names.push_back(std::move(nm));
+                }
+                return s;
+            }
+            s->if_not_exists = has(n, T::IF_EXISTS);
+            s->name_pos = pos(get(n, T::NAME));
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            if (s->alter_op == "from") {
+                std::tie(s->table_schema, s->table) = qname(get(n, T::TARGET));
+                s->reloptions_pos = pos(get(n, T::TARGET));
+            }
+            else if (s->alter_op == "owner") {
+                s->target = role_spec(get(n, T::TARGET));
+            }
+            else if (s->alter_op == "rename" || s->alter_op == "schema") {
+                s->target = ident(get(n, T::TARGET));
+            }
+            else if (s->alter_op == "refresh") {
+                if (lower(text_of(get(n, T::TARGET))) != "version") lowering_error("42601", "syntax error at or near \"" + std::string(text_of(get(n, T::TARGET))) + "\"", pos(get(n, T::TARGET)));
+            }
+            for (AnyVal o: items_of(get(n, T::ITEMS))) {
+                std::string name = has(o, T::OP) ? std::string("from") : ident(get(o, T::NAME));
+                std::string value;
+                const AnyVal v = get(o, T::VALUE);
+                switch (code_of(v)) {
+                    case T::LIT_STR: value = str_value(v); break;
+                    case T::WORD: value = lower(text_of(get(v, T::VALUE))); break;
+                    case T::QNAME: value = ident(get(v, T::SCHEMA)) + "." + ident(get(v, T::NAME)); break;
+                    case T::IDENTIFIER: value = ident(v); break;
+                    default: value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE)));
+                }
+                s->reloptions.emplace_back(std::move(name), std::move(value));
+                s->option_pos.push_back(pos(o));
+            }
+            return s;
+        }
         case T::CHECKPOINT: return make(SK::checkpoint, n);
-        case T::CREATE_DATABASE: {
-            auto s = make(SK::create_database, n);
+        case T::CREATE_DATABASE: case T::ALTER_DATABASE: {
+            const bool create = code_of(n) == T::CREATE_DATABASE;
+            auto s = make(create ? SK::create_database : SK::alter_database, n);
             s->name = ident(get(n, T::NAME));
+            if (!create) {
+                // CL5: RENAME TO (TARGET), SET / RESET (inner, a SET), SET
+                // TABLESPACE (alter_op "tablespace", target), the options.
+                if (has(n, T::KIND)) {
+                    if (lower(text_of(get(n, T::OP))) != "tablespace") {
+                        lowering_error("42601", "syntax error at or near \"" + std::string(text_of(get(n, T::OP))) + "\"", pos(get(n, T::OP)));
+                    }
+                    s->alter_op = "tablespace";
+                    s->target = ident(get(n, T::KIND));
+                    return s;
+                }
+                if (has(n, T::TARGET)) {
+                    s->alter_op = "rename";
+                    s->target = ident(get(n, T::TARGET));
+                    return s;
+                }
+                if (has(n, T::VALUE)) {
+                    s->alter_op = "set";
+                    s->inner = stmt(get(n, T::VALUE));
+                    if (!s->inner->target.empty()) lowering_error("42601", "syntax error at or near \"IN\"", pos(get(n, T::VALUE)));
+                    return s;
+                }
+                s->alter_op = "options";
+            }
             for (AnyVal o: items_of(get(n, T::ITEMS))) {
                 DbOpt x;
                 x.pos = pos(o);
@@ -2017,17 +2848,29 @@ private:
             }
             return s;
         }
-        case T::ALTER_DATABASE: {
-            auto s = make(SK::alter_database, n);
-            s->name = ident(get(n, T::NAME));
-            s->target = ident(get(n, T::TARGET));
-            return s;
-        }
         case T::NOTIFY: {
             const auto w = lower(text_of(get(n, T::OP)));
             auto s = make(w == "listen" ? SK::listen : w == "unlisten" ? SK::unlisten : SK::notify, n);
             if (has(n, T::NAME)) s->name = ident(get(n, T::NAME));
             if (has(n, T::VALUE)) s->values.push_back(str_value(get(n, T::VALUE)));
+            return s;
+        }
+        case T::LOCK_TABLE: {
+            auto s = make(SK::lock_table, n);
+            for (AnyVal i: items_of(get(n, T::COLS))) {
+                auto [sch, nm] = qname(get(i, T::VALUE));
+                s->schemas.push_back(std::move(sch));
+                s->names.push_back(std::move(nm));
+            }
+            s->alter_op = "access exclusive";
+            if (has(n, T::OP)) {
+                const AnyVal w = get(get(n, T::OP), T::VALUE);
+                std::string mode;
+                for (auto f: {T::VALUE, T::OP, T::NAME}) {
+                    if (has(w, f)) mode += (mode.empty() ? "" : " ") + lower(text_of(get(w, f)));
+                }
+                s->alter_op = mode;
+            }
             return s;
         }
         case T::DISCARD: {
@@ -2112,7 +2955,27 @@ private:
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
-            s->cols = names(get(n, T::COLS));
+            for (AnyVal c: items_of(get(n, T::COLS))) {   // G12: a column's subscripts
+                s->col_pos.push_back(pos(c));   // H-R3: the target's errors at it
+                if (code_of(c) == T::SET_ITEM && has(c, T::TARGET)) {   // H-R3: a field's
+                    s->cols.push_back(ident(get(c, T::NAME)));
+                    s->col_fields.resize(s->cols.size());
+                    for (AnyVal f: items_of(get(c, T::TARGET))) s->col_fields.back().push_back(ident(f));
+                }
+                else if (code_of(c) == T::SET_ITEM) {
+                    s->cols.push_back(ident(get(c, T::NAME)));
+                    s->col_subs.resize(s->cols.size());
+                    for (AnyVal sub: items_of(get(c, T::ARGS))) {
+                        s->col_subs.back().push_back(subscript_spec(sub));
+                        s->col_subs.back().back()->pos = pos(get(c, T::NAME));   // the assignment's errors at the column
+                    }
+                }
+                else {
+                    s->cols.push_back(ident(c));
+                }
+            }
+            if (!s->col_subs.empty()) s->col_subs.resize(s->cols.size());
+            if (!s->col_fields.empty()) s->col_fields.resize(s->cols.size());
             if (has(n, T::KIND)) {
                 // OVERRIDING SYSTEM | USER VALUE (SQ3): gram.y's own words.
                 const AnyVal w = get(n, T::KIND);
@@ -2142,6 +3005,8 @@ private:
             s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
             s->sets = sets(get(n, T::SETS));
+            s->set_pos = set_pos_;
+            for (AnyVal t: items_of(get(n, T::FROM))) s->from.push_back(table(t));
             s->where = opt_expr(get(n, T::WHERE));
             s->returning = select_items(get(n, T::RETURNING));
             return s;
@@ -2151,8 +3016,74 @@ private:
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
+            for (AnyVal t: items_of(get(n, T::FROM))) s->from.push_back(table(t));
             s->where = opt_expr(get(n, T::WHERE));
             s->returning = select_items(get(n, T::RETURNING));
+            return s;
+        }
+        case T::MERGE: {
+            // G6: transformMergeStmt's shape; the checks of the clauses' order are its.
+            auto s = make(SK::merge, n);
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
+            s->from.push_back(table(get(n, T::FROM)));
+            s->where = expr(get(n, T::WHERE));
+            for (AnyVal w: items_of(get(n, T::ITEMS))) {
+                MergeWhen m;
+                m.pos = pos(w);
+                const AnyVal k = get(w, T::OP);
+                const auto word = lower(text_of(get(k, T::VALUE)));
+                m.match = word == "matched" && !has(k, T::OP) ? 'm' : word == "source" ? 's' : 't';
+                if (has(w, T::WHERE)) m.cond = expr(get(get(w, T::WHERE), T::VALUE));
+                const AnyVal a = get(w, T::VALUE);
+                switch (code_of(a)) {
+                case T::DO_UPDATE:
+                    m.action = 'u';
+                    m.sets = sets(get(a, T::SETS));
+                    m.set_pos = set_pos_;
+                    break;
+                case T::MERGE_DELETE: m.action = 'd'; break;
+                case T::DO_NOTHING: m.action = 'n'; break;
+                default: {
+                    m.action = 'i';
+                    m.cols = names(get(a, T::COLS));
+                    for (AnyVal c: items_of(get(a, T::COLS))) m.col_pos.push_back(pos(c));
+                    if (has(a, T::KIND)) {
+                        const AnyVal ov = get(a, T::KIND);
+                        const AnyVal at = has(ov, T::VALUE) ? get(ov, T::VALUE) : get(ov, T::OP);
+                        const auto ow = has(ov, T::VALUE) ? lower(ident(at)) : std::string();
+                        if (ow == "system") m.overriding = 's';
+                        else if (ow == "user") m.overriding = 'u';
+                        else lowering_error("42601", std::format("syntax error at or near \"{}\"", text_of(at)), token_pos(ov, at, std::string_view("overriding").size()));
+                    }
+                    if (has(a, T::VALUE)) {
+                        for (AnyVal v: items_of(get(a, T::VALUE))) m.values.push_back(expr(v));
+                    }
+                    else {
+                        m.default_values = true;
+                    }
+                    break;
+                }
+                }
+                if (m.match != 't' && m.action == 'i') {
+                    lowering_error("42601", "syntax error at or near \"INSERT\"", pos(a));
+                }
+                if (m.match == 't' && (m.action == 'u' || m.action == 'd')) {
+                    lowering_error("42601", std::format("syntax error at or near \"{}\"", m.action == 'u' ? "UPDATE" : "DELETE"), pos(a));
+                }
+                s->merge_whens.push_back(std::move(m));
+            }
+            s->returning = select_items(get(n, T::RETURNING));
+            return s;
+        }
+        case T::DML_WITH: {
+            auto s = stmt(get(n, T::VALUE));
+            const AnyVal with = get(n, T::WITH);
+            s->with_recursive = has(with, T::RECURSIVE);
+            s->with = ctes(with);
+            s->pos = pos(n);
+            s->text = std::string(text(n));
             return s;
         }
         case T::BEGIN: {
@@ -2200,10 +3131,114 @@ private:
         }
     }
 
+    // A ROW(...) as written (not a parenthesized expression).
+    bool row_explicit(AnyVal v) { return code_of(v) == T::ROW; }
+
+    // The SET list's assignments and their positions (set_pos_, a column's).
+    std::vector<uint32_t> set_pos_;
     std::vector<std::pair<std::string, ExprP>> sets(AnyVal list)
     {
         std::vector<std::pair<std::string, ExprP>> r;
-        for (AnyVal i: items_of(list)) r.emplace_back(ident(get(i, T::NAME)), expr(get(i, T::VALUE)));
+        set_pos_.clear();
+        for (AnyVal i: items_of(list)) {
+            if (has(i, T::COLS)) {
+                // H-R1: SET (a, b) = ROW(x, y) | (x, y) | (SELECT ...): a column
+                // each; the sub-SELECT's columns by "\x01multiassign" (its
+                // column's number, the count), one subquery for them all.
+                // Errors the binder's: "\x01set_error".
+                std::vector<std::string> cols;
+                std::vector<uint32_t> at;
+                for (AnyVal c: items_of(get(i, T::COLS))) {
+                    cols.push_back(ident(c));
+                    at.push_back(pos(c));
+                }
+                auto value = expr(get(i, T::VALUE));
+                auto fail = [&](const char* m) {
+                    auto e = node(EK::func, value->pos);
+                    e->op = "\x01set_error";
+                    e->text = m;
+                    r.emplace_back(cols[0], e);
+                    set_pos_.push_back(at[0]);
+                };
+                if (value->kind == EK::row && !(cols.size() == 1 && !row_explicit(get(i, T::VALUE)))) {
+                    if (value->args.size() != cols.size()) {
+                        value->pos = pos(get(i, T::VALUE));
+                        fail("number of columns does not match number of values");
+                        continue;
+                    }
+                    for (size_t k = 0; k < cols.size(); k++) {
+                        r.emplace_back(cols[k], value->args[k]);
+                        set_pos_.push_back(at[k]);
+                    }
+                }
+                else if (value->kind == EK::subquery) {
+                    for (size_t k = 0; k < cols.size(); k++) {
+                        // At its column's expression (a coercion's error), as PostgreSQL's.
+                        uint32_t at_k = value->pos;
+                        if (value->query && k < value->query->items.size() && value->query->items[k].expr) at_k = value->query->items[k].expr->pos;
+                        auto e = node(EK::func, at_k);
+                        e->op = "\x01multiassign";
+                        e->text = std::format("{}/{}", k, cols.size());
+                        e->args = {value};
+                        r.emplace_back(cols[k], e);
+                        set_pos_.push_back(at[k]);
+                    }
+                }
+                else {
+                    fail("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression");
+                }
+                continue;
+            }
+            set_pos_.push_back(pos(get(i, T::NAME)));
+            auto name = ident(get(i, T::NAME));
+            auto value = expr(get(i, T::VALUE));
+            if (has(i, T::ARGS)) {
+                // G12: SET a[i][j] = v, a[lo:hi] = array: the binder's "\x01array_set"
+                // (base, value, then each subscript: EK::subscript, args {lo[, hi]},
+                // star a slice's); a column's assignments one after another.
+                auto prev = std::ranges::find_if(r, [&](const auto& x) { return x.first == name; });
+                auto e = node(EK::func, pos(get(i, T::NAME)));
+                e->op = "\x01array_set";
+                ExprP base;
+                if (prev != r.end()) base = prev->second;
+                else {
+                    base = node(EK::column, pos(get(i, T::NAME)));
+                    base->text = name;
+                }
+                e->args = {base, value};
+                for (AnyVal sub: items_of(get(i, T::ARGS))) {
+                    e->args.push_back(subscript_spec(sub));
+                    e->args.back()->pos = pos(get(i, T::NAME));   // the assignment's errors at the column
+                }
+                if (prev != r.end()) prev->second = e;
+                else r.emplace_back(std::move(name), e);
+                continue;
+            }
+            if (has(i, T::TARGET)) {
+                // G3c: SET c.f = v, c's value with its field f replaced (the
+                // binder's "\x01field_set"); a column's fields set one after another.
+                // H-R3: SET c.f.g = v: c's f replaced by (c).f with its g replaced.
+                auto prev = std::ranges::find_if(r, [&](const auto& x) {
+                    return x.first == name && x.second->kind == EK::func && x.second->op == "\x01field_set";
+                });
+                ExprP base;
+                if (prev != r.end()) base = prev->second;
+                else {
+                    base = node(EK::column, pos(get(i, T::NAME)));
+                    base->text = name;
+                }
+                std::vector<std::string> path;
+                for (AnyVal f: items_of(get(i, T::TARGET))) path.push_back(ident(f));
+                auto e = field_assignment(base, path, 0, value, pos(get(i, T::NAME)));
+                if (prev != r.end()) {
+                    prev->second = e;
+                    continue;
+                }
+                r.emplace_back(std::move(name), e);
+                continue;
+            }
+            r.emplace_back(std::move(name), std::move(value));
+        }
         return r;
     }
 
@@ -2211,7 +3246,26 @@ private:
     {
         auto c = std::make_shared<OnConflict>();
         AnyVal t = get(n, T::TARGET);
-        if (code_of(t) == T::CONFLICT_COLS) c->cols = names(get(t, T::COLS));
+        if (code_of(t) == T::CONFLICT_COLS) {
+            for (AnyVal k: items_of(get(t, T::COLS))) {
+                ExprP x;
+                if (has(k, T::VALUE)) x = expr(get(k, T::VALUE));
+                if (has(k, T::RHS)) {   // COLLATE: the key's expression under it
+                    ExprP base = x;
+                    if (!base) {
+                        base = node(EK::column, pos(get(k, T::NAME)));
+                        base->text = ident(get(k, T::NAME));
+                    }
+                    x = node(EK::collate, base->pos);
+                    x->args.push_back(std::move(base));
+                    x->text = collation_text(get(get(k, T::RHS), T::NAME));
+                }
+                c->cols.push_back(x ? std::string() : ident(get(k, T::NAME)));
+                c->exprs.push_back(std::move(x));
+            }
+            if (std::ranges::all_of(c->exprs, [](const ExprP& x) { return !x; })) c->exprs.clear();
+            c->index_where = opt_expr(get(t, T::WHERE));
+        }
         if (code_of(t) == T::CONFLICT_CONSTRAINT) c->constraint = ident(get(t, T::NAME));
         AnyVal a = get(n, T::VALUE);
         if (code_of(a) == T::DO_UPDATE) {
@@ -2229,13 +3283,15 @@ private:
         std::vector<std::string> key_names;
         std::vector<CheckDef> checks;
         bool has_pk{}, multiple_pk{};
+        Pos multiple_pk_pos{};   // H-R4: the second PRIMARY KEY's
         std::vector<FkDef> fkeys;
         int last{};   // 1: a key (last_key), 2: the last check, 3: the last foreign key
         size_t last_key{};
 
-        void key(bool primary, std::vector<std::string> cols, std::string name)
+        void key(bool primary, std::vector<std::string> cols, std::string name, Pos at = {})
         {
             if (primary) {
+                if (has_pk && !multiple_pk) multiple_pk_pos = at;
                 multiple_pk |= has_pk;
                 keys.insert(keys.begin(), std::move(cols));
                 key_names.insert(key_names.begin(), std::move(name));
@@ -2276,7 +3332,7 @@ private:
             }
         }
         switch (code_of(c)) {
-        case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}); break;
+        case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}, pos(c)); break;
         case T::UNIQUE_KEY: cs.key(false, names(get(c, T::COLS)), {}); break;
         case T::CHECK: cs.check(expr(get(c, T::VALUE)), {}); break;
         case T::FOREIGN_KEY: {
@@ -2579,6 +3635,13 @@ private:
         return lower(text_of(get(n, T::OP))) == "always" ? 'a' : 'd';
     }
 
+    // G15: a collation's name as written, a qualified one's "schema.name".
+    std::string collation_text(AnyVal c)
+    {
+        if (code_of(c) == T::QNAME) return ident(get(c, T::SCHEMA)) + "." + ident(get(c, T::NAME));
+        return ident(c);
+    }
+
     ColumnDef column(Constraints& cs, AnyVal n, std::string_view table)
     {
         ColumnDef c;
@@ -2606,9 +3669,16 @@ private:
                 has_default = true;
             }
             if (code == T::NOT_NULL) c.not_null = true;
+            if (code == T::COLL_CLAUSE) {
+                if (!c.type.collation.empty()) {
+                    lowering_error("42601", "multiple COLLATE clauses not allowed", pos(k));
+                }
+                c.type.collation = collation_text(get(k, T::NAME));
+                c.type.coll_pos = pos(k);
+            }
             if (code == T::PRIMARY_KEY) {
                 c.primary = true;
-                cs.key(true, {c.name}, std::move(cname));
+                cs.key(true, {c.name}, std::move(cname), pos(k));
             }
             if (code == T::UNIQUE_KEY) {
                 c.unique = true;
@@ -2619,6 +3689,31 @@ private:
             if (code == T::REFERENCES) {
                 cs.fkeys.push_back(foreign_key(k, {c.name}, std::move(cname), false));
                 cs.last = 3;
+            }
+            if (code == T::GENERATED_COL) {
+                // G4: gram.y's checks of the column's clauses.
+                if (c.generated) {
+                    lowering_error("42601", std::format("multiple generation clauses specified for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                if (has_default) {
+                    lowering_error("42601", std::format("both default and generation expression specified for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                if (c.identity) {
+                    lowering_error("42601", std::format("both identity and generation expression specified for column \"{}\" of table \"{}\"",
+                                                        c.name, table), pos(k));
+                }
+                c.generated = expr(get(k, T::VALUE));
+                c.gen_kind = has(k, T::OP) && lower(text_of(get(k, T::OP))) == "stored" ? 's' : 'v';
+            }
+            if (code == T::DEFAULT_VALUE && c.generated) {
+                lowering_error("42601", std::format("both default and generation expression specified for column \"{}\" of table \"{}\"",
+                                                    c.name, table), pos(k));
+            }
+            if (code == T::IDENTITY_COL && c.generated) {
+                lowering_error("42601", std::format("both identity and generation expression specified for column \"{}\" of table \"{}\"",
+                                                    c.name, table), pos(k));
             }
             if ((code == T::IDENTITY_COL && has_default) || (code == T::DEFAULT_VALUE && c.identity)) {
                 lowering_error("42601", std::format("both default and identity specified for column \"{}\" of table \"{}\"",
@@ -2645,6 +3740,10 @@ private:
         std::tie(s->schema, s->name) = qname(get(n, T::NAME));
         s->if_not_exists = has(n, T::IF_EXISTS);
         s->temp = has(n, T::KIND);
+        if (s->temp && lower(text_of(get(n, T::KIND))) == "unlogged") {   // H-R8
+            s->temp = false;
+            s->unlogged = true;
+        }
         s->name_pos = pos(get(n, T::NAME));
         AnyVal body = get(n, T::BODY);
         // ON COMMIT: after the columns, before AS query.
@@ -2653,9 +3752,18 @@ private:
             const auto w = lower(text_of(get(get(at, T::OP), T::VALUE)));
             s->on_commit = w == "preserve" ? 'p' : w == "delete" ? 'd' : 'x';
         }
+        rel_options(*s, get(n, T::WITH));
         if (code_of(body) == T::TABLE_AS) {
+            rel_options(*s, get(body, T::WITH));
             s->names = names(get(body, T::COLS));
-            s->query = query(get(body, T::QUERY));
+            if (has(body, T::NAME)) {   // G13: AS EXECUTE name(args)
+                s->exec_name = ident(get(body, T::NAME));
+                if (has(body, T::ARGS)) s->args = exprs(get(body, T::ARGS));
+            }
+            else {
+                s->query = query(get(body, T::QUERY));
+            }
+            s->no_data = has(body, T::VALUE) && lower(text_of(get(get(body, T::VALUE), T::VALUE))) == "no";
             return s;
         }
         Constraints cs;
@@ -2674,8 +3782,8 @@ private:
                     const std::string what = lower(code_of(w) == T::WORD ? std::string(text_of(get(w, T::VALUE))) : ident(w));
                     static const std::pair<std::string_view, uint32_t> words[] = {
                         {"defaults", LikeDefaults}, {"constraints", LikeConstraints}, {"indexes", LikeIndexes},
-                        {"all", LikeDefaults | LikeConstraints | LikeIndexes | LikeIdentity}, {"comments", 0}, {"compression", 0},
-                        {"generated", 0}, {"identity", LikeIdentity}, {"statistics", 0}, {"storage", 0}};
+                        {"all", LikeDefaults | LikeConstraints | LikeIndexes | LikeIdentity | LikeGenerated}, {"comments", 0}, {"compression", 0},
+                        {"generated", LikeGenerated}, {"identity", LikeIdentity}, {"statistics", 0}, {"storage", 0}};
                     const auto* f = std::ranges::find_if(words, [&](const auto& x) { return x.first == what; });
                     if ((!inc && !exc) || f == std::end(words)) {
                         if (l.bad_option.empty()) {
@@ -2725,6 +3833,7 @@ private:
         s->checks = std::move(cs.checks);
         s->has_pk = cs.has_pk;
         s->multiple_pk = cs.multiple_pk;
+        s->multiple_pk_pos = cs.multiple_pk_pos;
         return s;
     }
 

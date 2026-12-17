@@ -176,7 +176,7 @@ TEST_CASE("snapshot review R2: savepoints, DDL and a sequence's state", "[sql][r
     REQUIRE(db);
     // DDL rolled back to a savepoint: the memory store's (an OLTP store's
     // savepoints undo rows, not the catalog: 0A000, its own test).
-    if (db->store_kind() == StoreKind::oltp) return;
+    if (db->store_kind() != StoreKind::memory) return;   // oltp.sql, swmr.sql: DDL is not rolled back to a savepoint
     exec(*db, "CREATE SEQUENCE s");
     exec(*db, "BEGIN");
     CHECK(rows(*db, "SELECT nextval('s')") == std::vector<std::string>{"1"});

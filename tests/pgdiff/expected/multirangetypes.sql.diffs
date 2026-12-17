@@ -1,0 +1,7 @@
+# multirangetypes.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G14;
+# src/test/regress/sql/multirangetypes.sql as it is).
+391   # a GiST index: out of scope (separate work) - D
+566   # a type's USAGE privilege is not checked where a column is declared of it - D
+568   # test2 was made (566), so the type has a dependent - D
+570   # test2 and the type were not dropped (566, 568) - D
+617   # ALTER TYPE ... ADD ATTRIBUTE is not supported (G3c composites are made whole) - D

@@ -1,0 +1,2 @@
+# indexes_g10.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G10).
+9    # pg_index.indkey and indoption: int2vector's text ("0 0") is an int2[]'s here ({0,0}) - D

@@ -103,6 +103,12 @@ MSQL_API const char* msql_stmt_sqlstate(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API int msql_stmt_error_position(const msql_stmt* st) MSQL_NOEXCEPT;
 MSQL_API const char* msql_errdetail(const msql_db* db) MSQL_NOEXCEPT;
 MSQL_API const char* msql_stmt_errdetail(const msql_stmt* st) MSQL_NOEXCEPT;
+/* A field of the last error, by PostgreSQL's ErrorResponse letter (libpq's
+ * PQresultErrorField): 'C' SQLSTATE, 'M' message, 'D' detail, 'H' hint,
+ * 'W' context, 's' schema, 't' table, 'c' column, 'd' data type, 'n'
+ * constraint name (F14); "" when none. */
+MSQL_API const char* msql_errfield(const msql_db* db, char field) MSQL_NOEXCEPT;
+MSQL_API const char* msql_stmt_errfield(const msql_stmt* st, char field) MSQL_NOEXCEPT;
 
 /* Parameters, 1-based ($1.. or ?). A value is cast to the type the statement
  * infers for the parameter; text goes through that type's input function.

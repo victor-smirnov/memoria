@@ -14,6 +14,8 @@
 
 #include "rows.hpp"
 
+#include <memoria/sql/collation.hpp>
+
 #include <logos/writ/arena_string.hpp>
 #include <logos/writ/document.hpp>
 #include <logos/writ/object_array.hpp>
@@ -90,9 +92,48 @@ uint64_t hash_values(RowRef r) noexcept
     return h;
 }
 
+uint64_t hash_values(RowRef r, std::span<const uint16_t> colls) noexcept
+{
+    if (colls.empty()) return hash_values(r);
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    std::string key;
+    for (size_t c = 0; c < r.size(); c++) {
+        const Value& v = r[c];
+        uint64_t x;
+        if (v.null) x = 0x51ull;
+        else if (c < colls.size() && colls[c] && is_string(v.type)) {
+            key.clear();
+            std::string_view text = v.s;
+            if (v.type == TypeId::bpchar) {
+                while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+            }
+            collate_sort_key(colls[c], text, key);
+            x = hash(Value::of_text(TypeId::bytea, key));
+        }
+        else x = hash(v);
+        h = (h ^ x) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+std::vector<uint16_t> nondet_colls(std::span<const SqlType> types)
+{
+    std::vector<uint16_t> r;
+    for (size_t c = 0; c < types.size(); c++) {
+        if (types[c].coll == 0) [[likely]] continue;   // the default's: bytes'
+        if (collate_nondeterministic(types[c].coll) && kind_of(types[c].id) == RowLayout::Kind::string
+            && types[c].id != TypeId::array && types[c].id != TypeId::record) {
+            r.resize(types.size());
+            r[c] = types[c].coll;
+        }
+    }
+    return r;
+}
+
 // ---- RowLayout
 
-RowLayout::RowLayout(std::span<const SqlType> t): types(t.begin(), t.end())
+RowLayout::RowLayout(std::span<const SqlType> t): types(t.begin(), t.end()), nondet(nondet_colls(t))
 {
     null_words = uint32_t((types.size() + 63) / 64);
     uint32_t at = null_words;
@@ -100,7 +141,9 @@ RowLayout::RowLayout(std::span<const SqlType> t): types(t.begin(), t.end())
         const Kind k = kind_of(ty.id);
         kinds.push_back(k);
         bytes_order.push_back(k == Kind::string && ty.id != TypeId::bpchar && ty.id != TypeId::array &&
-                              ty.id != TypeId::record && ty.id != TypeId::jsonb && !is_reg(ty.id));
+                              ty.id != TypeId::record && ty.id != TypeId::jsonb && !is_reg(ty.id) &&
+                              ty.id != TypeId::range && ty.id != TypeId::multirange &&
+                              (ty.coll == 0 || ty.coll == CollIndeterminate || collation_desc(ty.coll).bytes_order()));
         slot.push_back(at);
         at += k == Kind::numeric ? 3 : 1;
         strings += k == Kind::string;
@@ -366,7 +409,7 @@ Rows::CellOrder Rows::order(size_t a, size_t b, size_t c) const noexcept
             break;
         default: break;
     }
-    return {0, compare(cell_of(ba, wa, c), cell_of(bb, wb, c))};
+    return {0, compare(cell_of(ba, wa, c), cell_of(bb, wb, c), layout_.types[c].coll)};   // G15: a string's by its collation
 }
 
 bool Rows::same_as(size_t i, size_t from, RowRef key) const noexcept
@@ -374,7 +417,13 @@ bool Rows::same_as(size_t i, size_t from, RowRef key) const noexcept
     const Batch& b = batch(i);
     const uint64_t* w = words(i);
     for (size_t c = 0; c < key.size(); c++) {
-        if (!same(cell_of(b, w, from + c), key[c])) return false;
+        const Value v = cell_of(b, w, from + c);
+        if (!layout_.nondet.empty() && from + c < layout_.nondet.size() && layout_.nondet[from + c]) [[unlikely]] {
+            // G15b: equal under the collation
+            if (v.null || key[c].null ? v.null != key[c].null : compare(v, key[c], layout_.nondet[from + c]) != 0) return false;
+            continue;
+        }
+        if (!same(v, key[c])) return false;
     }
     return true;
 }
@@ -453,7 +502,7 @@ void RowIndex::clear() noexcept
 int64_t RowSet::find(RowRef r) const noexcept
 {
     int64_t found = -1;
-    index_.each(hash_values(r), [&](uint32_t row) {
+    index_.each(hash(r), [&](uint32_t row) {
         if (rows_.same_as(row, 0, r)) {
             found = row;
             return false;
@@ -465,7 +514,7 @@ int64_t RowSet::find(RowRef r) const noexcept
 
 Expected<std::pair<uint32_t, bool>> RowSet::find_or_insert(RowRef r)
 {
-    const uint64_t h = hash_values(r);
+    const uint64_t h = hash(r);
     int64_t found = -1;
     index_.each(h, [&](uint32_t row) {
         if (rows_.same_as(row, 0, r)) {

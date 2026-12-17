@@ -20,6 +20,7 @@ HashedSpill::HashedSpill(std::span<const SqlType> types, Ctx& ctx): ctx_(&ctx)
 {
     types_.push_back(SqlType{TypeId::int8});
     types_.insert(types_.end(), types.begin(), types.end());
+    colls_ = nondet_colls(types);
     sort_.emplace(types_, std::vector<ExternalSort::Key>{{0, false, false}}, ctx,
                   ctx.work_mem > 0 ? ctx.work_mem : int64_t(64) << 20);
     codec_ = RowCodec(types_);
@@ -28,7 +29,7 @@ HashedSpill::HashedSpill(std::span<const SqlType> types, Ctx& ctx): ctx_(&ctx)
 
 Expected<void> HashedSpill::add(RowRef r)
 {
-    const Value h = Value::of_int(TypeId::int8, int64_t(hash_values(r)));
+    const Value h = Value::of_int(TypeId::int8, int64_t(hash_values(r, colls_)));
     LOGOS_TRY_VOID(sort_->append(RowRef(&h, 1), r));
     size_++;
     return {};
@@ -91,7 +92,7 @@ Expected<void> HashedSpill::seal()
 Expected<bool> HashedSpill::contains(RowRef r)
 {
     if (pieces_.empty()) return false;
-    const uint64_t uh = hash_values(r);
+    const uint64_t uh = hash_values(r, colls_);
     if (!maybe(uh)) return false;
     const int64_t h = int64_t(uh);
     // The last piece whose first hash is h or less: the only one with h's rows.
@@ -109,7 +110,10 @@ Expected<bool> HashedSpill::contains(RowRef r)
         if (row_[0].i > h) return false;
         codec_.decode(b, row_);
         bool eq = true;
-        for (size_t i = 0; i < r.size() && eq; i++) eq = same(row_[i + 1], r[i]);
+        for (size_t i = 0; i < r.size() && eq; i++) {
+            eq = i < colls_.size() && colls_[i] && !r[i].null && !row_[i + 1].null ? compare(row_[i + 1], r[i], colls_[i]) == 0
+                                                                                  : same(row_[i + 1], r[i]);
+        }
         if (eq) return true;
     }
 }

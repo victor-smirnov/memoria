@@ -187,7 +187,9 @@ TEST_CASE("polymorphic functions: the errors' messages", "[sql][fn][poly]")
           == "0A000: variable \"v\" has pseudo-type anyelement\nCONTEXT: compilation of PL/pgSQL function \"r\" near line 1");
     CHECK(error_of(db, "CREATE FUNCTION r(a \"any\") RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
           == "0A000: PL/pgSQL functions cannot accept type \"any\"");
-    CHECK(error_of(db, "CREATE FUNCTION r(a anyrange) RETURNS int LANGUAGE sql AS 'SELECT 1'").starts_with("0A000: type anyrange is not supported"));
+    // G14: anyrange is taken; its result needs a range's input.
+    CHECK(error_of(db, "CREATE FUNCTION r(a anyelement) RETURNS anyrange LANGUAGE sql AS 'SELECT NULL'")
+          == "42P13: cannot determine result data type\nDETAIL: A result of type anyrange requires at least one input of type anyrange or anymultirange.");
     CHECK(error_of(db, "CREATE FUNCTION r(a anyelement) RETURNS anyelement RETURN a")
           == "42P13: SQL function with unquoted function body cannot have polymorphic arguments");
 }

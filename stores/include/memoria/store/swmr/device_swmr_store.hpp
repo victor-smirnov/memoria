@@ -33,4 +33,10 @@ SharedPtr<ISWMRStore<CoreApiProfile>> open_device_swmr_store(
     store::BlockDevicePtr device, SWMRProfileKind kind, bool inspect = false
 );
 
+// With the open's options of `params`: inspect(), rollback_last_consistency_point(),
+// resolve_in_doubt() (CL2, docs/msqld-cluster-design.md).
+SharedPtr<ISWMRStore<CoreApiProfile>> open_device_swmr_store(
+    store::BlockDevicePtr device, SWMRProfileKind kind, const SWMRParams& params
+);
+
 }

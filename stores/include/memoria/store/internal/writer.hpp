@@ -48,6 +48,13 @@ auto branch(Snapshot& snapshot) { return WriterAccess::branch(snapshot); }
 template <typename Ptr>
 void prepare(Ptr&& writer, ConsistencyPoint cp = ConsistencyPoint::AUTO) { WriterAccess::prepare(writer, cp); }
 
+// CL2 (docs/msqld-cluster-design.md): a two-phase prepare, `mark` the
+// transaction's ID (not null). The writer's parent must be the store's last
+// consistency point (CONFLICT otherwise); its commit then publishes it, and a
+// crash before leaves it in doubt: the next open asks SWMRParams::resolve_in_doubt().
+template <typename Ptr>
+void prepare_two_phase(Ptr&& writer, const UUID& mark) { WriterAccess::prepare_two_phase(writer, mark); }
+
 template <typename Ptr>
 void commit(Ptr&& writer, ConsistencyPoint cp = ConsistencyPoint::AUTO) { WriterAccess::commit(writer, cp); }
 

@@ -85,6 +85,13 @@ void footer(const ResultSet& rs, const PrintOptions& o, std::ostream& out)
 void aligned(const ResultSet& rs, const PrintOptions& o, std::ostream& out)
 {
     const size_t nc = rs.names.size();
+    if (nc == 0) {
+        // No columns (G2: `SELECT FROM t`): psql's "--", no lines of the rows.
+        if (!o.tuples_only) out << "--\n";
+        footer(rs, o, out);
+        out << "\n";
+        return;
+    }
     std::vector<size_t> w(nc, 0);
     std::vector<bool> right(nc);
     for (size_t c = 0; c < nc; c++) {

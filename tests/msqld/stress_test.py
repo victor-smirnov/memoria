@@ -48,7 +48,7 @@ Client, rows_of = _ns["Client"], _ns["rows_of"]
 shutil.rmtree(WORK, ignore_errors=True)
 os.makedirs(WORK)
 env = dict(os.environ, TMPDIR=WORK, TSAN_OPTIONS="halt_on_error=0 exitcode=66")
-server = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", "--data", os.path.join(WORK, "data"), "--threads", "6", "--cache-budget", "64"],
+server = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--data", os.path.join(WORK, "data"), "--threads", "6", "--cache-budget", "64"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 port = int(server.stdout.readline().split("127.0.0.1:")[1].split(",")[0])
 

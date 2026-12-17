@@ -26,7 +26,7 @@ import subprocess
 import sys
 
 msqld, psql, script, expected = sys.argv[1:5]
-p = subprocess.Popen([msqld, "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+p = subprocess.Popen([msqld, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 line = p.stdout.readline()
 port = line.split("127.0.0.1:")[1].split(",")[0]
 try:

@@ -334,3 +334,17 @@ function's DML at COMMIT).
 - K-R3 (2026-12-15): a key on a unique index without a constraint has NULL
   unique_constraint_* in information_schema and the index's conindid; DROP SCHEMA's
   dependents (DETAIL, HINT, the CASCADE NOTICE) in findDependentObjects' order.
+
+## 12. session_replication_role (2026-12-17)
+
+PostgreSQL's RI triggers are ENABLE ORIGIN: with `session_replication_role = replica`
+a statement's foreign keys are neither checked (the child's side, the parent's NO ACTION
+and RESTRICT) nor acted on (CASCADE, SET NULL, SET DEFAULT). The engine does the same:
+`fk_check_children` (not its validation of ADD CONSTRAINT and VALIDATE, `now`) and
+`fk_check_parent` return at once when the session's `Session::replica_role()` is true. A
+deferred check queued before the setting changed is still checked at COMMIT (the queue
+is the trigger's event, made at the statement); TRUNCATE's refusal of a referenced table
+is not a trigger and stays. Found by a CRM test harness whose reset deletes the written
+tables in any order this way (a superuser's). Cost: one lookup of the setting in the
+session's map per statement over a table with keys, none for another; no probe run.
+Test: `tests/pgdiff/inputs/fk_replica.sql` (equal to PostgreSQL 19).

@@ -26,6 +26,7 @@
 
 #include <memoria/sql/value.hpp>
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,5 +57,20 @@ struct RecordField {
 int32_t record_shape(std::span<const RecordField> fields);
 // Its fields; empty for -1.
 std::span<const RecordField> record_shape_fields(int32_t id);
+
+// G3c (docs/sql-pg-gaps-design.md): a composite type's shape names the type:
+// its OIDs and its name as format_type shows it. Two types of the same fields
+// are two shapes. An anonymous shape's name is null.
+struct RecordName {
+    uint32_t oid{};
+    uint32_t array_oid{};
+    std::string name;
+};
+int32_t record_shape(std::span<const RecordField> fields, const RecordName& name);
+const RecordName* record_shape_name(int32_t id);
+
+// PostgreSQL's record_in: "(a,,"b c")" as its fields' texts (an empty unquoted
+// field: NULL); an error (22P02 malformed record literal) when it is not one.
+Expected<std::vector<std::optional<std::string>>> parse_record_text(std::string_view text);
 
 }

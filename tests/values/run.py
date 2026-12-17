@@ -148,7 +148,7 @@ class PostgreSQL:
 
 
 def against_msqld(name, cmd):
-    p = subprocess.Popen([ARGS.msqld, "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([ARGS.msqld, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         port = p.stdout.readline().split("127.0.0.1:")[1].split(",")[0]
         return run(name, cmd, ("127.0.0.1", port, "tester", "app", "msqld"))

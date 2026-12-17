@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memoria/store/swmr/common/swmr_store_snapshot_base.hpp>
 #include <memoria/store/swmr/common/allocation_pool.hpp>
 #include <memoria/store/swmr/common/swmr_store_counters.hpp>
@@ -194,6 +195,8 @@ protected:
     // it appended, the blocks are still used by the head.
     size_t head_cp_deallocations_at_start_{};
     CDescrPtr consistency_point_snapshot_descriptor_{};
+    // CC1: this writer holds flush_head() off (its prepare to its end).
+    bool preparing_set_{};
 
 
     // FAILED: an update failed and may have left trees updated halfway.
@@ -233,6 +236,7 @@ protected:
     AllocationPoolT pool_checkpoint_{0};
 
     bool do_consistency_point_{false};
+    UUID two_phase_mark_;   // CL2: a two-phase prepare's transaction (null: none)
 
 
     using CountersT = ska::flat_hash_map<BlockID, RWCounter>;
@@ -347,7 +351,8 @@ public:
     size_t evc_released() const {return evc_released_;}
     ArenaBuffer<AllocationMetadataT>& evc_young_queued() {return evc_young_queued_;}
     size_t evc_young_released() const {return evc_young_released_;}
-    // The consistency point the young blocks were born after.
+    // The consistency point the young blocks were born after (CC1: the last
+    // one at the prepare, follow_consistency_point()).
     uint64_t young_after() const {
         return consistency_point_snapshot_descriptor_ ? consistency_point_snapshot_descriptor_->sequence_id() : 0;
     }
@@ -1557,6 +1562,28 @@ public:
     // The writer's end, write()'s (docs/write-transactions.md).
     void commit_writer(ConsistencyPoint cp) override { commit(cp); }
     void prepare_writer(ConsistencyPoint cp) override { prepare(cp); }
+
+    // CL2 (docs/msqld-cluster-design.md): a consistency point over the last
+    // one (an abort, rollback_last_consistency_point(), loses nothing but
+    // this transaction), its header marked.
+    void prepare_writer_two_phase(const UUID& mark) override
+    {
+        if (MMA_UNLIKELY(mark.is_null())) {
+            throw_error(make_error(ErrorCode::INVALID_ARGUMENT, "A two-phase prepare needs a transaction's mark"));
+        }
+        // CC1: the parent made a consistency point since the begin.
+        if (auto cp = store_->last_consistency_point()) {
+            consistency_point_snapshot_descriptor_ = cp;
+        }
+        if (MMA_UNLIKELY(!consistency_point_snapshot_descriptor_ ||
+                         consistency_point_snapshot_descriptor_->snapshot_id() != parent_snapshot_id_)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "Snapshot {} can't be prepared in two phases: its parent is not the store's last consistency point "
+                "(flush the store before the writer begins)", snapshot_id()));
+        }
+        two_phase_mark_ = mark;
+        prepare(ConsistencyPoint::YES);
+    }
     void rollback_writer() override { rollback(); }
     void adopt_writer() override { adopt_writer_lock(); }
 
@@ -1579,10 +1606,18 @@ public:
         }
         store_->check_if_open();
 
+        // CC1: a flush_head() running ends first; none starts until this
+        // writer's commit or rollback.
+        if (!preparing_set_) {
+            store_->begin_preparing();
+            preparing_set_ = true;
+        }
+
         // A failure in the middle of prepare() leaves the snapshot's trees
         // updated halfway, and prepare() can't be repeated.
         try {
             FlagScope preparing(preparing_);
+            follow_consistency_point();
             prepare_active_snapshot(cp);
         }
         catch (...) {
@@ -1790,6 +1825,48 @@ private:
         });
     }
 
+    // CC1 (docs/msqld-concurrency-design.md): a consistency point of the
+    // head made since the begin (flush_head()) is the last one: the
+    // thresholds count from it, and this snapshot's superblock takes the
+    // next sequence (its header slot the other one), not the one copied
+    // from the head at the begin. The blocks queued as young before it
+    // (born after the old point) are reached by the new one: they wait in
+    // the eviction queue as the others (O7's young entries are blocks no
+    // durable header reaches). In COUNTERS mode no point is made outside a
+    // commit: nothing changes.
+    void follow_consistency_point()
+    {
+        if (!queue_mode_) {
+            return;
+        }
+        if (auto cp = store_->last_consistency_point(); cp && cp != consistency_point_snapshot_descriptor_) {
+            consistency_point_snapshot_descriptor_ = cp;
+            ArenaBuffer<AllocationMetadataT> young;
+            for (const auto& alc: evc_young_queued_.span()) {
+                if (store_->born_since_cp(alc)) {
+                    young.push_back(alc);
+                }
+                else {
+                    evc_queued_.push_back(alc);
+                }
+            }
+            evc_young_queued_ = std::move(young);
+        }
+        auto sb = get_superblock();
+        const auto last = store_->last_cp_sequence();
+        if (sb->consistency_point_sequence_id() < last) {
+            sb->set_consistency_point_sequence_id(last);
+        }
+    }
+
+    void end_preparing() noexcept
+    {
+        if (preparing_set_) {
+            preparing_set_ = false;
+            store_->end_preparing();
+        }
+    }
+
     void prepare_active_snapshot(ConsistencyPoint cp)
     {
         {
@@ -1849,6 +1926,13 @@ private:
             meta.set_superblock_file_pos(sb_file_pos);
             meta.set_transient(is_transient());
             meta.set_system_snapshot(is_system_snapshot());
+            // Its commit's time (BR3: a point's committed_at, retention).
+            {
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                const uint64_t ts = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+                meta.set_timestamp(ts);
+                snapshot_descriptor_->set_timestamp(ts);
+            }
 
             if (parent_snapshot_id_) {
                 meta.set_parent_snapshot_id(parent_snapshot_id_);
@@ -1953,6 +2037,10 @@ private:
 
             // M1 (docs/merkle-design.md 2.5): the trees are final; their made
             // nodes are sealed bottom up and the roots' seals recorded.
+            // CL2: a two-phase prepare's header names its transaction.
+            if (two_phase_mark_.is_set()) {
+                sb->set_prepared_mark(two_phase_mark_);
+            }
             seal_snapshot(sb.get());
 
             // From here a consistency point's header may reach its slot, even
@@ -2019,6 +2107,7 @@ public:
         [&]() noexcept {
             store_->commit_dead_block_ids(dead_ids_swept_, std::move(dead_ids_freed_));
             publish_placements();
+            end_preparing();
         }();
     }
 
@@ -2077,9 +2166,11 @@ public:
                 "the header of rolled-back snapshot {} could not be invalidated ({}); open the store again",
                 Base::snapshot_descriptor_->snapshot_id(), ex.what()));
             store_->do_rollback(Base::snapshot_descriptor_);
+            end_preparing();
             throw;
         }
         store_->do_rollback(Base::snapshot_descriptor_);
+        end_preparing();
     }
 
     // True while the snapshot holds the writer lock: until it is
@@ -2667,6 +2758,10 @@ public:
 
     bool is_system_snapshot()  {
         return snapshot_descriptor_->is_system_snapshot();
+    }
+
+    uint64_t sequence_id() {
+        return uint64_t(snapshot_descriptor_->sequence_id());
     }
 
 

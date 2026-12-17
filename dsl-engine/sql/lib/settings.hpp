@@ -52,6 +52,8 @@ struct ParamDef {
 
 // By name ignoring case; nothing for an unknown one.
 const ParamDef* find_param(std::string_view name);
+// G16: a custom option ("class.name") SET makes; nothing for a name not one.
+const ParamDef* custom_param(std::string_view name);
 // A read-only parameter's value: the server's (set_server_default) or its
 // built-in one. Set before the server's sessions run, read after.
 std::string_view param_default(const ParamDef& p);

@@ -90,6 +90,14 @@ SharedPtr<ISWMRStore<ApiProfileT>> open_lite_device_swmr_store(store::BlockDevic
     return ptr;
 }
 
+SharedPtr<ISWMRStore<ApiProfileT>> open_lite_device_swmr_store(store::BlockDevicePtr device, const SWMRParams& params)
+{
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(std::move(device), params.is_inspection());
+    ptr->set_open_options(params);
+    ptr->do_open_store();
+    return ptr;
+}
+
 }
 
 bool is_lite_raw_swmr_store(Span<uint8_t> buffer) {

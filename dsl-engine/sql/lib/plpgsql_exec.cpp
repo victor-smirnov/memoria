@@ -85,6 +85,8 @@ struct Var {
     Value v;
     std::unique_ptr<TextPool> pool;   // made for a value with bytes
     const Decl* cursor{};             // F6: a bound cursor's declaration
+    BExprP dcheck;                    // G3b: a domain's constraints over a row of the value (null: none)
+    std::shared_ptr<TextPool> dcheck_pool;   // its constants' texts
 
     // The value kept: its bytes in the variable's pool (none needed for an integer's).
     void keep(const Value& v)
@@ -99,77 +101,6 @@ struct Var {
     }
 };
 
-// F5: a trigger function's TG_ARGV counts from 0 (PostgreSQL's array of lower
-// bound 0); the engine's arrays from 1: `tg_argv[i]` read as `tg_argv[(i)+1]`
-// (its slices' bounds too), outside strings, quoted names and comments.
-std::string argv_shifted(const std::string& sql)
-{
-    static constexpr std::string_view word = "tg_argv";
-    auto ident = [](char c) { return std::isalnum(uint8_t(c)) || c == '_' || c == '$'; };
-    std::string r;
-    size_t i = 0;
-    const size_t n = sql.size();
-    while (i < n) {
-        const char c = sql[i];
-        if (c == '\'' || c == '"') {
-            const size_t e = sql.find(c, i + 1);
-            const size_t to = e == std::string::npos ? n : e + 1;
-            r.append(sql, i, to - i);
-            i = to;
-            continue;
-        }
-        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
-            const size_t e = sql.find('\n', i);
-            const size_t to = e == std::string::npos ? n : e;
-            r.append(sql, i, to - i);
-            i = to;
-            continue;
-        }
-        const bool start = (i == 0 || (!ident(sql[i - 1]) && sql[i - 1] != '.')) && n - i >= word.size();
-        bool hit = start;
-        for (size_t k = 0; hit && k < word.size(); k++) hit = std::tolower(uint8_t(sql[i + k])) == word[k];
-        if (hit && i + word.size() < n && ident(sql[i + word.size()])) hit = false;
-        size_t j = i + word.size();
-        while (hit && j < n && std::isspace(uint8_t(sql[j]))) j++;
-        if (!hit || j >= n || sql[j] != '[') {
-            r += c;
-            i++;
-            continue;
-        }
-        // The subscript's text to its matching ']'; a slice's ':' at its depth.
-        size_t depth = 0, k = j + 1, colon = std::string::npos;
-        for (; k < n; k++) {
-            const char x = sql[k];
-            if (x == '\'' || x == '"') {
-                const size_t e = sql.find(x, k + 1);
-                if (e == std::string::npos) break;
-                k = e;
-                continue;
-            }
-            if (x == '[' || x == '(') depth++;
-            else if ((x == ']' || x == ')') && depth > 0) depth--;
-            else if (x == ']') break;
-            else if (x == ':' && depth == 0 && colon == std::string::npos && !(k + 1 < n && sql[k + 1] == ':') && !(sql[k - 1] == ':')) colon = k;
-        }
-        if (k >= n) {
-            r.append(sql, i, n - i);
-            break;
-        }
-        auto bound = [](std::string_view b) {
-            std::string_view t = b;
-            while (!t.empty() && std::isspace(uint8_t(t.front()))) t.remove_prefix(1);
-            return t.empty() ? std::string() : "(" + std::string(b) + ")+1";
-        };
-        r.append(sql, i, j - i);
-        r += '[';
-        r += argv_shifted(colon == std::string::npos ? bound(std::string_view(sql).substr(j + 1, k - j - 1))
-                                                    : bound(std::string_view(sql).substr(j + 1, colon - j - 1)) + ":"
-                                                      + bound(std::string_view(sql).substr(colon + 1, k - colon - 1)));
-        r += ']';
-        i = k + 1;
-    }
-    return r;
-}
 
 // A nested statement of one SQL part, its parameters' types when prepared.
 struct Compiled {
@@ -187,6 +118,10 @@ struct Compiled {
 struct Cache {
     std::unordered_map<const void*, Compiled> parts;
     bool busy{};
+    // The body compiled: the key is its address, which a body made after
+    // this one's end can have again (CREATE OR REPLACE: the old parts were
+    // run for the new code); expired or another: the parts dropped.
+    std::weak_ptr<const plpgsql::Function> body;
 };
 
 enum class Flow : uint8_t { normal, exit, continue_, return_ };
@@ -383,6 +318,17 @@ struct Exec {
     Expected<void> assign(Var& x, const Value& v, const SqlType* shape = nullptr)
     {
         if (x.constant) return sql_error("22005", std::format("variable \"{}\" is declared CONSTANT", x.name));
+        if (x.dcheck) {
+            // G3b: a domain's: its constraints over the value of its base type.
+            TextPool tmp;
+            Value c = v;
+            if (!v.null && (v.type != x.type.id || x.type.id == TypeId::array)) {
+                LOGOS_TRY(c, cast(v, x.type, tmp, true));
+            }
+            const Value one[1] = {c};
+            LOGOS_TRY(auto ok, eval(*x.dcheck, RowRef(one), ctx));
+            (void)ok;
+        }
         // A value of its type with no bytes (an integer, a boolean, ...): kept as it is.
         if (!v.null && v.s.empty() && v.type == x.type.id && !x.record && x.type.id != TypeId::array && !is_string(v.type)) {
             x.v = v;
@@ -498,12 +444,7 @@ struct Exec {
             c.scoped = true;
         }
         if (!c.stmt || c.types != ts_buf || dynamic) {
-            if (trig && !dynamic) {
-                LOGOS_TRY(c.stmt, session.nested_prepare(argv_shifted(sql)));
-            }
-            else {
-                LOGOS_TRY(c.stmt, session.nested_prepare(sql));
-            }
+            LOGOS_TRY(c.stmt, session.nested_prepare(sql));
             c.types = ts_buf;
         }
         const ParamScope* sc = dynamic ? nullptr : &c.scope;
@@ -905,7 +846,7 @@ struct Exec {
         return {};
     }
 
-    Expected<SqlType> decl_type(const Decl& d, bool& record, bool& fixed)
+    Expected<SqlType> decl_type(const Decl& d, bool& record, bool& fixed, std::shared_ptr<const UserType>* domain = nullptr)
     {
         std::string t = d.type.sql;
         std::string low = t;
@@ -990,13 +931,14 @@ struct Exec {
             || stmts[0]->query->items[0].expr->kind != ast::EK::cast) {
             return sql_error("42704", std::format("type \"{}\" does not exist", t));
         }
+        if (domain) *domain = domain_named(stmts[0]->query->items[0].expr->type, &st);
         LOGOS_TRY(auto r, function_arg_type(stmts[0]->query->items[0].expr->type, [this](std::string_view schema, std::string_view name) -> std::optional<RowTypeRef> {
             const auto key = st.resolve(schema, name);
             if (key.empty()) return std::nullopt;
             auto tab = st.table(key);
             if (!tab) return std::nullopt;
             return RowTypeRef{tab, st.schema_name(tab->schema)};
-        }));
+        }, &st));
         if (r.first.id == TypeId::record) {
             record = true;
             fixed = r.second != 0 || r.first.mod >= 0;
@@ -1040,7 +982,8 @@ struct Exec {
         Var x;
         x.name = d.name;
         x.qual = label;
-        if (auto ty = decl_type(d, x.record, x.fixed); !ty) {
+        std::shared_ptr<const UserType> dom;
+        if (auto ty = decl_type(d, x.record, x.fixed, &dom); !ty) {
             // pl_comp.c resolves the types when it compiles the function.
             sealed = true;
             return Unexpected(with_context(std::move(ty.error()), std::format("compilation of PL/pgSQL function \"{}\" near line {}",
@@ -1048,6 +991,45 @@ struct Exec {
         }
         else {
             x.type = *ty;
+        }
+        if (collatable(x.type)) {
+            // G15: its COLLATE, else the function's input collation (pl_comp.c's
+            // plpgsql_build_variable: the parameters' collation).
+            if (!d.collation.empty()) {
+                auto c = collation_named(d.collation, &st);
+                if (!c) {
+                    sealed = true;
+                    return Unexpected(with_context(std::move(c.error()), std::format("compilation of PL/pgSQL function \"{}\" near line {}",
+                                                                                      fn ? fn->name : std::string("inline_code_block"), d.line)));
+                }
+                x.type.coll = *c;
+            }
+            else if (fn) {
+                for (const auto& a: fn->args) {
+                    if (a.mode != 'o' && collatable(a.type) && a.type.coll) {
+                        x.type.coll = a.type.coll;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (!d.collation.empty()) {
+            sealed = true;
+            return Unexpected(with_context(sql_error("42804", std::format("collations are not supported by type {}", type_name(x.type))).error(),
+                                           std::format("compilation of PL/pgSQL function \"{}\" near line {}",
+                                                       fn ? fn->name : std::string("inline_code_block"), d.line)));
+        }
+        if (dom) {
+            // G3b: a domain's variable: its constraints checked at each assignment.
+            std::vector<SqlType> pts;
+            x.dcheck_pool = std::make_shared<TextPool>();
+            Binder b(st, *x.dcheck_pool, pts);
+            auto col = std::make_shared<BExpr>();
+            col->kind = BK::column;
+            col->type = x.type;
+            col->index = 0;
+            col->key = "$dom";
+            LOGOS_TRY(x.dcheck, b.domain_checked(col, *dom));
         }
         x.not_null = d.not_null;
         if (x.record && x.fixed) {
@@ -1071,6 +1053,12 @@ struct Exec {
         }
         if (d.not_null) {
             return sql_error("22004", std::format("null value cannot be assigned to variable \"{}\" declared NOT NULL", d.name));
+        }
+        if (x.dcheck) {
+            // A domain's NOT NULL: its NULL refused at the declaration (PostgreSQL's).
+            const Value one[1] = {x.v};
+            LOGOS_TRY(auto ok, eval(*x.dcheck, RowRef(one), ctx));
+            (void)ok;
         }
         x.constant = d.constant;
         vars.push_back(std::move(x));
@@ -1269,6 +1257,7 @@ struct Exec {
     Expected<void> raise(const Stmt& s)
     {
         std::string state, message, detail, hint;
+        ErrorObject object;   // H-R4: USING COLUMN, CONSTRAINT, DATATYPE, TABLE, SCHEMA
         if (!s.condition.empty()) {
             if (s.condition.starts_with("SQLSTATE ")) {
                 state = s.condition.substr(9);
@@ -1297,6 +1286,12 @@ struct Exec {
             }
             else if (o.name == "detail") detail = text;
             else if (o.name == "hint") hint = text;
+            // H-R4: the error's object fields (exec_stmt_raise's).
+            else if (o.name == "column") object.column = text;
+            else if (o.name == "constraint") object.constraint = text;
+            else if (o.name == "datatype") object.datatype = text;
+            else if (o.name == "table") object.table = text;
+            else if (o.name == "schema") object.schema = text;
             else if (o.name == "errcode") {
                 if (!s.condition.empty()) return sql_error("42601", "RAISE option already specified: ERRCODE");
                 if (auto c = condition_state(text)) state = *c;
@@ -1311,14 +1306,18 @@ struct Exec {
                 const Error& e = handling.back();
                 // Its CONTEXT kept: the statements around add none (PostgreSQL's
                 // ReThrowError, the line of the error's own RAISE).
-                return sql_error_fields(sqlstate(e), sql_message(e), sql_detail(e), sql_hint(e), sql_context(e));
+                ErrorObject was{sql_error_object(e, 's'), sql_error_object(e, 't'), sql_error_object(e, 'c'), sql_error_object(e, 'n'),
+                                sql_error_object(e, 'd')};
+                auto again = sql_error_fields(sqlstate(e), sql_message(e), sql_detail(e), sql_hint(e), sql_context(e));
+                return Unexpected(with_object(std::move(again.error()), was));
             }
             return sql_error("0Z002", "RAISE without parameters cannot be used outside an exception handler");
         }
         if (s.level == "exception") {
             if (state.empty()) state = "P0001";
             if (message.empty()) message = state;
-            return sql_error_fields(state, message, detail, hint, "");
+            auto raised = sql_error_fields(state, message, detail, hint, "");
+            return Unexpected(with_object(std::move(raised.error()), object));
         }
         // A notice: its level's, shown by client_min_messages (the session's filter).
         std::string sev = s.level;
@@ -1410,85 +1409,51 @@ struct Exec {
         return {};
     }
 
-    // x[i] := v (one subscript): the array with element i set, NULLs between
-    // its end and i (PostgreSQL's array_set_element, lower bound 1).
+    // x[i][j]... := v, x[lo:hi]... := array (G12: assign_array's,
+    // PostgreSQL's array_set_element and array_set_slice).
     Expected<void> assign_element(const Stmt& s)
     {
-        if (s.subscripts.size() != 1) {
-            return sql_error("0A000", "assignment to an element of a multidimensional array is not supported");
-        }
         LOGOS_TRY(int k, target(s.target, s.pos));
         Var& x = vars[size_t(k)];
         if (x.type.id != TypeId::array) {
             return sql_error("42804", std::format("cannot subscript type {} because it does not support subscripting", type_name(x.type)));
         }
-        LOGOS_TRY(auto iv, value(s.subscripts[0]));
-        if (iv.null) return sql_error("22004", "array subscript in assignment must not be null");
         TextPool tmp;
-        LOGOS_TRY(auto ic, cast(iv, SqlType{TypeId::int4}, tmp, true));
+        const bool slice = std::ranges::any_of(s.uppers, [](const auto& t) { return !t.sql.empty(); });
+        std::vector<int64_t> lo, hi;
+        auto bound = [&](const auto& t) -> Expected<int64_t> {
+            if (t.sql.empty()) return ArrayNoBound;
+            LOGOS_TRY(auto bv, value(t));
+            if (bv.null) return sql_error("22004", "array subscript in assignment must not be null");
+            LOGOS_TRY(auto bc, cast(bv, SqlType{TypeId::int4}, tmp, true));
+            return bc.i;
+        };
+        for (size_t i = 0; i < s.subscripts.size(); i++) {
+            LOGOS_TRY(auto l, bound(s.subscripts[i]));
+            if (!slice && l == ArrayNoBound) return sql_error("22004", "array subscript in assignment must not be null");
+            lo.push_back(l);
+            if (slice) {
+                LOGOS_TRY(auto h, bound(s.uppers[i]));
+                hi.push_back(h);
+            }
+        }
         LOGOS_TRY(auto v, value_of(&s.expr, s.expr.sql, &s.assign_text));
-        const TypeId et = x.type.elem;
-        if (!s.uppers.empty() && !s.uppers[0].sql.empty()) {
-            // x[lo:hi] := array (K-R6; array_set_slice's, one dimension).
-            LOGOS_TRY(auto hv, value(s.uppers[0]));
-            if (hv.null) return sql_error("22004", "array subscript in assignment must not be null");
-            LOGOS_TRY(auto hc, cast(hv, SqlType{TypeId::int4}, tmp, true));
-            const int64_t lo = ic.i, hi = hc.i;
-            if (v.null) return {};   // PostgreSQL's: a NULL source leaves the array
-            if (v.type != TypeId::array) {
+        if (!v.null) {
+            if (slice) {
+                // A value not an array: by its text, PL/pgSQL's I/O coercion
+                // ("malformed array literal" for a scalar's).
+                if (v.type != TypeId::array) {
+                    LOGOS_TRY(v, cast(v, SqlType{TypeId::text}, tmp, true));
+                }
                 LOGOS_TRY(v, cast(v, x.type, tmp, true));
             }
-            if (lo > hi) return sql_error("2202E", "upper bound cannot be less than lower bound");
-            if (lo < 1) return sql_error("0A000", "array subscripts below 1 are not supported");
-            if (hi > 100000000) return sql_error("54000", "array size exceeds the maximum allowed");
-            std::vector<Value> src;
-            if (auto sv = ArrayView::of(v.s)) {
-                for (auto e: *sv) src.push_back(e);
-            }
-            if (int64_t(src.size()) < hi - lo + 1) return sql_error("2202E", "source array too small");
-            std::vector<Value> es;
-            if (!x.v.null) {
-                if (auto view = ArrayView::of(x.v.s)) {
-                    for (auto e: *view) es.push_back(e);
-                }
-            }
-            while (int64_t(es.size()) < hi) es.push_back(Value::null_of(et));
-            for (int64_t k = lo; k <= hi; k++) {
-                Value e = src[size_t(k - lo)];
-                if (!e.null && e.type != et) {
-                    LOGOS_TRY(e, cast(e, SqlType{et}, tmp, true));
-                }
-                es[size_t(k - 1)] = e.null ? Value::null_of(et) : e;
-            }
-            ArrayBuilder b(et);
-            for (const auto& e: es) b.push(e);
-            return assign(x, std::move(b).value(tmp));
-        }
-        if (!v.null && v.type != et) {
-            SqlType t{et};
-            LOGOS_TRY(v, cast(v, t, tmp, true));
-        }
-        std::vector<Value> es;
-        if (!x.v.null) {
-            auto view = ArrayView::of(x.v.s);
-            if (view) {
-                for (auto e: *view) es.push_back(e);
+            else if (v.type != x.type.elem || v.type == TypeId::array) {
+                LOGOS_TRY(v, cast(v, x.type.element(), tmp, true));
             }
         }
-        const int64_t i = ic.i;
-        if (i < 1 || i > int64_t(es.size()) + 100000000) {
-            if (es.empty() && i < 1) return sql_error("0A000", "array subscripts below 1 are not supported");
-            if (i < 1) return sql_error("0A000", "array subscripts below 1 are not supported");
-            return sql_error("54000", "array size exceeds the maximum allowed");
-        }
-        while (int64_t(es.size()) < i) es.push_back(Value::null_of(et));
-        es[size_t(i - 1)] = v.null ? Value::null_of(et) : v;
-        ArrayBuilder b(et);
-        for (const auto& e: es) b.push(e);
-        Value nv = std::move(b).value(tmp);
-        const bool was = x.constant;
-        (void)was;
-        return assign(x, nv);
+        LOGOS_TRY(auto r, assign_array(x.v, x.type.elem, slice, lo, hi, v));
+        if (!r) return {};
+        return assign(x, Value::of_text(TypeId::array, tmp.keep(std::move(*r))));
     }
 
     Expected<void> stmt(const Stmt& s)
@@ -1684,14 +1649,19 @@ struct Exec {
                 return {};
             }
             case Kind::foreach: {
-                if (s.slice != 0) return sql_error("0A000", "FOREACH ... SLICE is not supported yet (docs/sql-functions-design.md, F2)");
                 LOGOS_TRY(auto a, value(s.expr));
                 if (a.null) return sql_error("22004", "FOREACH expression must not be null");
                 if (a.type != TypeId::array) return sql_error("42804", std::format("FOREACH expression must yield an array, not type {}", type_name(SqlType{a.type})));
                 TextPool keep;
                 const Value arr = own(a, keep);
                 std::vector<Value> elems;
-                LOGOS_TRY(auto es, array_elements(arr));
+                LOGOS_TRY(auto es, array_elements(arr, s.slice, keep));
+                if (s.vars.size() == 1) {
+                    LOGOS_TRY(int k, target(s.vars[0], s.pos));
+                    const bool is_array = vars[size_t(k)].type.id == TypeId::array;
+                    if (s.slice > 0 && !is_array) return sql_error("42804", "FOREACH ... SLICE loop variable must be of an array type");
+                    if (s.slice == 0 && is_array) return sql_error("42804", "FOREACH loop variable must not be of an array type");
+                }
                 labels.push_back(s.label);
                 struct Pop { std::vector<std::string>& l; ~Pop() { l.pop_back(); } } pop{labels};
                 for (const auto& el: es) {
@@ -1811,7 +1781,7 @@ struct Exec {
                     if (w.id == TypeId::unknown || w.id == TypeId::record || g.id == TypeId::record) continue;
                     if (w.id != g.id || w.elem != g.elem) {
                         return mismatch(std::format("Returned type {} does not match expected type {} in column \"{}\" (position {}).",
-                                                    type_name(SqlType{g.id, -1, g.elem}), type_name(SqlType{w.id, -1, w.elem}),
+                                                    type_name(unmodified(g)), type_name(unmodified(w)),
                                                     cols ? fn->cols[c].first : std::string(), c + 1));
                     }
                 }
@@ -1892,10 +1862,12 @@ struct Exec {
                         else if (item == "pg_exception_detail") v = sql_detail(e);
                         else if (item == "pg_exception_hint") v = sql_hint(e);
                         else if (item == "pg_exception_context") v = sql_context(e);
-                        else if (item == "column_name" || item == "constraint_name" || item == "pg_datatype_name"
-                                 || item == "table_name" || item == "schema_name") {
-                            v = "";
-                        }
+                        // F14: the error's object.
+                        else if (item == "column_name") v = sql_error_object(e, 'c');
+                        else if (item == "constraint_name") v = sql_error_object(e, 'n');
+                        else if (item == "pg_datatype_name") v = sql_error_object(e, 'd');
+                        else if (item == "table_name") v = sql_error_object(e, 't');
+                        else if (item == "schema_name") v = sql_error_object(e, 's');
                         else return sql_error("42601", std::format("unrecognized GET STACKED DIAGNOSTICS item \"{}\"", item));
                         LOGOS_TRY_VOID(assign(vars[size_t(k)], Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)))));
                     }
@@ -2066,12 +2038,41 @@ struct Exec {
     }
 
 
-    static Expected<std::vector<Value>> array_elements(const Value& a)
+    // FOREACH's items: the elements, or with SLICE n the subarrays of the last
+    // n dimensions (their lower bounds kept; array_iterate's), made in `keep`.
+    static Expected<std::vector<Value>> array_elements(const Value& a, int slice, TextPool& keep)
     {
         auto v = ArrayView::of(a.s);
         if (!v) return sql_error("XX000", "FOREACH over a value that is not an array");
+        const ArrayShape sh = v->shape();
+        if (slice < 0 || slice > sh.ndim) {
+            return sql_error("2202E", std::format("slice dimension ({}) is out of the valid range 0..{}", slice, sh.ndim));
+        }
         std::vector<Value> out;
-        for (auto x: *v) out.push_back(x);
+        if (slice == 0) {
+            for (auto x: *v) out.push_back(x);
+            return out;
+        }
+        ArrayShape sub;
+        sub.ndim = slice;
+        size_t per = 1;
+        for (int d = 0; d < slice; d++) {
+            sub.dims[d] = sh.dims[sh.ndim - slice + d];
+            sub.lbs[d] = sh.lbs[sh.ndim - slice + d];
+            per *= sub.dims[d];
+        }
+        std::optional<ArrayBuilder> b;
+        size_t in = 0;
+        for (auto x: *v) {
+            if (!b) b.emplace(v->elem());
+            b->push(x);
+            if (++in == per) {
+                b->set_shape(sub);
+                out.push_back(Value::of_text(TypeId::array, keep.keep(std::move(*b).finish())));
+                b.reset();
+                in = 0;
+            }
+        }
         return out;
     }
 };
@@ -2092,7 +2093,9 @@ std::string signature(const sql::Function& f)
 
 const std::string& Exec::sig() const
 {
-    if (sig_.empty() && fn) sig_ = signature(*fn);
+    // plpgsql_compile's fn_signature (format_procedure: qualified when the
+    // search path would not find it; H-R5).
+    if (sig_.empty() && fn) sig_ = session.function_qualifier(*fn) + signature(*fn);
     return sig_;
 }
 
@@ -2224,12 +2227,20 @@ const void* cache_key(const sql::Function& f)
     return f.pl_key;
 }
 
-Cache& cache_of(Session& s, const void* key, std::shared_ptr<Cache>& own_cache)
+Cache& cache_of(Session& s, const void* key, const std::shared_ptr<const plpgsql::Function>& body, std::shared_ptr<Cache>& own_cache)
 {
     auto* caches = s.pl_caches();
     if (caches) {
         auto& slot = (*caches)[key];
-        if (!slot) slot = std::make_shared<Cache>();
+        if (slot) {
+            auto old = std::static_pointer_cast<Cache>(slot);
+            if (!old->busy && old->body.lock() != body) slot.reset();   // a body made again at the address
+        }
+        if (!slot) {
+            auto fresh = std::make_shared<Cache>();
+            fresh->body = body;
+            slot = fresh;
+        }
         auto c = std::static_pointer_cast<Cache>(slot);
         if (!c->busy) {
             own_cache = c;
@@ -2244,7 +2255,7 @@ Expected<std::unique_ptr<Exec>> make_exec(const sql::Function& f, Ctx& ctx, std:
 {
     if (!ctx.session) return sql_error("0A000", std::format("function {} is called where no session runs it", f.name));
     if (!f.pl) return sql_error("XX000", std::format("PL/pgSQL function {} has no compiled body", f.name));
-    Cache& c = cache_of(*ctx.session, cache_key(f), cache);
+    Cache& c = cache_of(*ctx.session, cache_key(f), f.pl, cache);
     auto x = std::unique_ptr<Exec>(new Exec{*ctx.session, ctx, *ctx.st, &f, *f.pl, std::string(), c});
     return x;
 }

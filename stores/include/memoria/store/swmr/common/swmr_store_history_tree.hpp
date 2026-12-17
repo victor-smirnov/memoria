@@ -178,6 +178,25 @@ public:
         return branch_heads_.size();
     }
 
+    template <typename Fn>
+    void for_each_branch_head(Fn&& fn) const
+    {
+        for (const auto& [name, descr]: branch_heads_) {
+            fn(name, descr);
+        }
+    }
+
+    // Every snapshot of the history, in no order.
+    template <typename Fn>
+    void for_each_snapshot(Fn&& fn) const {
+        for (const auto& [id, d]: snapshots_) fn(d);
+    }
+
+    bool is_branch_head(const SnapshotDescriptorT* d) const {
+        auto it = branch_heads_.find(d->branch());
+        return it != branch_heads_.end() && it->second.get() == d;
+    }
+
     CDescrPtr get_branch_head(U8StringView name) const
     {
         auto ii = branch_heads_.find(name);
@@ -277,7 +296,10 @@ public:
     // evicted blocks and cleanup_eviction_queue(). Such a snapshot is
     // evicted by the next commit; cleaned up now, its blocks were never
     // released and its history entry stayed.
-    void prepare_eviction(const EvictionFn& eviction_fn)
+    // `keep` (sorted; COUNTERS with read contexts, docs/sql-branches-design.md
+    // 5.0): the sequences a context announced or may open; such a snapshot
+    // stays queued, not evicted now.
+    void prepare_eviction(const EvictionFn& eviction_fn, const std::vector<uint64_t>* keep = nullptr)
     {
         std::vector<SnapshotDescriptorT*> reparenting_set;
 
@@ -297,11 +319,15 @@ public:
         }
 
         for (SnapshotDescriptorT& descr: eviction_queue_) {
-            descr.set_evicting(true);
+            const bool kept = keep && std::binary_search(keep->begin(), keep->end(), uint64_t(descr.sequence_id()));
+            descr.set_evicting(!kept);
         }
 
         for (SnapshotDescriptorT& descr: eviction_queue_)
         {
+            if (!descr.is_evicting()) {
+                continue;
+            }
             eviction_fn(UpdateOp{false, descr.snapshot_id()});
 
             for (auto& chl: descr.children()) {
@@ -398,13 +424,17 @@ public:
 
 
     // QUEUE reclamation (docs/oltp-store-design.md, P3): the least sequence
-    // of a live snapshot, the head's, the last consistency point's or one a
-    // reader holds. Under the history mutex.
+    // of a live snapshot, the head's, the last consistency point's, the one
+    // before it (CL2, docs/msqld-cluster-design.md: the store can roll back
+    // to it) or one a reader holds. Under the history mutex.
     SequeceID oldest_live_sequence() const
     {
         SequeceID oldest = head_ ? head_->sequence_id() : 0;
         if (consistency_point1_) {
             oldest = std::min(oldest, consistency_point1_->sequence_id());
+        }
+        if (consistency_point2_) {
+            oldest = std::min(oldest, consistency_point2_->sequence_id());
         }
         for (const auto& entry: snapshots_) {
             if (entry.second->is_in_use()) {
@@ -432,21 +462,53 @@ public:
         }
     }
 
-    // QUEUE reclamation keeps no consistency point but the last: its blocks
-    // may be reused once a newer one is written, so the store can't roll
-    // back to it.
+    // A read context's store keeps no consistency point but the last (it
+    // releases nothing and follows the writer's heads).
     void forget_consistency_point2() {
         consistency_point2_ = CDescrPtr{};
     }
 
-    // A QUEUE store's history when it is opened: the consistency point only
-    // (it has no history container).
-    void load_consistency_point(CDescrPtr consistency_point)
+    // A read context's store of a store of branches (docs/sql-branches-design.md
+    // 5.0): a head it follows again (it went to another branch's in between)
+    // is its head again, out of the eviction queue: one descriptor a
+    // snapshot (a second one replaced the first's entry, whose references
+    // then went to zero while it was attached).
+    void make_head(CDescrPtr descr)
+    {
+        if (descr->is_linked()) {
+            eviction_queue_.erase(eviction_queue_.iterator_to(*descr));
+        }
+        head_ = consistency_point1_ = descr;
+        consistency_point2_ = CDescrPtr{};
+        branch_heads_[get_branch_name(descr)] = descr;   // what open() opens
+    }
+
+    // A QUEUE store's history when it is opened: the consistency point and
+    // the one before it, when the other header slot has it (CL2; it has no
+    // history container).
+    void load_consistency_point(CDescrPtr consistency_point, CDescrPtr previous = CDescrPtr{})
     {
         consistency_point->set_attached();
         snapshots_[consistency_point->snapshot_id()] = consistency_point;
         branch_heads_[consistency_point->branch()] = consistency_point;
         root_ = head_ = consistency_point1_ = consistency_point;
+        if (previous) {
+            previous->set_attached();
+            snapshots_[previous->snapshot_id()] = previous;
+            consistency_point->set_parent(previous.get());
+            previous->children().insert(consistency_point);
+            root_ = consistency_point2_ = previous;
+        }
+    }
+
+    // CC1 (docs/msqld-concurrency-design.md): the head made a consistency
+    // point after its commit (flush_head()).
+    void make_consistency_point(CDescrPtr descr)
+    {
+        if (consistency_point1_ != descr) {
+            consistency_point2_ = consistency_point1_;
+            consistency_point1_ = descr;
+        }
     }
 
     void attach_snapshot(CDescrPtr descr, bool consistency_point)
@@ -516,6 +578,7 @@ public:
             descr->set_superblock(meta.superblock_file_pos() * BASIC_BLOCK_SIZE, superblock.get());
             descr->set_transient(meta.is_transient());
             descr->set_system_snapshot(meta.is_system_snapshot());
+            descr->set_timestamp(meta.timestamp());
 
             snapshots_[snapshot_id] = descr;
             if (meta.is_removed_branch()) {

@@ -162,9 +162,15 @@ LINE 1: SELECT nmae FROM customers;
 INSERT INTO orders VALUES (1, 1, 5.00, '2026-12-05');
 psql:demo.sql:73: ERROR:  23505: duplicate key value violates unique constraint "orders_pkey"
 DETAIL:  Key (id)=(1) already exists.
+SCHEMA NAME:  public
+TABLE NAME:  orders
+CONSTRAINT NAME:  orders_pkey
 INSERT INTO orders VALUES (9, 1, -5.00, '2026-12-05');
 psql:demo.sql:74: ERROR:  23514: new row for relation "orders" violates check constraint "orders_amount_check"
 DETAIL:  Failing row contains (9, 1, -5.00, 2026-12-05, none).
+SCHEMA NAME:  public
+TABLE NAME:  orders
+CONSTRAINT NAME:  orders_amount_check
 \set VERBOSITY default
 -- Transactions and savepoints.
 BEGIN;

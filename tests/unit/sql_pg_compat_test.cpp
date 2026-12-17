@@ -342,7 +342,7 @@ TEST_CASE("sql pg compat: the catalog's relations", "[sql][pgcompat]")
     // asyncpg's: an array type's element (its introspection's join).
     CHECK(one(db, "SELECT t.typname, e.typname, e.typdelim FROM pg_type t JOIN pg_type e ON t.typelem = e.oid WHERE t.oid = 1015")
           == "_varchar|varchar|,");
-    CHECK(one(db, "SELECT count(*) FROM pg_range") == "0");
+    CHECK(one(db, "SELECT count(*) FROM pg_range") == "6");   // G14: the built-in ranges
 }
 
 TEST_CASE("sql pg compat: CREATE OR REPLACE VIEW", "[sql][pgcompat]")

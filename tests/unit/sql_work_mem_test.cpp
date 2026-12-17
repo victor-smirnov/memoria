@@ -830,18 +830,23 @@ TEST_CASE("sql work_mem: T-R6, a hash join's inner side of one key", "[sql][work
         const pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            auto d = Database::open();
-            if (!d) _exit(255);
-            if (!d->exec("CREATE TABLE a AS SELECT 7 AS k, md5(g::text) AS m FROM generate_series(1, 600000) g; "
-                         "CREATE TABLE b AS SELECT 7 AS k, g AS v FROM generate_series(1, 3) g; SET work_mem = '4MB'")) _exit(255);
-            rusage before{}, after{};
-            getrusage(RUSAGE_SELF, &before);
-            auto st = d->prepare(q);
-            if (!st) _exit(255);
-            auto more = st->step();
-            if (!more || !*more) _exit(255);
-            getrusage(RUSAGE_SELF, &after);
-            _exit(int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L)));
+            // The child's database closed before it ends (an OLTP or SWMR store's
+            // file removed: MEMORIA_SQL_STORE runs).
+            const int code = [&]() -> int {
+                auto d = Database::open();
+                if (!d) return 255;
+                if (!d->exec("CREATE TABLE a AS SELECT 7 AS k, md5(g::text) AS m FROM generate_series(1, 600000) g; "
+                             "CREATE TABLE b AS SELECT 7 AS k, g AS v FROM generate_series(1, 3) g; SET work_mem = '4MB'")) return 255;
+                rusage before{}, after{};
+                getrusage(RUSAGE_SELF, &before);
+                auto st = d->prepare(q);
+                if (!st) return 255;
+                auto more = st->step();
+                if (!more || !*more) return 255;
+                getrusage(RUSAGE_SELF, &after);
+                return int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L));
+            }();
+            _exit(code);
         }
         int status = 0;
         REQUIRE(waitpid(pid, &status, 0) == pid);
@@ -894,17 +899,22 @@ TEST_CASE("sql work_mem: T-R6, DISTINCT aggregates of many values", "[sql][work-
         const pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            auto d = Database::open();
-            if (!d) _exit(255);
-            if (!d->exec("CREATE TABLE a AS SELECT g AS k, md5(g::text) AS m FROM generate_series(1, 600000) g; SET work_mem = '4MB'")) _exit(255);
-            rusage before{}, after{};
-            getrusage(RUSAGE_SELF, &before);
-            auto st = d->prepare(q);
-            if (!st) _exit(255);
-            auto more = st->step();
-            if (!more || !*more) _exit(255);
-            getrusage(RUSAGE_SELF, &after);
-            _exit(int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L)));
+            // The child's database closed before it ends (an OLTP or SWMR store's
+            // file removed: MEMORIA_SQL_STORE runs).
+            const int code = [&]() -> int {
+                auto d = Database::open();
+                if (!d) return 255;
+                if (!d->exec("CREATE TABLE a AS SELECT g AS k, md5(g::text) AS m FROM generate_series(1, 600000) g; SET work_mem = '4MB'")) return 255;
+                rusage before{}, after{};
+                getrusage(RUSAGE_SELF, &before);
+                auto st = d->prepare(q);
+                if (!st) return 255;
+                auto more = st->step();
+                if (!more || !*more) return 255;
+                getrusage(RUSAGE_SELF, &after);
+                return int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L));
+            }();
+            _exit(code);
         }
         int status = 0;
         REQUIRE(waitpid(pid, &status, 0) == pid);
@@ -951,17 +961,22 @@ TEST_CASE("sql work_mem: T-R6, an external sort's merge passes", "[sql][work-mem
         const pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            auto d = Database::open();
-            if (!d) _exit(255);
-            if (!d->exec("CREATE TABLE a AS SELECT g AS k, md5(g::text) AS m FROM generate_series(1, 1000000) g; SET work_mem = '64kB'")) _exit(255);
-            rusage before{}, after{};
-            getrusage(RUSAGE_SELF, &before);
-            auto st = d->prepare(sql);
-            if (!st) _exit(255);
-            auto more = st->step();
-            if (!more || !*more) _exit(255);
-            getrusage(RUSAGE_SELF, &after);
-            _exit(int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L)));
+            // The child's database closed before it ends (an OLTP or SWMR store's
+            // file removed: MEMORIA_SQL_STORE runs).
+            const int code = [&]() -> int {
+                auto d = Database::open();
+                if (!d) return 255;
+                if (!d->exec("CREATE TABLE a AS SELECT g AS k, md5(g::text) AS m FROM generate_series(1, 1000000) g; SET work_mem = '64kB'")) return 255;
+                rusage before{}, after{};
+                getrusage(RUSAGE_SELF, &before);
+                auto st = d->prepare(sql);
+                if (!st) return 255;
+                auto more = st->step();
+                if (!more || !*more) return 255;
+                getrusage(RUSAGE_SELF, &after);
+                return int(std::min((after.ru_maxrss - before.ru_maxrss) / 1024, 250L));
+            }();
+            _exit(code);
         }
         int status = 0;
         REQUIRE(waitpid(pid, &status, 0) == pid);

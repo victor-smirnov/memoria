@@ -133,6 +133,19 @@ def main():
     except errors.UndefinedTable as e:
         check("error class and message", (type(e).__name__, e.diag.message_primary, e.diag.severity),
               ("UndefinedTable", 'relation "nope" does not exist', "ERROR"))
+    # G5 (F14): the error's object, psycopg's diag.
+    conn.execute("CREATE TEMP TABLE diag_t (k int PRIMARY KEY, v int NOT NULL)")
+    try:
+        conn.execute("INSERT INTO diag_t VALUES (1, NULL)")
+    except errors.NotNullViolation as e:
+        check("error object fields", (e.diag.table_name, e.diag.column_name, e.diag.constraint_name),
+              ("diag_t", "v", None))
+    conn.execute("INSERT INTO diag_t VALUES (1, 1)")
+    try:
+        conn.execute("INSERT INTO diag_t VALUES (1, 1)")
+    except errors.UniqueViolation as e:
+        check("error constraint field", (e.diag.table_name, e.diag.constraint_name), ("diag_t", "diag_t_pkey"))
+    conn.execute("DROP TABLE diag_t")
     check("usable after errors", conn.execute("SELECT 1").fetchone(), (1,))
     conn.autocommit = False
     check("error in a transaction", sqlstate_of(conn, "SELECT 1 / 0"), "22012")

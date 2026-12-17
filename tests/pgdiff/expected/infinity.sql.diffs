@@ -1,3 +1,2 @@
 # infinity.sql: the units known to differ from PostgreSQL (docs/sql-testing-plan.md).
-15   # age() of an infinite timestamp: an error, PostgreSQL 17's infinite interval - G (F46)
 16   # generate_series to infinity: refused at once, PostgreSQL's fails at the range's end - D

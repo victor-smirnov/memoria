@@ -75,7 +75,8 @@ CREATE VIEW sw AS SELECT sv.c FROM sv
 statement error
 ALTER TABLE t2 DROP COLUMN c
 
-statement error
+# H-R2: PostgreSQL's: the views read the column by its new name, their columns' names kept.
+statement ok
 ALTER TABLE t2 RENAME COLUMN b TO z
 
 statement ok

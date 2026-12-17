@@ -33,8 +33,12 @@ select x, (array_agg(x) over (partition by x % 2 order by x))::text from generat
 5
 {1,3,5}
 
-statement error
-select string_agg(x::text, ',') over () from (values (1)) s(x)
+# H-R6: string_agg is a window function too (PostgreSQL's).
+query T
+select string_agg(x::text, ',') over (order by x) from (values (1), (2)) s(x)
+----
+1
+1,2
 
 # A recursive CTE's column list: longer than its columns, refused; shorter,
 # it names the first.

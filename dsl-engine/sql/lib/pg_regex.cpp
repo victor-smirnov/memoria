@@ -3,6 +3,10 @@
 
 #include "pg_regex.hpp"
 
+#include <memoria/sql/regex.hpp>
+
+#include <memoria/sql/collation.hpp>
+
 #include <memoria/sql/array.hpp>
 
 #include <algorithm>
@@ -53,10 +57,13 @@ bool stack_too_deep() noexcept { return memoria::sql::stack_too_deep(); }
 
 namespace memoria::sql::pgre {
 
+thread_local uint16_t tl_collation = 0;
+
 struct Compiled {
     pgre_raw::Regex* re{};
     std::string pattern;
     int cflags{};
+    int ctype{};   // pgre_raw::Ctype
     ~Compiled() { pgre_raw::release(re); }
 };
 
@@ -99,9 +106,23 @@ void decode(std::string_view s, std::u32string& out)
 
 Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int cflags, Ctx* ctx)
 {
+    // regc_pg_locale.c's pg_set_regex_collation: the collation's kind of classes.
+    const uint16_t coll = tl_collation;
+    if (coll == CollIndeterminate) [[unlikely]] {
+        return sql_error_detail_hint("42P22", "could not determine which collation to use for regular expression", "",
+                                     "Use the COLLATE clause to set the collation explicitly.");
+    }
+    const auto& cd = collation_desc(coll);
+    if (!cd.deterministic) [[unlikely]] {
+        return sql_error("0A000", "nondeterministic collations are not supported for regular expressions");
+    }
+    const int ctype = cd.provider == 'i' ? pgre_raw::CtypeIcu
+                    : cd.casing == 's' ? pgre_raw::CtypePosix
+                    : cd.casing == 'f' ? pgre_raw::CtypeUnicode
+                    : pgre_raw::CtypeC;
     auto& cache = tl_cache;
     for (size_t i = 0; i < cache.size(); i++) {
-        if (cache[i]->cflags == cflags && cache[i]->pattern == pattern) {
+        if (cache[i]->cflags == cflags && cache[i]->ctype == ctype && cache[i]->pattern == pattern) {
             if (i > 0) std::rotate(cache.begin(), cache.begin() + ptrdiff_t(i), cache.begin() + ptrdiff_t(i) + 1);
             return std::shared_ptr<const Compiled>(cache.front());
         }
@@ -110,7 +131,7 @@ Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int 
     decode(pattern, wide);
     Watch watch(ctx);
     pgre_raw::Regex* re = nullptr;
-    const int rc = pgre_raw::compile(wide.data(), wide.size(), cflags, re);
+    const int rc = pgre_raw::compile(wide.data(), wide.size(), cflags, ctype, re);
     if (auto e = watch.take()) {
         pgre_raw::release(re);
         return Unexpected(std::move(*e));
@@ -122,6 +143,7 @@ Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int 
     c->re = re;
     c->pattern = std::string(pattern);
     c->cflags = cflags;
+    c->ctype = ctype;
     if (cache.size() >= MaxCached) cache.pop_back();
     cache.insert(cache.begin(), std::move(c));
     return std::shared_ptr<const Compiled>(cache.front());
@@ -621,3 +643,43 @@ Expected<std::vector<std::vector<Value>>> matches_rows(std::span<const Value> av
 }
 
 }
+
+// ---- pg_hba.conf's /regex tokens (H-R14)
+
+namespace memoria::sql {
+
+namespace {
+
+struct RawRegex {
+    pgre_raw::Regex* re{};
+    int rc{};
+    explicit RawRegex(std::string_view pattern)
+    {
+        std::u32string wide;
+        pgre::decode(pattern, wide);
+        rc = pgre_raw::compile(wide.data(), wide.size(), pgre_raw::ADVANCED, pgre_raw::CtypeC, re);
+    }
+    ~RawRegex() { pgre_raw::release(re); }
+    RawRegex(const RawRegex&) = delete;
+    RawRegex& operator=(const RawRegex&) = delete;
+};
+
+}  // namespace
+
+std::optional<std::string> auth_regex_error(std::string_view pattern)
+{
+    RawRegex r(pattern);
+    if (r.rc == pgre_raw::OKAY) return std::nullopt;
+    return pgre_raw::error_text(r.rc, nullptr);
+}
+
+bool auth_regex_search(std::string_view pattern, std::string_view text)
+{
+    RawRegex r(pattern);
+    if (r.rc != pgre_raw::OKAY) return false;
+    std::u32string wide;
+    pgre::decode(text, wide);
+    return pgre_raw::exec(*r.re, wide.data(), wide.size(), 0, 0, nullptr) == pgre_raw::OKAY;
+}
+
+}  // namespace memoria::sql

@@ -615,6 +615,8 @@ struct Parser {
         if (kw("collate")) {
             i++;
             if (cur().t != T::ident) return syntax_at(i);
+            d.collation = cur().text;
+            d.collation_pos = cur().pos;
             i++;
         }
         if (kw("not")) {

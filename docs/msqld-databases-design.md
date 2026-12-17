@@ -41,8 +41,9 @@ The state-in-snapshot rule: every database keeps what identifies it in its own s
   store's: the largest OID of the server's databases plus one, from 16384
   (FirstNormalObjectId). A server that finds two databases of one OID at its start (files
   copied in) gives the later name a new one, written to its store, and says so on stderr.
-- Owner, encoding, locale: fixed (the bootstrap superuser, UTF8, "C"); roles are the
-  server's (`--passwords`) as PostgreSQL's are the cluster's.
+- Encoding, locale: fixed (UTF8, "C"); roles are the cluster's, in
+  `DIR/global/catalog.mdb` (docs/msqld-cluster-design.md, CL4); a database's owner, ACL,
+  limits and settings too (CL5: its creator owns it).
 
 ### D3. The statements
 
@@ -66,8 +67,9 @@ PostgreSQL's errors, by their SQLSTATEs:
 - options: `TEMPLATE`, `OWNER`, `ENCODING` ('UTF8' only: else `22023`), `LC_COLLATE`,
   `LC_CTYPE`, `LOCALE` ('C' or 'POSIX'), `LOCALE_PROVIDER` (libc), `IS_TEMPLATE`,
   `ALLOW_CONNECTIONS`, `CONNECTION LIMIT`, `TABLESPACE` (pg_default), `STRATEGY`: taken
-  and checked as stated; the stateful ones (`IS_TEMPLATE true`, `ALLOW_CONNECTIONS false`,
-  `CONNECTION LIMIT` other than -1) refused with `0A000` (no per-database settings yet).
+  and checked as stated; `OWNER`, `IS_TEMPLATE`, `ALLOW_CONNECTIONS`, `CONNECTION LIMIT`
+  are the database's attributes (docs/msqld-cluster-design.md, CL5; were refused with
+  `0A000`).
   An unknown option: `42601` option "x" not recognized.
 - `TEMPLATE template0` or `template1` (and none): an empty database. Another database: a
   copy of its last commit (the store's copy_to); no session of it may be connected (above).
@@ -150,5 +152,6 @@ All done 2026-12-13.
 
 1. One cache budget for all databases (the domain caches are per store).
 2. Per-database settings (`ALTER DATABASE SET`, `CONNECTION LIMIT`, `ALLOW_CONNECTIONS`):
-   kept in the database's own snapshot when they come.
+   closed by docs/msqld-cluster-design.md, CL5 (2026-12-16): the cluster's system
+   database's, the database's own catalog's without a cluster.
 3. Databases opened lazily (a server of thousands): needs OIDs without opening.

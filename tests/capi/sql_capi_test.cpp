@@ -248,7 +248,21 @@ TEST_CASE("capi: errors belong to their handles", "[capi]")
     REQUIRE(msql_bind_int64(dup.st, 1, 1) == MSQL_OK);
     CHECK(msql_step(dup.st) == MSQL_ERROR);
     CHECK(std::string(msql_stmt_errdetail(dup.st)) == "Key (k)=(1) already exists.");
-    REQUIRE(msql_exec(db.db, "DROP TABLE u") == MSQL_OK);
+    // G5 (F14): the error's object, by PostgreSQL's letters.
+    CHECK(std::string(msql_stmt_errfield(dup.st, 's')) == "public");
+    CHECK(std::string(msql_stmt_errfield(dup.st, 't')) == "u");
+    CHECK(std::string(msql_stmt_errfield(dup.st, 'n')) == "u_pkey");
+    CHECK(std::string(msql_stmt_errfield(dup.st, 'c')).empty());
+    CHECK(std::string(msql_stmt_errfield(dup.st, 'C')) == "23505");
+    REQUIRE(msql_exec(db.db, "CREATE TABLE nn(a int NOT NULL)") == MSQL_OK);
+    CHECK(msql_exec(db.db, "INSERT INTO nn VALUES (NULL)") == MSQL_ERROR);
+    CHECK(std::string(msql_errfield(db.db, 'c')) == "a");
+    CHECK(std::string(msql_errfield(db.db, 't')) == "nn");
+    CHECK(std::string(msql_errfield(db.db, 'D')) == "Failing row contains (null).");
+    CHECK(msql_exec(db.db, "SELECT nosuch()") == MSQL_ERROR);
+    CHECK(std::string(msql_errfield(db.db, 'D')) == "There is no function of that name.");
+    CHECK(std::string(msql_errfield(db.db, 't')).empty());
+    REQUIRE(msql_exec(db.db, "DROP TABLE u, nn") == MSQL_OK);
     CHECK(std::string(msql_errdetail(db.db)).empty());
     // After a reset it runs again.
     REQUIRE(msql_reset(div.st) == MSQL_OK);

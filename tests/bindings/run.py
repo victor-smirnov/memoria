@@ -76,7 +76,7 @@ def remote_env(host, port, user, db):
 
 
 def against_msqld():
-    p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         port = p.stdout.readline().split("127.0.0.1:")[1].split(",")[0]
         return run("remote", remote_env("127.0.0.1", port, "tester", "app"))

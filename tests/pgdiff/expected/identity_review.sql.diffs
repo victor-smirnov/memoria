@@ -1,6 +1,5 @@
 # An INSERT's column list has no positions here: its errors have no LINE (not
 # identity's own).
-12
 # A sequence is transactional here (docs/sql-sequences-design.md): the rolled
 # back transaction's value is given again, and the later values differ by one.
 42

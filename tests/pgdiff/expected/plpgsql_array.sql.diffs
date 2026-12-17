@@ -1,15 +1,9 @@
 # plpgsql_array.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
 # pl/plpgsql/src/sql/plpgsql_array.sql as it is).
-0     # composite types and domains: not in the engine
-1     # composite types and domains: not in the engine
-3     # array bounds and multidimensional arrays: not in the engine
-4     # array bounds and multidimensional arrays: not in the engine
-9     # array bounds and multidimensional arrays: not in the engine
-10    # composite types and domains: not in the engine
-11    # composite types and domains: not in the engine
-12    # array bounds and multidimensional arrays: not in the engine
-13    # composite types and domains: not in the engine
-19    # differs: do $$ declare a int[];
+10    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+11    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+12    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+13    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
 22    # differs: do $$ declare a int[];
 24    # differs: do $$ declare a real;
 25    # composite types and domains: not in the engine

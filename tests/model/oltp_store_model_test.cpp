@@ -24,7 +24,9 @@
 // (YES or NO: the thresholds of AUTO would make the model guess);
 // synchronous ones are AUTO, a consistency point each. The store is closed
 // and opened again, and its file is copied while it is open (a crash: the
-// copy has the last consistency point).
+// copy has the last consistency point). flush_head() makes the head a
+// consistency point with and without a writer open (CC1,
+// docs/msqld-concurrency-design.md), a crash copy taken under the writer.
 //
 // After each step the held readers and the head are read in full against
 // the model; the store's check() runs every MEMORIA_STORE_CHECK_EVERY steps
@@ -128,7 +130,8 @@ public:
             else if (r < 87) release();
             else if (r < 91) reopen();
             else if (r < 94) crash();
-            else if (r < 97) copy_to();
+            else if (r < 96) copy_to();
+            else if (r < 98) flush_head();
             else set_async();
 
             verify_held();
@@ -170,6 +173,18 @@ private:
             size_t ops = rng.in(1, 8);
             for (size_t c = 0; c < ops; c++) {
                 map_operation(trace, rng, snp, cur, [&](const std::string& what) { begin(what); });
+                // CC1 (docs/msqld-concurrency-design.md): the head made a
+                // consistency point while this writer is open (another
+                // session's group commit), and a crash then: the copy
+                // opens at the head, without this writer's changes.
+                if (rng.coin(0.08)) {
+                    begin("flush_head() under an open writer");
+                    store->flush_head();
+                    durable = head;
+                    if (rng.coin(0.3)) {
+                        crash();
+                    }
+                }
             }
 
             if (rng.coin(0.15)) {
@@ -267,6 +282,14 @@ private:
             st->close();
         }
         remove_file(copy);
+    }
+
+    // CC1: the head made a consistency point with no writer open.
+    void flush_head()
+    {
+        begin("flush_head()");
+        store->flush_head();
+        durable = head;
     }
 
     void set_async()

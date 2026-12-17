@@ -118,6 +118,8 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
 | msqld on many cores | [docs/msqld-parallelism-design.md](docs/msqld-parallelism-design.md) (draft: workers, the writer's queue, the balancer) |
 | msqld's databases | [docs/msqld-databases-design.md](docs/msqld-databases-design.md) (`--data DIR`, CREATE / DROP / ALTER DATABASE) |
+| msqld's concurrent transactions | [docs/msqld-concurrency-design.md](docs/msqld-concurrency-design.md) (draft: CC1 built, a COMMIT never waits for another session's transaction; CC2–CC4: the waits-for graph, isolation levels, row locks) |
+| msqld's cluster | [docs/msqld-cluster-design.md](docs/msqld-cluster-design.md) (built CL1–CL8: the system database, roles across databases, two-phase commit, pg_hba.conf, predefined roles, a directory made before migrated) |
 | a statement's memory | [docs/sql-work-mem.md](docs/sql-work-mem.md) (work_mem: strings released per row, spills) |
 | a session's store | [docs/session-store-design.md](docs/session-store-design.md) (approved: temporary relations and, SS6, spills in a per-session OLTP store; cursors as fibers) |
 | a sort under a LIMIT | [docs/sql-top-n.md](docs/sql-top-n.md) (top-N: LIMIT + OFFSET rows kept) |

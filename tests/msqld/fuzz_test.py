@@ -47,7 +47,7 @@ os.makedirs(WORK)
 
 class Srv:
     def __init__(self, *args, env=None):
-        self.p = subprocess.Popen([MSQLD, "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        self.p = subprocess.Popen([MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, env=dict(os.environ, **(env or {})))
         self.port = int(self.p.stdout.readline().split("127.0.0.1:")[1].split(",")[0])
 
@@ -186,11 +186,14 @@ def one(i):
         # still open: it must answer Sync then a query (not wedged)
         try:
             sk.sendall(frame(b"f", b"x\0") + frame(b"S", b"") + frame(b"Q", b"ROLLBACK; SELECT 4242\0"))
+            # Only the tail kept: an earlier payload's answer may be hundreds of
+            # MB (array_fill of 10^8), and scanning all of it at each read took
+            # the 15 s (a flaky "no answer" under load).
             sk.settimeout(15); buf = b""; t0 = time.time()
             while b"4242" not in buf and time.time() - t0 < 15:
-                d = sk.recv(65536)
+                d = sk.recv(1 << 20)
                 if not d: return
-                buf += d
+                buf = buf[-8:] + d
             if b"4242" not in buf: note_hang(i, "no answer")
         except (socket.timeout,):
             note_hang(i, "wedged")

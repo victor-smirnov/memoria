@@ -75,6 +75,7 @@ SharedPtr<ISWMRStore<ApiProfileT>> create_swmr_store(U8StringView path, const SW
 namespace detail {
 SharedPtr<ISWMRStore<ApiProfileT>> create_lite_device_swmr_store(store::BlockDevicePtr device, SWMRReclamation reclamation);
 SharedPtr<ISWMRStore<ApiProfileT>> open_lite_device_swmr_store(store::BlockDevicePtr device, bool inspect);
+SharedPtr<ISWMRStore<ApiProfileT>> open_lite_device_swmr_store(store::BlockDevicePtr device, const SWMRParams& params);
 }
 
 SharedPtr<ISWMRStore<ApiProfileT>> create_device_swmr_store(store::BlockDevicePtr device, SWMRProfileKind kind)
@@ -96,6 +97,17 @@ SharedPtr<ISWMRStore<ApiProfileT>> open_device_swmr_store(store::BlockDevicePtr 
         return detail::open_lite_device_swmr_store(std::move(device), inspect);
     }
     auto ptr = MakeShared<DeviceSWMRStore<Profile>>(std::move(device), inspect);
+    ptr->do_open_store();
+    return ptr;
+}
+
+SharedPtr<ISWMRStore<ApiProfileT>> open_device_swmr_store(store::BlockDevicePtr device, SWMRProfileKind kind, const SWMRParams& params)
+{
+    if (kind != SWMRProfileKind::COW) {
+        return detail::open_lite_device_swmr_store(std::move(device), params);
+    }
+    auto ptr = MakeShared<DeviceSWMRStore<Profile>>(std::move(device), params.is_inspection());
+    ptr->set_open_options(params);
     ptr->do_open_store();
     return ptr;
 }

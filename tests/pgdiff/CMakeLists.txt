@@ -52,3 +52,10 @@ add_test(NAME sqldiff
   COMMAND ${PGDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/../sqldiff/sqldiff.py --msqld $<TARGET_FILE:msqld> --psql ${PGDIFF_PSQL}
           --seeds 1:10 --queries 60)
 set_tests_properties(sqldiff PROPERTIES LABELS "pgdiff;sqldiff" TIMEOUT 900)
+
+# Series 13 H-R14 (docs/pg-gaps-cluster-review.md): pg_hba.conf's reading and
+# matching against PostgreSQL 19's (pg_hba_file_rules of hostile files, logins
+# under random rules with and without TLS) and msqld's reloads under logins.
+add_test(NAME hbadiff
+  COMMAND ${PGDIFF_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/hbadiff.py $<TARGET_FILE:msqld> ${PGDIFF_PSQL} ${CMAKE_CURRENT_BINARY_DIR}/hbadiff)
+set_tests_properties(hbadiff PROPERTIES LABELS "pgdiff;msqld" TIMEOUT 900)

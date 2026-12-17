@@ -3,52 +3,11 @@
 2     # geometric types: not in the engine
 9     # statistics: not in the engine
 13    # statistics: not in the engine
-15    # ranges and multiranges: not in the engine
-16    # ranges and multiranges: not in the engine
-17    # ranges and multiranges: not in the engine
-18    # ranges and multiranges: not in the engine
-22    # ranges and multiranges: not in the engine
-23    # ranges and multiranges: not in the engine
-24    # ranges and multiranges: not in the engine
-25    # ranges and multiranges: not in the engine
-26    # ranges and multiranges: not in the engine
-27    # ranges and multiranges: not in the engine
-28    # ranges and multiranges: not in the engine
-29    # ranges and multiranges: not in the engine
-30    # ranges and multiranges: not in the engine
-31    # ranges and multiranges: not in the engine
-32    # ranges and multiranges: not in the engine
-33    # ranges and multiranges: not in the engine
-34    # ranges and multiranges: not in the engine
-35    # ranges and multiranges: not in the engine
-36    # ranges and multiranges: not in the engine
-37    # ranges and multiranges: not in the engine
 40    # geometric types: not in the engine
 41    # geometric types: not in the engine
-44    # ranges and multiranges: not in the engine
-45    # ranges and multiranges: not in the engine
-46    # ranges and multiranges: not in the engine
-47    # ranges and multiranges: not in the engine
-48    # ranges and multiranges: not in the engine
-49    # ranges and multiranges: not in the engine
-50    # ranges and multiranges: not in the engine
-51    # ranges and multiranges: not in the engine
-52    # ranges and multiranges: not in the engine
-53    # ranges and multiranges: not in the engine
 54    # ranges and multiranges: not in the engine
-55    # ranges and multiranges: not in the engine
-56    # ranges and multiranges: not in the engine
-57    # ranges and multiranges: not in the engine
-58    # ranges and multiranges: not in the engine
-59    # ranges and multiranges: not in the engine
-60    # ranges and multiranges: not in the engine
-61    # ranges and multiranges: not in the engine
 62    # ranges and multiranges: not in the engine
-63    # ranges and multiranges: not in the engine
-64    # ranges and multiranges: not in the engine
-65    # ranges and multiranges: not in the engine
 66    # ranges and multiranges: not in the engine
-67    # ranges and multiranges: not in the engine
 77    # CREATE AGGREGATE: not in the engine
 78    # CREATE AGGREGATE: not in the engine
 79    # CREATE AGGREGATE: not in the engine
@@ -151,54 +110,19 @@
 193   # array_in(text, regtype, int): not in the engine
 194   # array_in(text, regtype, int): not in the engine
 195   # ranges and multiranges: not in the engine
-197   # generate_subscripts: not in the engine
-198   # generate_subscripts: not in the engine
-199   # generate_subscripts: not in the engine
-201   # generate_subscripts: not in the engine
-202   # generate_subscripts: not in the engine
-203   # generate_subscripts: not in the engine
 205   # a user function named as a built-in one: the built-in is taken first
 206   # a user function named as a built-in one: the built-in is taken first
 274   # a default's text as written, not deparsed (F1 open)
-285   # (f(...)).*: not in the engine
-286   # (f(...)).*: not in the engine
-299   # generate_subscripts: not in the engine
 300   # VARIADIC of a named argument: not in the grammar
 301   # VARIADIC of a named argument: not in the grammar
 303   # VARIADIC of a named argument: not in the grammar
 305   # VARIADIC of a named argument: not in the grammar
 307   # VARIADIC of a named argument: not in the grammar
 308   # VARIADIC of a named argument: not in the grammar
-309   # PostgreSQL 19's HINT for a VARIADIC array passed by name (F7 open)
 310   # VARIADIC of a named argument: not in the grammar
-311   # follows: xleast's body calls generate_subscripts (not in the engine)
-313   # (f(...)).*: not in the engine
-321   # (f(...)).*: not in the engine
 380   # geometric types: not in the engine
 393   # geometric types: not in the engine
-396   # ranges and multiranges: not in the engine
-397   # ranges and multiranges: not in the engine
-398   # ranges and multiranges: not in the engine
-399   # the anycompatiblerange variant missing (no ranges): a FROM function's lookup gives no DETAIL
-400   # ranges and multiranges: not in the engine
 401   # ranges and multiranges: not in the engine
-402   # ranges and multiranges: not in the engine
-403   # ranges and multiranges: not in the engine
-404   # ranges and multiranges: not in the engine
-405   # ranges and multiranges: not in the engine
-406   # ranges and multiranges: not in the engine
-407   # ranges and multiranges: not in the engine
-408   # ranges and multiranges: not in the engine
-409   # ranges and multiranges: not in the engine
-410   # ranges and multiranges: not in the engine
-411   # the anycompatiblerange variant missing (no ranges): a FROM function's lookup gives no DETAIL
-412   # ranges and multiranges: not in the engine
 413   # ranges and multiranges: not in the engine
-414   # ranges and multiranges: not in the engine
-415   # ranges and multiranges: not in the engine
-416   # ranges and multiranges: not in the engine
-417   # ranges and multiranges: not in the engine
-418   # ranges and multiranges: not in the engine
-419   # ranges and multiranges: not in the engine
 427   # geometric types: not in the engine
 428   # geometric types: not in the engine
