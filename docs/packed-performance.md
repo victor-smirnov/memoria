@@ -46,8 +46,15 @@ runs geometric with means 1 and 64).
   the batch inserts, removes, splits, merges and iteration, per structure, ns per element
   and per byte. The container-level numbers stay in `frames_write_bench` and
   `frames_bench`: a packed change is judged by both.
-- Profiles: callgrind (perf is not available here: `perf_event_paranoid` 4) for where the
-  instructions go; the cache simulation when a loop's memory matters.
+- Counts: `scripts/perf-probe.sh BENCH PROBE` (2026-12-19; `perf_event_paranoid` is 1
+  now): perf stat's `instructions:u` around sql_bench's `q_run` only (its control
+  FIFOs, as callgrind's `--toggle-collect=*q_run*`), the median of 5 runs, spread
+  under 0.05 %; a probe's series in seconds, callgrind's in tens of minutes. Its
+  counts are not callgrind's (keyed-insert 730.3 M against 743.2 M): a before and
+  an after by the same tool.
+- Profiles: callgrind for where the instructions go (`callgrind_annotate
+  --inclusive=no`), when a count moved; the cache simulation when a loop's memory
+  matters.
 - The code gcc makes: `objdump -d` of the hot functions of `build/release` (`-O3
   -march=native`, `NDEBUG`, no `MEMORIA_PKD_CHECKS`), read for: calls left in loops
   (`std::function`, virtual calls, `operator new`), loops not vectorized where they could

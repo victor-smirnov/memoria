@@ -25,6 +25,8 @@
 #include <string>
 #include <string_view>
 
+namespace memoria::sql::tsearch { class Objects; }
+
 namespace memoria::sql {
 
 struct ParamDef {
@@ -38,9 +40,10 @@ struct ParamDef {
         integer,    // an integer in [min, max], in `unit` (a number with a unit's name converted); shown in the largest unit that divides it
         real,       // a number in [min, max]
         enumeration,   // one of `accepted`, ignoring case; shown as written there
+        ts_config,  // a text search configuration's name (FTS2): kept qualified, as check_default_text_search_config does
     };
     // An integer's unit (GUC_UNIT_*): its base, the units a value may name.
-    enum class Unit { none, ms, kB, blocks };
+    enum class Unit { none, ms, kB, blocks, s };   // (s: PB5's autovacuum_naptime)
     std::string_view name;          // as PostgreSQL spells it (DateStyle)
     std::string_view value;         // the default
     Kind kind{};
@@ -48,6 +51,9 @@ struct ParamDef {
     std::span<const std::string_view> accepted{};   // one_of's, enumeration's
     Unit unit{};
     double min{}, max{};
+    // PB5: PostgreSQL's PGC_SIGHUP (the server's configuration's): shown, SET
+    // and RESET 55P02 "cannot be changed now"; pg_settings' context sighup.
+    bool sighup{};
 };
 
 // By name ignoring case; nothing for an unknown one.
@@ -59,9 +65,14 @@ const ParamDef* custom_param(std::string_view name);
 std::string_view param_default(const ParamDef& p);
 void set_server_default(std::string_view name, std::string value);
 std::span<const ParamDef> params();
+// pg_settings' setting and unit (PB5): an integer of a unit in its base unit
+// (statement_timeout's '1s' 1000, ms), else the value as shown and no unit.
+std::pair<std::string, std::string> setting_in_base_unit(const ParamDef& p, std::string_view shown);
 
 // The value SET stores (one_of's normalized), or the error PostgreSQL gives.
-Expected<std::string> check_setting(const ParamDef& p, std::string_view value);
+// `objs`: the text search objects default_text_search_config may name (FTS3;
+// null: the built-ins).
+Expected<std::string> check_setting(const ParamDef& p, std::string_view value, const tsearch::Objects* objs = nullptr);
 // An integer setting's value in its base unit (work_mem's kB) from its text,
 // as SET keeps it ("4MB"); nullopt: no such setting or not an integer.
 std::optional<int64_t> setting_integer(std::string_view name, std::string_view text);

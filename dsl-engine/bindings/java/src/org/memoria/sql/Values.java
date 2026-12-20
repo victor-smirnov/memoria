@@ -64,14 +64,19 @@ final class Values {
             Map.entry(1184, new TypeInfo(Types.TIMESTAMP, "timestamptz", "java.sql.Timestamp")),
             Map.entry(1186, new TypeInfo(Types.OTHER, "interval", "org.postgresql.util.PGInterval")),
             Map.entry(1700, new TypeInfo(Types.NUMERIC, "numeric", "java.math.BigDecimal")),
-            Map.entry(2950, new TypeInfo(Types.OTHER, "uuid", "java.util.UUID")));
+            Map.entry(2950, new TypeInfo(Types.OTHER, "uuid", "java.util.UUID")),
+            Map.entry(3614, new TypeInfo(Types.OTHER, "tsvector", "java.lang.String")),
+            Map.entry(3615, new TypeInfo(Types.OTHER, "tsquery", "java.lang.String")),
+            Map.entry(1560, new TypeInfo(Types.BIT, "bit", "java.lang.Boolean")),       // PB3: pgjdbc's (getObject: the digits)
+            Map.entry(1562, new TypeInfo(Types.OTHER, "varbit", "java.lang.String")));
 
     /** An array's OID -> its element's. */
     static final Map<Integer, Integer> ARRAYS = Map.ofEntries(
             Map.entry(1000, 16), Map.entry(1001, 17), Map.entry(1005, 21), Map.entry(1007, 23), Map.entry(1016, 20),
             Map.entry(1021, 700), Map.entry(1022, 701), Map.entry(1231, 1700), Map.entry(1009, 25), Map.entry(1015, 1043),
             Map.entry(1014, 1042), Map.entry(1003, 19), Map.entry(1028, 26), Map.entry(1182, 1082), Map.entry(1183, 1083),
-            Map.entry(1115, 1114), Map.entry(1185, 1184), Map.entry(1187, 1186), Map.entry(2951, 2950));
+            Map.entry(1115, 1114), Map.entry(1185, 1184), Map.entry(1187, 1186), Map.entry(2951, 2950),
+            Map.entry(3643, 3614), Map.entry(3645, 3615), Map.entry(1561, 1560), Map.entry(1563, 1562));
 
     /** pgjdbc's names for createArrayOf. */
     static final Map<String, Integer> ELEMENT_NAMES = Map.ofEntries(

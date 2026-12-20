@@ -42,6 +42,7 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -152,6 +153,7 @@ struct ObjDoc {
     // CL3: the database object's last two-phase decision (a cluster's mark: hi, lo).
     std::vector<uint64_t> twophase;
     std::string superuser;   // CL4: a cluster's database object: its bootstrap superuser's name
+    std::string locale;      // L1: the database object's locale ("C.UTF-8"; empty: C)
     // G7: the object's owner (a role's RID; 0 the bootstrap superuser); a
     // role's attributes (role_ints), password, settings ('\n' between), members
     // (member, grantor, options, OID; flat).
@@ -173,7 +175,47 @@ struct ObjDoc {
     // G11: a materialized view's query (Table::mv_sql), not populated.
     std::string mvquery;
     bool mvnodata{};
+    // E4: a partition of its own column order: Table::col_order (attnums).
+    std::vector<uint64_t> colorder;
+    // P1c2a: an index's parent index (Index::parent) and !Index::valid.
+    uint64_t ixparent{};
+    bool ixinvalid{};
+    // P1c2b: a table's keys' links (UniqueKey::parent, made_inh, invalid):
+    // name, parent, flags ("\x1f" between, "\x1e" after each) of each key
+    // that has any; a partition whose keys are its SQL's (P1c2b's; before:
+    // its parent's copied at the load).
+    std::string keytree;
+    bool pkeys{};
+    std::string tgparent;   // P1c3: a trigger's parent's name (a partition's clone)
+    // P1c4: a foreign key's parent's name (ForeignKey::parent_fk) and its
+    // referenced partitions' constraints (ref_parts: RID "\x1f" name "\x1e" each).
+    std::string fkparent;
+    std::string fkparts;
 };
+
+std::string fkparts_text(const ForeignKey& fk)
+{
+    std::string r;
+    for (const auto& [rid, n]: fk.ref_parts) r += std::format("{}\x1f{}\x1e", rid, n);
+    return r;
+}
+
+void apply_fkparts(ForeignKey& fk, std::string_view s)
+{
+    fk.ref_parts.clear();
+    while (!s.empty()) {
+        const size_t e = s.find('\x1e');
+        const std::string_view item = s.substr(0, e);
+        const size_t u = item.find('\x1f');
+        if (u != std::string_view::npos) {
+            uint64_t rid = 0;
+            std::from_chars(item.data(), item.data() + u, rid);
+            fk.ref_parts.emplace_back(rid, std::string(item.substr(u + 1)));
+        }
+        if (e == std::string_view::npos) break;
+        s.remove_prefix(e + 1);
+    }
+}
 
 ObjectComments comments_of_text(std::string_view s)
 {
@@ -188,6 +230,68 @@ ObjectComments comments_of_text(std::string_view s)
         r[{rec[0], std::string(rec.substr(a + 1, b - a - 1))}] = std::string(rec.substr(b + 1));
     }
     return r;
+}
+
+// P1c2b: a table's keys' links as its catalog object keeps them (ObjDoc::keytree).
+std::string keytree_text(const Table& t)
+{
+    std::string r;
+    for (const auto& u: t.uniques) {
+        if (u.index || (u.parent.empty() && !u.made_inh && !u.invalid)) continue;
+        r += std::format("{}\x1f{}\x1f{}\x1e", u.name, u.parent, (u.made_inh ? 1 : 0) | (u.invalid ? 2 : 0));
+    }
+    for (const auto& c: t.cols) {
+        if (c.nn_merged && c.not_null) r += std::format("{}\x1f\x1f4\x1e", c.nn_name);
+    }
+    return r;
+}
+
+void apply_keytree(Table& t, std::string_view s)
+{
+    while (!s.empty()) {
+        const auto end = s.find('\x1e');
+        std::string_view rec = s.substr(0, end);
+        s.remove_prefix(end == std::string_view::npos ? s.size() : end + 1);
+        const auto a = rec.find('\x1f');
+        const auto b = a == std::string_view::npos ? a : rec.find('\x1f', a + 1);
+        if (b == std::string_view::npos) continue;
+        const std::string_view name = rec.substr(0, a);
+        const int flags = b + 1 < rec.size() ? rec[b + 1] - '0' : 0;
+        if (flags & 4) {   // a merged NOT NULL
+            for (auto& c: t.cols) {
+                if (c.not_null && c.nn_name == name) c.nn_merged = true;
+            }
+            continue;
+        }
+        for (auto& u: t.uniques) {
+            if (u.index || u.name != name) continue;
+            u.parent = std::string(rec.substr(a + 1, b - a - 1));
+            u.made_inh = flags & 1;
+            u.invalid = flags & 2;
+        }
+    }
+}
+
+// P1c2b: a table made again from its SQL keeps its keys' links (by name):
+// those a caller set on `nt` stay.
+void keep_keytree(Table& nt, const Table& old)
+{
+    if (nt.partition()) {
+        for (auto& c: nt.cols) {
+            if (c.nn_merged || !c.not_null) continue;
+            const int o = old.find(c.name);
+            if (o >= 0 && old.cols[size_t(o)].nn_merged && old.cols[size_t(o)].nn_name == c.nn_name) c.nn_merged = true;
+        }
+    }
+    for (auto& u: nt.uniques) {
+        if (u.index || !u.parent.empty() || u.made_inh || u.invalid) continue;
+        for (const auto& x: old.uniques) {
+            if (x.index || x.name != u.name) continue;
+            if (nt.partition()) u.parent = x.parent;   // (DETACH: none)
+            u.made_inh = x.made_inh;
+            if (nt.part_spec) u.invalid = x.invalid;
+        }
+    }
 }
 
 std::string text_of_comments(const ObjectComments& c)
@@ -237,6 +341,8 @@ namespace {
 // not be integers.
 int cluster_column(const Table& t)
 {
+    // P1e: a partition's RIDs are tagged by its leaf (part_rid): never a key's.
+    if (t.part_spec || t.partition()) return -1;
     if (t.uniques.empty() || !t.uniques[0].primary || t.uniques[0].cols.size() != 1) return -1;
     const int c = t.uniques[0].cols[0];
     return is_integer(t.cols[size_t(c)].type.id) ? c : -1;
@@ -349,6 +455,8 @@ StackSuspend::StackSuspend() noexcept: saved_(stack_top), saved_low_(stack_low),
     }
     std::tie(session_, storage_) = session_scope_state();
     float_digits_ = extra_float_digits();
+    ctype_utf8_ = default_ctype_collation() == CollCUtf8;
+    public_visible_ = public_on_search_path();
     regex_ = pgre_raw::suspend_regex_state();
     set_stack_bounds(nullptr, nullptr);
     if (locked_) {
@@ -368,6 +476,8 @@ StackSuspend::~StackSuspend() noexcept
     set_stack_bounds(saved_, saved_low_);   // another fiber's statement set its own meanwhile
     set_session_scope_state(session_, storage_);
     set_extra_float_digits(float_digits_);
+    set_default_ctype_utf8(ctype_utf8_);
+    set_public_on_search_path(public_visible_);
     pgre_raw::resume_regex_state(std::move(regex_));
 }
 
@@ -593,6 +703,18 @@ Unexpected sql_error_at(std::string_view state, std::string message, uint32_t po
 {
     return make_error(ErrorCode::INVALID_ARGUMENT, "{} (SQLSTATE {} at {})", message, state, pos);
 }
+
+namespace {
+
+// A role this transaction read, dropped on the cluster's head by another
+// session's committed DROP ROLE (CL3's check and its writes).
+Unexpected role_dropped(uint64_t rid)
+{
+    return sql_error_detail("40001", "could not serialize access due to concurrent update",
+                            std::format("A role this transaction refers to (RID {}) was dropped by another session.", rid));
+}
+
+}   // namespace
 
 namespace {
 
@@ -872,6 +994,32 @@ const std::map<std::string, RoleP, std::less<>>& predefined_roles_map()
     return m;
 }
 
+// FTS3: a text search object's document. Its kind's name; a reference to
+// another (a dictionary's template, a configuration's parser and dictionaries)
+// a built-in's OID or a user's RID with the top bit; the user's RIDs its refs
+// (after the schema). A parser's functions and a template's in its SQL (names,
+// one space between, "-" none); a dictionary's options options_text's.
+constexpr uint64_t TsUserRef = uint64_t(1) << 63;
+
+std::string_view ts_kind_name(char kind)
+{
+    switch (kind) {
+        case 'p': return "tsparser";
+        case 't': return "tstemplate";
+        case 'd': return "tsdict";
+        default: return "tsconfig";
+    }
+}
+
+char ts_kind_of(std::string_view name)
+{
+    if (name == "tsparser") return 'p';
+    if (name == "tstemplate") return 't';
+    if (name == "tsdict") return 'd';
+    if (name == "tsconfig") return 'c';
+    return 0;
+}
+
 struct Catalog {
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables;
     std::map<std::string, Index, std::less<>> indexes;
@@ -881,6 +1029,8 @@ struct Catalog {
     std::map<uint64_t, std::shared_ptr<const Function>> functions;   // by RID (docs/sql-functions-design.md)
     std::map<std::string, std::shared_ptr<const UserType>, std::less<>> types;   // G3: by rel_key
     std::map<std::string, std::shared_ptr<const UserCollation>, std::less<>> collations;   // G15: by rel_key
+    std::map<uint64_t, std::shared_ptr<const tsearch::Object>> ts_objects;   // FTS3: text search's, by RID
+    std::map<std::string, std::shared_ptr<const Extension>, std::less<>> extensions;   // E1: by name
     std::map<std::string, RoleP, std::less<>> roles{predefined_roles_map()};   // G7: by name (CL7: the predefined first)
     std::map<std::string, uint64_t, std::less<>> predef_objs;   // CL7: a predefined role's stored members' object
     std::map<uint32_t, DbAttrsP> dbattrs;               // CL5: by the database's OID
@@ -901,6 +1051,7 @@ struct Catalog {
     uint32_t database_oid{};      // the database object's datoid (D2); 0: 5
     UUID twophase;                // CL3: the database object's last two-phase decision recorded
     std::string superuser;        // CL4: a cluster's bootstrap superuser's name (its database object's)
+    bool ctype_utf8{};            // L1: the database object's locale C.UTF-8 (Unicode's classes and case)
     // The version's number (Shared::generation when it was published): a
     // session takes the two together (P3.2: a session made on another thread
     // while a version was published took the new version with the old
@@ -1463,6 +1614,15 @@ struct Storage::Shared {
         }
     }
 
+    // X2: one more reader of a master some session reads now (an exported
+    // snapshot, its importer), older than the head perhaps; end_branch() ends it.
+    void hold_branch(const ApiProfileSnapshotID<P>& id)
+    {
+        std::lock_guard lk(branches_mutex);
+        if (id == head) head_branches++;
+        else branches_on[id]++;
+    }
+
     uint32_t branches(const ApiProfileSnapshotID<P>& id) const
     {
         if (id == head) return head_branches;
@@ -1599,6 +1759,7 @@ struct ThreadReader {
         SharedPtr<ISWMRStoreReadOnlySnapshot<P>> snp;
         uint64_t sequence{};
         int domain{-1};
+        OLTPPoint point{};   // the point snp reads (X2)
     };
     std::map<std::string, Head, std::less<>> heads;
 };
@@ -1631,7 +1792,7 @@ std::shared_ptr<ThreadReader> thread_reader(const std::shared_ptr<OLTPReaderHub>
 
 // The thread's snapshot of the published head (opened again when the store
 // published a later one).
-SharedPtr<ISWMRStoreReadOnlySnapshot<P>> thread_head(ThreadReader& r, const OLTPReaderHub& hub, std::string_view branch)
+std::pair<SharedPtr<ISWMRStoreReadOnlySnapshot<P>>, OLTPPoint> thread_head(ThreadReader& r, const OLTPReaderHub& hub, std::string_view branch)
 {
     // Reopened at a new commit, or when the thread was moved to another
     // domain (P3.4): the open takes that domain's cache.
@@ -1650,10 +1811,44 @@ SharedPtr<ISWMRStoreReadOnlySnapshot<P>> thread_head(ThreadReader& r, const OLTP
         h2.snp = std::move(snp);
         h2.sequence = published;
         h2.domain = store::current_domain();
-        return h2.snp;
+        h2.point = r.ctx->opened();
+        return {h2.snp, h2.point};
     }
-    return h.snp;
+    return {h.snp, h.point};
 }
+
+// X2 (docs/sql-fts-extensions-design.md 8): a transaction's snapshot
+// exported (pg_export_snapshot), alive while the transaction is; the
+// process's, by its ID.
+struct SnapshotExport {
+    std::string id;
+    const void* db{};                          // the branch's Shared: a database's identity
+    std::shared_ptr<const Catalog> catalog;    // published with the view
+    uint64_t commits{};                        // Shared::commits when the view was read
+    std::string isolation;
+    bool read_only{};
+    // A memory store's: the master read, held (Shared::hold_branch) until
+    // the export is gone.
+    SnpSharedPtr<IMemorySnapshot<P>> view;
+    ApiProfileSnapshotID<P> base{};
+    std::function<void ()> end_hold;
+    // The SWMR family's: the head on the exporter's thread (let go there,
+    // at the export's end), its published point pinned for the others.
+    SharedPtr<ISWMRStoreReadOnlySnapshot<P>> oview;
+    std::thread::id thread;
+    std::optional<OLTPPoint> point;
+    std::shared_ptr<OLTPReaderHub::Slot> pin;
+
+    ~SnapshotExport()
+    {
+        view = {};
+        if (end_hold) end_hold();
+    }
+};
+
+std::mutex exports_mutex;
+std::map<std::string, std::shared_ptr<SnapshotExport>, std::less<>> exports_by_id;
+std::atomic<uint32_t> exports_made{0};
 
 }
 
@@ -1707,11 +1902,13 @@ struct Storage::Impl {
     uint64_t creator{};
     static bool owned_kind(std::string_view k) noexcept
     {
-        return k == "table" || k == "view" || k == "sequence" || k == "function" || k == "type" || k == "schema" || k == "collation";
+        return k == "table" || k == "view" || k == "sequence" || k == "function" || k == "type" || k == "schema" || k == "collation"
+            || k == "tsdict" || k == "tsconfig";   // FTS3 (parsers and templates have no owner)
     }
     explicit Impl(std::shared_ptr<Shared> s): sh(std::move(s)) { sh->sessions++; sh->branch_sessions++; }
     ~Impl()
     {
+        drop_exports();
         check_head_thread();
         sh->sessions--;
         sh->branch_sessions--;
@@ -1937,6 +2134,38 @@ struct Storage::Impl {
         return {};
     }
 
+    // CC8: a memory store's image holds no branch being written (store()
+    // refuses an active snapshot): its save waits, as a fiber, until no
+    // session holds or waits for a writer, as long as a writer is waited for.
+    Expected<void> wait_no_writers()
+    {
+        auto busy = [&] {
+            if (sh->writer_waiters > 0) return true;
+            for (const auto& [branch, w]: sh->writers) {
+                if (w.owner && w.owner != this) return true;
+            }
+            return false;
+        };
+        std::unique_lock lk(sh->fiber_mutex);
+        if (!busy()) return {};
+        lk.unlock();
+        StackSuspend suspend;   // the writers' statements run meanwhile
+        lk.lock();
+        const auto bound = wait_bound();
+        const auto deadline = std::chrono::steady_clock::now() + bound;
+        while (busy()) {
+            if (interrupt && interrupt->requested()) {
+                interrupt->clear();
+                return sql_error("57014", "canceling statement due to user request");
+            }
+            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+            if (bound.count() > 0 && deadline < until) until = deadline;
+            sh->fiber_cv.wait_until(lk, until);
+            if (busy() && bound.count() > 0 && std::chrono::steady_clock::now() >= deadline) return wait_timed_out();
+        }
+        return {};
+    }
+
     bool branch_busy()
     {
         auto it = sh->writers.find(the_branch);
@@ -2045,6 +2274,28 @@ struct Storage::Impl {
 
     // The head refresh() took with the catalog version it goes with.
     SharedPtr<ISWMRStoreReadOnlySnapshot<P>> pending_head;
+    // X2: the published points pending_head and oview read (none: a home
+    // view that is not one, a memory store).
+    std::optional<OLTPPoint> pending_point, oview_point;
+    // The point a home thread's snapshot reads: the published one, if it is.
+    std::optional<OLTPPoint> home_point(const SharedPtr<ISWMRStoreReadOnlySnapshot<P>>& v) const
+    {
+        if (!sh->hub || !v) return std::nullopt;
+        OLTPReaderHub::Head h;
+        if (const auto b = sh->read_branch(); b.empty()) h = sh->hub->head();
+        else if (auto x = sh->hub->head(b)) h = x->first;
+        else return std::nullopt;
+        if (h.sequence == v->sequence_id()) return OLTPPoint{h.sequence, h.superblock_pos, h.file_size};
+        // A store of branches keeps every commit (its history), each with its
+        // superblock: one durable (at or before the published point; its
+        // flush is a point of its own after the commit) is opened there.
+        if (swmr_durable(v, h)) return OLTPPoint{v->sequence_id(), v->superblock_position(), h.file_size};
+        return std::nullopt;
+    }
+    bool swmr_durable(const SharedPtr<ISWMRStoreReadOnlySnapshot<P>>& v, const OLTPReaderHub::Head& h) const
+    {
+        return sh->swmr && v->superblock_position() && v->sequence_id() <= h.sequence;
+    }
     // The thread the session's heads (pending_head, oview) were taken on: a
     // thread's read context's, they are let go on it (its fiber primitives,
     // P-R2); one let go on another thread is a server's error.
@@ -2091,9 +2342,10 @@ struct Storage::Impl {
             auto c = sh->catalog.load();
             auto hh = catch_as_error([&]{ return thread_head(*r, *sh->hub, sh->read_branch()); });
             if (!hh) return std::unexpected(reads_not_opened(hh.error()));
-            auto h = std::move(*hh);
+            auto h = std::move(hh->first);
             if (!sh->catalog_changing.load(std::memory_order_seq_cst) && sh->catalog.load() == c) {
                 check_head_thread();
+                pending_point = hh->second;
                 pending_head = std::move(h);
                 head_thread = std::this_thread::get_id();
                 return c;
@@ -2112,6 +2364,20 @@ struct Storage::Impl {
     SharedPtr<ISWMRStoreWritableSnapshot<P>> owriter;
     SharedPtr<ISWMRStoreReadOnlySnapshot<P>> oview;
     uint64_t view_commits{};   // Shared::commits when the view was read
+    // The commits the OLTP writer began on (Shared::commits then): the head,
+    // its last commits maybe not durable yet (a commit of rows lets the
+    // writer go before its group's flush).
+    uint64_t writer_seen{};
+    // A transaction ended without its commit sees what its writer saw
+    // published before its end returns: a 23505 met on another session's
+    // commit, its rollback, then a read missed the row (the read's head is
+    // the durable one). PostgreSQL's: the waiter goes on after the commit.
+    Expected<void> see_durable()
+    {
+        const uint64_t seen = std::exchange(writer_seen, 0);
+        if (!sh->oltp || seen <= sh->durable) return {};
+        return wait_durable(seen);
+    }
     // The SWMR family's store (oltp or swmr): a writer and a head's view.
     bool is_oltp() const noexcept { return sh->oltp || sh->swmr; }
     // What the containers are found on: the writer, else the view.
@@ -2176,6 +2442,42 @@ struct Storage::Impl {
         return *draft_;
     }
     uint64_t catalog_writes{};   // DDL's changes of the draft (F4: an OLTP savepoint's check)
+    // P1e: what a partition's table made again keeps of the one before: its
+    // object, containers, indexes' keys, triggers, foreign keys, policies.
+    static void keep_partition_state(Table& nt, const Table& old)
+    {
+        keep_col_order(nt, old);   // E4
+        nt.name = old.name;
+        nt.schema = old.schema;
+        nt.oid = old.oid;
+        nt.sql = old.sql;
+        nt.ctr = old.ctr;
+        nt.large = old.large;
+        nt.cluster = -1;
+        nt.size_hint = old.size_hint;
+        // Its constraint keys (P1c2b: its SQL's, named): one of the old's name
+        // keeps its container (and its links: keep_keytree), else one of its
+        // columns; its unique indexes' keys the old's.
+        for (auto& u: nt.uniques) {
+            if (u.index) continue;
+            const UniqueKey* same = nullptr;
+            for (const auto& x: old.uniques) {
+                if (!x.index && x.name == u.name) same = &x;
+            }
+            for (const auto& x: old.uniques) {
+                if (!same && !x.index && x.cols == u.cols && x.primary == u.primary) same = &x;
+            }
+            if (same && same->cols == u.cols) u.ctr = same->ctr;
+        }
+        for (const auto& x: old.uniques) {
+            if (x.index) nt.uniques.push_back(x);
+        }
+        nt.fkeys = old.fkeys;
+        nt.triggers = old.triggers;
+        nt.policies = old.policies;
+        nt.rls = old.rls;
+        nt.rls_force = old.rls_force;
+    }
     // The draft's table under `key`, its own (copied when the version's).
     std::shared_ptr<Table> wtable(std::string_view key)
     {
@@ -2211,6 +2513,8 @@ struct Storage::Impl {
     uint64_t seen_generation{};
     // The transaction block wrote (a statement that may change the store).
     bool txn_wrote{};
+    // P1c2a: Storage::reparent's redefine or rebuild: an index's columns by name.
+    bool cols_by_name{};
     // The transaction read or wrote a temporary object (PostgreSQL's
     // XACT_FLAGS_ACCESSEDTEMPNAMESPACE: PREPARE TRANSACTION refuses it).
     bool temp_touched{};
@@ -2705,6 +3009,7 @@ struct Storage::Impl {
         for (const auto& [k, x]: c.indexes) if (temp_id(x.oid)) r->indexes.emplace(k, x);
         for (const auto& [k, v]: c.views) if (temp_id(v.oid)) r->views.emplace(k, v);
         for (const auto& [k, q]: c.sequences) if (temp_id(q->oid)) r->sequences.emplace(k, q);
+        for (const auto& [k, f]: c.functions) if (temp_id(k)) r->functions.emplace(k, f);   // X1
         for (const auto& [rid, pg]: c.pg_of) {
             if (!temp_id(rid)) continue;
             r->pg_of.emplace(rid, pg);
@@ -2724,6 +3029,7 @@ struct Storage::Impl {
         std::erase_if(c.indexes, [](const auto& kv) { return temp_id(kv.second.oid); });
         std::erase_if(c.views, [](const auto& kv) { return temp_id(kv.second.oid); });
         std::erase_if(c.sequences, [](const auto& kv) { return temp_id(kv.second->oid); });
+        std::erase_if(c.functions, [](const auto& kv) { return temp_id(kv.first); });   // X1: never published
         for (auto it = c.pg_of.begin(); it != c.pg_of.end();) {
             if (!temp_id(it->first)) { ++it; continue; }
             c.rid_of.erase(it->second);
@@ -2742,6 +3048,7 @@ struct Storage::Impl {
         for (const auto& [k, x]: part.indexes) c.indexes.insert_or_assign(k, x);
         for (const auto& [k, v]: part.views) c.views.insert_or_assign(k, v);
         for (const auto& [k, q]: part.sequences) c.sequences.insert_or_assign(k, q);
+        for (const auto& [k, f]: part.functions) c.functions.insert_or_assign(k, f);
         for (const auto& [rid, pg]: part.pg_of) {
             c.pg_of[rid] = pg;
             c.rid_of[pg] = rid;
@@ -2842,6 +3149,7 @@ struct Storage::Impl {
             return catch_as_error([&]{
                 check_head_thread();
                 oview = std::move(pending_head);
+                oview_point = pending_point;
                 head_thread = std::this_thread::get_id();
                 heaps.clear();
                 clustereds.clear();
@@ -2855,6 +3163,7 @@ struct Storage::Impl {
             return catch_as_error([&]{
                 check_head_thread();
                 oview = sh->durable_view ? sh->durable_view : sh->open_head();
+                oview_point.reset();   // found at an export (home_point)
                 head_thread = std::this_thread::get_id();
                 heaps.clear();
                 clustereds.clear();
@@ -2901,6 +3210,9 @@ struct Storage::Impl {
         // READ COMMITTED-like step, docs/msqld-concurrency-design.md); a
         // running statement's plan, a transaction's own catalog changes (its
         // temporary relations') can not be: 40001.
+        // X2: what an export of this transaction reads (the view before its write).
+        read_before.pub = pub_;
+        read_before.commits = view_commits;
         if (view_commits != sh->commits && seen_generation != sh->generation) {
             if (!version || draft_ || catalog_touched) {
                 release_writer();
@@ -2921,6 +3233,8 @@ struct Storage::Impl {
         if (is_oltp()) {
             auto r = catch_as_error([&]{
                 owriter = sh->begin_writer();
+                writer_seen = sh->commits;
+                read_before.point = oview_point;
                 read_before.oview = std::move(oview);
                 keep_read();
                 find_catalog();
@@ -2953,10 +3267,32 @@ struct Storage::Impl {
         std::vector<SharedPtr<ISWMRStoreReadOnlySnapshot<P>>> tviews;   // the session store's
         ApiProfileSnapshotID<P> base{};
         std::vector<CtrSharedPtr<CtrReferenceable<P>>> ctrs;
+        std::shared_ptr<const Catalog> pub;   // X2: the catalog read with the view
+        uint64_t commits{};
+        std::optional<OLTPPoint> point;
     } read_before;
 
     // `txn_end`: the transaction's end, its writer released (ROLLBACK TO
     // replaces the branch and keeps both).
+    // X2: this session's exported snapshots, gone at its transaction's end
+    // (a statement's outside a block), on its thread.
+    std::vector<std::shared_ptr<SnapshotExport>> exports;
+    void drop_exports() noexcept
+    {
+        if (exports.empty()) return;
+        auto r = catch_as_error([&]{
+            {
+                std::lock_guard lk(exports_mutex);
+                for (auto& e: exports) {
+                    exports_by_id.erase(e->id);
+                    e->oview = {};   // the exporter's thread's
+                }
+            }
+            exports.clear();
+        });
+        (void)r;
+    }
+
     void drop_branch(bool txn_end = true)
     {
         heaps.clear();
@@ -2975,6 +3311,7 @@ struct Storage::Impl {
             }
             check_head_thread();
             oview.reset();
+            oview_point.reset();
             if (txn_end) {
                 read_before = {};
                 release_writer();
@@ -3081,10 +3418,12 @@ struct Storage::Impl {
         }
         for (const auto& g: gin_cols(t)) {
             if (u.op == 'i' || u.op == 'u') {
-                LOGOS_TRY_VOID(gin_remove(g, u.nrow[size_t(g.col)], u.rid));
+                LOGOS_TRY(auto v, gin_value(t, g, u.nrow, pool));
+                LOGOS_TRY_VOID(gin_remove(g, v, u.rid));
             }
             if (u.op == 'u' || u.op == 'd') {
-                LOGOS_TRY_VOID(gin_add(g, u.row[size_t(g.col)], u.op == 'u' ? u.rid2 : u.rid));
+                LOGOS_TRY(auto v, gin_value(t, g, u.row, pool));
+                LOGOS_TRY_VOID(gin_add(g, v, u.op == 'u' ? u.rid2 : u.rid));
             }
         }
         return {};
@@ -3595,16 +3934,34 @@ struct Storage::Impl {
         return {};
     }
 
-    // The table's GIN indexes (G2).
+    // The table's GIN indexes (G2; FTS4: on an expression).
     std::vector<GinIndex> gin_cols(const Table& t)
     {
         std::vector<GinIndex> r;
         for (const auto& [n, ix]: cat().indexes) {
             if (ix.table != rel_key(t.schema, t.name) || !ix.ctr || !ix.gin) continue;
+            if (ix.derived()) {
+                // Its operator class written (CREATE stores it: index_sql).
+                const auto oc = gin_opclass(ix.opclass, TypeId::unknown);
+                auto k = index_key_expr(*self, t, ix);
+                r.push_back(GinIndex{ix.ctr, -1, uint8_t(oc ? *oc : GinOpclass::tsvector_ops), ix.name, &ix, k ? k->first : std::string()});
+                continue;
+            }
             const auto oc = gin_opclass(ix.opclass, t.cols[size_t(ix.cols[0])].type.id);
             r.push_back(GinIndex{ix.ctr, ix.cols[0], uint8_t(oc ? *oc : GinOpclass::jsonb_ops), ix.name});
         }
         return r;
+    }
+
+    // A row's value a GIN index keys: its column's, an expression's computed
+    // (into `pool`).
+    Expected<Value> gin_value(const Table& t, const GinIndex& g, const Row& row, TextPool& pool)
+    {
+        if (!g.ix) [[likely]] return row[size_t(g.col)];
+        Row vals;
+        LOGOS_TRY(bool in, index_keys(*self, t, *g.ix, row, vals, pool));
+        if (!in || vals.empty()) return Value::null_of(TypeId::unknown);
+        return vals[0];
     }
 
     // A value's GIN keys: an entry's (as a T3 string), then the RID's.
@@ -3658,7 +4015,20 @@ struct Storage::Impl {
     Expected<void> index_fill(const Index& ix, const Table& t, const std::pair<Rows, std::vector<int64_t>>& rows)
     {
         KeyRun run;
-        if (ix.gin) {
+        if (ix.gin && ix.derived()) {
+            // FTS4: an expression's values computed.
+            const auto oc = gin_opclass(ix.opclass, TypeId::unknown);
+            const GinIndex g{ix.ctr, -1, uint8_t(oc ? *oc : GinOpclass::tsvector_ops), ix.name, &ix, {}};
+            Row row(t.cols.size());
+            TextPool pool;
+            for (size_t i = 0; i < rows.first.size(); i++) {
+                for (size_t c = 0; c < row.size(); c++) row[c] = rows.first.cell(i, c);
+                LOGOS_TRY(auto v, gin_value(t, g, row, pool));
+                LOGOS_TRY_VOID(gin_run_add(run, g, v, rows.second[i]));
+                pool.clear();
+            }
+        }
+        else if (ix.gin) {
             const auto oc = gin_opclass(ix.opclass, t.cols[size_t(ix.cols[0])].type.id);
             const GinIndex g{ix.ctr, ix.cols[0], uint8_t(oc ? *oc : GinOpclass::jsonb_ops), ix.name};
             for (size_t i = 0; i < rows.first.size(); i++) {
@@ -3764,6 +4134,38 @@ struct Storage::Impl {
             LOGOS_TRY(auto a, int_array(arena, o.fk));
             LOGOS_TRY_VOID(map->put("fk", a, arena));
         }
+        if (!o.colorder.empty()) {
+            LOGOS_TRY(auto a, int_array(arena, o.colorder));
+            LOGOS_TRY_VOID(map->put("colorder", a, arena));
+        }
+        if (o.ixparent) {
+            LOGOS_TRY(auto a, detail::dt_make_int(arena, int64_t(o.ixparent)));
+            LOGOS_TRY_VOID(map->put("ixparent", a, arena));
+        }
+        if (o.ixinvalid) {
+            LOGOS_TRY(auto a, detail::dt_make_int(arena, int64_t(1)));
+            LOGOS_TRY_VOID(map->put("ixinvalid", a, arena));
+        }
+        if (!o.fkparent.empty()) {
+            LOGOS_TRY(auto a, str_val(arena, o.fkparent));
+            LOGOS_TRY_VOID(map->put("fkparent", a, arena));
+        }
+        if (!o.fkparts.empty()) {
+            LOGOS_TRY(auto a, str_val(arena, o.fkparts));
+            LOGOS_TRY_VOID(map->put("fkparts", a, arena));
+        }
+        if (!o.tgparent.empty()) {
+            LOGOS_TRY(auto a, str_val(arena, o.tgparent));
+            LOGOS_TRY_VOID(map->put("tgparent", a, arena));
+        }
+        if (!o.keytree.empty()) {
+            LOGOS_TRY(auto a, str_val(arena, o.keytree));
+            LOGOS_TRY_VOID(map->put("keytree", a, arena));
+        }
+        if (o.pkeys) {
+            LOGOS_TRY(auto a, detail::dt_make_int(arena, int64_t(1)));
+            LOGOS_TRY_VOID(map->put("pkeys", a, arena));
+        }
         if (!o.trig.empty()) {
             LOGOS_TRY(auto a, int_array(arena, o.trig));
             LOGOS_TRY_VOID(map->put("trig", a, arena));
@@ -3779,6 +4181,10 @@ struct Storage::Impl {
         if (!o.twophase.empty()) {
             LOGOS_TRY(auto a, int_array(arena, o.twophase));
             LOGOS_TRY_VOID(map->put("twophase", a, arena));
+        }
+        if (!o.locale.empty()) {
+            LOGOS_TRY(auto lc, str_val(arena, o.locale));
+            LOGOS_TRY_VOID(map->put("locale", lc, arena));
         }
         if (!o.superuser.empty()) {
             LOGOS_TRY(auto su, str_val(arena, o.superuser));
@@ -3891,6 +4297,14 @@ struct Storage::Impl {
         o.owner = nums("owner");
         o.defaults = nums("defaults");
         o.fk = nums("fk");
+        o.colorder = nums("colorder");
+        o.ixparent = num("ixparent");
+        o.ixinvalid = num("ixinvalid") != 0;
+        o.keytree = str("keytree");
+        o.tgparent = str("tgparent");
+        o.fkparent = str("fkparent");
+        o.fkparts = str("fkparts");
+        o.pkeys = num("pkeys") != 0;
         o.trig = nums("trig");
         o.keys = nums("keys");
         o.key_names = str("keynames");
@@ -3898,6 +4312,7 @@ struct Storage::Impl {
         o.datoid = uint32_t(num("datoid"));
         o.twophase = nums("twophase");
         o.superuser = str("superuser");
+        o.locale = str("locale");
         o.rolowner = num("rolowner");
         o.role = nums("role");
         o.password = str("password");
@@ -3940,6 +4355,11 @@ struct Storage::Impl {
         if (kind == "function") return 'p';   // named by its identity (function_identity)
         if (kind == "role") return 'a';       // G7: pg_authid's (schema 0)
         if (kind == "collation") return 'l';  // G15: pg_collation's names apart from the relations'
+        if (kind == "extension") return 'x';  // E1: pg_extension's (schema 0: one name a database)
+        if (kind == "tsparser") return 'S';   // FTS3: pg_ts_parser's, pg_ts_template's, pg_ts_dict's, pg_ts_config's
+        if (kind == "tstemplate") return 'T';
+        if (kind == "tsdict") return 'D';
+        if (kind == "tsconfig") return 'C';
         if (kind == "dbattr") return 'b';     // CL5: named by the database's OID
         if (kind == "predefrole") return 'P'; // CL7: a predefined role's members, by its name
         return 'r';
@@ -4089,7 +4509,9 @@ struct Storage::Impl {
     {
         ObjDoc o{.kind = "trigger", .name = std::format("{}:{}", rel, tr.name), .schema = schema,
                  .tablespace = DefaultTablespaceOid, .refs = {schema, rel, tr.fn}, .sql = std::move(sql)};
+        if (tr.builtin) o.refs.pop_back();   // FTS2: a built-in function's: no object
         o.trig = trigger_ints(tr);
+        o.tgparent = tr.parent;   // P1c3
         return o;
     }
 
@@ -4152,7 +4574,7 @@ struct Storage::Impl {
     Expected<void> attach_trigger(uint64_t oid, const ObjDoc& o)
     {
         auto bad = [&] { return make_error(ErrorCode::CORRUPT_DATA, "trigger {}: its document", o.name); };
-        if (o.refs.size() < 3 || o.trig.size() < 5 || o.trig.size() != 5 + o.trig[4]) return bad();
+        if (o.refs.size() < 2 || o.trig.size() < 5 || o.trig.size() != 5 + o.trig[4]) return bad();
         auto t = wtable_of_rid(o.refs[1]);
         View* view = nullptr;
         if (!t) {
@@ -4165,11 +4587,12 @@ struct Storage::Impl {
         tr.oid = oid;
         const auto colon = o.name.find(':');
         tr.name = colon == std::string::npos ? o.name : o.name.substr(colon + 1);
-        tr.fn = o.refs[2];
+        tr.fn = o.refs.size() > 2 ? o.refs[2] : 0;
         tr.timing = char(o.trig[0]);
         tr.events = uint8_t(o.trig[1]);
         tr.row = o.trig[2];
         tr.enabled = char(o.trig[3]);
+        tr.parent = o.tgparent;   // P1c3
         for (size_t i = 0; i < o.trig[4]; i++) {
             tr.update_cols.push_back(int16_t(o.trig[5 + i]));
             if (t && column_at(*t, tr.update_cols.back()) < 0) return bad();
@@ -4178,6 +4601,11 @@ struct Storage::Impl {
         if (stmts.size() != 1 || stmts[0]->kind != ast::SK::create_trigger || !stmts[0]->trig) return bad();
         tr.when = stmts[0]->trig->when_text;
         tr.args = stmts[0]->trig->args;
+        if (o.refs.size() == 2) {
+            // FTS2: a built-in trigger function's, by its name.
+            tr.builtin = builtin_trigger_function(stmts[0]->trig->fn_schema, stmts[0]->trig->fn_name);
+            if (!tr.builtin) return bad();
+        }
         auto& trs = t ? t->triggers : view->triggers;
         auto at = std::ranges::lower_bound(trs, tr.name, {}, &Trigger::name);
         trs.insert(at, std::move(tr));
@@ -4227,6 +4655,8 @@ struct Storage::Impl {
         if (o.fk.size() != 8 + 2 * n + m) return bad();
         for (size_t i = 0; i < m; i++) fk.delete_set_cols.push_back(int16_t(o.fk[8 + 2 * n + i]));
         fk.sql = o.sql;
+        fk.parent_fk = o.fkparent;   // P1c4
+        apply_fkparts(fk, o.fkparts);
         t->fkeys.push_back(std::move(fk));
         return {};
     }
@@ -4604,6 +5034,8 @@ Expected<std::unique_ptr<Storage>> Storage::create(std::string oltp_path, bool o
     for (size_t i = 0; i < std::size(system); i++) {
         ObjDoc o = system[i];
         o.pg_oid = system_pg_oid(oids[i]);
+        // initdb's comment on public (pg_dump writes COMMENT ON SCHEMA public IS '' without it).
+        if (oids[i] == PublicOid) o.comments = text_of_comments(ObjectComments{{{'o', std::string()}, "standard public schema"}});
         LOGOS_TRY(uint64_t oid, m.add_object(o));
         if (oid != oids[i]) {
             return make_error(ErrorCode::CORRUPT_DATA, "the system object {} has OID {}, not {}", system[i].name, oid, oids[i]);
@@ -4853,6 +5285,9 @@ Expected<void> Storage::save()
         return sql_error("25001", "CHECKPOINT cannot run inside a transaction block");
     }
     auto& m = *impl_;
+    if (!m.is_oltp() && m.sh->fiber_waits) {
+        LOGOS_TRY_VOID(m.wait_no_writers());
+    }
     if (m.is_oltp()) {
         // The file is the store: a consistency point if the head is not one.
         impl_->sh->dirty = false;
@@ -4938,18 +5373,21 @@ int32_t describe_type(const UserType& u, uint32_t oid, uint32_t array_oid, std::
         d.mr_array_oid = mr_array_oid;
         d.name = shown(schema_name, u.name);
         d.mr_name = shown(mr_schema_name, u.mr_name);
+        d.in_public = schema_name == "public";
+        d.mr_in_public = mr_schema_name == "public";
         d.subtype = u.base;
         return range_type(std::move(d));
     }
     if (u.kind == 'c') {
         // G3c: the record shape naming it.
-        RecordName n{oid, array_oid, shown(schema_name, u.name)};
+        RecordName n{oid, array_oid, shown(schema_name, u.name), schema_name == "public"};
         return record_shape(u.attrs, n);
     }
     EnumDesc d;
     d.oid = oid;
     d.array_oid = array_oid;
     d.name = shown(schema_name, u.name);
+    d.in_public = schema_name == "public";
     for (const auto& [k, l]: u.labels) d.labels.push_back(EnumLabel{k, l, {}, u.pending.contains(l)});
     return enum_type(std::move(d));
 }
@@ -5006,6 +5444,7 @@ Expected<void> Storage::Impl::load()
     for (auto& [oid, o]: objs) {
         if (o.kind != "database") continue;
         wcat().database_oid = o.datoid;
+        wcat().ctype_utf8 = o.locale == "C.UTF-8";
         if (o.twophase.size() == 2) wcat().twophase = UUID(o.twophase[0], o.twophase[1]);
         wcat().superuser = o.superuser;
         if (!o.next_oid) continue;
@@ -5150,6 +5589,79 @@ Expected<void> Storage::Impl::load()
         LOGOS_TRY(uc->id, register_collation(std::move(d)));
         wcat().collations.emplace(rel_key(uc->schema, uc->name), std::move(uc));
     }
+    // FTS3: text search's objects (their references by OID: the RIDs' made now).
+    for (auto& [oid, o]: objs) {
+        const char kind = ts_kind_of(o.kind);
+        if (!kind) continue;
+        auto bad = [&] { return make_error(ErrorCode::CORRUPT_DATA, "a text search object's catalog document: {} {}", o.kind, o.name); };
+        auto ref = [&](uint64_t v) -> uint32_t { return v & TsUserRef ? wcat().pg_of[v & ~TsUserRef] : uint32_t(v); };
+        auto words = [&] {
+            std::vector<std::string> w;
+            std::string cur;
+            for (char ch: o.sql + " ") {
+                if (ch == ' ') {
+                    w.push_back(cur == "-" ? std::string() : cur);
+                    cur.clear();
+                }
+                else cur += ch;
+            }
+            return w;
+        };
+        std::shared_ptr<tsearch::Object> x;
+        if (kind == 'p') {
+            auto w = words();
+            if (w.size() != 5) return bad();
+            auto p = std::make_shared<tsearch::Parser>();
+            p->start = w[0], p->token = w[1], p->end = w[2], p->headline = w[3], p->lextype = w[4];
+            x = std::move(p);
+        }
+        else if (kind == 't') {
+            auto w = words();
+            if (w.size() != 2) return bad();
+            auto t = std::make_shared<tsearch::Template>();
+            t->init = w[0], t->lexize = w[1];
+            x = std::move(t);
+        }
+        else if (kind == 'd') {
+            if (o.trig.size() != 1) return bad();
+            auto d = std::make_shared<tsearch::Dict>();
+            d->tmpl = ref(o.trig[0]);
+            auto opts = tsearch::parse_options_text(o.sql);
+            if (!opts) return bad();
+            d->options = std::move(*opts);
+            x = std::move(d);
+        }
+        else {
+            if (o.trig.size() < 2) return bad();
+            auto c = std::make_shared<tsearch::Config>();
+            c->parser = ref(o.trig[0]);
+            size_t i = 2;
+            for (uint64_t e = 0; e < o.trig[1]; e++) {
+                if (i + 2 > o.trig.size() || i + 2 + o.trig[i + 1] > o.trig.size()) return bad();
+                tsearch::MapEntry m{int(o.trig[i]), {}};
+                for (uint64_t k = 0; k < o.trig[i + 1]; k++) m.dicts.push_back(ref(o.trig[i + 2 + k]));
+                i += 2 + o.trig[i + 1];
+                c->map.push_back(std::move(m));
+            }
+            x = std::move(c);
+        }
+        x->kind = kind;
+        x->oid = wcat().pg_of[oid];
+        x->name = o.name;
+        x->rid = oid;
+        x->schema = o.schema;
+        wcat().ts_objects[oid] = std::move(x);
+    }
+    // E1: the extensions turned on (the schema given is the object's ref).
+    for (auto& [oid, o]: objs) {
+        if (o.kind != "extension") continue;
+        auto x = std::make_shared<Extension>();
+        x->name = o.name;
+        x->schema = o.refs.empty() ? 0 : o.refs[0];
+        x->version = o.sql;
+        x->oid = oid;
+        wcat().extensions.emplace(x->name, std::move(x));
+    }
     // H-R3: a type whose ALTER TYPE names a type made after it (ADD ATTRIBUTE's)
     // read after the others: the types that fail read again while a round reads one.
     std::vector<std::pair<uint64_t, const ObjDoc*>> type_docs;
@@ -5214,6 +5726,146 @@ Expected<void> Storage::Impl::load()
 
 
     std::vector<std::pair<uint64_t, const ObjDoc*>> fkey_docs, function_docs, trigger_docs, policy_docs;
+    std::vector<std::pair<uint64_t, const ObjDoc*>> later;   // P1e
+    // A table, index or view loaded; false: its parent partition or its table not yet.
+    auto load_rel = [&](uint64_t oid, const ObjDoc& o) -> Expected<bool> {
+        LOGOS_TRY(auto stmts, parse_sql(o.sql));
+        // A table's: its CREATE TABLE and the ALTER TABLEs since (T-h).
+        if (stmts.empty() || (stmts.size() != 1 && o.kind != "table")) {
+            return make_error(ErrorCode::CORRUPT_DATA, "a catalog object's SQL is not one statement: {}", o.sql);
+        }
+        const auto& s = *stmts[0];
+        if (o.kind == "table") {
+            scope.schema = o.schema;
+            std::shared_ptr<Table> t;
+            if (s.part_bound) {
+                // P1e: a partition: its parent's columns, CHECKs (its parent first).
+                if (o.refs.size() < 3) return make_error(ErrorCode::CORRUPT_DATA, "partition {}: no parent", o.name);
+                std::shared_ptr<Table> parent;
+                for (const auto& [k, x]: wcat().tables) {
+                    if (x->oid == o.refs[2]) parent = x;
+                }
+                if (!parent) return false;
+                LOGOS_TRY(t, partition_table_of(*parent, stmts[0], &scope));
+                if (!o.pkeys) { LOGOS_TRY_VOID(partition_legacy_keys(*parent, *t)); }   // P1c2b: one made before
+                for (uint64_t a: o.colorder) t->col_order.push_back(int16_t(a));   // E4
+                apply_col_order(*t);
+            }
+            else {
+                LOGOS_TRY(t, table_of(s, &scope));
+            }
+            for (size_t i = 1; i < stmts.size(); i++) {
+                if (stmts[i]->kind != ast::SK::alter_table) {
+                    return make_error(ErrorCode::CORRUPT_DATA, "table {}: not an ALTER TABLE in its SQL: {}", o.name, stmts[i]->text);
+                }
+                LOGOS_TRY_VOID(apply_alter(*t, *stmts[i], &scope));
+            }
+            unqualify_checks(*t);   // written with the names the table had
+            t->name = o.name;   // the document's: a rename does not rewrite the SQL
+            t->schema = o.schema;
+            t->oid = oid;
+            if (o.pkeys || !s.part_bound) t->sql = o.sql;   // (P1c2b: a partition made before, its SQL naming its keys)
+            apply_keytree(*t, o.keytree);   // P1c2b
+            if (t->part_spec) {
+                // P1e: a partitioned table: no containers.
+                for (auto& u: t->uniques) u.ctr = 0;
+                t->cluster = -1;
+                wcat().tables.emplace(rel_key(t->schema, t->name), t);
+                return true;
+            }
+            if (o.containers.size() == t->uniques.size() + 2) {
+                t->large = o.containers.back();   // the large-value table (T6)
+            }
+            else if (o.containers.size() != t->uniques.size() + 1) {
+                return make_error(ErrorCode::CORRUPT_DATA, "table {}: {} containers for {} unique keys", o.name,
+                                  o.containers.size(), t->uniques.size());
+            }
+            t->ctr = o.containers[0];
+            for (size_t k = 0; k < t->uniques.size(); k++) {
+                t->uniques[k].ctr = o.containers[k + 1];
+            }
+            if (!o.mvquery.empty()) {   // G11
+                LOGOS_TRY(auto mq, parse_sql(o.mvquery));
+                if (mq.size() != 1 || !mq[0]->query) {
+                    return make_error(ErrorCode::CORRUPT_DATA, "materialized view {}: its query is not one query: {}", o.name, o.mvquery);
+                }
+                t->mv_sql = o.mvquery;
+                t->mv_query = mq[0]->query;
+                t->populated = !o.mvnodata;
+            }
+            t->cluster = cluster_column(*t);
+            if (t->cluster >= 0) {
+                LOGOS_TRY(auto c, clustered(t->ctr));
+                LOGOS_TRY(auto n, catch_as_error([&]{ return c->size(); }));
+                t->size_hint = int64_t(n) + 1;
+            }
+            else {
+                LOGOS_TRY(auto h, heap(t->ctr));
+                LOGOS_TRY(auto next, catch_as_error([&]{ return h->next_rid(); }));
+                t->size_hint = int64_t(next);
+            }
+            wcat().tables.emplace(rel_key(t->schema, t->name), t);
+        }
+        else if (o.kind == "index") {
+            Index ix;
+            ix.oid = oid;
+            ix.name = o.name;
+            ix.schema = o.schema;
+            ix.unique = s.unique;
+            ix.sql = o.sql;
+            // Its table by OID: the last of its references.
+            auto t = wcat().tables.end();
+            for (auto i = wcat().tables.begin(); i != wcat().tables.end(); ++i) {
+                if (!o.refs.empty() && i->second->oid == o.refs.back()) t = i;
+            }
+            if (t == wcat().tables.end()) return false;   // P1e: a partition's, loaded later
+            ix.table = t->first;
+            for (size_t i = 0; i < s.cols.size(); i++) {
+                const bool expr = i < s.index_exprs.size() && s.index_exprs[i];
+                ix.cols.push_back(expr ? -1 : t->second->find(s.cols[i]));
+                ix.exprs.push_back(expr ? s.index_exprs[i] : nullptr);
+            }
+            ix.nulls_not_distinct = s.nulls_not_distinct && ix.unique;   // H-R7
+            for (const auto& n: s.index_include) {   // PB4
+                const int c = t->second->find(n);
+                if (c < 0) return make_error(ErrorCode::CORRUPT_DATA, "index {}: its INCLUDE column {} is not its table's", o.name, n);
+                ix.include.push_back(c);
+            }
+            if (!ix.derived()) ix.exprs.clear();
+            ix.options = s.index_options;
+            if (std::ranges::all_of(ix.options, [](int16_t o) { return o == 0; })) ix.options.clear();
+            ix.where = s.where;
+            ix.reloptions = s.reloptions;
+            ix.ctr = o.containers.empty() ? 0 : o.containers[0];
+            ix.parent = o.ixparent;   // P1c2a
+            ix.valid = !o.ixinvalid;
+            // R2, FTS4: a gist index is built as GIN (CREATE INDEX refuses another).
+            ix.gin = s.object_kind == "gin" || s.object_kind == "gist";
+            ix.gist = s.object_kind == "gist";
+            if (ix.gin && !s.opclasses.empty()) ix.opclass = s.opclasses[0];
+            if (ix.gin && !s.opclass_params.empty()) ix.opclass_params = s.opclass_params[0];
+            if (!ix.gin && std::ranges::any_of(s.opclasses, [](const std::string& c) { return !c.empty(); })) {
+                ix.opclasses = s.opclasses;   // H-R7
+            }
+            if (ix.unique && !ix.derived()) {
+                t->second->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr, false, true, {}, false, false, ix.include});
+            }
+            wcat().indexes.emplace(rel_key(ix.schema, ix.name), std::move(ix));
+        }
+        else {
+            View v;
+            v.oid = oid;
+            v.name = o.name;
+            v.schema = o.schema;
+            v.cols = s.cols;
+            v.query = s.query;
+            v.sql = o.sql;
+            v.options = s.reloptions;   // H-R5
+            for (auto& [n, val]: v.options) if (val.empty()) val = "true";
+            wcat().views.emplace(rel_key(v.schema, v.name), std::move(v));
+        }
+        return true;
+    };
     for (auto& [oid, o]: objs) {
         saw_containers(o);
         if (o.kind == "fkey") {
@@ -5260,109 +5912,24 @@ Expected<void> Storage::Impl::load()
         if (o.kind != "table" && o.kind != "index" && o.kind != "view") {
             continue;
         }
-        LOGOS_TRY(auto stmts, parse_sql(o.sql));
-        // A table's: its CREATE TABLE and the ALTER TABLEs since (T-h).
-        if (stmts.empty() || (stmts.size() != 1 && o.kind != "table")) {
-            return make_error(ErrorCode::CORRUPT_DATA, "a catalog object's SQL is not one statement: {}", o.sql);
+        LOGOS_TRY(bool done, load_rel(oid, o));
+        if (!done) later.emplace_back(oid, &o);
+    }
+    // P1e: a partition whose parent comes later (ATTACH: an older table), an
+    // index of such a partition: once what they need is there.
+    for (bool progress = true; progress && !later.empty();) {
+        progress = false;
+        for (size_t k = 0; k < later.size();) {
+            LOGOS_TRY(bool done, load_rel(later[k].first, *later[k].second));
+            if (done) {
+                later.erase(later.begin() + ptrdiff_t(k));
+                progress = true;
+            }
+            else k++;
         }
-        const auto& s = *stmts[0];
-        if (o.kind == "table") {
-            scope.schema = o.schema;
-            LOGOS_TRY(auto t, table_of(s, &scope));
-            for (size_t i = 1; i < stmts.size(); i++) {
-                if (stmts[i]->kind != ast::SK::alter_table) {
-                    return make_error(ErrorCode::CORRUPT_DATA, "table {}: not an ALTER TABLE in its SQL: {}", o.name, stmts[i]->text);
-                }
-                LOGOS_TRY_VOID(apply_alter(*t, *stmts[i], &scope));
-            }
-            unqualify_checks(*t);   // written with the names the table had
-            t->name = o.name;   // the document's: a rename does not rewrite the SQL
-            t->schema = o.schema;
-            t->oid = oid;
-            t->sql = o.sql;
-            if (o.containers.size() == t->uniques.size() + 2) {
-                t->large = o.containers.back();   // the large-value table (T6)
-            }
-            else if (o.containers.size() != t->uniques.size() + 1) {
-                return make_error(ErrorCode::CORRUPT_DATA, "table {}: {} containers for {} unique keys", o.name,
-                                  o.containers.size(), t->uniques.size());
-            }
-            t->ctr = o.containers[0];
-            for (size_t k = 0; k < t->uniques.size(); k++) {
-                t->uniques[k].ctr = o.containers[k + 1];
-            }
-            if (!o.mvquery.empty()) {   // G11
-                LOGOS_TRY(auto mq, parse_sql(o.mvquery));
-                if (mq.size() != 1 || !mq[0]->query) {
-                    return make_error(ErrorCode::CORRUPT_DATA, "materialized view {}: its query is not one query: {}", o.name, o.mvquery);
-                }
-                t->mv_sql = o.mvquery;
-                t->mv_query = mq[0]->query;
-                t->populated = !o.mvnodata;
-            }
-            t->cluster = cluster_column(*t);
-            if (t->cluster >= 0) {
-                LOGOS_TRY(auto c, clustered(t->ctr));
-                LOGOS_TRY(auto n, catch_as_error([&]{ return c->size(); }));
-                t->size_hint = int64_t(n) + 1;
-            }
-            else {
-                LOGOS_TRY(auto h, heap(t->ctr));
-                LOGOS_TRY(auto next, catch_as_error([&]{ return h->next_rid(); }));
-                t->size_hint = int64_t(next);
-            }
-            wcat().tables.emplace(rel_key(t->schema, t->name), t);
-        }
-        else if (o.kind == "index") {
-            Index ix;
-            ix.oid = oid;
-            ix.name = o.name;
-            ix.schema = o.schema;
-            ix.unique = s.unique;
-            ix.sql = o.sql;
-            // Its table by OID: the last of its references.
-            auto t = wcat().tables.end();
-            for (auto i = wcat().tables.begin(); i != wcat().tables.end(); ++i) {
-                if (!o.refs.empty() && i->second->oid == o.refs.back()) t = i;
-            }
-            if (t == wcat().tables.end()) {
-                return make_error(ErrorCode::CORRUPT_DATA, "an index of no table: {}", o.sql);
-            }
-            ix.table = t->first;
-            for (size_t i = 0; i < s.cols.size(); i++) {
-                const bool expr = i < s.index_exprs.size() && s.index_exprs[i];
-                ix.cols.push_back(expr ? -1 : t->second->find(s.cols[i]));
-                ix.exprs.push_back(expr ? s.index_exprs[i] : nullptr);
-            }
-            ix.nulls_not_distinct = s.nulls_not_distinct && ix.unique;   // H-R7
-            if (!ix.derived()) ix.exprs.clear();
-            ix.options = s.index_options;
-            if (std::ranges::all_of(ix.options, [](int16_t o) { return o == 0; })) ix.options.clear();
-            ix.where = s.where;
-            ix.reloptions = s.reloptions;
-            ix.ctr = o.containers.empty() ? 0 : o.containers[0];
-            ix.gin = s.object_kind == "gin";
-            if (ix.gin && !s.opclasses.empty()) ix.opclass = s.opclasses[0];
-            if (!ix.gin && std::ranges::any_of(s.opclasses, [](const std::string& c) { return !c.empty(); })) {
-                ix.opclasses = s.opclasses;   // H-R7
-            }
-            if (ix.unique && !ix.derived()) {
-                t->second->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr});
-            }
-            wcat().indexes.emplace(rel_key(ix.schema, ix.name), std::move(ix));
-        }
-        else {
-            View v;
-            v.oid = oid;
-            v.name = o.name;
-            v.schema = o.schema;
-            v.cols = s.cols;
-            v.query = s.query;
-            v.sql = o.sql;
-            v.options = s.reloptions;   // H-R5
-            for (auto& [n, val]: v.options) if (val.empty()) val = "true";
-            wcat().views.emplace(rel_key(v.schema, v.name), std::move(v));
-        }
+    }
+    if (!later.empty()) {
+        return make_error(ErrorCode::CORRUPT_DATA, "{} {}: its parent or table is not in the catalog", later[0].second->kind, later[0].second->name);
     }
     // FK1: the foreign keys, on their tables (by RID: renames keep them).
     for (const auto& [oid, o]: fkey_docs) {
@@ -5422,7 +5989,13 @@ Expected<void> Storage::begin_statement(bool write)
             return r;
         }
     }
-    if (write) return m.writer(&version_);
+    set_default_ctype_utf8(m.cat().ctype_utf8);   // L1: the statement's database's ctype
+    set_public_on_search_path(std::ranges::contains(m.path, std::string("public")));
+    if (write) {
+        auto r = m.writer(&version_);
+        set_default_ctype_utf8(m.cat().ctype_utf8);
+        return r;
+    }
     return {};
 }
 
@@ -5509,6 +6082,125 @@ Expected<bool> Storage::refresh()
 }
 
 bool Storage::oltp() const noexcept { return impl_->is_oltp(); }
+
+// X2 (docs/sql-fts-extensions-design.md 8).
+Expected<std::string> Storage::export_snapshot(std::string_view isolation, bool read_only)
+{
+    auto& m = *impl_;
+    if (!m.open()) {
+        LOGOS_TRY_VOID(begin_statement());
+    }
+    auto e = std::make_shared<SnapshotExport>();
+    e->db = m.sh.get();
+    e->isolation = std::string(isolation);
+    e->read_only = read_only;
+    // The view the transaction reads; one that wrote, the view before it.
+    const bool wrote = m.writing();
+    e->catalog = wrote ? m.read_before.pub : m.pub_;
+    e->commits = wrote ? m.read_before.commits : m.view_commits;
+    if (in_subtransaction()) return sql_error("0A000", "cannot export a snapshot from a subtransaction");
+    if (m.is_oltp()) {
+        e->oview = wrote ? m.read_before.oview : m.oview;
+        e->point = wrote ? m.read_before.point : m.oview_point;
+        if (e->oview && !e->point && m.on_home()) e->point = m.home_point(e->oview);
+        if (e->point && e->point->sequence != e->oview->sequence_id()) e->point.reset();
+        e->thread = std::this_thread::get_id();
+        if (e->point) e->pin = m.sh->hub->pin(e->point->sequence);
+    }
+    else {
+        e->view = wrote ? m.read_before.view : m.view;
+        e->base = wrote ? m.read_before.base : m.base;
+        if (e->view) {
+            auto sh = m.sh;
+            const auto base = e->base;
+            sh->hold_branch(base);
+            e->end_hold = [sh, base] { sh->end_branch(base); };
+        }
+    }
+    if ((!e->oview && !e->view) || !e->catalog) {
+        return sql_error("0A000", "cannot export the snapshot of this transaction: it has none of its own (it writes the head from its start)");
+    }
+    e->id = std::format("{:08X}-{:08X}-1", uint32_t(::getpid()), exports_made.fetch_add(1, std::memory_order_relaxed) + 1);
+    {
+        std::lock_guard lk(exports_mutex);
+        exports_by_id.emplace(e->id, e);
+    }
+    m.exports.push_back(e);
+    return e->id;
+}
+
+Expected<void> Storage::import_snapshot(std::string_view id, bool serializable, bool read_only)
+{
+    auto& m = *impl_;
+    if (id.find_first_not_of("0123456789ABCDEF-") != std::string_view::npos) {
+        return sql_error("22023", std::format("invalid snapshot identifier: \"{}\"", id));
+    }
+    std::shared_ptr<SnapshotExport> e;
+    SharedPtr<ISWMRStoreReadOnlySnapshot<P>> same_thread;
+    {
+        std::lock_guard lk(exports_mutex);
+        if (auto it = exports_by_id.find(id); it != exports_by_id.end()) {
+            e = it->second;
+            if (e->oview && e->thread == std::this_thread::get_id()) same_thread = e->oview;
+        }
+    }
+    if (!e) return sql_error("22023", std::format("snapshot \"{}\" does not exist", id));
+    if (serializable) {
+        if (e->isolation != "serializable") {
+            return sql_error("0A000", "a serializable transaction cannot import a snapshot from a non-serializable transaction");
+        }
+        if (e->read_only && !read_only) {
+            return sql_error("0A000", "a non-read-only serializable transaction cannot import a snapshot from a read-only transaction");
+        }
+    }
+    if (e->db != m.sh.get()) return sql_error("0A000", "cannot import a snapshot from a different database");
+    if (m.writing()) {
+        return sql_error_detail("0A000", "cannot import a snapshot into a transaction that writes the head from its start",
+                                "BEGIN READ WRITE begins the database's writer: a snapshot is imported by a transaction that has not.");
+    }
+    if (m.is_oltp() && !same_thread && !e->point) {
+        return sql_error_detail("0A000", std::format("snapshot \"{}\" is read on another thread of the server only", id),
+                                "Its transaction reads a head that is not a published consistency point; a session of its thread imports it.");
+    }
+    if (!m.open()) {
+        LOGOS_TRY_VOID(begin_statement());
+    }
+    LOGOS_TRY_VOID(catch_as_error([&]{
+        if (m.is_oltp()) {
+            SharedPtr<ISWMRStoreReadOnlySnapshot<P>> v = std::move(same_thread);
+            // Another thread's: its published point, pinned by the export
+            // until it is opened here.
+            if (!v) v = thread_reader(m.sh->hub)->ctx->open_at(*e->point);
+            m.check_head_thread();
+            m.oview = std::move(v);
+            m.oview_point = e->point;
+            m.head_thread = std::this_thread::get_id();
+        }
+        else {
+            m.sh->hold_branch(e->base);
+            if (m.view) {
+                m.view = {};
+                m.sh->end_branch(m.base);
+            }
+            m.view = e->view;
+            m.base = e->base;
+        }
+        m.heaps.clear();
+        m.clustereds.clear();
+        m.index_ctrs.clear();
+        m.find_catalog();
+    }));
+    // The catalog read with it (the session's temporary relations its own).
+    m.draft_.reset();
+    m.pub_ = e->catalog;
+    m.cat_ = m.with_temp(m.pub_);
+    m.seen_generation = m.pub_->generation;
+    m.view_commits = e->commits;
+    m.catalog_touched = false;
+    version_++;
+    m.committed_version = version_;
+    return {};
+}
 // Branches (docs/sql-branches-design.md, BR2).
 
 namespace {
@@ -6080,6 +6772,32 @@ Expected<void> Storage::set_database_oid(uint32_t oid)
     return r;
 }
 
+bool Storage::ctype_utf8() const noexcept
+{
+    return impl_->cat().ctype_utf8;
+}
+
+Expected<void> Storage::set_locale(std::string_view locale)
+{
+    if (in_transaction()) return make_error(ErrorCode::INVALID_ARGUMENT, "the database's locale is set outside a transaction");
+    const bool utf8 = locale == "C.UTF-8";
+    if (!utf8 && locale != "C") return make_error(ErrorCode::INVALID_ARGUMENT, "a database's locale is C or C.UTF-8, not {}", locale);
+    LOGOS_TRY_VOID(begin_statement(true));
+    auto r = [&]() -> Expected<void> {
+        LOGOS_TRY_VOID(writing());
+        auto& m = *impl_;
+        LOGOS_TRY(auto o, m.object(DatabaseOid));
+        o.locale = utf8 ? "C.UTF-8" : "";
+        LOGOS_TRY(auto bytes, Impl::encode(o));
+        LOGOS_TRY_VOID(m.obj_update(DatabaseOid, bytes));
+        m.wcat().ctype_utf8 = utf8;
+        version_++;
+        return {};
+    }();
+    LOGOS_TRY_VOID(end_statement(bool(r)));
+    return r;
+}
+
 const std::string& Storage::name() const noexcept
 {
     return impl_->sh->name;
@@ -6097,6 +6815,26 @@ const std::string& Storage::path() const noexcept
     return impl_->sh->oltp_temp ? none : impl_->sh->path;
 }
 bool Storage::dirty() const noexcept { return impl_->sh->dirty; }
+
+void Storage::set_fiber_sessions() noexcept { impl_->sh->fiber_waits = true; }
+
+bool Storage::writers_busy() const
+{
+    auto& sh = *impl_->sh;
+    auto busy = [&] {
+        if (sh.writer_waiters > 0) return true;
+        for (const auto& [branch, w]: sh.writers) {
+            if (w.owner) return true;
+        }
+        return false;
+    };
+    if (sh.fiber_waits) {
+        std::lock_guard lk(sh.fiber_mutex);
+        return busy();
+    }
+    std::lock_guard lk(sh.writer_mutex);
+    return busy();
+}
 
 std::unique_ptr<Storage> Storage::session() const
 {
@@ -6291,6 +7029,13 @@ Expected<void> Storage::end_statement_local(bool ok, bool wrote)
     }
     if (seq_error) return std::unexpected(std::move(*seq_error));
     return {};
+}
+
+bool Storage::in_subtransaction() const noexcept
+{
+    // OLTP's undo marks, the memory store's savepoint snapshots: PL/pgSQL's
+    // EXCEPTION blocks' too (dropped at the transaction's end).
+    return !impl_->osp.empty() || !impl_->savepoints.empty();
 }
 
 // kb-anchor: sql.storage.savepoint
@@ -6891,6 +7636,195 @@ Expected<void> Storage::drop_collation(uint64_t rid)
     return {};
 }
 
+// ---- text search's objects (docs/sql-fts-extensions-design.md, FTS3)
+
+std::shared_ptr<const tsearch::Object> Storage::ts_object(char kind, uint64_t schema, std::string_view name) const
+{
+    for (const auto& [rid, o]: impl_->cat().ts_objects) {
+        if (o->kind == kind && o->schema == schema && o->name == name) return o;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const tsearch::Object> Storage::ts_object_by_rid(uint64_t rid) const
+{
+    const auto& m = impl_->cat().ts_objects;
+    auto it = m.find(rid);
+    return it == m.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<const tsearch::Object>> Storage::ts_objects(char kind) const
+{
+    std::vector<std::shared_ptr<const tsearch::Object>> r;
+    for (const auto& [rid, o]: impl_->cat().ts_objects) {
+        if (o->kind == kind) r.push_back(o);
+    }
+    return r;
+}
+
+Expected<void> Storage::put_ts_object(std::shared_ptr<tsearch::Object> x)
+{
+    auto& m = *impl_;
+    // Its document (a reference: a built-in's OID, a user's RID tagged).
+    ObjDoc d{.kind = std::string(ts_kind_name(x->kind)), .name = x->name, .schema = x->schema, .tablespace = 0, .refs = {x->schema},
+             .containers = {}};
+    auto ref = [&](uint32_t oid) -> Expected<uint64_t> {
+        if (oid < FirstNormalOid) return uint64_t(oid);
+        auto rid = rid_of_pg_oid(oid);
+        if (!rid) return make_error(ErrorCode::INVALID_ARGUMENT, "no text search object of OID {}", oid);
+        if (std::ranges::find(d.refs, *rid) == d.refs.end()) d.refs.push_back(*rid);
+        return *rid | TsUserRef;
+    };
+    auto word = [](const std::string& w) { return w.empty() ? std::string("-") : w; };
+    if (x->kind == 'p') {
+        const auto& p = static_cast<const tsearch::Parser&>(*x);
+        d.sql = word(p.start) + " " + word(p.token) + " " + word(p.end) + " " + word(p.headline) + " " + word(p.lextype);
+    }
+    else if (x->kind == 't') {
+        const auto& t = static_cast<const tsearch::Template&>(*x);
+        d.sql = word(t.init) + " " + word(t.lexize);
+    }
+    else if (x->kind == 'd') {
+        const auto& dict = static_cast<const tsearch::Dict&>(*x);
+        LOGOS_TRY(auto t, ref(dict.tmpl));
+        d.trig = {t};
+        d.sql = tsearch::options_text(dict.options);
+    }
+    else {
+        const auto& c = static_cast<const tsearch::Config&>(*x);
+        LOGOS_TRY(auto p, ref(c.parser));
+        d.trig = {p, c.map.size()};
+        for (const auto& e: c.map) {
+            d.trig.push_back(uint64_t(e.token));
+            d.trig.push_back(e.dicts.size());
+            for (uint32_t di: e.dicts) {
+                LOGOS_TRY(auto r, ref(di));
+                d.trig.push_back(r);
+            }
+        }
+    }
+    if (!x->rid) {
+        const bool tmp = temp_id(x->schema);
+        LOGOS_TRY_VOID(m.write_on(tmp));
+        LOGOS_TRY(x->rid, m.add_object(d, tmp));
+        x->oid = pg_oid(x->rid);
+    }
+    else {
+        // Written anew: its name's key and its references replaced.
+        const uint64_t rid = x->rid;
+        LOGOS_TRY_VOID(m.write_on(temp_id(rid)));
+        LOGOS_TRY(auto o, m.object(rid));
+        LOGOS_TRY(auto c, m.objs(rid));
+        LOGOS_TRY(auto old_key, Impl::key(name_key(o.schema, Impl::name_class(o.kind), o.name)));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.names->remove_key(old_key.view()); }));
+        for (uint64_t r: o.refs) {
+            LOGOS_TRY(auto k, m.dep_key(r, rid));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->remove(k); }));
+        }
+        o.name = d.name;
+        o.schema = d.schema;
+        o.refs = d.refs;
+        o.trig = d.trig;
+        o.sql = d.sql;
+        LOGOS_TRY(auto nd, m.name_doc(rid, o.kind));
+        LOGOS_TRY(auto img, Impl::key(name_key(o.schema, Impl::name_class(o.kind), o.name)));
+        LOGOS_TRY(auto r, writ_upsert(*c.names, img.view(), nd));
+        (void)r;
+        for (uint64_t rf: o.refs) {
+            LOGOS_TRY(auto k, m.dep_key(rf, rid));
+            LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->upsert(k); }));
+        }
+        LOGOS_TRY(auto bytes, Impl::encode(o));
+        LOGOS_TRY_VOID(m.obj_update(rid, bytes));
+        x->oid = pg_oid(rid);
+    }
+    m.wcat().ts_objects[x->rid] = std::move(x);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::drop_ts_object(uint64_t rid)
+{
+    auto& m = *impl_;
+    if (!m.cat().ts_objects.contains(rid)) return make_error(ErrorCode::INVALID_ARGUMENT, "no text search object {}", rid);
+    LOGOS_TRY_VOID(m.write_on(temp_id(rid)));
+    LOGOS_TRY_VOID(m.remove_object(rid));
+    m.wcat().ts_objects.erase(rid);
+    version_++;
+    return {};
+}
+
+// ---- extensions (docs/sql-fts-extensions-design.md, E1)
+
+std::shared_ptr<const Extension> Storage::extension(std::string_view name) const
+{
+    const auto& xs = impl_->cat().extensions;
+    auto it = xs.find(name);
+    return it == xs.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<const Extension>> Storage::extensions() const
+{
+    std::vector<std::shared_ptr<const Extension>> r;
+    for (const auto& [n, x]: impl_->cat().extensions) r.push_back(x);
+    std::ranges::sort(r, {}, &Extension::oid);
+    return r;
+}
+
+Expected<void> Storage::create_extension(std::shared_ptr<Extension> x)
+{
+    auto& m = *impl_;
+    LOGOS_TRY_VOID(m.write_on(false));
+    ObjDoc o{.kind = "extension", .name = x->name, .schema = 0, .tablespace = 0, .refs = {x->schema}, .containers = {},
+             .sql = x->version};
+    LOGOS_TRY(x->oid, m.add_object(o, false));
+    m.wcat().extensions[x->name] = std::move(x);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::update_extension(uint64_t rid, std::string version, uint64_t schema)
+{
+    auto& m = *impl_;
+    auto& xs = m.wcat().extensions;
+    auto it = std::ranges::find_if(xs, [&](const auto& kv) { return kv.second->oid == rid; });
+    if (it == xs.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no extension {}", rid);
+    LOGOS_TRY_VOID(m.write_on(false));
+    LOGOS_TRY(auto o, m.object(rid));
+    LOGOS_TRY(auto c, m.objs(rid));
+    for (uint64_t ref: o.refs) {
+        LOGOS_TRY(auto k, m.dep_key(ref, rid));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->remove(k); }));
+    }
+    o.refs = {schema};
+    o.sql = version;
+    for (uint64_t ref: o.refs) {
+        LOGOS_TRY(auto k, m.dep_key(ref, rid));
+        LOGOS_TRY_VOID(catch_as_error([&]{ c.depends->upsert(k); }));
+    }
+    LOGOS_TRY(auto bytes, Impl::encode(o));
+    LOGOS_TRY_VOID(m.obj_update(rid, bytes));
+    auto x = std::make_shared<Extension>(*it->second);
+    x->version = std::move(version);
+    x->schema = schema;
+    it->second = std::move(x);
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::drop_extension(uint64_t rid)
+{
+    auto& m = *impl_;
+    auto& xs = m.wcat().extensions;
+    auto it = std::ranges::find_if(xs, [&](const auto& kv) { return kv.second->oid == rid; });
+    if (it == xs.end()) return make_error(ErrorCode::INVALID_ARGUMENT, "no extension {}", rid);
+    LOGOS_TRY_VOID(m.write_on(false));
+    LOGOS_TRY_VOID(m.remove_object(rid));
+    xs.erase(it);
+    version_++;
+    return {};
+}
+
 // ---- functions (docs/sql-functions-design.md, F1)
 
 std::vector<FunctionP> Storage::functions(uint64_t schema, std::string_view name) const
@@ -7162,6 +8096,9 @@ Expected<void> Storage::replace_role(Role r)
     if (impl_->cl) [[unlikely]] {
         LOGOS_TRY_VOID(on_cluster([&]() -> Expected<void> {
             LOGOS_TRY(Storage* c, cluster_writing());
+            // Read in this database's snapshot, dropped since on the cluster's
+            // head by another session (GRANT a TO b against DROP ROLE a).
+            if (!c->role_by_rid(r.oid)) [[unlikely]] return role_dropped(r.oid);
             return c->replace_role(std::move(r));
         }));
         impl_->bump(version_);
@@ -7222,6 +8159,7 @@ Expected<void> Storage::drop_role(uint64_t rid)
     if (impl_->cl) [[unlikely]] {
         LOGOS_TRY_VOID(on_cluster([&]() -> Expected<void> {
             LOGOS_TRY(Storage* c, cluster_writing());
+            if (!c->role_by_rid(rid)) [[unlikely]] return role_dropped(rid);
             return c->drop_role(rid);
         }));
         impl_->bump(version_);
@@ -7584,8 +8522,7 @@ Expected<void> Storage::check_new_role_refs()
     for (uint64_t r: now) {
         if (before.contains(r)) continue;
         if (!c.role_by_rid(r)) {
-            return sql_error_detail("40001", "could not serialize access due to concurrent update",
-                                    std::format("A role this transaction refers to (RID {}) was dropped by another session.", r));
+            return role_dropped(r);
         }
     }
     return {};
@@ -7593,8 +8530,16 @@ Expected<void> Storage::check_new_role_refs()
 
 Expected<void> Storage::end_statement(bool ok, bool wrote)
 {
-    if (MMA_UNLIKELY(bool(impl_->cl)) && !explicit_) return end_with_cluster(ok, wrote);
-    return end_statement_local(ok, wrote);
+    // X2: a transaction's exported snapshots end with it.
+    if (!explicit_) impl_->drop_exports();
+    auto r = MMA_UNLIKELY(bool(impl_->cl)) && !explicit_ ? end_with_cluster(ok, wrote) : end_statement_local(ok, wrote);
+    // A transaction's end: what its writer saw is published (a commit's own
+    // wait covers it; a rollback, an error's end wait here).
+    if (!explicit_ && impl_->writer_seen) {
+        auto w = impl_->see_durable();
+        if (r && !w) return w;
+    }
+    return r;
 }
 
 // C3: the transaction's end with a cluster: this database's alone, the
@@ -8201,9 +9146,23 @@ Expected<void> Storage::create_table(std::shared_ptr<Table> t)
     if (t->uniques.size() > MaxUniqueKeys) {
         return sql_error("54011", std::format("tables can have at most {} unique keys", MaxUniqueKeys));
     }
-    t->ctr = m.new_ctr(tmp);
     t->size_hint = 1;
     t->cluster = cluster_column(*t);
+    if (t->part_spec) {
+        // P1e: a partitioned table: no containers (its rows its leaves').
+        t->ctr = 0;
+        for (auto& u: t->uniques) u.ctr = 0;
+        ObjDoc o{.kind = "table", .name = t->name, .schema = t->schema, .tablespace = DefaultTablespaceOid,
+                 .refs = {t->schema, DefaultTablespaceOid}, .sql = t->sql};
+        if (t->part_parent) o.refs.push_back(t->part_parent);
+        o.keytree = keytree_text(*t);   // P1c2b
+        o.pkeys = t->partition();
+        LOGOS_TRY(t->oid, m.add_object(o));
+        m.wcat().tables[rel_key(t->schema, t->name)] = std::move(t);
+        version_++;
+        return {};
+    }
+    t->ctr = m.new_ctr(tmp);
     if (t->cluster >= 0) {
         LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(t->ctr), Clustered(), ctr_id(t->ctr)); }));
     }
@@ -8212,6 +9171,9 @@ Expected<void> Storage::create_table(std::shared_ptr<Table> t)
     }
     ObjDoc o{.kind = "table", .name = t->name, .schema = t->schema, .tablespace = DefaultTablespaceOid,
              .refs = {t->schema, DefaultTablespaceOid}, .containers = {t->ctr}, .sql = t->sql};
+    if (t->part_parent) o.refs.push_back(t->part_parent);   // P1e: a leaf
+    o.keytree = keytree_text(*t);   // P1c2b
+    o.pkeys = t->partition();
     if (t->matview()) {
         // G11: its query's references qualified and kept, as a view's (create_view).
         LOGOS_TRY(auto sql, rewrite_view_refs(t->mv_sql, [&](const ast::TableRef& r) -> std::optional<std::string> {
@@ -8368,7 +9330,7 @@ ast::ExprP renamed_copy(const ast::ExprP& e, const std::vector<std::pair<std::st
 // G10: a derived index's expressions over `after`'s names (columns matched by
 // attnum with `before`'s; copies: the AST is shared with older catalogs);
 // false: a column it reads is gone.
-bool rename_index_columns(Index& ix, const Table& before, const Table& after)
+bool rename_index_columns(Index& ix, const Table& before, const Table& after, bool by_name = false)
 {
     std::vector<std::string> read;
     for (const auto& e: ix.exprs) {
@@ -8379,7 +9341,9 @@ bool rename_index_columns(Index& ix, const Table& before, const Table& after)
     for (const auto& n: read) {
         const int i = before.find(n);
         if (i < 0) continue;   // not a column (a name the binder resolves otherwise)
-        const int j = column_at(after, attnum_of(before, size_t(i)));
+        // P1c2a: a table attached or detached: its columns by name (their
+        // attnums are another relation's then).
+        const int j = by_name ? after.find(n) : column_at(after, attnum_of(before, size_t(i)));
         if (j < 0) return false;
         if (after.cols[size_t(j)].name != n) names.emplace_back(n, after.cols[size_t(j)].name);
     }
@@ -8391,10 +9355,28 @@ bool rename_index_columns(Index& ix, const Table& before, const Table& after)
     return true;
 }
 
+std::string Index::gin_key_suffix() const
+{
+    if (!gin) return {};
+    const bool is_default = opclass.empty() || opclass == "jsonb_ops" || opclass == "array_ops" || opclass == "tsvector_ops"
+                            || opclass == "tsquery_ops";
+    if (is_default && opclass_params.empty()) return {};
+    std::string r = " " + (opclass.empty() ? std::string("tsvector_ops") : opclass);
+    if (!opclass_params.empty()) {
+        r += " (";
+        for (size_t i = 0; i < opclass_params.size(); i++) {
+            r += std::format("{}{}='{}'", i ? ", " : "", opclass_params[i].first, opclass_params[i].second);
+        }
+        r += ")";
+    }
+    return r;
+}
+
 std::string index_sql(const Index& ix, const Table& t, std::string_view schema)
 {
     std::string sql = std::format("CREATE {}INDEX {} ON {}.{} {}(", ix.unique ? "UNIQUE " : "", sql_ident(ix.name),
-                                  sql_ident(schema), sql_ident(t.name), ix.gin ? "USING gin " : "");
+                                  sql_ident(schema), sql_ident(t.name),
+                                  !ix.gin ? "" : ix.gist ? "USING gist " : "USING gin ");
     for (size_t i = 0; i < ix.cols.size(); i++) {
         if (i) sql += ", ";
         const ast::Expr* e = i < ix.exprs.size() ? ix.exprs[i].get() : nullptr;
@@ -8407,7 +9389,13 @@ std::string index_sql(const Index& ix, const Table& t, std::string_view schema)
         if (!(o & 1) && (o & 2)) sql += " NULLS FIRST";
     }
     if (ix.gin && !ix.opclass.empty()) sql += " " + ix.opclass;
+    if (ix.gin && !ix.opclass_params.empty()) {
+        sql += " (";
+        for (size_t i = 0; i < ix.opclass_params.size(); i++) sql += std::format("{}{} = {}", i ? ", " : "", ix.opclass_params[i].first, ix.opclass_params[i].second);
+        sql += ")";
+    }
     sql += ")";
+    sql += include_sql(t, ix.include);   // PB4
     if (ix.nulls_not_distinct) sql += " NULLS NOT DISTINCT";   // H-R7
     if (!ix.reloptions.empty()) {
         sql += " WITH (";
@@ -8426,13 +9414,168 @@ std::string index_sql(const Index& ix, const Table& t, std::string_view schema)
     return sql;
 }
 
-Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt)
+namespace {
+
+// P1e: a partition's references end with its parent's RID (E3: ATTACH and
+// DETACH PARTITION change it).
+void set_parent_ref(ObjDoc& o, uint64_t before, uint64_t parent)
+{
+    if (before == parent) return;
+    if (before && !o.refs.empty() && o.refs.back() == before) o.refs.pop_back();
+    if (parent) o.refs.push_back(parent);
+}
+
+}
+
+Expected<void> Storage::reparent(std::string_view key, std::shared_ptr<Table> nt)
+{
+    const auto before = table(key);
+    LOGOS_TRY_VOID(reparent_table(key, std::move(nt)));
+    if (!before) return {};
+    return remap_fkeys(key, *before);
+}
+
+Expected<void> Storage::remap_fkeys(std::string_view key, const Table& old)
+{
+    auto& m = *impl_;
+    const auto now = table(key);
+    if (!now) return {};
+    auto map = [&](int16_t a) -> int16_t {
+        const int i = column_at(old, a);
+        if (i < 0) return a;
+        const int j = now->find(old.cols[size_t(i)].name);
+        return j < 0 ? a : attnum_of(*now, size_t(j));
+    };
+    std::vector<std::string> keys{std::string(key)};
+    for (const auto& [k, t]: m.cat().tables) {
+        if (k != key && std::ranges::any_of(t->fkeys, [&](const ForeignKey& f) { return f.parent == now->oid; })) keys.push_back(k);
+    }
+    for (const auto& k: keys) {
+        auto t = m.wtable(k);
+        for (auto& f: t->fkeys) {
+            ForeignKey v = f;
+            if (k == key) {
+                for (auto& a: v.cols) a = map(a);
+                for (auto& a: v.delete_set_cols) a = map(a);
+            }
+            if (v.parent == now->oid) {
+                for (auto& a: v.parent_cols) a = map(a);
+            }
+            if (v.cols == f.cols && v.parent_cols == f.parent_cols && v.delete_set_cols == f.delete_set_cols) continue;
+            LOGOS_TRY_VOID(m.write_on(temp_id(t->oid)));
+            f = std::move(v);
+            LOGOS_TRY(auto o, m.object(f.oid));
+            o.fk = Impl::fk_ints(f);
+            LOGOS_TRY(auto b, Impl::encode(o));
+            LOGOS_TRY_VOID(m.obj_update(f.oid, b));
+            version_++;
+        }
+    }
+    return {};
+}
+
+Expected<void> Storage::reparent_table(std::string_view key, std::shared_ptr<Table> nt)
+{
+    auto& m = *impl_;
+    auto it = m.wcat().tables.find(key);
+    if (it == m.wcat().tables.end()) return sql_error("42P01", std::format("relation \"{}\" does not exist", key));
+    const auto old = it->second;
+    LOGOS_TRY_VOID(m.write_on(temp_id(old->oid)));
+    const std::string sql = nt->sql;
+    if (nt->partition()) {
+        Impl::keep_partition_state(*nt, *old);
+    }
+    else {
+        nt->name = old->name;
+        nt->schema = old->schema;
+        nt->oid = old->oid;
+        nt->ctr = old->ctr;
+        nt->large = old->large;
+        nt->size_hint = old->size_hint;
+        for (auto& u: nt->uniques) {   // (by name: two keys may be of one's columns; P1c2b)
+            const UniqueKey* m = nullptr;
+            for (const auto& x: old->uniques) {
+                if (!x.index && x.name == u.name) m = &x;
+            }
+            for (const auto& x: old->uniques) {
+                if (!m && !x.index && x.cols == u.cols && x.primary == u.primary) m = &x;
+            }
+            if (m) u.ctr = m->ctr, u.made_inh = m->made_inh;
+        }
+        for (const auto& x: old->uniques) {
+            if (x.index) nt->uniques.push_back(x);
+        }
+        nt->fkeys = old->fkeys;
+        nt->triggers = old->triggers;
+        nt->policies = old->policies;
+        nt->rls = old->rls;
+        nt->rls_force = old->rls_force;
+    }
+    nt->sql = sql;
+    // P1c2a: its indexes' expressions by column name (its attnums change).
+    m.cols_by_name = true;
+    struct Reset { bool& f; ~Reset() { f = false; } } reset{m.cols_by_name};
+    bool same = old->cols.size() == nt->cols.size();
+    for (size_t i = 0; same && i < nt->cols.size(); i++) same = old->cols[i].name == nt->cols[i].name;
+    const int cl = cluster_column(*nt);
+    if (old->part_spec || (same && cl == old->cluster)) {
+        nt->cluster = cl;
+        return redefine(key, std::move(nt), true);
+    }
+    // Its rows in the new layout (a heap's at their RIDs).
+    LOGOS_TRY(auto rows, read(*old));
+    std::vector<int> from(nt->cols.size(), -1);
+    for (size_t i = 0; i < nt->cols.size(); i++) from[i] = old->find(nt->cols[i].name);
+    Row r(old->cols.size());
+    const size_t n = rows.first.size();
+    return rebuild(key, std::move(nt), n, [&](size_t i, Row& out) {
+        rows.first.decode(i, r);
+        out.assign(from.size(), Value{});
+        for (size_t j = 0; j < from.size(); j++) out[j] = from[j] >= 0 ? r[size_t(from[j])] : Value{};
+    }, rows.second);
+}
+
+Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt, bool partitions)
 {
     auto& m = *impl_;
     LOGOS_TRY_VOID(m.write_on(temp_id(nt->oid)));
     auto it = m.wcat().tables.find(key);
     LOGOS_TRY(auto o, m.object(nt->oid));
     o.sql = nt->sql;
+    if (it != m.wcat().tables.end()) set_parent_ref(o, it->second->part_parent, nt->part_parent);
+    o.colorder.assign(nt->col_order.begin(), nt->col_order.end());   // E4
+    if (it != m.wcat().tables.end()) keep_keytree(*nt, *it->second);   // P1c2b
+    o.keytree = keytree_text(*nt);
+    o.pkeys = nt->partition();
+    if (nt->partition() && !nt->part_spec && it != m.wcat().tables.end()) {
+        // P1e: a leaf's constraint keys are its parents': a gone one's
+        // container dropped, a new one's made and filled.
+        const Table& old = *it->second;
+        const bool tmp = temp_id(nt->oid);
+        for (const auto& x: old.uniques) {
+            if (x.index || !x.ctr || x.ctr == old.ctr) continue;
+            if (std::ranges::any_of(nt->uniques, [&](const UniqueKey& u) { return u.ctr == x.ctr; })) continue;
+            m.index_ctrs.erase(x.ctr);
+            LOGOS_TRY_VOID(catch_as_error([&]{ m.wsnp_of(x.ctr)->drop_ctr(ctr_id(x.ctr)); }));
+        }
+        std::optional<std::pair<Rows, std::vector<int64_t>>> rows;
+        for (auto& u: nt->uniques) {
+            if (u.index || u.ctr || !indexable(*nt, u.cols)) continue;
+            u.ctr = m.new_ctr(tmp);
+            LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(u.ctr), IndexCtr(), ctr_id(u.ctr)); }));
+            if (!rows) { LOGOS_TRY(rows, read(old)); }
+            Index ix;
+            ix.cols = u.cols;
+            ix.unique = true;
+            ix.ctr = u.ctr;
+            LOGOS_TRY_VOID(m.index_fill(ix, *nt, *rows));
+        }
+        o.containers = {nt->ctr};
+        for (const auto& u: nt->uniques) {
+            if (!u.index) o.containers.push_back(u.ctr);
+        }
+        if (nt->large) o.containers.push_back(nt->large);
+    }
     LOGOS_TRY(auto bytes, Impl::encode(o));
     LOGOS_TRY_VOID(m.obj_update(nt->oid, bytes));
     // Its indexes' SQL names its columns: written again (a column renamed).
@@ -8440,15 +9583,19 @@ Expected<void> Storage::redefine(std::string_view key, std::shared_ptr<Table> nt
     const auto& before = *it->second;
     for (auto& [ik, ix]: m.wcat().indexes) {
         if (ix.table != key) continue;
-        if (ix.derived()) (void)rename_index_columns(ix, before, *nt);   // G10: a renamed column's references
+        if (ix.derived()) (void)rename_index_columns(ix, before, *nt, m.cols_by_name);   // G10: a renamed column's references
         ix.sql = index_sql(ix, *nt, schema);
         LOGOS_TRY(auto io, m.object(ix.oid));
         io.sql = ix.sql;
         LOGOS_TRY(auto ib, Impl::encode(io));
         LOGOS_TRY_VOID(m.obj_update(ix.oid, ib));
     }
+    const uint64_t oid = nt->oid;
+    const bool parted = bool(nt->part_spec);
     it->second = std::move(nt);
     version_++;
+    // P1e: its partitions' tables are made of its (columns, CHECKs).
+    if (parted && partitions) { LOGOS_TRY_VOID(refresh_partitions(oid)); }
     return {};
 }
 
@@ -8480,6 +9627,108 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
     LOGOS_TRY_VOID(m.write_on(tmp));
     const std::string k(key);
     auto old = m.wcat().tables.find(k)->second;
+    if (old->part_spec) [[unlikely]] {
+        // P1e: a partitioned table: its definition (no containers), its
+        // indexes' columns by name, then its partitions made of it top down,
+        // each leaf's rows (by their RIDs' tags) rebuilt in its containers.
+        if (rids.size() != n) return sql_error("XX000", "a partitioned table rebuilt without its rows' numbers");
+        LOGOS_TRY(auto tree, partition_tree(*this, old->oid));
+        std::unordered_map<uint32_t, std::vector<size_t>> at;
+        for (size_t i = 0; i < n; i++) at[part_tag(rids[i])].push_back(i);
+        // A partitioned table's indexes (no containers; P1c2a: an
+        // intermediate level's too): their columns by name in its new
+        // definition, one on a column gone dropped.
+        auto remap = [&](const std::string& tk, const Table& before, Table& after) -> Expected<void> {
+            std::vector<std::string> gone;
+            for (auto& [ik, ix]: m.wcat().indexes) {
+                if (ix.table != tk) continue;
+                Index nx = ix;
+                bool all = true;
+                for (auto& c: nx.cols) {
+                    if (c < 0) continue;
+                    c = after.find(before.cols[size_t(c)].name);
+                    all &= c >= 0;
+                }
+                for (auto& c: nx.include) {   // PB4: an included column gone drops it too
+                    c = after.find(before.cols[size_t(c)].name);
+                    all &= c >= 0;
+                }
+                if (all && nx.derived()) all = rename_index_columns(nx, before, after);
+                if (all) ix = std::move(nx);
+                else gone.push_back(ik);
+            }
+            for (const auto& ik: gone) {
+                LOGOS_TRY_VOID(drop_index(ik));
+            }
+            std::erase_if(after.uniques, [&](const UniqueKey& u) { return u.index && std::ranges::none_of(m.wcat().indexes, [&](const auto& kv) {
+                return kv.second.table == tk && kv.second.name == u.name;
+            }); });
+            for (auto& u: after.uniques) {
+                if (!u.index) continue;
+                for (const auto& [ik, ix]: m.wcat().indexes) {
+                    if (ix.table == tk && ix.name == u.name) {
+                        u.cols = ix.cols;
+                        u.include = ix.include;
+                    }
+                }
+            }
+            return {};
+        };
+        LOGOS_TRY_VOID(remap(k, *old, *nt));
+        nt->ctr = 0;
+        nt->large = 0;
+        nt->cluster = -1;
+        for (auto& u: nt->uniques) u.ctr = 0;
+        const uint64_t root = nt->oid;
+        const auto root_now = nt;   // E4: its columns, a leaf's rows' order by attnum
+        LOGOS_TRY_VOID(redefine(k, std::move(nt), false));
+        std::vector<uint64_t> level{root};
+        for (int d = 0; d < 1000 && !level.empty(); d++) {
+            std::vector<std::string> kids;
+            for (const auto& [xk, x]: m.wcat().tables) {
+                if (x->partition() && std::ranges::contains(level, x->part_parent)) kids.push_back(xk);
+            }
+            level.clear();
+            for (const auto& xk: kids) {
+                auto x = m.wcat().tables.at(xk);
+                auto parent = table_of_rid(x->part_parent);
+                LOGOS_TRY(auto stmts, parse_sql(x->sql));
+                if (stmts.size() != 1 || !stmts[0]->part_bound) return sql_error("XX000", std::format("partition \"{}\": its SQL does not parse", x->name));
+                LOGOS_TRY(auto nx, partition_table_of(*parent, stmts[0], nullptr, x.get()));
+                Impl::keep_partition_state(*nx, *x);
+                if (nx->part_spec) {
+                    level.push_back(nx->oid);
+                    LOGOS_TRY_VOID(remap(xk, *x, *nx));   // P1c2a
+                    LOGOS_TRY_VOID(redefine(xk, std::move(nx), false));
+                    continue;
+                }
+                const auto tg = tree ? tree->tags.find(x->oid) : decltype(tree->tags)::const_iterator{};
+                std::vector<size_t> none;
+                const auto& idx = tree && tg != tree->tags.end() && at.contains(tg->second) ? at.at(tg->second) : none;
+                std::vector<int64_t> locals;
+                for (size_t i: idx) locals.push_back(part_local(rids[i]));
+                std::vector<int> at(nx->cols.size());
+                bool same = nx->cols.size() == root_now->cols.size();
+                for (size_t i = 0; i < nx->cols.size(); i++) {
+                    at[i] = column_at(*root_now, attnum_of(*nx, i));
+                    same &= at[i] == int(i);
+                }
+                if (same) {
+                    LOGOS_TRY_VOID(rebuild(xk, std::move(nx), idx.size(), [&](size_t j, Row& row) { row_at(idx[j], row); }, locals));
+                }
+                else {
+                    const ColMap m{std::move(at)};
+                    Row rr;
+                    LOGOS_TRY_VOID(rebuild(xk, std::move(nx), idx.size(), [&](size_t j, Row& row) {
+                        rr.resize(root_now->cols.size());
+                        row_at(idx[j], rr);
+                        m.apply(rr, row);
+                    }, locals));
+                }
+            }
+        }
+        return {};
+    }
     // A heap's next RID, kept over the rebuild (T2: RIDs are not given again).
     int64_t old_next = 1;
     if (old->cluster < 0) {
@@ -8501,9 +9750,13 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
             c = nt->find(old->cols[size_t(c)].name);
             all &= c >= 0;
         }
+        for (auto& c: nx.include) {   // PB4: an included column gone drops it too
+            c = nt->find(old->cols[size_t(c)].name);
+            all &= c >= 0;
+        }
         // G10: its expressions' and predicate's columns, renamed by attnum;
         // one gone: the index dropped (PostgreSQL's dependency on the column).
-        if (all && nx.derived()) all = rename_index_columns(nx, *old, *nt);
+        if (all && nx.derived()) all = rename_index_columns(nx, *old, *nt, m.cols_by_name);
         if (all) kept.push_back(std::move(nx));
         else gone_ix.push_back(ik);
     }
@@ -8521,6 +9774,11 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
     }
     // The table's own containers.
     LOGOS_TRY(auto o, m.object(old->oid));
+    set_parent_ref(o, old->part_parent, nt->part_parent);
+    o.colorder.assign(nt->col_order.begin(), nt->col_order.end());   // E4
+    keep_keytree(*nt, *old);   // P1c2b
+    o.keytree = keytree_text(*nt);
+    o.pkeys = nt->partition();
     std::vector<uint64_t> dropped;
     for (uint64_t c: o.containers) {
         if (!c || std::ranges::find(dropped, c) != dropped.end()) continue;
@@ -8604,7 +9862,7 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
         io.containers = {ix.ctr};
         LOGOS_TRY(auto ib, Impl::encode(io));
         LOGOS_TRY_VOID(m.obj_update(ix.oid, ib));
-        if (ix.unique && !ix.derived()) nt->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr});
+        if (ix.unique && !ix.derived()) nt->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr, false, true, {}, false, false, ix.include});
         m.wcat().indexes.emplace(rel_key(ix.schema, ix.name), std::move(ix));
     }
     version_++;
@@ -8613,6 +9871,19 @@ Expected<void> Storage::rebuild(std::string_view key, std::shared_ptr<Table> nt,
 
 Expected<void> Storage::truncate(Table& t)
 {
+    if (t.part_spec) {
+        // P1e: its leaves'.
+        LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+        if (!tree) return {};
+        auto sp = tree->spans.find(t.oid);
+        if (sp == tree->spans.end()) return {};
+        for (uint32_t i = sp->second.first; i < sp->second.second; i++) {
+            auto r = tree->rels.find(tree->leaves[i]);
+            if (r == tree->rels.end()) continue;
+            if (auto leaf = table(r->second.key)) { LOGOS_TRY_VOID(truncate(*leaf)); }
+        }
+        return {};
+    }
     auto& m = *impl_;
     LOGOS_TRY_VOID(m.write_on(temp_id(t.oid)));
     std::vector<uint64_t> ixs;
@@ -8658,7 +9929,7 @@ Expected<void> Storage::create_index(Index ix)
     }();
     LOGOS_TRY_VOID(m.write_on(tmp));
     auto t = m.wtable(ix.table);   // its unique keys change: the draft's own
-    if (indexable(*t, ix.cols)) {
+    if (!t->part_spec && indexable(*t, ix.cols)) {   // (P1e: a partitioned table's: its leaves')
         // The container, filled from the rows there.
         ix.ctr = m.new_ctr(tmp);
         LOGOS_TRY_VOID(catch_as_error([&]{ memoria::create(m.wsnp_of(ix.ctr), IndexCtr(), ctr_id(ix.ctr)); }));
@@ -8670,11 +9941,53 @@ Expected<void> Storage::create_index(Index ix)
     ix.schema = t->schema;
     ObjDoc o{.kind = "index", .name = ix.name, .schema = ix.schema, .tablespace = DefaultTablespaceOid,
              .refs = {ix.schema, DefaultTablespaceOid, t->oid}, .containers = {ix.ctr}, .sql = ix.sql};
+    o.ixparent = ix.parent;   // P1c2a
+    o.ixinvalid = !ix.valid;
     LOGOS_TRY(ix.oid, m.add_object(o));
     if (ix.unique && !ix.derived()) {
-        t->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr});
+        t->uniques.push_back(UniqueKey{ix.name, ix.cols, ix.ctr, false, true, {}, false, false, ix.include});
     }
     m.wcat().indexes.emplace(rel_key(ix.schema, ix.name), std::move(ix));
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::set_key_tree(std::string_view table, std::string_view name, std::string parent, bool made_inh, bool invalid)
+{
+    auto& m = *impl_;
+    auto t = m.wtable(table);
+    if (!t) return make_error(ErrorCode::NOT_FOUND, "no table {}", table);
+    auto it = std::ranges::find_if(t->uniques, [&](const UniqueKey& u) { return !u.index && u.name == name; });
+    if (it == t->uniques.end()) return make_error(ErrorCode::NOT_FOUND, "no key {} of {}", name, table);
+    if (it->parent == parent && it->made_inh == made_inh && it->invalid == invalid) return {};
+    LOGOS_TRY_VOID(m.write_on(temp_id(t->oid)));
+    it->parent = std::move(parent);
+    it->made_inh = made_inh;
+    it->invalid = invalid;
+    LOGOS_TRY(auto o, m.object(t->oid));
+    o.keytree = keytree_text(*t);
+    o.pkeys = t->partition();
+    LOGOS_TRY(auto b, Impl::encode(o));
+    LOGOS_TRY_VOID(m.obj_update(t->oid, b));
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::set_index_tree(std::string_view key, uint64_t parent, bool valid)
+{
+    auto& m = *impl_;
+    auto it = m.wcat().indexes.find(key);
+    if (it == m.wcat().indexes.end()) return make_error(ErrorCode::NOT_FOUND, "no index {}", key);
+    auto& ix = it->second;
+    if (ix.parent == parent && ix.valid == valid) return {};
+    LOGOS_TRY_VOID(m.write_on(temp_id(ix.oid)));
+    LOGOS_TRY(auto io, m.object(ix.oid));
+    io.ixparent = parent;
+    io.ixinvalid = !valid;
+    LOGOS_TRY(auto ib, Impl::encode(io));
+    LOGOS_TRY_VOID(m.obj_update(ix.oid, ib));
+    ix.parent = parent;
+    ix.valid = valid;
     version_++;
     return {};
 }
@@ -8710,8 +10023,32 @@ Expected<void> Storage::create_fkey(std::string_view key, ForeignKey fk)
     ObjDoc o{.kind = "fkey", .name = std::format("{}:{}", t->oid, fk.name), .schema = t->schema,
              .tablespace = DefaultTablespaceOid, .refs = {t->schema, t->oid, fk.parent}, .sql = fk.sql};
     o.fk = Impl::fk_ints(fk);
+    o.fkparent = fk.parent_fk;   // P1c4
+    o.fkparts = fkparts_text(fk);
     LOGOS_TRY(fk.oid, m.add_object(o));
     t->fkeys.push_back(std::move(fk));
+    version_++;
+    return {};
+}
+
+Expected<void> Storage::set_fkey_links(std::string_view key, std::string_view name, std::string parent_fk,
+                                       std::vector<std::pair<uint64_t, std::string>> ref_parts)
+{
+    auto& m = *impl_;
+    auto it = m.cat().tables.find(key);
+    if (it == m.cat().tables.end()) return make_error(ErrorCode::NOT_FOUND, "no table {}", key);
+    LOGOS_TRY_VOID(m.write_on(temp_id(it->second->oid)));
+    auto t = m.wtable(key);
+    auto f = std::ranges::find(t->fkeys, name, &ForeignKey::name);
+    if (f == t->fkeys.end()) return make_error(ErrorCode::NOT_FOUND, "no foreign key {} of {}", name, key);
+    if (f->parent_fk == parent_fk && f->ref_parts == ref_parts) return {};
+    f->parent_fk = std::move(parent_fk);
+    f->ref_parts = std::move(ref_parts);
+    LOGOS_TRY(auto o, m.object(f->oid));
+    o.fkparent = f->parent_fk;
+    o.fkparts = fkparts_text(*f);
+    LOGOS_TRY(auto b, Impl::encode(o));
+    LOGOS_TRY_VOID(m.obj_update(f->oid, b));
     version_++;
     return {};
 }
@@ -8831,7 +10168,9 @@ std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> Storage:
     std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> r;
     for (const auto& [k, t]: impl_->cat().tables) {
         for (const auto& fk: t->fkeys) {
-            if (fk.parent == parent) r.emplace_back(t, &fk);
+            // P1c4a: a partition's clone acts as its parent's (PostgreSQL's
+            // action triggers are the top constraint's only).
+            if (fk.parent == parent && fk.parent_fk.empty()) r.emplace_back(t, &fk);
         }
     }
     return r;
@@ -9116,6 +10455,15 @@ std::vector<uint64_t> Storage::search_schema_oids() const
     return impl_->path_oids();
 }
 
+std::vector<uint64_t> Storage::function_schema_oids() const
+{
+    auto r = impl_->path_oids();
+    if (impl_->temp && !impl_->temp->name.empty()) {
+        if (auto it = impl_->cat().schemas.find(impl_->temp->name); it != impl_->cat().schemas.end()) std::erase(r, it->second);
+    }
+    return r;
+}
+
 std::string Storage::shown(std::string_view schema, std::string_view name)
 {
     return schema.empty() ? std::string(name) : std::format("{}.{}", schema, name);
@@ -9155,6 +10503,31 @@ Expected<void> Storage::drop_schema(std::string_view name)
     m.wcat().schemas.erase(it);
     version_++;
     return {};
+}
+
+Expected<int64_t> Storage::row_count(const Table& t)
+{
+    auto& m = *impl_;
+    if (t.part_spec) {
+        LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+        if (!tree) return int64_t{0};
+        auto sp = tree->spans.find(t.oid);
+        if (sp == tree->spans.end()) return int64_t{0};
+        int64_t n = 0;
+        for (uint32_t i = sp->second.first; i < sp->second.second; i++) {
+            auto r = tree->rels.find(tree->leaves[i]);
+            if (r == tree->rels.end() || !r->second.table) continue;
+            LOGOS_TRY(int64_t k, row_count(*r->second.table));
+            n += k;
+        }
+        return n;
+    }
+    if (t.cluster >= 0) {
+        LOGOS_TRY(auto* c, m.clustered(t.ctr));
+        return catch_as_error([&]{ return int64_t(c->size()); });
+    }
+    LOGOS_TRY(auto* h, m.heap(t.ctr));
+    return catch_as_error([&]{ return int64_t(h->size()); });
 }
 
 Expected<int64_t> Storage::relation_size(std::string_view key, RelPart part)
@@ -9217,6 +10590,7 @@ void Storage::set_settings_source(const std::map<std::string, std::string>* sett
 void Storage::set_search_path(std::vector<std::string> path)
 {
     impl_->path = std::move(path);
+    set_public_on_search_path(std::ranges::contains(impl_->path, std::string("public")));
     rebind();
 }
 
@@ -9431,6 +10805,47 @@ Expected<void> Storage::create_view(View v)
     return {};
 }
 
+Expected<void> Storage::set_partition_sql(std::string_view key, std::string sql)
+{
+    auto& m = *impl_;
+    auto it = m.wcat().tables.find(key);
+    if (it == m.wcat().tables.end() || !it->second->partition()) {
+        return sql_error("42P01", std::format("relation \"{}\" does not exist", key));
+    }
+    LOGOS_TRY(auto stmts, parse_sql(sql));
+    if (stmts.size() != 1 || !stmts[0]->part_bound) return sql_error("XX000", "a partition's SQL does not parse");
+    std::shared_ptr<Table> parent;
+    for (const auto& [k, x]: m.wcat().tables) {
+        if (x->oid == it->second->part_parent) parent = x;
+    }
+    if (!parent) return sql_error("XX000", std::format("partition \"{}\": no parent", it->second->name));
+    LOGOS_TRY(auto nt, partition_table_of(*parent, stmts[0], nullptr, it->second.get()));
+    Impl::keep_partition_state(*nt, *it->second);
+    nt->sql = std::move(sql);
+    return redefine(key, std::move(nt));
+}
+
+Expected<void> Storage::refresh_partitions(uint64_t oid)
+{
+    auto& m = *impl_;
+    std::shared_ptr<Table> parent;
+    std::vector<std::string> kids;
+    for (const auto& [k, x]: m.wcat().tables) {
+        if (x->oid == oid) parent = x;
+        if (x->part_parent == oid) kids.push_back(k);
+    }
+    if (!parent) return {};
+    for (const auto& k: kids) {
+        auto old = m.wcat().tables.at(k);
+        LOGOS_TRY(auto stmts, parse_sql(old->sql));
+        if (stmts.size() != 1 || !stmts[0]->part_bound) return sql_error("XX000", std::format("partition \"{}\": its SQL does not parse", old->name));
+        LOGOS_TRY(auto nt, partition_table_of(*parent, stmts[0], nullptr, old.get()));
+        Impl::keep_partition_state(*nt, *old);
+        LOGOS_TRY_VOID(redefine(k, std::move(nt)));
+    }
+    return {};
+}
+
 Expected<void> Storage::set_matview_sql(std::string_view key, std::string sql)
 {
     auto& m = *impl_;
@@ -9521,9 +10936,86 @@ Expected<void> Storage::fetch(const Table& t, std::span<const int64_t> ids, cons
     return scan(t, &ids, fn, used);
 }
 
+// P1e: a partitioned table's rows are its leaves': read leaf by leaf, their
+// RIDs tagged (part_rid).
+Expected<void> Storage::scan_parted(const Table& t, const std::span<const int64_t>* ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
+                                    const std::vector<uint8_t>* used, uint64_t from)
+{
+    if (from) return sql_error("XX000", "a partitioned table is not read from a row number");
+    LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+    if (!tree) return {};
+    auto sp = tree->spans.find(t.oid);
+    if (sp == tree->spans.end()) return {};
+    const auto [first, last] = sp->second;
+    bool stopped = false;
+    auto leaf_of = [&](uint32_t i) -> std::shared_ptr<Table> {
+        auto r = tree->rels.find(tree->leaves[i]);
+        return r == tree->rels.end() ? nullptr : table(r->second.key);
+    };
+    // E4: a leaf of another column order: its rows as `t`'s, the columns
+    // read its own.
+    Row conv;
+    std::vector<uint8_t> leaf_used;
+    auto read_leaf = [&](const Table& leaf, const std::span<const int64_t>* run, uint32_t tag) -> Expected<void> {
+        const auto m = tree->orders.empty() ? ColMap{} : col_map(*tree, leaf.oid, t.oid);
+        if (m.same()) [[likely]] {
+            return scan(leaf, run, [&](int64_t id, RowRef r) -> Expected<bool> {
+                LOGOS_TRY(bool more, fn(part_rid(tag, id), r));
+                stopped = !more;
+                return more;
+            }, used);
+        }
+        if (used) leaf_used = m.used_from(*used, leaf.cols.size());
+        return scan(leaf, run, [&](int64_t id, RowRef r) -> Expected<bool> {
+            m.apply(r, conv);
+            LOGOS_TRY(bool more, fn(part_rid(tag, id), conv));
+            stopped = !more;
+            return more;
+        }, used ? &leaf_used : nullptr);
+    };
+    if (ids) {
+        // A run of one leaf's RIDs by one read of the leaf (E2: one a row
+        // cost a leaf's lookup and a read's setup each).
+        const auto& all = *ids;
+        std::vector<int64_t> locals;
+        for (size_t i = 0; i < all.size() && !stopped;) {
+            const uint32_t tag = part_tag(all[i]);
+            size_t j = i;
+            locals.clear();
+            while (j < all.size() && part_tag(all[j]) == tag) locals.push_back(part_local(all[j++]));
+            i = j;
+            if (tag <= first || tag > last) continue;
+            auto leaf = leaf_of(tag - 1);
+            if (!leaf) continue;
+            const std::span<const int64_t> run(locals);
+            LOGOS_TRY_VOID(read_leaf(*leaf, &run, tag));
+        }
+        return {};
+    }
+    for (uint32_t i = first; i < last && !stopped; i++) {
+        auto leaf = leaf_of(i);
+        if (!leaf) continue;
+        const uint32_t tag = i + 1;
+        LOGOS_TRY_VOID(read_leaf(*leaf, nullptr, tag));
+    }
+    return {};
+}
+
+Expected<std::shared_ptr<Table>> Storage::part_leaf(const Table& t, int64_t rid)
+{
+    LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+    const uint32_t tag = part_tag(rid);
+    if (!tree || !tag || tag > tree->leaves.size()) return sql_error("XX000", std::format("a row of \"{}\" in no partition", t.name));
+    auto r = tree->rels.find(tree->leaves[tag - 1]);
+    std::shared_ptr<Table> leaf = r == tree->rels.end() ? nullptr : table(r->second.key);
+    if (!leaf) return sql_error("XX000", std::format("a row of \"{}\" in no partition", t.name));
+    return leaf;
+}
+
 Expected<void> Storage::scan(const Table& t, const std::span<const int64_t>* ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
                              const std::vector<uint8_t>* used, uint64_t from)
 {
+    if (t.part_spec) [[unlikely]] return scan_parted(t, ids, fn, used, from);
     auto& m = *impl_;
     std::vector<SqlType> types;
     for (const auto& c: t.cols) types.push_back(c.type);
@@ -9631,18 +11123,27 @@ Expected<std::pair<Rows, std::vector<int64_t>>> Storage::read(const Table& t)
 
 bool Storage::moves(const Table& t, const Row& old, const Row& row) const
 {
-    if (t.cluster < 0) return false;
+    if (t.cluster < 0) return false;   // (a partitioned table's: the engine's routing)
     const size_t k = size_t(t.cluster);
     return old[k].i != row[k].i;
 }
 
 Expected<int64_t> Storage::insert(Table& t, const Row& row)
 {
+    if (t.part_spec) [[unlikely]] return sql_error("XX000", std::format("a row of the partitioned table \"{}\" not routed to a partition", t.name));
     return put(t, std::nullopt, row, nullptr);
 }
 
 Expected<int64_t> Storage::update(Table& t, int64_t rid, const Row& row, const Row& old)
 {
+    if (t.part_spec) [[unlikely]] {
+        // P1e: in its leaf (the engine moved a row that leaves it).
+        LOGOS_TRY(auto leaf, part_leaf(t, rid));
+        LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+        Row s1, s2;   // E4: the rows as the leaf's
+        LOGOS_TRY(int64_t r, put(*leaf, part_local(rid), rel_row(*tree, t.oid, leaf->oid, row, s1), &rel_row(*tree, t.oid, leaf->oid, old, s2)));
+        return part_rid(part_tag(rid), r);
+    }
     return put(t, rid, row, &old);
 }
 
@@ -9692,13 +11193,17 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
         }
     }
     for (const auto& g: m.gin_cols(t)) {
-        const Value& nv = row[size_t(g.col)];
+        TextPool gp;   // an expression's values (FTS4)
+        LOGOS_TRY(const Value nv, m.gin_value(t, g, row, gp));
+        Value ov;
+        if (old) {
+            LOGOS_TRY(ov, m.gin_value(t, g, *old, gp));
+        }
         if (old && !moved) {
-            const Value& ov = (*old)[size_t(g.col)];
             if (ov.null == nv.null && (nv.null || (compare(ov, nv) == 0 && ov.s == nv.s))) continue;
         }
         if (old) {
-            LOGOS_TRY_VOID(m.gin_remove(g, (*old)[size_t(g.col)], *rid));
+            LOGOS_TRY_VOID(m.gin_remove(g, ov, *rid));
         }
         LOGOS_TRY_VOID(m.gin_add(g, nv, new_rid));
     }
@@ -9749,6 +11254,7 @@ Expected<int64_t> Storage::put(Table& t, std::optional<int64_t> rid, const Row& 
 
 Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void (size_t, Row&)>& row_at)
 {
+    if (t.part_spec) [[unlikely]] return sql_error("XX000", std::format("rows of the partitioned table \"{}\" not routed to a partition", t.name));
     auto& m = *impl_;
     // A statement's writer: the database's began with it, else here; a
     // temporary table's the session store's (SS-2).
@@ -9811,7 +11317,8 @@ Expected<void> Storage::append_rows(Table& t, size_t n, const std::function<void
             if (in) { LOGOS_TRY_VOID(m.key_run_add(runs[x], vals, rid)); }
         }
         for (size_t x = 0; x < gins.size(); x++) {
-            LOGOS_TRY_VOID(m.gin_run_add(gin_runs[x], gins[x], row[size_t(gins[x].col)], rid));
+            LOGOS_TRY(auto v, m.gin_value(t, gins[x], row, pool));
+            LOGOS_TRY_VOID(m.gin_run_add(gin_runs[x], gins[x], v, rid));
         }
     }
     for (size_t x = 0; x < ixs.size(); x++) {
@@ -9896,12 +11403,43 @@ Expected<std::vector<int64_t>> Storage::gin_lookup(uint64_t ctr, const GinQuery&
     auto& m = *impl_;
     LOGOS_TRY(auto* ix, m.index_ctr(ctr));
     const bool any = q.mode == GinQuery::Mode::any;
-    const bool tree = q.mode == GinQuery::Mode::tree;
+    const bool graph = q.mode == GinQuery::Mode::graph && q.graph;
+    const bool tree = q.mode == GinQuery::Mode::tree || graph;
+    const bool at_least = q.mode == GinQuery::Mode::at_least;
+    std::vector<std::pair<int64_t, uint32_t>> counted;   // at_least's: RID, its entries
     std::vector<std::vector<int64_t>> per_entry;
     std::vector<int64_t> r;
     for (size_t i = 0; i < q.entries.size(); i++) {
         const Value key = Value::of_text(TypeId::bytea, q.entries[i]);
-        LOGOS_TRY(auto ids, m.ids(*ix, std::span<const Value>(&key, 1)));
+        std::vector<int64_t> ids;
+        if (i < q.prefix.size() && q.prefix[i]) {
+            // FTS4: a prefix's entries, [p, p's successor): their rows, sorted, distinct.
+            std::string next = q.entries[i];
+            while (!next.empty() && uint8_t(next.back()) == 0xFF) next.pop_back();
+            if (!next.empty()) next.back() = char(uint8_t(next.back()) + 1);
+            const Value hi = Value::of_text(TypeId::bytea, next);
+            LOGOS_TRY(ids, m.range_ids(*ix, {}, &key, false, next.empty() ? nullptr : &hi, true));
+            std::ranges::sort(ids);
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        }
+        else {
+            LOGOS_TRY(ids, m.ids(*ix, std::span<const Value>(&key, 1)));
+        }
+        if (at_least) {
+            // R2: the entries' sorted RIDs merged, each with its number of entries.
+            std::vector<std::pair<int64_t, uint32_t>> merged;
+            merged.reserve(counted.size() + ids.size());
+            size_t a = 0, b = 0;
+            while (a < counted.size() || b < ids.size()) {
+                if (b == ids.size() || (a < counted.size() && counted[a].first < ids[b])) merged.push_back(counted[a++]);
+                else if (a == counted.size() || ids[b] < counted[a].first) merged.emplace_back(ids[b++], 1u);
+                else {
+                    merged.emplace_back(ids[b++], counted[a++].second + 1);
+                }
+            }
+            counted = std::move(merged);
+            continue;
+        }
         if (tree) {
             per_entry.push_back(std::move(ids));
             continue;
@@ -9916,7 +11454,63 @@ Expected<std::vector<int64_t>> Storage::gin_lookup(uint64_t ctr, const GinQuery&
         r = std::move(x);
         if (!any && r.empty()) break;
     }
+    if (at_least) {
+        // The rows of min_count entries or more.
+        for (const auto& [id, n]: counted) {
+            if (n >= q.min_count) r.push_back(id);
+        }
+        return r;
+    }
     if (!tree) return r;
+    if (graph) {
+        // R2b: GIN's default search mode, trgm_gin.c's consistent: a row of an
+        // entry at least, kept when the graph matches its entries. As GIN's
+        // triConsistent: a color trigram every path needs (no match with its
+        // entries absent, all others present) restricts the candidates to its
+        // entries' rows; their intersection is the candidates then.
+        const GinGraph& g = *q.graph;
+        GinGraph::Scratch w;
+        std::vector<uint8_t> has(per_entry.size());
+        auto rows_of = [&](size_t from, size_t to) {   // entries [from, to): their rows' union
+            std::vector<int64_t> u;
+            for (size_t i = from; i < to && i < per_entry.size(); i++) {
+                std::vector<int64_t> m2;
+                m2.reserve(u.size() + per_entry[i].size());
+                std::ranges::set_union(u, per_entry[i], std::back_inserter(m2));
+                u = std::move(m2);
+            }
+            return u;
+        };
+        std::optional<std::vector<int64_t>> cands;
+        size_t j = 0;
+        for (size_t c = 0; c < g.groups.size(); j += size_t(g.groups[c]), c++) {
+            const size_t end = std::min(j + size_t(g.groups[c]), has.size());
+            std::fill(has.begin(), has.end(), uint8_t(1));
+            std::fill(has.begin() + ptrdiff_t(std::min(j, has.size())), has.begin() + ptrdiff_t(end), uint8_t(0));
+            if (g.matches(has, w)) continue;
+            auto u = rows_of(j, end);
+            if (cands) {
+                std::vector<int64_t> x;
+                std::ranges::set_intersection(*cands, u, std::back_inserter(x));
+                cands = std::move(x);
+            }
+            else {
+                cands = std::move(u);
+            }
+            if (cands->empty()) return r;
+        }
+        if (!cands) cands = rows_of(0, per_entry.size());
+        std::vector<size_t> at(per_entry.size());
+        for (int64_t rid: *cands) {
+            for (size_t i = 0; i < per_entry.size(); i++) {
+                const auto& e = per_entry[i];
+                at[i] = size_t(std::lower_bound(e.begin() + ptrdiff_t(at[i]), e.end(), rid) - e.begin());
+                has[i] = at[i] < e.size() && e[at[i]] == rid;
+            }
+            if (g.matches(has, w)) r.push_back(rid);
+        }
+        return r;
+    }
     // The nodes' arguments come before them: one pass, the root last.
     std::vector<std::vector<int64_t>> rows(q.nodes.size());
     for (size_t n = 0; n < q.nodes.size(); n++) {
@@ -9989,6 +11583,12 @@ Expected<std::vector<int64_t>> Storage::lookup_nulls_equal(uint64_t ctr, std::sp
 
 Expected<void> Storage::remove(const Table& t, int64_t rowid, const Row& old)
 {
+    if (t.part_spec) [[unlikely]] {
+        LOGOS_TRY(auto leaf, part_leaf(t, rowid));
+        LOGOS_TRY(auto tree, partition_tree(*this, t.oid));
+        Row scratch;   // E4: `old` as the leaf's
+        return remove(*leaf, part_local(rowid), rel_row(*tree, t.oid, leaf->oid, old, scratch));
+    }
     auto& m = *impl_;
     // A statement's writer: the database's began with it, else here; a
     // temporary table's the session store's (SS-2).
@@ -10003,7 +11603,8 @@ Expected<void> Storage::remove(const Table& t, int64_t rowid, const Row& old)
         if (in) { LOGOS_TRY_VOID(m.index_remove(e.first, vals, rowid)); }
     }
     for (const auto& g: m.gin_cols(t)) {
-        LOGOS_TRY_VOID(m.gin_remove(g, old[size_t(g.col)], rowid));
+        LOGOS_TRY(auto v, m.gin_value(t, g, old, pool));
+        LOGOS_TRY_VOID(m.gin_remove(g, v, rowid));
     }
     LOGOS_TRY(auto moved, m.moved_of(t, rowid));
     if (t.cluster >= 0) {

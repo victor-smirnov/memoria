@@ -26,6 +26,8 @@
 #include <memoria/memoria.hpp>
 #include <memoria/store/swmr/common/oltp_reader_hub.hpp>
 
+#include "read_context_pin_law.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -635,5 +637,48 @@ TEST_CASE("oltp read context: opened while the writer commits", "[oltp][read-con
     INFO(failure);
     CHECK(failure.empty());
     CHECK(opens.load() >= 400);
+    store->close();
+}
+
+TEST_CASE("oltp read context: a pinned point opened by another thread's context (X2)", "[oltp][read-context]")
+{
+    init_memoria();
+    // No unpinned blocks cached: a block reused too early is read from the device.
+    ::setenv("MEMORIA_SWMR_CACHE_BOUND", "0", 1);
+    struct Unset {
+        ~Unset() { ::unsetenv("MEMORIA_SWMR_CACHE_BOUND"); }
+    } unset;
+    TempDir dir;
+    const U8String path = U8String((dir.path() / "store").string());
+    const CtrID id{CtrID::make_random()};
+    // A bounded file: the writer reuses what it frees.
+    auto store = create_oltp_store(path, SWMRParams(4).max_file_size(32));
+    value_or_throw(store->write([&](auto& snp) {
+        snp.set_consistency_point(ConsistencyPoint::YES);
+        auto map = create(snp, MapT(), id);
+        for (int64_t k = 0; k < ENTRIES; k++) {
+            map->upsert_key(k, k * 1000);
+        }
+    }));
+    auto hub = store->reader_hub();
+    for (uint64_t seed: {1u, 2u, 3u}) {
+        CAPTURE(seed);
+        const auto failure = test::pinned_point_law(
+            hub, [&](int64_t v, bool cp) { write_version(*store, id, 1000 * int64_t(seed) + v, cp); },
+            [](test::PinContext& c) { return c->open(); },
+            [&](const test::PinSnapshot& s) {
+                const int64_t v = version_of(s, id);
+                return v == 0 ? int64_t(0) : v - 1000 * int64_t(seed);
+            },
+            seed);
+        INFO(failure);
+        REQUIRE(failure.empty());
+        // A point of the seed: the law's "published" starts at 0 again.
+        write_version(*store, id, 1000 * int64_t(seed + 1), true);
+    }
+    // Nothing pinned or kept: the writer reuses what they held.
+    write_version(*store, id, 9000, true);
+    write_version(*store, id, 9001, true);
+    CHECK(store->eviction_queue_blocks() < 400);
     store->close();
 }

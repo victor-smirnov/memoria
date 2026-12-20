@@ -47,6 +47,24 @@ int exec(Regex& re, const char32_t* text, size_t len, size_t start, size_t nmatc
 size_t groups(const Regex& re) noexcept;   // re_nsub
 long info(const Regex& re) noexcept;       // re_info
 void release(Regex* re) noexcept;
+// regexport.c's (R2b, docs/sql-fts-extensions-design.md): the compiled
+// regex's NFA (states, the initial and final ones, each state's out-arcs) and
+// its colors (pseudocolors of the begin and the end, each color's characters;
+// -1: too many to list).
+struct NfaArc {
+    int co, to;
+};
+inline constexpr int ColorWhite = 0, ColorRainbow = -2;
+int nfa_states(const Regex& re) noexcept;
+int nfa_initial(const Regex& re) noexcept;
+int nfa_final(const Regex& re) noexcept;
+int nfa_out_count(const Regex& re, int st) noexcept;
+void nfa_out(const Regex& re, int st, NfaArc* arcs, int n) noexcept;
+int colors(const Regex& re) noexcept;
+bool color_is_begin(const Regex& re, int co) noexcept;
+bool color_is_end(const Regex& re, int co) noexcept;
+int color_char_count(const Regex& re, int co) noexcept;
+void color_chars(const Regex& re, int co, char32_t* chars, int n) noexcept;
 // pg_regerror's text of a code.
 std::string error_text(int code, const Regex* re);
 

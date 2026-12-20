@@ -19,6 +19,7 @@
 
 #include <memoria/tables/relation.hpp>
 
+#include <algorithm>
 #include <format>
 
 namespace memoria::sql {
@@ -53,9 +54,32 @@ std::string line(const Plan& p)
         case PK::one: return "Result";
         case PK::scan: {
             if (!p.table) return std::string("Scan ?");
+            if (p.part) {
+                // E2: Append px (3 partitions; pruned by (a); px1 by index (a))
+                const PartRead& r = *p.part;
+                std::string s = std::format("Append {} ({} partitions", p.table->name, r.leaves.size());
+                std::vector<uint32_t> by;
+                for (const auto& e: r.eqs) by.push_back(e.first);
+                for (const auto& b: r.ranges) by.push_back(b.col);
+                std::ranges::sort(by);
+                by.erase(std::unique(by.begin(), by.end()), by.end());
+                if (!by.empty()) {
+                    s += "; pruned by (";
+                    for (size_t i = 0; i < by.size(); i++) s += (i ? ", " : "") + p.table->cols[by[i]].name;
+                    s += ")";
+                }
+                for (const auto& lf: r.leaves) {
+                    if (!lf.ix.ctr) continue;
+                    std::string cols;
+                    for (size_t i = 0; i < lf.ix.cols.size(); i++) cols += (i ? ", " : "") + p.table->cols[lf.ix.cols[i]].name;
+                    s += std::format("; {} by index ({})", lf.table->name, cols);
+                }
+                return s + ")";
+            }
             if (!p.index) return std::format("Scan {}", p.table->name);
             if (p.gin) {
-                return std::format("Bitmap Heap Scan {} (gin {}: {} {})", p.table->name, p.gin->index, p.table->cols[p.gin->col].name,
+                return std::format("Bitmap Heap Scan {} (gin {}: {} {})", p.table->name, p.gin->index,
+                                   p.gin->col < p.table->cols.size() ? p.table->cols[p.gin->col].name : std::string("expr"),
                                    gin_strategy_op(GinStrategy(p.gin->strategy)));
             }
             std::string cols;

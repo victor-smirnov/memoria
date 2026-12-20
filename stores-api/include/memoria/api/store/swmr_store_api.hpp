@@ -76,6 +76,9 @@ struct ISWMRStoreSnapshotBase: virtual IROStoreSnapshotCtrOps<Profile> {
     // Its place in the store's history (a SWMR store's; 0: none): a
     // point's name in SQL (docs/sql-branches-design.md, BR3).
     virtual uint64_t sequence_id() { return 0; }
+    // Its superblock's position in the file (a SWMR store's; 0: none): a
+    // read context opens it there (X2, IOLTPReadContext::open_at).
+    virtual uint64_t superblock_position() { return 0; }
 };
 
 template <typename Profile>
@@ -754,6 +757,15 @@ bool is_lmdb_store(U8StringView path);
 // and used there only: its cache, its IO ring and its fibers are that
 // thread's, as the store's are its own thread's. It reads the consistency
 // points the store published (durable ones), never the store's cache.
+// A published consistency point (an OLTP store's head, a store of branches'
+// branch head at one): what a read context opens (X2,
+// docs/sql-fts-extensions-design.md 8).
+struct OLTPPoint {
+    uint64_t sequence{};
+    uint64_t superblock_pos{};   // bytes
+    uint64_t file_size{};        // bytes, at least what the point reaches
+};
+
 template <typename Profile>
 struct IOLTPReadContext {
     using ReadOnlySnapshotPtr = SharedPtr<ISWMRStoreReadOnlySnapshot<Profile>>;
@@ -768,6 +780,15 @@ struct IOLTPReadContext {
     // Of a store of branches (docs/sql-branches-design.md 5.0): the branch's
     // head at the last consistency point published.
     virtual ReadOnlySnapshotPtr open(U8StringView branch) = 0;
+
+    // X2: a point published before, older than the head perhaps, that the
+    // caller keeps pinned (OLTPReaderHub::pin) until the call returns: the
+    // snapshot read on this context's thread (another thread's context
+    // opened it first). The next open() returns to the head.
+    virtual ReadOnlySnapshotPtr open_at(const OLTPPoint& point) = 0;
+
+    // The point the last open() or open_at() read.
+    virtual OLTPPoint opened() const = 0;
 
     // The context's snapshots that were closed let the writer reuse what
     // only they reached (called between statements; open() does it too).

@@ -1,7 +1,8 @@
 # msqld: concurrent transactions as PostgreSQL's clients expect them
 
-Status: draft 2026-12-17; CC1 and CC2 built, CC3 cancelled and CC4 not built (the user,
-2026-12-17: the transaction model has neither); stages CC1–CC6 proposed (the user: «Потом вот:», the
+Status: draft 2026-12-17; CC1, CC2, CC4 (2026-12-20), CC7 and CC8 (2026-12-20) built, CC3 cancelled (the user, 2026-12-17:
+the transaction model has no isolation levels; 2026-12-18: SQL tables get no row locks; 2026-12-20: a
+locking SELECT is the transaction's first write); stages CC1–CC6 proposed (the user: «Потом вот:», the
 concurrency group of the CRM compatibility report, about 90 of its tests).
 Model kept: one writer per branch (docs/msqld-parallelism-design.md, Q2, P4). Readers read
 the last durable snapshot and never wait.
@@ -197,7 +198,7 @@ snapshot). A prototype (statement snapshots for READ COMMITTED, 40001 by contain
 since the snapshot for REPEATABLE READ and SERIALIZABLE) worked, but it was coarser than
 PostgreSQL's (a read of a table changed since the snapshot after the first write was 40001)
 and changed the semantics every embedded user and test relies on. The isolation level stays
-a setting shown as asked; the work is that the locks clients rely on do not break (CC2, CC4).
+a setting shown as asked; the work is that the locks clients rely on do not break (CC2; row locks: none, CC4).
 The text below is the design as it was proposed.
 
 
@@ -234,34 +235,59 @@ The text below is the design as it was proposed.
 - The store records, per commit, the tables it changed: a map from a table's OID to the
   commit sequence that last changed it, in the store's shared state, empty at open.
 
-### CC4. Row locks: SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE — NOT BUILT (the user, 2026-12-17)
+### CC4. Locking SELECTs: the transaction's first write (the user, 2026-12-18)
 
-The locking clauses stay a no-op for now: they parse, lock nothing and read as a plain
-SELECT. Row locks do not fit the transaction model either (the writer as a lock of every
-row serializes the clients' transactions from their first locking read, and FOR SHARE's
-readers would wait for each other). A prototype that took the writer was not kept. No-op
-locks are the honest state until locks have a design of their own (the user: most likely a
-separate database of locks). LOCK [TABLE] is parsed and checked as PostgreSQL's (a
-transaction block at the top level, the relations tables or views, PostgreSQL 17's
-privileges of the mode) and locks nothing either (tests/pgdiff/inputs/lock_table.sql).
-The text below is the design as it was proposed.
+SQL tables have no row locks, and will not have them: the data path has no locks. A
+transaction that writes holds the branch's writer to its end and reads the head; no other
+session changes a row meanwhile, so every row it reads is protected already.
 
+PostgreSQL's clients protect a read-then-write with a locking SELECT inside a plain BEGIN
+(Prisma's interactive transactions can not say BEGIN READ WRITE). Such a SELECT (FOR
+UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE, NOWAIT and SKIP LOCKED parsed and
+ignored) is the transaction's first write, as an INSERT would be (CC7):
+- The branch's writer is taken before the statement reads (waited for as a write's:
+  `lock_timeout`, `statement_timeout`, the waits-for graph of CC2). Nothing is locked; the
+  writer is taken one statement earlier than the transaction's first DML would take it.
+- The statement and the rest of the transaction read the head: another session's commit
+  since the transaction's snapshot is seen, and no other commit comes until its end. Two
+  transactions that read a row FOR UPDATE and then change it run one after the other, as
+  under PostgreSQL's row lock.
+- It is a write only for a table of the database (`Binder::locks_rows`): a temporary
+  table's locking SELECT is a read, as is one outside a transaction block (its statement
+  is its transaction) and one in a READ ONLY transaction.
+- A function's locking SELECT (PL/pgSQL's SELECT ... INTO ... FOR UPDATE) takes it too.
 
-With one writer per branch, a row lock is the writer:
-- A locking SELECT takes the branch's writer before it reads, and holds it to the
-  transaction's end, as a write does.
-- It reads the head (READ COMMITTED), with CC3's checks of its rows under REPEATABLE READ
-  and SERIALIZABLE.
-- **NOWAIT**: the writer held by another session is 55P03, "could not obtain lock on row
-  in relation \"t\"".
-- **SKIP LOCKED**: waits for the writer like a plain lock. Once it holds the writer no
-  row is locked by another session, so nothing is skipped. The result is PostgreSQL's
-  at a moment with no other locker; the cost is waiting.
-- FOR SHARE and FOR KEY SHARE take the writer too. Two sessions' FOR SHARE wait for each
-  other here, where PostgreSQL lets both in. A shared mode of the writer (shares block a
-  writer, not each other) is a later refinement. Its upgrade (a share holder that then
-  writes) would need the graph of CC2.
-- Under a read-only transaction a locking SELECT is 25006, as now.
+Divergences from PostgreSQL, stated:
+- FOR SHARE and FOR KEY SHARE take the writer as well, so two sessions' shared locking
+  reads wait for each other where PostgreSQL lets both in.
+- NOWAIT waits like a plain locking read; SKIP LOCKED skips nothing (no row is ever locked
+  by another session once the writer is held).
+- A transaction whose locking SELECT only read holds the others' writes back to its end.
+- In a READ ONLY transaction a locking SELECT reads (PostgreSQL's 25006 is not given).
+
+LOCK [TABLE] is parsed and checked as PostgreSQL's (a transaction block at the top level,
+the relations tables or views, PostgreSQL 17's privileges of the mode) and locks nothing
+(tests/pgdiff/inputs/lock_table.sql).
+
+A transaction's advisory lock (`pg_advisory_xact_lock`, `pg_try_advisory_xact_lock`, their
+`_shared` forms) takes the branch's writer and nothing else (the user, 2026-12-20: no SQL
+locks inside a transaction; the functions stay for the clients' sake and go later): no
+advisory lock is held, a READ ONLY transaction's takes nothing, `pg_locks` shows the
+writer, not an advisory row (tests/pgdiff: advisory_lock, arrays_advisory_hostile). A try
+upgrades the transaction to the writer as the waiting form does: it waits for the writer
+as a write (`lock_timeout`) and is true. The clients' use is a read-then-write under a key
+(the CRM's lockDealAutomation), and the writer protects more than the key would. The
+session's locks (`pg_advisory_lock`, `pg_try_advisory_lock` and their forms) stay advisory
+locks: their holder (a job's singleton, held for minutes on its own connection) would hold
+the writer, the job's own writes on other connections waiting for it (seen 2026-12-18
+against the CRM's tests, when every form took the writer).
+
+The writer is meant to be short. A client's long transaction (the CRM's singleton) is
+split into short ones that synchronize by other means (a lease row, a version column
+checked by the write: optimistic concurrency), not kept open under a lock (the user,
+2026-12-20).
+
+Locks may come later, not for SQL tables, as a separate service (the user, 2026-12-18).
 
 ### CC7. A transaction's kind: READ WRITE, READ ONLY, a plain BEGIN (the user, 2026-12-17)
 
@@ -280,7 +306,8 @@ stated instead. The kind is said with PostgreSQL's own modes:
 - **`BEGIN READ ONLY`**: a reader for the whole transaction, its first statement's snapshot
   (as before); a write 25006 but the session's temporary tables'.
 - **A plain `BEGIN`** (dynamic; also `SET SESSION CHARACTERISTICS ... READ WRITE`'s default,
-  and `SET TRANSACTION READ WRITE` inside): a reader until the first write; then the
+  and `SET TRANSACTION READ WRITE` inside): a reader until the first write (a locking
+  SELECT is one, CC4); then the
   writer, begun on the head, and from then on every statement reads and writes through it.
   Two reads, one before and one after the first write, may differ (the others' commits
   between them): READ COMMITTED's anomaly, a known divergence. Another session's DDL
@@ -289,6 +316,68 @@ stated instead. The kind is said with PostgreSQL's own modes:
   inside a running statement (a function's write under a SELECT, nextval) or after the
   transaction changed its temporary relations still meets the old catalog with 40001: the
   running plan, the uncommitted temporary catalog can not be bound again.
+
+### CC8. The memory store's readers do not wait (the user, 2026-12-20)
+
+msqld on the memory store kept P4's `owner_` (`Server::acquire`): a transaction, a reading
+one too, held the database from its first statement to its end, and every other session's
+statement waited for it (BEGIN and SELECT too; 55P03 at `lock_timeout`). Seen in series 14
+(N-R10, docs/extensions-partitions-review.md). The memory store goes the OLTP store's way
+(P4): no database lock. The engine has had what it needs since P0.1 and P0.1b: a statement
+that reads runs on the committed snapshot (`master()`), a transaction takes its branch's
+writer at its first write (or at BEGIN READ WRITE, CC7) and waits for it in `Storage`.
+
+- **Waits as fibers.** A server's sessions of a memory store are fibers of its home thread
+  (A-R2: its database is that thread's alone). A writer waited for as a thread blocked the
+  thread, and one held by a session of the same thread was 40P01 at once.
+  `Database::set_fiber_sessions()` makes the store's waits the OLTP store's: the writer, a
+  timeout (55P03), a cancel (57014) and the waits-for graph (CC2) as there. A program
+  that runs a memory store's sessions on threads keeps the threads' waits.
+- **No `owner_`.** `Server::acquire` marks the session's transaction (`held`) and takes
+  nothing, for every store; `release_owner` goes.
+- **Checkpoints.** The memory store's image (`store()`) is refused while a snapshot is
+  active, a writer's branch. It is written when no session holds or waits for a writer
+  (`Database::writing()`): at a transaction's end, as before between two transactions,
+  and by the timer. A reader's open transaction does not hold it back. Under writers
+  that never stop the timer finds no gap; the image waits for one (P4's OLTP store has no
+  image to write). A CHECKPOINT statement waits, as a fiber, for the writers' end,
+  bounded as a writer's wait (55P03 at `lock_timeout`, 57014 at a cancel).
+- **Unchanged.** The memory store's sessions stay on the home thread (`runs_here`); a
+  writer begins on the head, so what a plain BEGIN read before its first write may differ
+  from what it reads after (CC7's divergence, now on the memory store too).
+- **Tests.** msqld.concurrency's memory-store cases expect the OLTP store's results; a
+  reader's open REPEATABLE READ transaction while another session inserts, creates a
+  table and commits (the reader sees its snapshot, the writer does not wait); a checkpoint
+  while a reader is open (written) and while a writer is open (written after it ends);
+  CHECKPOINT beside a writer (it waits; 55P03 at `lock_timeout`).
+
+Built (2026-12-20): `Database::set_fiber_sessions()` and `Database::writing()`; msqld's
+`owner_`, `release_owner` and the lock's wakes gone, `acquire` the same for every store;
+`Storage::save` of a memory store waits for the writers. msqld.concurrency runs every case
+on the memory store too (the advisory cycle, pg_locks' rows of a wait, the transaction
+kinds, `readers_do_not_wait`); the psql demo shows a read beside a writer and a write that
+waits. Costs: no statement's path gains work (a server's statement takes no lock now; a
+writer is waited for as a fiber, one fiber mutex a transaction's first write, as on the
+OLTP store).
+
+### CC9. A transaction's end sees what its writer saw (2026-12-20)
+
+Found by the CRM's fcs-jobs-races: A commits a row while B waits for the writer; B then
+meets 23505 on the key and rolls back; B's next read, outside a transaction, does not find
+A's row. A commit of rows on the OLTP store lets the writer go before its group's flush
+(P4), and B's writer began on that head; a read opens the published head, the durable
+one, which did not have A's commit yet. PostgreSQL's waiter goes on only after the commit
+it waited for is visible to all.
+
+A transaction that ends without a commit (a ROLLBACK, an error's end, an autocommit
+statement's failure) now waits, as a commit of rows does, until the commits its writer
+began on are published (`Impl::writer_seen`, `see_durable` at `end_statement`); a commit
+waits for its own, later, sequence already. The writer still begins on the head at once
+(the group commit keeps grouping); SWMR's writer begins on a durable head (CC1), the
+memory store has no unpublished head. Reproduced on a real disk (48 of 48 rounds missed
+the row), and in /dev/shm with the ROLLBACK and the read sent at once after the error:
+msqld.concurrency's `unique_winner_seen` (40 rounds on each store; it fails without the
+wait). Costs: a load and a branch at a statement's end; not measured by a probe.
 
 ### CC5. Sequences
 
@@ -318,6 +407,8 @@ first build.
 1. CC1 store `flush_head()` and its laws; P4 uses it; the hang scenario as a msqld test.
 2. CC2 graph with writer edges (built, see CC2 as built).
 3. CC3 isolation levels: cancelled (see CC3).
-4. CC4 locking SELECTs: not built, a no-op (see CC4).
+4. CC4 locking SELECTs: built (2026-12-18), the transaction's first write; no row locks.
 5. CC7 the transaction's kind: BEGIN READ WRITE takes the writer; a plain BEGIN follows the head's catalog at its first write.
-6. CC6 tests and costs throughout; then an adversarial round over the whole.
+6. CC8 the memory store's msqld without a database lock (the readers do not wait).
+7. CC9 a transaction ended without its commit waits for what its writer saw to be published.
+8. CC6 tests and costs throughout; then an adversarial round over the whole.

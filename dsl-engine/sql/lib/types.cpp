@@ -40,6 +40,18 @@ std::string sql_ident(std::string_view name)
     return r + "\"";
 }
 
+namespace {
+thread_local bool tl_public_visible = true;
+}
+
+bool public_on_search_path() noexcept { return tl_public_visible; }
+void set_public_on_search_path(bool on) noexcept { tl_public_visible = on; }
+
+std::string visible_type_name(const std::string& name, bool in_public)
+{
+    return in_public && !public_on_search_path() ? "public." + name : name;
+}
+
 std::string type_name(SqlType t)
 {
     switch (t.id) {
@@ -69,27 +81,37 @@ std::string type_name(SqlType t)
             return std::format("interval {}{}", iv_range_name(r), p < 0 ? std::string() : std::format("({})", p));
         }
         case TypeId::bytea: return "bytea";
-        case TypeId::array: return type_name(t.element()) + "[]";
+        case TypeId::array:
+            if (t.is_vector()) return t.elem == TypeId::int2 ? "int2vector" : "oidvector";
+            return type_name(t.element()) + "[]";
         case TypeId::record: {
             const auto* n = record_shape_name(t.mod);   // G3c: a composite type's
-            return n ? n->name : std::string("record");
+            return n ? visible_type_name(n->name, n->in_public) : std::string("record");
         }
         case TypeId::oid: return "oid";
+        case TypeId::xid: return "xid";
         case TypeId::name: return "name";
         case TypeId::regclass: return "regclass";
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
         case TypeId::regprocedure: return "regprocedure";
+        case TypeId::regconfig: return "regconfig";
+        case TypeId::regdictionary: return "regdictionary";
         case TypeId::json: return "json";
         case TypeId::jsonb: return "jsonb";
         case TypeId::jsonpath: return "jsonpath";
-        case TypeId::enum_: return t.mod < 0 ? std::string("anyenum") : enum_desc(t.mod).name;
+        case TypeId::enum_: return t.mod < 0 ? std::string("anyenum") : visible_type_name(enum_desc(t.mod).name, enum_desc(t.mod).in_public);
         case TypeId::uuid: return "uuid";
+        case TypeId::tsvector: return "tsvector";
+        case TypeId::tsquery: return "tsquery";
         case TypeId::aclitem: return "aclitem";
         case TypeId::char_: return "\"char\"";
-        case TypeId::range: return t.mod < 0 ? std::string("anyrange") : range_desc(t.mod).name;
-        case TypeId::multirange: return t.mod < 0 ? std::string("anymultirange") : range_desc(t.mod).mr_name;
+        case TypeId::range: return t.mod < 0 ? std::string("anyrange") : visible_type_name(range_desc(t.mod).name, range_desc(t.mod).in_public);
+        case TypeId::multirange:
+            return t.mod < 0 ? std::string("anymultirange") : visible_type_name(range_desc(t.mod).mr_name, range_desc(t.mod).mr_in_public);
+        case TypeId::bit: return t.mod < 0 ? "bit" : std::format("bit({})", t.mod);
+        case TypeId::varbit: return t.mod < 0 ? "bit varying" : std::format("bit varying({})", t.mod);
     }
     return "?";
 }
@@ -136,19 +158,29 @@ std::optional<SqlType> type_of_name(std::string_view name, int32_t m1, int32_t m
     }
     if (n == "bytea") return SqlType{TypeId::bytea};
     if (n == "oid") return SqlType{TypeId::oid};
+    if (n == "xid") return SqlType{TypeId::xid};   // PB5
     if (n == "name") return SqlType{TypeId::name};
+    if (n == "int2vector") return SqlType::vector_of(TypeId::int2);   // docs/sql-pg-dump-design.md
+    if (n == "oidvector") return SqlType::vector_of(TypeId::oid);
     if (n == "record") return SqlType{TypeId::record};
     if (n == "regclass") return SqlType{TypeId::regclass};
     if (n == "regproc") return SqlType{TypeId::regproc};
     if (n == "regtype") return SqlType{TypeId::regtype};
     if (n == "regnamespace") return SqlType{TypeId::regnamespace};
     if (n == "regprocedure") return SqlType{TypeId::regprocedure};
+    if (n == "regconfig") return SqlType{TypeId::regconfig};
+    if (n == "regdictionary") return SqlType{TypeId::regdictionary};
     if (n == "json") return SqlType{TypeId::json};
     if (n == "jsonb") return SqlType{TypeId::jsonb};
     if (n == "jsonpath") return SqlType{TypeId::jsonpath};
     if (n == "uuid") return SqlType{TypeId::uuid};
+    if (n == "tsvector") return SqlType{TypeId::tsvector};
+    if (n == "tsquery") return SqlType{TypeId::tsquery};
     if (n == "aclitem") return SqlType{TypeId::aclitem};
     if (n == "\"char\"") return SqlType{TypeId::char_};
+    // PB3: bit without a length bit(1) (as char's); bit varying of any.
+    if (n == "bit") return SqlType{TypeId::bit, m1 < 0 ? 1 : m1};
+    if (n == "varbit" || n == "bit varying") return SqlType{TypeId::varbit, m1};
     if (auto r = builtin_range_named(n)) return *r;   // G14
     // PostgreSQL's names of array types: _int4, int4[] (the binder's [] too).
     if (n.size() > 2 && n.ends_with("[]")) {
@@ -220,6 +252,7 @@ std::optional<SqlType> common_type(SqlType a, SqlType b)
         return SqlType{TypeId::int8};   // as PostgreSQL's oid = int: both int8
     }
     if (a.id == b.id) return SqlType{a.id};
+    if (is_bitstring(a.id) && is_bitstring(b.id)) return SqlType{TypeId::varbit};   // PB3: category V, varbit preferred
     if (is_numeric_category(a.id) && is_numeric_category(b.id)) {
         return SqlType{rank(a.id) >= rank(b.id) ? a.id : b.id};
     }
@@ -285,21 +318,28 @@ uint32_t pg_type_oid(TypeId t) noexcept
         case TypeId::array: return 2277;   // anyarray: pg_type_oid(SqlType) has the element
         case TypeId::record: return 2249;
         case TypeId::oid: return 26;
+        case TypeId::xid: return 28;
         case TypeId::name: return 19;
         case TypeId::regclass: return 2205;
         case TypeId::regproc: return 24;
         case TypeId::regtype: return 2206;
         case TypeId::regnamespace: return 4089;
         case TypeId::regprocedure: return 2202;
+        case TypeId::regconfig: return 3734;
+        case TypeId::regdictionary: return 3769;
         case TypeId::json: return 114;
         case TypeId::jsonb: return 3802;
         case TypeId::jsonpath: return 4072;
         case TypeId::enum_: return 3500;   // anyenum: pg_type_oid(SqlType) has the type's
         case TypeId::uuid: return 2950;
+        case TypeId::tsvector: return 3614;
+        case TypeId::tsquery: return 3615;
         case TypeId::aclitem: return 1033;
         case TypeId::char_: return 18;
         case TypeId::range: return 3831;        // anyrange: pg_type_oid(SqlType) has the type's
         case TypeId::multirange: return 4537;   // anymultirange
+        case TypeId::bit: return 1560;
+        case TypeId::varbit: return 1562;
     }
     return 705;
 }
@@ -307,6 +347,7 @@ uint32_t pg_type_oid(TypeId t) noexcept
 uint32_t pg_type_oid(SqlType t) noexcept
 {
     if (t.id == TypeId::array) {
+        if (t.is_vector()) return t.elem == TypeId::int2 ? 22 : 30;
         if (t.elem == TypeId::enum_ && t.mod >= 0) return enum_desc(t.mod).array_oid;
         if (t.elem == TypeId::range && t.mod >= 0) return range_desc(t.mod).array_oid;
         if (t.elem == TypeId::multirange && t.mod >= 0) return range_desc(t.mod).mr_array_oid;
@@ -330,9 +371,9 @@ int16_t pg_type_len(TypeId t) noexcept
     switch (t) {
         case TypeId::boolean: return 1;
         case TypeId::int2: return 2;
-        case TypeId::int4: case TypeId::float4: case TypeId::date: case TypeId::oid:
+        case TypeId::int4: case TypeId::float4: case TypeId::date: case TypeId::oid: case TypeId::xid:
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
-        case TypeId::regprocedure: return 4;
+        case TypeId::regprocedure: case TypeId::regconfig: case TypeId::regdictionary: return 4;
         case TypeId::char_: return 1;
         case TypeId::name: return 64;
         case TypeId::int8: case TypeId::float8: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: return 8;
@@ -374,7 +415,7 @@ constexpr TypeInput Inputs[] = {
     {TypeId::name, {34, "namein"}},         {TypeId::int8, {460, "int8in"}},
     {TypeId::int2, {38, "int2in"}},         {TypeId::int4, {42, "int4in"}},
     {TypeId::regproc, {44, "regprocin"}},   {TypeId::text, {46, "textin"}},
-    {TypeId::oid, {1798, "oidin"}},         {TypeId::float4, {200, "float4in"}},
+    {TypeId::oid, {1798, "oidin"}},         {TypeId::xid, {50, "xidin"}},         {TypeId::float4, {200, "float4in"}},
     {TypeId::float8, {214, "float8in"}},    {TypeId::unknown, {109, "unknownin"}},
     {TypeId::bpchar, {1044, "bpcharin"}},   {TypeId::varchar, {1046, "varcharin"}},
     {TypeId::date, {1084, "date_in"}},      {TypeId::time, {1143, "time_in"}},
@@ -383,11 +424,14 @@ constexpr TypeInput Inputs[] = {
     {TypeId::record, {2290, "record_in"}},  {TypeId::regclass, {2218, "regclassin"}},
     {TypeId::regtype, {2220, "regtypein"}}, {TypeId::regnamespace, {4084, "regnamespacein"}},
     {TypeId::regprocedure, {2212, "regprocedurein"}},
+    {TypeId::regconfig, {3736, "regconfigin"}}, {TypeId::regdictionary, {3771, "regdictionaryin"}},
     {TypeId::array, {750, "array_in"}},     {TypeId::json, {321, "json_in"}},
     {TypeId::jsonb, {3806, "jsonb_in"}},     {TypeId::jsonpath, {4001, "jsonpath_in"}},
     {TypeId::enum_, {3504, "enum_in"}},      {TypeId::uuid, {2952, "uuid_in"}},
+    {TypeId::tsvector, {3610, "tsvectorin"}}, {TypeId::tsquery, {3612, "tsqueryin"}},
     {TypeId::aclitem, {1031, "aclitemin"}},  {TypeId::char_, {1245, "charin"}},
     {TypeId::range, {3834, "range_in"}},     {TypeId::multirange, {4231, "multirange_in"}},
+    {TypeId::bit, {1564, "bit_in"}},          {TypeId::varbit, {1579, "varbit_in"}},
 };
 
 constexpr auto procs_of_inputs()
@@ -448,6 +492,8 @@ std::optional<SqlType> type_of_oid(uint32_t oid) noexcept
         if (i.t != TypeId::array && i.t != TypeId::unknown && pg_type_oid(i.t) == oid) return SqlType{i.t};
     }
     if (oid == 705) return SqlType{TypeId::unknown};
+    if (oid == 22) return SqlType::vector_of(TypeId::int2);
+    if (oid == 30) return SqlType::vector_of(TypeId::oid);
     if (auto e = elem_of_array_oid(oid)) return SqlType::array_of(SqlType{*e});
     // G14: the built-in ranges, multiranges and their arrays.
     for (int32_t r = 0; r < BuiltinRanges; r++) {

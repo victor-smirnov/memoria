@@ -65,6 +65,7 @@ struct RecordName {
     uint32_t oid{};
     uint32_t array_oid{};
     std::string name;
+    bool in_public{};   // public's (visible_type_name)
 };
 int32_t record_shape(std::span<const RecordField> fields, const RecordName& name);
 const RecordName* record_shape_name(int32_t id);

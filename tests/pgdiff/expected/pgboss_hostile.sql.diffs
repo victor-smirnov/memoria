@@ -1,0 +1,15 @@
+# pgboss_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R8).
+69    # a row violating two unique keys: the engine checks the primary key, then constraints, then unique indexes (PostgreSQL by index OID); keys keep no creation order - D
+85    # REINDEX (VERBOSE): no INFO per index (PostgreSQL's names its TOAST index too) - D
+104   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+106   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+107   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+108   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+109   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+111   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+112   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+113   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+114   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+115   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+116   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D
+117   # xid8 and pg_current_xact_id / txid_current / pg_xact_status: not in the engine - D

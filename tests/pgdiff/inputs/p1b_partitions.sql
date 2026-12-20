@@ -1,0 +1,273 @@
+-- P1b (docs/sql-fts-extensions-design.md): partitioned tables beyond PostgreSQL's
+-- create_table.sql and insert.sql (regress_create_table.sql, regress_insert.sql):
+-- routing, bounds' errors, nested partitions, catalogs and psql's \d, ALTER, ONLY,
+-- COPY, tableoid, keys of unique constraints. Each part in a schema of its own.
+
+CREATE SCHEMA p1b_t1;
+SET search_path = p1b_t1;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3);
+INSERT INTO p VALUES (1, 'x'), (3, 'y');
+INSERT INTO p VALUES (5, 'z');
+SELECT * FROM p ORDER BY a;
+SELECT * FROM p1;
+SELECT * FROM p2;
+INSERT INTO p1 VALUES (3, 'w');
+INSERT INTO p1 VALUES (2, 'w');
+SELECT * FROM p1 ORDER BY a;
+UPDATE p SET a = 3 WHERE a = 2;
+SELECT * FROM p2 ORDER BY a, b;
+UPDATE p1 SET a = 3;
+CREATE TABLE pd PARTITION OF p DEFAULT;
+INSERT INTO p VALUES (5, 'z');
+SELECT * FROM pd;
+CREATE TABLE p5 PARTITION OF p FOR VALUES IN (5);
+CREATE TABLE p6 PARTITION OF p FOR VALUES IN (6, 3);
+CREATE TABLE pd2 PARTITION OF p DEFAULT;
+CREATE TABLE r (a int, b int) PARTITION BY RANGE (a, b);
+CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (1, 1) TO (1, 10);
+CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (1, 10) TO (2, MINVALUE);
+CREATE TABLE r3 PARTITION OF r FOR VALUES FROM (1, 5) TO (3, 1);
+CREATE TABLE r4 PARTITION OF r FOR VALUES FROM (5, 1) TO (3, 1);
+CREATE TABLE r5 PARTITION OF r FOR VALUES FROM (MINVALUE, 1) TO (3, 1);
+INSERT INTO r VALUES (1, 5), (1, 10), (1, 99);
+INSERT INTO r VALUES (1, 0);
+SELECT * FROM r2;
+CREATE TABLE h (a int, b text) PARTITION BY HASH (a);
+CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE h1 PARTITION OF h FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE h3 PARTITION OF h FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+CREATE TABLE h5 PARTITION OF h FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE h6 PARTITION OF h FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+INSERT INTO h SELECT g, g::text FROM generate_series(1, 20) g;
+SELECT a FROM h0 ORDER BY a;
+SELECT a FROM h1 ORDER BY a;
+SELECT a FROM h3 ORDER BY a;
+CREATE TABLE ht (a text, b int) PARTITION BY HASH (a, b);
+CREATE TABLE ht0 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE ht2 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+INSERT INTO ht SELECT 'k' || g, g FROM generate_series(1, 12) g;
+SELECT a FROM ht0 ORDER BY b;
+SELECT a FROM ht2 ORDER BY b;
+CREATE TABLE q (a int) PARTITION BY LIST (a, a);
+CREATE TABLE q (a int) PARTITION BY FOO (a);
+CREATE TABLE q (a int) PARTITION BY RANGE (z);
+CREATE TABLE q (a int) PARTITION BY RANGE ((1));
+CREATE TABLE q (a int) PARTITION BY RANGE ((a + 1));
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (1) TO (10);
+INSERT INTO q VALUES (0), (5);
+INSERT INTO q VALUES (9);
+CREATE TABLE q2 PARTITION OF q FOR VALUES IN (1);
+CREATE TABLE q3 PARTITION OF q FOR VALUES FROM ('x') TO (10);
+DROP TABLE q1;
+
+CREATE SCHEMA p1b_t2;
+SET search_path = p1b_t2;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3, 4) PARTITION BY LIST (b);
+CREATE TABLE p2x PARTITION OF p2 FOR VALUES IN ('x');
+CREATE TABLE p2y PARTITION OF p2 FOR VALUES IN ('y', NULL);
+INSERT INTO p VALUES (1, 'x'), (3, 'x'), (4, 'y'), (3, NULL);
+INSERT INTO p VALUES (3, 'z');
+INSERT INTO p2 VALUES (1, 'x');
+INSERT INTO p2x VALUES (3, 'y');
+INSERT INTO p2x VALUES (4, 'x');
+SELECT * FROM p ORDER BY 1, 2;
+SELECT * FROM p2y ORDER BY 1, 2;
+TRUNCATE p2x;
+SELECT * FROM p ORDER BY 1, 2;
+DROP VIEW p2;
+DROP TABLE p2;
+SELECT * FROM p ORDER BY 1, 2;
+SELECT * FROM p2y;
+CREATE VIEW vv AS SELECT * FROM p1;
+DROP TABLE p1;
+DROP TABLE p;
+DROP TABLE p CASCADE;
+SELECT * FROM vv;
+
+CREATE SCHEMA p1b_t3;
+SET search_path = p1b_t3;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3, NULL) PARTITION BY LIST (b);
+CREATE TABLE p2x PARTITION OF p2 FOR VALUES IN ('x');
+CREATE TABLE pd PARTITION OF p DEFAULT;
+CREATE TABLE r (a int, b int, c date) PARTITION BY RANGE (a, b);
+CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (1, 1) TO (1, 10);
+CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (1, 10) TO (2, MINVALUE);
+CREATE TABLE r3 PARTITION OF r FOR VALUES FROM (MINVALUE, MINVALUE) TO (0, 5);
+CREATE TABLE r4 PARTITION OF r FOR VALUES FROM (5, 5) TO (MAXVALUE, MAXVALUE);
+CREATE TABLE rd PARTITION OF r DEFAULT;
+CREATE TABLE s (a int, c date) PARTITION BY RANGE (c);
+CREATE TABLE s1 PARTITION OF s FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+CREATE TABLE e (a int, b text) PARTITION BY RANGE ((a + 1), lower(b));
+CREATE TABLE e1 PARTITION OF e FOR VALUES FROM (1, 'a') TO (1, 'z');
+CREATE TABLE h (a int, b text) PARTITION BY HASH (a, b);
+CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+SELECT pg_get_partkeydef('p'::regclass), pg_get_partkeydef('r'::regclass), pg_get_partkeydef('e'::regclass), pg_get_partkeydef('h'::regclass), pg_get_partkeydef('p1'::regclass);
+SELECT c.relname, pg_get_partition_constraintdef(c.oid) FROM pg_class c WHERE relnamespace = current_schema()::regnamespace AND relname IN ('p','p1','p2','p2x','pd','r1','r2','r3','r4','rd','s1','e1') ORDER BY 1;
+SELECT relname, pg_get_expr(relpartbound, oid), relkind, relispartition, relhassubclass FROM pg_class WHERE relname ~ '^(p|r|s|e|h)[0-9a-z]*$' AND relnamespace = current_schema()::regnamespace ORDER BY 1;
+SELECT inhrelid::regclass, inhparent::regclass, inhseqno FROM pg_inherits WHERE inhrelid::regclass::text NOT LIKE '%.%' ORDER BY 1::text;
+SELECT partrelid::regclass, partstrat, partnatts, partdefid::regclass, partattrs FROM pg_partitioned_table WHERE partrelid::regclass::text NOT LIKE '%.%' ORDER BY 1::text;
+SELECT * FROM pg_partition_tree('p');
+SELECT * FROM pg_partition_ancestors('p2x');
+SELECT pg_partition_root('p2x'), pg_partition_root('r');
+SELECT relid, parentrelid, isleaf, level FROM pg_partition_tree('p2');
+SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY 1;
+SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1;
+SELECT count(*) FROM pg_views WHERE schemaname = current_schema();
+\d p
+\d+ p
+\d p2
+\d+ p1
+\d pd
+\d r
+\d+ r2
+\dt
+
+CREATE SCHEMA p1b_t4;
+SET search_path = p1b_t4;
+CREATE TABLE e (a int, b text) PARTITION BY RANGE ((a + 1), lower(b));
+CREATE TABLE e1 PARTITION OF e FOR VALUES FROM (1, 'a') TO (2, 'z');
+CREATE TABLE e2 PARTITION OF e FOR VALUES FROM (5, 'a') TO (5, 'z');
+CREATE TABLE f (a int, b text) PARTITION BY RANGE (a, b);
+CREATE TABLE f2 PARTITION OF f FOR VALUES FROM (5, 'a') TO (5, 'z');
+SELECT pg_get_partition_constraintdef('e1'::regclass);
+
+CREATE SCHEMA p1b_t5;
+SET search_path = p1b_t5;
+CREATE TABLE p (a int, b text, c int) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3) PARTITION BY RANGE (c);
+CREATE TABLE p2a PARTITION OF p2 FOR VALUES FROM (0) TO (10);
+INSERT INTO p VALUES (1, 'x', 0), (3, 'y', 5);
+ALTER TABLE p ADD COLUMN d int DEFAULT 7;
+SELECT * FROM p1;
+SELECT * FROM p2a;
+ALTER TABLE p RENAME COLUMN b TO bb;
+SELECT * FROM p1;
+ALTER TABLE p RENAME COLUMN c TO cc;
+SELECT * FROM p2a;
+INSERT INTO p VALUES (3, 'z', 50, 1);
+\d p2
+ALTER TABLE p RENAME COLUMN a TO aa;
+\d p
+INSERT INTO p VALUES (2, 'q', 1, 1);
+SELECT * FROM p1 ORDER BY 1;
+ALTER TABLE p DROP COLUMN aa;
+ALTER TABLE p DROP COLUMN cc;
+ALTER TABLE p ALTER COLUMN aa TYPE bigint;
+ALTER TABLE p DROP COLUMN d;
+SELECT * FROM p2a;
+ALTER TABLE p1 ADD COLUMN e int;
+ALTER TABLE p1 DROP COLUMN bb;
+ALTER TABLE p1 RENAME COLUMN bb TO b;
+ALTER TABLE p1 ALTER COLUMN bb TYPE text;
+ALTER TABLE p RENAME TO q;
+SELECT * FROM p1;
+\d q
+ALTER TABLE p1 RENAME TO pp1;
+\d+ q
+ALTER VIEW pp1 RENAME TO p1;
+ALTER TABLE p2 RENAME TO pp2;
+SELECT * FROM p2a;
+INSERT INTO pp2 VALUES (3, 'w', 3);
+SELECT * FROM q ORDER BY 1, 3;
+CREATE TABLE u (a int PRIMARY KEY, b int) PARTITION BY LIST (b);
+CREATE TABLE u (a int, b int, PRIMARY KEY (a, b)) PARTITION BY LIST (b);
+CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1) PARTITION BY LIST (a);
+CREATE UNIQUE INDEX ON u (b);
+CREATE TABLE w (a int, b int, UNIQUE (b)) PARTITION BY RANGE ((a + b));
+INSERT INTO u1 VALUES (1, 1);
+INSERT INTO u VALUES (1, 1) ON CONFLICT DO NOTHING;
+
+CREATE SCHEMA p1b_t6;
+SET search_path = p1b_t6;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3) PARTITION BY LIST (b);
+CREATE TABLE p2x PARTITION OF p2 FOR VALUES IN ('x');
+INSERT INTO p VALUES (1, 'a'), (3, 'x');
+SELECT * FROM ONLY p;
+SELECT * FROM ONLY p1;
+SELECT * FROM ONLY (p2) x;
+SELECT count(*) FROM ONLY p2x;
+UPDATE ONLY p SET b = 'q';
+UPDATE ONLY p1 SET b = 'q';
+DELETE FROM ONLY p2;
+DELETE FROM ONLY p2x RETURNING *;
+SELECT * FROM p ORDER BY 1;
+TRUNCATE ONLY p;
+TRUNCATE ONLY p2;
+TRUNCATE ONLY p1;
+SELECT * FROM p ORDER BY 1;
+TRUNCATE p, ONLY p2;
+CREATE TABLE plain (a int);
+INSERT INTO plain VALUES (1);
+SELECT * FROM ONLY plain;
+UPDATE ONLY plain SET a = 2;
+TRUNCATE ONLY plain;
+
+CREATE SCHEMA p1b_t7;
+SET search_path = p1b_t7;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3);
+COPY p FROM stdin;
+1	x
+3	y
+\.
+COPY p1 FROM stdin;
+2	z
+\.
+COPY p1 FROM stdin;
+3	z
+\.
+COPY p FROM stdin;
+9	z
+\.
+COPY p TO stdout;
+COPY p1 TO stdout;
+COPY (SELECT * FROM p ORDER BY 1) TO stdout;
+COPY p2 (b) TO stdout;
+COPY p1 (zz) FROM stdin;
+
+CREATE SCHEMA p1b_t8;
+SET search_path = p1b_t8;
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (3) PARTITION BY LIST (b);
+CREATE TABLE p2x PARTITION OF p2 FOR VALUES IN ('x');
+CREATE TABLE pd PARTITION OF p DEFAULT;
+INSERT INTO p VALUES (1, 'a'), (3, 'x'), (7, 'q'), (2, 'b');
+SELECT tableoid::regclass, * FROM p ORDER BY 2;
+SELECT tableoid::regclass, count(*) FROM p GROUP BY 1 ORDER BY 1;
+SELECT x.tableoid::regclass, * FROM p2 x;
+SELECT tableoid::regclass FROM p1 ORDER BY 1;
+UPDATE p SET b = b || '!' RETURNING tableoid::regclass, *;
+
+CREATE SCHEMA p1b_t9;
+SET search_path = p1b_t9;
+CREATE TABLE p (a int, b int, c text) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1) PARTITION BY RANGE (b);
+CREATE TABLE p1a PARTITION OF p1 FOR VALUES FROM (0) TO (10);
+ALTER TABLE p ADD PRIMARY KEY (a);
+ALTER TABLE p ADD CONSTRAINT u UNIQUE (b);
+ALTER TABLE p ADD PRIMARY KEY (a, b);
+INSERT INTO p VALUES (1, 1, 'x');
+INSERT INTO p VALUES (1, 1, 'y');
+INSERT INTO p VALUES (1, 2, 'y') ON CONFLICT (a, b) DO UPDATE SET c = 'z';
+INSERT INTO p VALUES (1, 1, 'y') ON CONFLICT (a, b) DO UPDATE SET c = 'z';
+SELECT * FROM p ORDER BY 1, 2;
+CREATE TABLE e (a int, b int) PARTITION BY RANGE ((a + b));
+ALTER TABLE e ADD UNIQUE (a, b);
+ALTER TABLE p1 ADD CHECK (b > 0);
+ALTER TABLE p ADD CHECK (b >= 0);
+INSERT INTO p VALUES (1, -1, 'q');
+SELECT * FROM ONLY p;
+
+RESET search_path;

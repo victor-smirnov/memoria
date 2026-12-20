@@ -1,0 +1,4 @@
+# p1a_views.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1a).
+29    # UPDATE of a view with FROM: not in P1a (0A000)
+32    # DELETE of a view with USING: not in P1a (0A000)
+35    # MERGE into an automatically updatable view: not in P1a (0A000)

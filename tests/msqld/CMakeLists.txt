@@ -22,7 +22,9 @@
 #  - msqld.session_store: sessions' stores' files, crash cleanup, no barriers;
 #  - msqld.msql_remote: msql's remote connections (msql_remote_test.py);
 #  - msqld.psql: psql against msqld on tests/msql/formats.sql, its output
-#    compared with PostgreSQL's (tests/msql/formats.expected), when psql is here.
+#    compared with PostgreSQL's (tests/msql/formats.expected), when psql is here;
+#  - msqld.pg_dump: pg_dump, pg_restore and pg_dumpall (pg_dump_test.py), and
+#    PostgreSQL's dump restored into msqld when a PostgreSQL server is installed.
 
 if (NOT TARGET msqld)
   return()
@@ -98,6 +100,16 @@ if (MSQLD_PYTHON)
     COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/msql_remote_test.py $<TARGET_FILE:msqld> $<TARGET_FILE:msql>
             "${MSQLD_PSQL}" ${CMAKE_CURRENT_BINARY_DIR}/msql_remote)
   set_tests_properties(msqld.msql_remote PROPERTIES LABELS "msqld;msql" TIMEOUT 300)
+endif()
+if (MSQLD_PYTHON)
+  # PostgreSQL's pg_dump (17 or later), pg_restore and pg_dumpall against
+  # msqld: a dump restored into a new database dumps the same, and a temporary
+  # PostgreSQL cluster's dump restores into msqld (docs/sql-pg-dump-design.md);
+  # skipped without them.
+  add_test(NAME msqld.pg_dump
+    COMMAND ${MSQLD_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/pg_dump_test.py $<TARGET_FILE:msqld> ${CMAKE_CURRENT_BINARY_DIR}/pg_dump
+            ${CMAKE_CURRENT_SOURCE_DIR}/pg_dump_schema.sql)
+  set_tests_properties(msqld.pg_dump PROPERTIES LABELS msqld TIMEOUT 600 SKIP_RETURN_CODE 77)
 endif()
 if (MSQLD_PSQL AND MSQLD_PYTHON)
   add_test(NAME msqld.psql

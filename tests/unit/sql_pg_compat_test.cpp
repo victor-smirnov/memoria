@@ -318,7 +318,7 @@ TEST_CASE("sql pg compat: the catalog's relations", "[sql][pgcompat]")
              "kt_n_check|c|{3}|CHECK ((n > 0));kt_pkey|p|{1}|PRIMARY KEY (id)");
     CHECK(all_rows(db, "SELECT c.relname, i.indisunique, i.indisprimary, i.indkey, i.indnatts FROM pg_index i "
                        "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'kt'::regclass ORDER BY 1")
-          == "kt_code_u_key|t|f|{2,4}|2;kt_pkey|t|t|{1}|1;kt_u|f|f|{4}|1");
+          == "kt_code_u_key|t|f|2 4|2;kt_pkey|t|t|1|1;kt_u|f|f|4|1");
     // A key's constraint names its index.
     CHECK(one(db, "SELECT c.conindid = i.indexrelid FROM pg_constraint c JOIN pg_index i ON i.indrelid = c.conrelid AND i.indisprimary "
                   "WHERE c.contype = 'p'") == "t");
@@ -335,7 +335,7 @@ TEST_CASE("sql pg compat: the catalog's relations", "[sql][pgcompat]")
     CHECK(one(db, "SELECT setting FROM pg_settings WHERE name = 'application_name'") == "probe");
     CHECK(one(db, "SELECT rolname = current_user, rolsuper FROM pg_roles") == "t|t");
     CHECK(one(db, "SELECT datname = current_database(), datallowconn FROM pg_database") == "t|t");
-    CHECK(all_rows(db, "SELECT amname FROM pg_am ORDER BY oid") == "heap;btree;hash;gin");
+    CHECK(all_rows(db, "SELECT amname FROM pg_am ORDER BY oid") == "heap;btree;hash;gist;gin");   // gist: built as GIN (R2, FTS4)
     CHECK(one(db, "SELECT proname, prorettype::regtype, pg_get_function_result(oid) FROM pg_proc WHERE oid = 'int4in'::regproc")
           == "int4in|integer|integer");
     CHECK(one(db, "SELECT (SELECT relname FROM pg_class WHERE oid = 'kt'::regclass)") == "kt");
@@ -724,4 +724,30 @@ TEST_CASE("sql pg compat: to_char, to_timestamp, to_date of a template (J3.3)", 
     auto r2 = st2->step();
     REQUIRE_FALSE(r2);
     CHECK(sql_message(r2.error()) == "hour \"13\" is invalid for the 12-hour clock");
+}
+
+TEST_CASE("sql pg compat: CREATE SCHEMA's elements", "[sql][pgcompat][schema]")
+{
+    auto db = open_db();
+    // P1c4: transformCreateSchemaStmtElements: each object in the new schema,
+    // run by kind (a table's foreign keys last), the schema first in the path.
+    REQUIRE(db.exec("CREATE SCHEMA se "
+                    "CREATE VIEW v AS SELECT a FROM t "
+                    "CREATE TABLE r (a int REFERENCES t) "
+                    "CREATE TABLE t (a int PRIMARY KEY) "
+                    "CREATE INDEX ON r (a) "
+                    "CREATE SEQUENCE q"));
+    CHECK(one(db, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'se'") == "6");
+    CHECK(one(db, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'se.r'::regclass") ==
+          "r_a_fkey|FOREIGN KEY (a) REFERENCES se.t(a)");
+    CHECK(one(db, "SHOW search_path") == "\"$user\", public");
+    // Another schema named: 42P15; IF NOT EXISTS with elements: 0A000; not an element: 42601.
+    auto [s1, m1] = error_of(db, "CREATE SCHEMA se2 CREATE TABLE public.x (a int)");
+    CHECK(s1 == "42P15");
+    CHECK(has(m1, "CREATE specifies a schema (public) different from the one being created (se2)"));
+    CHECK(one(db, "SELECT count(*) FROM pg_namespace WHERE nspname = 'se2'") == "0");
+    auto [s2, m2] = error_of(db, "CREATE SCHEMA IF NOT EXISTS se3 CREATE TABLE x (a int)");
+    CHECK(s2 == "0A000");
+    CHECK(has(m2, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"));
+    CHECK(error_of(db, "CREATE SCHEMA se4 DROP TRIGGER x ON y").first == "42601");
 }

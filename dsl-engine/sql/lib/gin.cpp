@@ -15,6 +15,8 @@
 #include "gin.hpp"
 #include "jsonb_writ.hpp"
 #include "jsonpath.hpp"
+#include "pg_trgm.hpp"
+#include "pg_tsearch.hpp"
 
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/database.hpp>
@@ -29,11 +31,16 @@ std::optional<GinOpclass> gin_opclass(std::string_view name, TypeId column)
     if (name.empty()) {
         if (column == TypeId::jsonb) return GinOpclass::jsonb_ops;
         if (column == TypeId::array) return GinOpclass::array_ops;
+        if (column == TypeId::tsvector) return GinOpclass::tsvector_ops;   // FTS4
+        if (column == TypeId::tsquery) return GinOpclass::tsquery_ops;
         return std::nullopt;
     }
     if (name == "jsonb_ops") return GinOpclass::jsonb_ops;
     if (name == "jsonb_path_ops") return GinOpclass::jsonb_path_ops;
     if (name == "array_ops") return GinOpclass::array_ops;
+    if (name == "gin_trgm_ops" || name == "gist_trgm_ops") return GinOpclass::trgm_ops;
+    if (name == "tsvector_ops") return GinOpclass::tsvector_ops;
+    if (name == "tsquery_ops") return GinOpclass::tsquery_ops;
     return std::nullopt;
 }
 
@@ -43,8 +50,47 @@ std::string_view gin_opclass_name(GinOpclass c) noexcept
         case GinOpclass::jsonb_ops: return "jsonb_ops";
         case GinOpclass::jsonb_path_ops: return "jsonb_path_ops";
         case GinOpclass::array_ops: return "array_ops";
+        case GinOpclass::trgm_ops: return "gin_trgm_ops";
+        case GinOpclass::tsvector_ops: return "tsvector_ops";
+        case GinOpclass::tsquery_ops: return "tsquery_ops";
     }
     return "";
+}
+
+// contrib/pg_trgm/trgm_regexp.c's trigramsMatchGraph (PostgreSQL 19.0; its
+// license lib/pg_port/COPYRIGHT): a color trigram is present when one of its
+// trigrams is; a breadth-first search from the initial state (0) for the
+// final one (1) over the arcs of present color trigrams.
+bool GinGraph::matches(std::span<const uint8_t> has, Scratch& w) const
+{
+    if (states.empty()) return false;
+    w.active.assign(groups.size(), 0);
+    size_t j = 0;
+    for (size_t i = 0; i < groups.size(); i++) {
+        const size_t end = std::min(j + size_t(groups[i]), has.size());
+        for (size_t k = j; k < end; k++) {
+            if (has[k]) {
+                w.active[i] = 1;
+                break;
+            }
+        }
+        j += size_t(groups[i]);
+    }
+    w.seen.assign(states.size(), 0);
+    w.queue.clear();
+    w.seen[0] = 1;
+    w.queue.push_back(0);
+    for (size_t q = 0; q < w.queue.size(); q++) {
+        for (const Arc& a: states[size_t(w.queue[q])]) {
+            if (!w.active[size_t(a.color)]) continue;
+            if (a.target == 1) return true;
+            if (!w.seen[size_t(a.target)]) {
+                w.seen[size_t(a.target)] = 1;
+                w.queue.push_back(a.target);
+            }
+        }
+    }
+    return false;
 }
 
 bool gin_supports(GinOpclass c, GinStrategy s) noexcept
@@ -56,6 +102,12 @@ bool gin_supports(GinOpclass c, GinStrategy s) noexcept
         case GinOpclass::jsonb_path_ops:
             return s == GinStrategy::contains || s == GinStrategy::path_exists || s == GinStrategy::path_match;
         case GinOpclass::array_ops: return s == GinStrategy::contains || s == GinStrategy::overlap || s == GinStrategy::equal;
+        case GinOpclass::trgm_ops:
+            return s == GinStrategy::similarity || s == GinStrategy::word_similarity || s == GinStrategy::strict_word_similarity
+                   || s == GinStrategy::like || s == GinStrategy::ilike || s == GinStrategy::equal
+                   || s == GinStrategy::regex || s == GinStrategy::iregex;
+        case GinOpclass::tsvector_ops: return s == GinStrategy::ts_match;
+        case GinOpclass::tsquery_ops: return s == GinStrategy::contains || s == GinStrategy::contained;
     }
     return false;
 }
@@ -71,6 +123,15 @@ std::string_view gin_strategy_op(GinStrategy s) noexcept
         case GinStrategy::equal: return "=";
         case GinStrategy::path_exists: return "@?";
         case GinStrategy::path_match: return "@@";
+        case GinStrategy::similarity: return "%";
+        case GinStrategy::word_similarity: return "%>";
+        case GinStrategy::strict_word_similarity: return "%>>";
+        case GinStrategy::like: return "~~";
+        case GinStrategy::ilike: return "~~*";
+        case GinStrategy::regex: return "~";
+        case GinStrategy::iregex: return "~*";
+        case GinStrategy::ts_match: return "@@";
+        case GinStrategy::contained: return "<@";
     }
     return "";
 }
@@ -455,6 +516,9 @@ Expected<std::vector<std::string>> jsonb_entries(GinOpclass, std::string_view)
 Expected<std::vector<std::string>> gin_entries(GinOpclass c, const Value& v)
 {
     if (v.null) return std::vector<std::string>{};
+    if (c == GinOpclass::trgm_ops) return trgm::gin_entries(v.s);
+    if (c == GinOpclass::tsvector_ops) return tsearch::gin_vector_entries(v.s);   // FTS4
+    if (c == GinOpclass::tsquery_ops) return tsearch::gin_query_lexemes(v.s);
     if (c == GinOpclass::array_ops) {
         // ginarrayextract: the distinct non-NULL elements, as their keys' bytes.
         std::vector<std::string> out;
@@ -487,6 +551,9 @@ Expected<GinQuery> gin_query(GinOpclass c, GinStrategy s, const Value& q)
         return r;
     }
     switch (s) {
+        case GinStrategy::similarity: case GinStrategy::word_similarity: case GinStrategy::strict_word_similarity:
+        case GinStrategy::like: case GinStrategy::ilike: case GinStrategy::regex: case GinStrategy::iregex:
+            return make_error(ErrorCode::INVALID_ARGUMENT, "pg_trgm's queries are trgm::gin_query's (the session's thresholds)");
         case GinStrategy::exists:
             r.entries.push_back(text_entry(FlagKey + std::string(q.s)));
             return r;
@@ -507,7 +574,16 @@ Expected<GinQuery> gin_query(GinOpclass c, GinStrategy s, const Value& q)
             LOGOS_TRY_VOID(jsonpath_query(c, s, q.s, r));
             return r;
         }
+        case GinStrategy::ts_match: return tsearch::gin_match_query(q.s);   // FTS4
+        case GinStrategy::contained:
+            // tsquery col <@ x: col's lexemes among x's (none: every row); no
+            // posting list says that: the scan.
+            r.mode = GinQuery::Mode::scan;
+            return r;
         case GinStrategy::contains: case GinStrategy::equal: case GinStrategy::overlap: {
+            if (c == GinOpclass::trgm_ops) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "pg_trgm's queries are trgm::gin_query's");
+            }
             LOGOS_TRY(r.entries, gin_entries(c, q));
             if (s == GinStrategy::overlap) r.mode = r.entries.empty() ? GinQuery::Mode::none : GinQuery::Mode::any;
             else if (r.entries.empty()) r.mode = GinQuery::Mode::scan;

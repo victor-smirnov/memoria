@@ -118,10 +118,12 @@ SELECT * FROM customers WHERE id = 1;
 SELECT id, name, city FROM customers ORDER BY id;
 \pset format aligned
 
--- One transaction at a time: while this session holds one, another session
--- waits for it, here at most lock_timeout.
+-- One writer at a time: while this session's transaction writes, another
+-- session reads the committed rows at once, and its write waits, here at most
+-- lock_timeout.
 BEGIN;
 UPDATE orders SET note = 'checked' WHERE id = 1;
-\! psql -X -q -c "SET lock_timeout = '300ms'" -c "SELECT count(*) FROM orders"
+\! psql -X -q -c "SELECT id, note FROM orders WHERE id = 1"
+\! psql -X -q -c "SET lock_timeout = '300ms'" -c "UPDATE orders SET note = 'other' WHERE id = 2"
 COMMIT;
 \! psql -X -q -c "SELECT id, note FROM orders WHERE id = 1"

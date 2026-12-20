@@ -1,0 +1,52 @@
+-- R2 (docs/sql-fts-extensions-design.md): trigram indexes, gin_trgm_ops and
+-- gist_trgm_ops (built as the same inverted index): the rows found as a scan's.
+CREATE TABLE w (id int PRIMARY KEY, t text, v varchar(40));
+CREATE INDEX w_t_bad ON w USING gin (t gin_trgm_ops);
+CREATE EXTENSION pg_trgm;
+INSERT INTO w SELECT n, CASE n % 7 WHEN 0 THEN 'apple pie ' || n WHEN 1 THEN 'banana split ' || n WHEN 2 THEN 'cherry tart '
+       || n WHEN 3 THEN 'pineapple ' || n WHEN 4 THEN 'applesauce' WHEN 5 THEN NULL ELSE 'qwerty ' || (n * 37 % 101) END,
+       'v' || (n % 13) || 'xyz' FROM generate_series(1, 300) n;
+CREATE INDEX w_t_trgm ON w USING gin (t gin_trgm_ops);
+CREATE INDEX w_v_trgm ON w USING gist (v gist_trgm_ops);
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+SET enable_seqscan = off;
+SELECT count(*) FROM w WHERE t % 'apple';
+SELECT id, t FROM w WHERE t % 'apple pie 7' ORDER BY id;
+SELECT count(*) FROM w WHERE t LIKE '%apple%';
+SELECT count(*) FROM w WHERE t LIKE '%pple pie 1%';
+SELECT count(*) FROM w WHERE t ILIKE '%APPLE%';
+SELECT count(*) FROM w WHERE t ILIKE 'B%';
+SELECT count(*) FROM w WHERE t LIKE '%';
+SELECT count(*) FROM w WHERE t LIKE 'ap';
+SELECT id FROM w WHERE t = 'applesauce' ORDER BY id LIMIT 5;
+SELECT count(*) FROM w WHERE 'apple' <% t;
+SELECT count(*) FROM w WHERE t %> 'pie';
+SELECT count(*) FROM w WHERE 'tart' <<% t;
+SELECT count(*) FROM w WHERE t %>> 'cherry';
+SELECT count(*) FROM w WHERE v LIKE '%12xyz';
+SELECT count(*) FROM w WHERE v % 'v1xyz';
+SELECT id, t <-> 'qwerty 5' AS d FROM w ORDER BY d, id LIMIT 4;
+SET pg_trgm.similarity_threshold = 0.1;
+SELECT count(*) FROM w WHERE t % 'apple';
+SET pg_trgm.similarity_threshold = 0.9;
+SELECT count(*) FROM w WHERE t % 'apple';
+RESET pg_trgm.similarity_threshold;
+SELECT count(*) FROM w WHERE t % '';
+SELECT count(*) FROM w WHERE t % NULL;
+UPDATE w SET t = 'apple crumble' WHERE id % 10 = 1;
+DELETE FROM w WHERE id % 10 = 2;
+SELECT count(*) FROM w WHERE t % 'apple crumble';
+SELECT count(*) FROM w WHERE t LIKE '%crumb%';
+BEGIN;
+INSERT INTO w VALUES (1000, 'zebra crossing', 'zz');
+SELECT id FROM w WHERE t LIKE '%zebra%';
+ROLLBACK;
+SELECT id FROM w WHERE t LIKE '%zebra%';
+RESET enable_seqscan;
+CREATE INDEX w_bad1 ON w USING gin (id gin_trgm_ops);
+CREATE INDEX w_bad2 ON w USING gist (t gin_trgm_ops);
+CREATE INDEX w_bad3 ON w USING gin (t gist_trgm_ops);
+DROP EXTENSION pg_trgm;
+DROP EXTENSION pg_trgm CASCADE;
+SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+DROP TABLE w;

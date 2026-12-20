@@ -68,7 +68,7 @@ them is a change of something on disk or generated: check that it is intended, t
 | why an instance or header exists | `build/<preset>/mbt-explicit/mbt --explain <file>` |
 | what a container is made of | `tests/golden/describe.txt`, `rides.txt`, `layouts.txt` |
 | what is in a store | `tools/datascope` (SQL; also an MCP server, docs/datascope-design.md) |
-| what a read costs | `valgrind --tool=callgrind` on a `build/release` benchmark (`benchmarks/`); count instructions, not wall time |
+| what a read costs | `scripts/perf-probe.sh` on a `build/release` benchmark (`benchmarks/`; perf's instruction counter around the query), `valgrind --tool=callgrind` for where they go; count instructions, not wall time |
 
 ## The solutions knowledge base
 
@@ -118,10 +118,13 @@ A change that makes an entry stale (K4) reviews and stamps it in the same commit
 | memory, reactor, fibers | [docs/memory-design.md](docs/memory-design.md), [docs/reactor-queues.md](docs/reactor-queues.md), [docs/fibers-design.md](docs/fibers-design.md) |
 | msqld on many cores | [docs/msqld-parallelism-design.md](docs/msqld-parallelism-design.md) (draft: workers, the writer's queue, the balancer) |
 | msqld's databases | [docs/msqld-databases-design.md](docs/msqld-databases-design.md) (`--data DIR`, CREATE / DROP / ALTER DATABASE) |
-| msqld's concurrent transactions | [docs/msqld-concurrency-design.md](docs/msqld-concurrency-design.md) (draft: CC1 built, a COMMIT never waits for another session's transaction; CC2–CC4: the waits-for graph, isolation levels, row locks) |
+| msqld's concurrent transactions | [docs/msqld-concurrency-design.md](docs/msqld-concurrency-design.md) (draft: CC1 built, a COMMIT never waits for another session's transaction; CC2 built, the waits-for graph; CC4 built, a locking SELECT and pg_advisory_xact_lock take the writer, no row locks; CC8 built, the memory store's readers do not wait; CC3, isolation levels, cancelled) |
 | msqld's cluster | [docs/msqld-cluster-design.md](docs/msqld-cluster-design.md) (built CL1–CL8: the system database, roles across databases, two-phase commit, pg_hba.conf, predefined roles, a directory made before migrated) |
 | a statement's memory | [docs/sql-work-mem.md](docs/sql-work-mem.md) (work_mem: strings released per row, spills) |
 | a session's store | [docs/session-store-design.md](docs/session-store-design.md) (approved: temporary relations and, SS6, spills in a per-session OLTP store; cursors as fibers) |
+| extensions, pg_trgm, full text search, partitions | [docs/sql-fts-extensions-design.md](docs/sql-fts-extensions-design.md) (draft: CREATE EXTENSION turns a built-in on; pg_trgm and FTS ported from PostgreSQL 19; PARTITION BY a no-op) |
+| pg-boss on msqld | [docs/sql-pgboss-design.md](docs/sql-pgboss-design.md) (draft: column definition lists, json_to_record, sha224, bit types, INCLUDE, REINDEX, pg_stat views; pg-boss end to end) |
+| pg_dump on msqld | [docs/sql-pg-dump-design.md](docs/sql-pg-dump-design.md) (built: pg_dump 17+, pg_restore, pg_dumpall; int2vector and oidvector; a public type qualified off the search path) |
 | a sort under a LIMIT | [docs/sql-top-n.md](docs/sql-top-n.md) (top-N: LIMIT + OFFSET rows kept) |
 | foreign keys | [docs/sql-foreign-keys-design.md](docs/sql-foreign-keys-design.md) (FK1 built: checks at the statement's end, objects by RID and attnum) |
 | user functions | [docs/sql-functions-design.md](docs/sql-functions-design.md) (F1 built: SQL functions and procedures, CALL; F2: PL/pgSQL and DO; F3: C++ functions linked into msqld, `MEMORIA_SQL_FUNCTION`; F4: EXCEPTION blocks, savepoints on OLTP by an undo log; F5: triggers, INSTEAD OF on views; F6: PL/pgSQL cursors, COMMIT/ROLLBACK in procedures; F7: polymorphic types, VARIADIC) |

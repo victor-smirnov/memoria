@@ -3,7 +3,7 @@
   id: "embedded-sql",
   title: "SQL inside a process, with PostgreSQL's dialect and wire protocol",
   status: "works",
-  reviewed: "2026-12-17",
+  reviewed: "2026-12-20",
 
   problem: "Query and change tables with SQL from inside a program, as with SQLite, in PostgreSQL's dialect, and reach the same database from other processes with PostgreSQL's drivers.",
   forces: ["SQL in the process, no server to run", "PostgreSQL's dialect, types and errors", "the same program embedded and against a server", "Memoria containers read as tables", "Datalog and incremental queries over the same engine"],
@@ -23,13 +23,13 @@
       because: "the database is a memory store, read whole at open (sorts, hash aggregates and hash joins past work_mem spill to the session's files, but the tables stay in memory)" },
     { if: "several transactions must write at the same time",
       instead: "PostgreSQL",
-      because: "the engine runs one transaction at a time (msqld's connections take turns, as SQLite's)" },
+      because: "the engine runs one writing transaction at a time (msqld's writers take turns, as SQLite's in WAL mode; readers do not wait)" },
     { if: "the queries are analytics over large tables",
       instead: "DuckDB",
       because: "the engine is a single-threaded row interpreter (with a JIT for filters and projections), built for OLTP and CEP; there is no columnar executor and no cost-based join order" },
     { if: "an application needs PostgreSQL's full dialect",
       instead: "PostgreSQL",
-      because: "the engine implements a subset: no foreign keys, no triggers, user-defined functions or procedural languages, COPY to or from the server's files only with Database::allow_server_files (COPY FROM and TO STDIN/STDOUT in text, CSV and binary are there), one-dimensional arrays (regular expressions, regexp_* and SIMILAR TO are PostgreSQL's own engine, ported)" },
+      because: "the engine implements a subset (foreign keys, triggers, SQL and PL/pgSQL functions, pg_trgm and full text search are there; XML, rules, loadable extensions and table partitions are not), COPY to or from the server's files only with Database::allow_server_files (COPY FROM and TO STDIN/STDOUT in text, CSV and binary are there), one-dimensional arrays (regular expressions, regexp_* and SIMILAR TO are PostgreSQL's own engine, ported)" },
     { if: "a production system needs it today",
       instead: "SQLite or PostgreSQL",
       because: "the engine is new (December 2026); its file format is the memory store's image and may change" }
@@ -44,14 +44,14 @@
   ],
 
   anchors: {
-    "sql.database.api": "f4b440bdb2d44c58",
-    "sql.database.statement": "8f470fef320b21ec",
+    "sql.database.api": "f252607d4d770b2a",
+    "sql.database.statement": "5544eedfd4eca57b",
     "sql.storage.end_statement": "7558f79aad74b440",
     "sql.storage.savepoint": "76dc42dad4e0f901",
     "sql.capi.header": "3ad269fd241f5fc1",
     "docs.msql.transaction_lock": "db6db0127c876bc4"
   },
-  stamped_at: "b7655227f",
+  stamped_at: "47bc9691a",
   docs: ["docs/sql-engine-design.md", "docs/sql-tables-design.md", "docs/msql-design.md", "docs/sql-capi-design.md", "docs/sql-pg-compat-design.md", "docs/session-store-design.md"],
   examples: ["kb/examples/embedded-sql/orders.cpp"],
   related: ["versioned-kv", "store-introspection"]
@@ -154,6 +154,15 @@ packages wrap them as their drivers do: Python's `cursor.copy()` (psycopg's) and
   (`0A000`); a server gives its databases' names, OIDs and hooks
   (`Database::set_name`, `set_database_oid`, `ServerHooks::databases`). `msql` is the
   interactive shell, for a file or a server (`\c DBNAME`, `\l`).
+- Backups and moves: PostgreSQL's `pg_dump` (17 or later; plain, `-Fc` with
+  `pg_restore`) and `pg_dumpall` dump a msqld database. The dump restores into another msqld
+  database, or into PostgreSQL (docs/sql-pg-dump-design.md). Expressions keep their own
+  spelling in it, not ruleutils'.
+- A database's locale (`Database::locale`, `set_locale`): an embedded one is `C`
+  (ASCII's `lower`, `ILIKE`, regex classes, pg_trgm's words), msqld's new ones
+  `C.UTF-8` (`--locale`; Unicode's, so Russian text works); the order is the same.
+  Use `C.UTF-8` for text in other languages than English
+  (docs/sql-fts-extensions-design.md, L1).
 
 Their tests (`tests/bindings`, `tests/drivers`) run the same program embedded, against
 msqld, and against PostgreSQL, and compare the outputs.

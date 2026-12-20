@@ -52,7 +52,8 @@ struct EnumLabel {
 struct EnumDesc {
     uint32_t oid{};          // PostgreSQL's OID of the type
     uint32_t array_oid{};    // of its array type
-    std::string name;        // as format_type shows it (qualified outside the search path's schemas: the catalog's)
+    std::string name;        // as format_type shows it (qualified outside public)
+    bool in_public{};        // public's (qualified while public is off the search path: visible_type_name)
     std::vector<EnumLabel> labels;   // in their order (keys increasing)
 
     // The label's, or null.

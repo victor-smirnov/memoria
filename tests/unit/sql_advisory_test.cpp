@@ -87,21 +87,37 @@ TEST_CASE("G13: shared advisory holds coexist, an exclusive one waits for them",
     CHECK(one(db, "SELECT count(*), bool_and(granted), min(mode) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2") == "2|t|ShareLock");
 }
 
-TEST_CASE("G13: a transaction's holds end with it, a session's with the session", "[sql][advisory]")
+TEST_CASE("G13: a transaction's advisory lock is its writer (CC4), a session's hold ends with the session", "[sql][advisory]")
 {
     auto db = open_db();
     auto other = db.session();
-    exec(db, "BEGIN");
-    exec(db, "SELECT pg_advisory_xact_lock(3)");
-    CHECK(one(other, "SELECT pg_try_advisory_lock(3)") == "f");
+    exec(db, "CREATE TABLE w(x int)");
+    // CC4 (docs/msqld-concurrency-design.md): pg_advisory_xact_lock and
+    // pg_try_advisory_xact_lock take the branch's writer and hold no advisory
+    // lock; another session's write waits for the transaction's end.
+    for (const char* f: {"pg_advisory_xact_lock(3)", "pg_try_advisory_xact_lock(3)", "pg_advisory_xact_lock_shared(3)",
+                         "pg_try_advisory_xact_lock_shared(3)"}) {
+        INFO(f);
+        exec(db, "BEGIN");
+        if (std::string_view(f).starts_with("pg_try")) CHECK(one(db, std::string("SELECT ") + f) == "t");
+        else exec(db, std::string("SELECT ") + f);
+        CHECK(one(db, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == "0");
+        CHECK(one(other, "SELECT pg_try_advisory_lock(3), pg_advisory_unlock(3)") == "t|t");
+        // A session of this thread: 40P01 at once (it would wait forever).
+        CHECK(state_of(other, "INSERT INTO w VALUES (1)") == "40P01");
+        exec(db, "COMMIT");
+        CHECK(other.exec("INSERT INTO w VALUES (1)"));
+    }
+    // A READ ONLY transaction's takes nothing (no SQL locks in a transaction).
+    exec(db, "BEGIN READ ONLY");
+    CHECK(one(db, "SELECT pg_try_advisory_xact_lock(4)") == "t");
+    exec(db, "SELECT pg_advisory_xact_lock(4)");
+    CHECK(one(other, "SELECT pg_try_advisory_lock(4), pg_advisory_unlock(4)") == "t|t");
+    CHECK(state_of(other, "INSERT INTO w VALUES (2)") == "none");
     exec(db, "COMMIT");
-    CHECK(one(other, "SELECT pg_try_advisory_lock(3)") == "t");
-    CHECK(one(other, "SELECT pg_advisory_unlock(3)") == "t");
-    // ROLLBACK TO: the holds taken after the savepoint.
-    exec(db, "BEGIN; SELECT pg_advisory_xact_lock(4); SAVEPOINT s; SELECT pg_advisory_xact_lock(5); ROLLBACK TO s");
-    CHECK(one(other, "SELECT pg_try_advisory_lock(4), pg_try_advisory_lock(5)") == "f|t");
-    exec(db, "ROLLBACK");
-    CHECK(one(other, "SELECT pg_try_advisory_lock(4)") == "t");
+    // Outside a transaction block: the statement's writer, nothing held after.
+    CHECK(one(db, "SELECT pg_try_advisory_xact_lock(5)") == "t");
+    CHECK(one(db, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == "0");
     // A session's holds: until it ends.
     {
         auto third = db.session();

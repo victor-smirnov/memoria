@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "settings.hpp"
+#include "ts_objects.hpp"
 
 #include <memoria/sql/timezone.hpp>
 #include "engine.hpp"
@@ -60,6 +61,8 @@ constexpr std::array<std::string_view, 3> VariableConflicts{"error", "use_variab
 constexpr std::array<std::string_view, 2> Compressions{"pglz", "lz4"};
 constexpr std::array<std::string_view, 3> ReplicationRoles{"origin", "replica", "local"};
 constexpr std::array<std::string_view, 5> SyncCommit{"local", "remote_write", "remote_apply", "on", "off"};
+constexpr std::array<std::string_view, 1> TableAms{"heap"};
+constexpr std::array<std::string_view, 2> XmlOptions{"content", "document"};
 constexpr double IntMax = 2147483647.0;
 constexpr double DblMax = 1.79769313486231570815e+308;
 using U = ParamDef::Unit;
@@ -72,6 +75,19 @@ using U = ParamDef::Unit;
 // isolation level asked for is had, and it is shown as asked.
 constexpr std::array Params{
     ParamDef{"application_name", "", K::any, true},
+    // PB5: autovacuum's (PGC_SIGHUP, PostgreSQL 19's defaults; the engine keeps
+    // no dead rows: none read). pg-boss reads the thresholds.
+    ParamDef{"autovacuum", "on", K::boolean, false, {}, U::none, 0, 0, true},
+    ParamDef{"autovacuum_analyze_scale_factor", "0.1", K::real, false, {}, U::none, 0, 100, true},
+    ParamDef{"autovacuum_analyze_threshold", "50", K::integer, false, {}, U::none, 0, IntMax, true},
+    ParamDef{"autovacuum_max_workers", "3", K::integer, false, {}, U::none, 1, 262143, true},
+    ParamDef{"autovacuum_naptime", "1min", K::integer, false, {}, U::s, 1, 2147483, true},
+    ParamDef{"autovacuum_vacuum_cost_limit", "-1", K::integer, false, {}, U::none, -1, 10000, true},
+    ParamDef{"autovacuum_vacuum_insert_scale_factor", "0.2", K::real, false, {}, U::none, 0, 100, true},
+    ParamDef{"autovacuum_vacuum_insert_threshold", "1000", K::integer, false, {}, U::none, -1, IntMax, true},
+    ParamDef{"autovacuum_vacuum_max_threshold", "100000000", K::integer, false, {}, U::none, -1, IntMax, true},
+    ParamDef{"autovacuum_vacuum_scale_factor", "0.2", K::real, false, {}, U::none, 0, 100, true},
+    ParamDef{"autovacuum_vacuum_threshold", "50", K::integer, false, {}, U::none, 0, IntMax, true},
     ParamDef{"bytea_output", "hex", K::one_of, false, Hex},
     ParamDef{"check_function_bodies", "on", K::boolean, false},
     ParamDef{"client_encoding", "UTF8", K::one_of, true, Utf8},
@@ -83,10 +99,16 @@ constexpr std::array Params{
     ParamDef{"DateStyle", "ISO, MDY", K::one_of, true, DateStyles},
     ParamDef{"deadlock_timeout", "1s", K::integer, false, {}, U::ms, 1, IntMax},   // G13: an advisory lock's wait
     ParamDef{"default_statistics_target", "100", K::integer, false, {}, U::none, 1, 10000},
+    // pg_dump's (docs/sql-pg-dump-design.md): set by a dump's header, read by nothing.
+    ParamDef{"default_table_access_method", "heap", K::enumeration, false, TableAms},
+    ParamDef{"default_tablespace", "", K::any, false},
     ParamDef{"default_toast_compression", "pglz", K::enumeration, false, Compressions},
     ParamDef{"default_transaction_deferrable", "off", K::boolean, false},
     ParamDef{"default_transaction_isolation", "serializable", K::enumeration, false, Isolation},
     ParamDef{"default_transaction_read_only", "off", K::one_of, true, Off},
+    // FTS2: to_tsvector's and to_tsquery's configuration (initdb's for the
+    // locales C, POSIX and C.UTF-8: english).
+    ParamDef{"default_text_search_config", "pg_catalog.english", K::ts_config, false},
     ParamDef{"effective_cache_size", "4GB", K::integer, false, {}, U::blocks, 1, IntMax},
     ParamDef{"enable_async_append", "on", K::boolean, false},
     ParamDef{"enable_bitmapscan", "on", K::boolean, false},
@@ -142,6 +164,10 @@ constexpr std::array Params{
     ParamDef{"parallel_leader_participation", "on", K::boolean, false},
     ParamDef{"parallel_setup_cost", "1000", K::real, false, {}, U::none, 0, DblMax},
     ParamDef{"parallel_tuple_cost", "0.1", K::real, false, {}, U::none, 0, DblMax},
+    // R1 (docs/sql-fts-extensions-design.md): pg_trgm's, the module built in.
+    ParamDef{"pg_trgm.similarity_threshold", "0.3", K::real, false, {}, U::none, 0, 1},
+    ParamDef{"pg_trgm.strict_word_similarity_threshold", "0.5", K::real, false, {}, U::none, 0, 1},
+    ParamDef{"pg_trgm.word_similarity_threshold", "0.6", K::real, false, {}, U::none, 0, 1},
     ParamDef{"plan_cache_mode", "auto", K::enumeration, false, PlanCacheModes},
     // PL/pgSQL's (docs/sql-functions-design.md, 4): read when a function is compiled.
     ParamDef{"plpgsql.check_asserts", "on", K::boolean, false},
@@ -164,13 +190,16 @@ constexpr std::array Params{
     ParamDef{"session_replication_role", "origin", K::enumeration, false, ReplicationRoles},
     ParamDef{"standard_conforming_strings", "on", K::one_of, true, On},
     ParamDef{"statement_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
+    ParamDef{"synchronize_seqscans", "on", K::boolean, false},
     ParamDef{"synchronous_commit", "on", K::enumeration, false, SyncCommit},
     ParamDef{"temp_buffers", "8MB", K::integer, false, {}, U::blocks, 100, 1073741823},
     ParamDef{"TimeZone", "UTC", K::timezone, true},
     ParamDef{"transaction_deferrable", "off", K::boolean, false},
     ParamDef{"transaction_isolation", "serializable", K::enumeration, false, Isolation},
     ParamDef{"transaction_read_only", "off", K::boolean, false},
+    ParamDef{"transaction_timeout", "0", K::integer, false, {}, U::ms, 0, IntMax},
     ParamDef{"work_mem", "4MB", K::integer, false, {}, U::kB, 64, IntMax},
+    ParamDef{"xmloption", "content", K::enumeration, false, XmlOptions},
 };
 
 // A unit's name and its size in the base unit (PostgreSQL's memory_unit_conversion_table,
@@ -185,9 +214,9 @@ constexpr std::array<UnitName, 5> MemoryUnits{{{"TB", 1073741824.0}, {"GB", 1048
 // The size of a unit's name in the parameter's base unit; none: not one of its units.
 std::optional<double> unit_size(ParamDef::Unit u, std::string_view name)
 {
-    if (u == ParamDef::Unit::ms) {
+    if (u == ParamDef::Unit::ms || u == ParamDef::Unit::s) {
         for (const auto& t: TimeUnits) {
-            if (t.name == name) return t.size;
+            if (t.name == name) return u == ParamDef::Unit::s ? t.size / 1000 : t.size;
         }
     }
     else if (u == ParamDef::Unit::kB || u == ParamDef::Unit::blocks) {
@@ -202,6 +231,7 @@ std::string_view base_unit_name(ParamDef::Unit u)
 {
     switch (u) {
         case ParamDef::Unit::ms: return "ms";
+        case ParamDef::Unit::s: return "s";
         case ParamDef::Unit::kB: return "kB";
         case ParamDef::Unit::blocks: return "8kB";
         default: return "";
@@ -212,9 +242,10 @@ std::string_view base_unit_name(ParamDef::Unit u)
 std::string show_integer(const ParamDef& p, int64_t v)
 {
     if (p.unit == ParamDef::Unit::none || v <= 0) return std::to_string(v);
-    if (p.unit == ParamDef::Unit::ms) {
+    if (p.unit == ParamDef::Unit::ms || p.unit == ParamDef::Unit::s) {
+        const int64_t ms = p.unit == ParamDef::Unit::s ? v * 1000 : v;
         for (const auto& t: TimeUnits) {
-            if (t.size >= 1 && v % int64_t(t.size) == 0) return std::format("{}{}", v / int64_t(t.size), t.name);
+            if (t.size >= 1 && ms % int64_t(t.size) == 0) return std::format("{}{}", ms / int64_t(t.size), t.name);
         }
     }
     const int64_t kb = p.unit == ParamDef::Unit::blocks ? v * 8 : v;
@@ -248,7 +279,7 @@ std::optional<int64_t> parse_int(const ParamDef& p, std::string_view value, std:
         if (*end) return std::nullopt;
         auto size = unit_size(p.unit, unit);
         if (!size) {
-            hint = p.unit == ParamDef::Unit::ms ? "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."
+            hint = p.unit == ParamDef::Unit::ms || p.unit == ParamDef::Unit::s ? "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."
                  : p.unit == ParamDef::Unit::none ? ""
                  : "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".";
             return std::nullopt;
@@ -275,6 +306,15 @@ auto invalid_value(const ParamDef& p, std::string_view value, std::string_view h
     return sql_error_detail_hint("22023", std::format("invalid value for parameter \"{}\": \"{}\"", p.name, value), {}, hint);
 }
 
+}
+
+std::pair<std::string, std::string> setting_in_base_unit(const ParamDef& p, std::string_view shown)
+{
+    if (p.kind != ParamDef::Kind::integer || p.unit == ParamDef::Unit::none) return {std::string(shown), {}};
+    std::string_view hint;
+    auto v = parse_int(p, shown, hint);
+    if (!v) return {std::string(shown), {}};
+    return {std::to_string(*v), std::string(base_unit_name(p.unit))};
 }
 
 std::span<const ParamDef> params()
@@ -392,7 +432,7 @@ std::optional<int64_t> setting_integer(std::string_view name, std::string_view t
     return parse_int(*p, text, hint);
 }
 
-Expected<std::string> check_setting(const ParamDef& p, std::string_view value)
+Expected<std::string> check_setting(const ParamDef& p, std::string_view value, const tsearch::Objects* objs)
 {
     switch (p.kind) {
         case K::any:
@@ -436,9 +476,24 @@ Expected<std::string> check_setting(const ParamDef& p, std::string_view value)
                 if (v == "true" || v == "yes" || v == "1") return std::string("on");
                 if (v == "false" || v == "no" || v == "0") return std::string("off");
             }
+            if (iequal(p.name, "default_table_access_method")) {   // check_default_table_access_method's
+                return sql_error_detail_hint("22023", std::format("invalid value for parameter \"{}\": \"{}\"", p.name, value),
+                                             std::format("Table access method \"{}\" does not exist.", value), {});
+            }
             std::string hint = "Available values: ";
             for (size_t i = 0; i < p.accepted.size(); i++) hint += std::string(i ? ", " : "") + std::string(p.accepted[i]);
             return invalid_value(p, value, hint + ".");
+        }
+        case K::ts_config: {
+            // check_default_text_search_config: a configuration's name,
+            // kept qualified (the built-ins are pg_catalog's; FTS3: a user's its schema's).
+            const auto parts = name_parts(value);
+            std::optional<uint32_t> oid;
+            if (parts.size() == 1) oid = tsearch::oid_of(objs, 'c', {}, parts[0]);
+            else if (parts.size() == 2) oid = tsearch::oid_of(objs, 'c', parts[0], parts[1]);
+            if (!oid) return invalid_value(p, value);
+            auto c = tsearch::config_of(objs, *oid);
+            return sql_ident(c->builtin() ? std::string("pg_catalog") : objs->schema_name(c->schema)) + "." + sql_ident(c->name);
         }
         case K::timezone: {
             // PostgreSQL's check_timezone; SHOW shows the zone's name.

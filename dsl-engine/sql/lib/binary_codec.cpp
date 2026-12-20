@@ -15,6 +15,8 @@
 #include <memoria/sql/binary_codec.hpp>
 #include <memoria/sql/range.hpp>
 #include "engine.hpp"
+#include "tsearch_types.hpp"
+#include "varbit_types.hpp"
 
 #include <memoria/sql/types.hpp>
 #include <memoria/sql/array.hpp>
@@ -236,10 +238,17 @@ std::optional<std::string> to_binary(const Value& v)
             auto t = format(v);
             return t ? numeric_text_to_binary(*t) : std::nullopt;
         }
-        case TypeId::oid: return be32(int32_t(uint32_t(v.i)));
+        case TypeId::oid: case TypeId::xid: return be32(int32_t(uint32_t(v.i)));
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace: case TypeId::regprocedure:
+        case TypeId::regconfig: case TypeId::regdictionary:
             return be32(int32_t(reg_oid(v.s)));   // regclasssend: the oid
         case TypeId::name: case TypeId::json: return std::string(v.s);
+        case TypeId::bit: case TypeId::varbit: return varbit::send(v.s);   // bit_send (PB3)
+        case TypeId::tsvector: case TypeId::tsquery: {
+            // tsvectorsend, tsquerysend (FTS1)
+            auto b = v.type == TypeId::tsvector ? tsearch::vector_send(v.s) : tsearch::query_send(v.s);
+            return b ? std::optional<std::string>(std::move(*b)) : std::nullopt;
+        }
         case TypeId::jsonb: {
             // jsonb_send: the version (1), then the text.
             auto t = format(v);
@@ -410,6 +419,7 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
             return Value::of_text(TypeId::unknown, keep);   // parsed as the parameter's type
         }
         case 26: return Value::of_int(TypeId::oid, int64_t(uint32_t(r.i32())));
+        case 28: return Value::of_int(TypeId::xid, int64_t(uint32_t(r.i32())));   // PB5: xidrecv
         case 19: {
             // namerecv: text shorter than NAMEDATALEN.
             LOGOS_TRY_VOID(verify_utf8(bytes));
@@ -424,6 +434,16 @@ Expected<Value> from_binary(uint32_t oid, std::string_view bytes, std::string& k
             LOGOS_TRY_VOID(verify_utf8(bytes));
             keep.assign(bytes);
             return Value::of_text(TypeId::unknown, keep);
+        }
+        case 1560: case 1562: {
+            // bit_recv, varbit_recv (PB3; the parameter's length applied by its cast)
+            LOGOS_TRY(keep, varbit::recv(bytes, oid == 1562, -1));
+            return Value::of_text(oid == 1560 ? TypeId::bit : TypeId::varbit, keep);
+        }
+        case 3614: case 3615: {
+            // tsvectorrecv, tsqueryrecv (FTS1)
+            LOGOS_TRY(keep, oid == 3614 ? tsearch::vector_recv(bytes) : tsearch::query_recv(bytes));
+            return Value::of_text(oid == 3614 ? TypeId::tsvector : TypeId::tsquery, keep);
         }
         case 3802: {
             // jsonb_recv: version 1, then the text.

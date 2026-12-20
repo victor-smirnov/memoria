@@ -71,6 +71,10 @@ public:
         return uint64_t(snapshot_descriptor_->sequence_id());
     }
 
+    uint64_t superblock_position() {
+        return snapshot_descriptor_->superblock_ptr();
+    }
+
     void start_no_reentry(const CtrID& ctr_id) {}
     void finish_no_reentry(const CtrID& ctr_id) noexcept {}
 

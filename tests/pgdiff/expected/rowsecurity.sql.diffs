@@ -46,48 +46,17 @@
 212   # EXPLAIN's plan text is the engine's own - D
 215   # inheritance (t1's children t2, t3): not in the engine - D
 216   # EXPLAIN's plan text is the engine's own - D
-218   # partitions and inheritance: not in the engine (out of scope) - D
-219   # partitions and inheritance: not in the engine (out of scope) - D
-220   # partitions and inheritance: not in the engine (out of scope) - D
-221   # partitions and inheritance: not in the engine (out of scope) - D
-222   # partitions and inheritance: not in the engine (out of scope) - D
-223   # partitions and inheritance: not in the engine (out of scope) - D
-224   # partitions and inheritance: not in the engine (out of scope) - D
-225   # partitions and inheritance: not in the engine (out of scope) - D
-226   # partitions and inheritance: not in the engine (out of scope) - D
-227   # partitions and inheritance: not in the engine (out of scope) - D
-228   # partitions and inheritance: not in the engine (out of scope) - D
-229   # partitions and inheritance: not in the engine (out of scope) - D
 230   # partitions and inheritance: not in the engine (out of scope) - D
 231   # partitions and inheritance: not in the engine (out of scope) - D
-234   # partitions and inheritance: not in the engine (out of scope) - D
-235   # partitions and inheritance: not in the engine (out of scope) - D
 236   # EXPLAIN's plan text is the engine's own - D
-238   # partitions and inheritance: not in the engine (out of scope) - D
-239   # partitions and inheritance: not in the engine (out of scope) - D
 240   # EXPLAIN's plan text is the engine's own - D
-242   # partitions and inheritance: not in the engine (out of scope) - D
-243   # partitions and inheritance: not in the engine (out of scope) - D
 244   # EXPLAIN's plan text is the engine's own - D
-245   # partitions and inheritance: not in the engine (out of scope) - D
-246   # partitions and inheritance: not in the engine (out of scope) - D
-247   # partitions and inheritance: not in the engine (out of scope) - D
-248   # partitions and inheritance: not in the engine (out of scope) - D
-249   # partitions and inheritance: not in the engine (out of scope) - D
-250   # partitions and inheritance: not in the engine (out of scope) - D
 252   # partitions and inheritance: not in the engine (out of scope) - D
-253   # partitions and inheritance: not in the engine (out of scope) - D
 255   # partitions and inheritance: not in the engine (out of scope) - D
 256   # partitions and inheritance: not in the engine (out of scope) - D
-257   # partitions and inheritance: not in the engine (out of scope) - D
 258   # EXPLAIN's plan text is the engine's own - D
 260   # partitions and inheritance: not in the engine (out of scope) - D
 261   # EXPLAIN's plan text is the engine's own - D
-262   # partitions and inheritance: not in the engine (out of scope) - D
-263   # partitions and inheritance: not in the engine (out of scope) - D
-265   # partitions and inheritance: not in the engine (out of scope) - D
-267   # partitions and inheritance: not in the engine (out of scope) - D
-269   # partitions and inheritance: not in the engine (out of scope) - D
 270   # EXPLAIN's plan text is the engine's own - D
 273   # partitions and inheritance: not in the engine (out of scope) - D
 274   # partitions and inheritance: not in the engine (out of scope) - D
@@ -95,13 +64,8 @@
 278   # partitions and inheritance: not in the engine (out of scope) - D
 281   # partitions and inheritance: not in the engine (out of scope) - D
 282   # partitions and inheritance: not in the engine (out of scope) - D
-285   # partitions and inheritance: not in the engine (out of scope) - D
 286   # partitions and inheritance: not in the engine (out of scope) - D
-289   # partitions and inheritance: not in the engine (out of scope) - D
-291   # partitions and inheritance: not in the engine (out of scope) - D
 299   # EXPLAIN's plan text is the engine's own - D
-332   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
-334   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
 350   # EXPLAIN's plan text is the engine's own - D
 355   # EXPLAIN's plan text is the engine's own - D
 357   # EXPLAIN's plan text is the engine's own - D
@@ -118,8 +82,6 @@
 379   # EXPLAIN's plan text is the engine's own - D
 380   # inheritance (t1's children t2, t3): not in the engine - D
 381   # EXPLAIN's plan text is the engine's own - D
-382   # partitions and inheritance: not in the engine (out of scope) - D
-383   # partitions and inheritance: not in the engine (out of scope) - D
 384   # inheritance (t1's children t2, t3): not in the engine - D
 385   # system columns (tableoid): not in the engine - D
 386   # EXPLAIN's plan text is the engine's own - D
@@ -135,21 +97,10 @@
 398   # inheritance (t1's children t2, t3): not in the engine - D
 401   # EXPLAIN's plan text is the engine's own - D
 402   # EXPLAIN's plan text is the engine's own - D
-403   # partitions and inheritance: not in the engine (out of scope) - D
 404   # system columns (tableoid): not in the engine - D
-407   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
-412   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
-413   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
 415   # EXPLAIN's plan text is the engine's own - D
-416   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
-417   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
-418   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
-419   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
 420   # EXPLAIN's plan text is the engine's own - D
-421   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
 422   # EXPLAIN's plan text is the engine's own - D
-423   # view options (security_barrier, security_invoker, WITH CHECK OPTION): not in the engine - D
-425   # INSERT into a security_barrier view: not in the engine (no row added) - D
 464   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
 465   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
 466   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
@@ -158,8 +109,6 @@
 469   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
 471   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
 472   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
-474   # INSERT into a simple view: not in the engine (views are updated by INSTEAD OF triggers) - D
-475   # INSERT into a simple view: not in the engine (views are updated by INSTEAD OF triggers) - D
 530   # EXPLAIN's plan text is the engine's own - D
 532   # EXPLAIN's plan text is the engine's own - D
 534   # EXPLAIN's plan text is the engine's own - D
@@ -196,7 +145,6 @@
 671   # the rows in RID order: PostgreSQL's an UPDATE's new versions at the heap's end - D
 684   # EXPLAIN's plan text is the engine's own - D
 688   # EXPLAIN's plan text is the engine's own - D
-691   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
 696   # EXPLAIN's plan text is the engine's own - D
 698   # EXPLAIN's plan text is the engine's own - D
 701   # the plan's order: the leaky function not called on a join with no rows - D
@@ -206,7 +154,6 @@
 715   # EXPLAIN's plan text is the engine's own - D
 717   # EXPLAIN's plan text is the engine's own - D
 719   # EXPLAIN's plan text is the engine's own - D
-726   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
 729   # EXPLAIN's plan text is the engine's own - D
 742   # EXPLAIN's plan text is the engine's own - D
 744   # EXPLAIN's plan text is the engine's own - D
@@ -218,8 +165,6 @@
 776   # EXPLAIN's plan text is the engine's own - D
 780   # EXPLAIN's plan text is the engine's own - D
 783   # EXPLAIN's plan text is the engine's own - D
-790   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
-817   # fipshash: a regression-suite function not in the engine; later units differ by its rows - D
 840   # partitions and inheritance: not in the engine (out of scope) - D
 841   # partitions and inheritance: not in the engine (out of scope) - D
 882   # objects not made (out-of-scope units): another count - D
@@ -242,7 +187,6 @@
 918   # WHERE CURRENT OF and ctid: not in the engine - D
 919   # WHERE CURRENT OF and ctid: not in the engine - D
 925   # catalogs of dependencies and statistics: not kept - D
-928   # catalogs of dependencies and statistics: not kept - D
 934   # catalogs of dependencies and statistics: not kept - D
 945   # catalogs of dependencies and statistics: not kept - D
 946   # catalogs of dependencies and statistics: not kept - D
@@ -267,9 +211,6 @@
 1114  # catalogs of dependencies and statistics: not kept - D
 1116  # catalogs of dependencies and statistics: not kept - D
 1117  # catalogs of dependencies and statistics: not kept - D
-1123  # partitions and inheritance: not in the engine (out of scope) - D
-1136  # partitions and inheritance: not in the engine (out of scope) - D
-1138  # partitions and inheritance: not in the engine (out of scope) - D
 1161  # EXPLAIN's plan text is the engine's own - D
 1163  # EXPLAIN's plan text is the engine's own - D
 1165  # EXPLAIN's plan text is the engine's own - D
@@ -279,16 +220,7 @@
 1182  # partitions and inheritance: not in the engine (out of scope) - D
 1183  # partitions and inheritance: not in the engine (out of scope) - D
 1184  # partitions and inheritance: not in the engine (out of scope) - D
-1185  # partitions and inheritance: not in the engine (out of scope) - D
-1186  # partitions and inheritance: not in the engine (out of scope) - D
-1187  # partitions and inheritance: not in the engine (out of scope) - D
-1188  # partitions and inheritance: not in the engine (out of scope) - D
-1189  # partitions and inheritance: not in the engine (out of scope) - D
 1190  # partitions and inheritance: not in the engine (out of scope) - D
-1191  # partitions and inheritance: not in the engine (out of scope) - D
-1192  # partitions and inheritance: not in the engine (out of scope) - D
-1194  # partitions and inheritance: not in the engine (out of scope) - D
-1195  # partitions and inheritance: not in the engine (out of scope) - D
 1197  # CREATE OPERATOR: not in the engine - D
 1198  # partitions and inheritance: not in the engine (out of scope) - D
 1199  # partitions and inheritance: not in the engine (out of scope) - D
@@ -304,8 +236,6 @@
 1213  # CREATE OPERATOR: not in the engine - D
 1214  # partitions and inheritance: not in the engine (out of scope) - D
 1215  # CREATE OPERATOR: not in the engine - D
-1218  # partitions and inheritance: not in the engine (out of scope) - D
-1219  # partitions and inheritance: not in the engine (out of scope) - D
 1220  # partitions and inheritance: not in the engine (out of scope) - D
 1229  # EXPLAIN's plan text is the engine's own - D
 1312  # objects not made (out-of-scope units): another count - D

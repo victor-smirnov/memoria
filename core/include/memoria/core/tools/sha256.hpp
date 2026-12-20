@@ -102,6 +102,10 @@ private:
 public:
     constexpr Sha256() noexcept = default;
 
+    /// SHA-224's computation (FIPS 180-4, 5.3.2): the same with another initial
+    /// state, its digest the first 28 bytes (Sha224, sha2.hpp).
+    explicit constexpr Sha256(const std::array<std::uint32_t, 8>& initial) noexcept: state_(initial) {}
+
     constexpr Sha256& update(std::span<const std::uint8_t> data) noexcept
     {
         total_bytes_ += data.size();

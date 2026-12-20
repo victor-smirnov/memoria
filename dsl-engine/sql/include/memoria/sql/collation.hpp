@@ -34,6 +34,21 @@ namespace memoria::sql {
 // implicit ones): a comparison under it fails where it runs (PostgreSQL's
 // InvalidOid input collation).
 constexpr uint16_t CollIndeterminate = 0xFFFF;
+// The registry's fixed ids: "default" (the database's), and pg_c_utf8
+// (PostgreSQL's builtin C.UTF-8).
+constexpr uint16_t CollDefault = 0;
+constexpr uint16_t CollCUtf8 = 4;
+
+// L1 (docs/sql-fts-extensions-design.md): the collation whose character
+// classes and case mappings the default collation has in the thread's
+// session's database: pg_c_utf8's in a C.UTF-8 database, else the default's
+// own (ASCII's). The order is the same either way (code points').
+uint16_t default_ctype_collation() noexcept;
+// Set by each statement's start (Storage::begin_statement), kept across a
+// switch of sessions (StackSuspend).
+void set_default_ctype_utf8(bool on) noexcept;
+// A collation's for classes and case: the default's resolved as above.
+inline uint16_t ctype_collation(uint16_t id) noexcept { return id == CollDefault ? default_ctype_collation() : id; }
 
 struct CollationDesc {
     uint32_t oid{};

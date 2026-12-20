@@ -30,6 +30,8 @@
 #              missing feature (syntax, an unknown function, type or
 #              operator, "not supported");
 #   different  anything else.
+# An input runs in C databases (PostgreSQL's initdb --locale=C, msqld --locale C);
+# "-- pgdiff: locale C.UTF-8" in its first five lines: in C.UTF-8 ones (L1).
 # --expect DIR: DIR/<file's name>.diffs lists the units known to differ (their
 # numbers, a line each, "#" comments); a unit that differs and is not listed,
 # or is listed and is now equal, fails the run (ctest's mode). Without it the
@@ -283,11 +285,13 @@ class Postgres:
                             "-d", "postgres", "-c", "CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE" % role],
                            check=True, env=clean_env(), stdout=subprocess.DEVNULL)
 
-    def fresh(self, psql):
+    def fresh(self, psql, locale="C"):
         self.n += 1
         db = "t%d" % self.n
+        # L1: a C.UTF-8 input's database the builtin provider's.
+        lc = " TEMPLATE template0 LOCALE_PROVIDER builtin LOCALE 'C.UTF-8'" if locale == "C.UTF-8" else ""
         subprocess.run([psql, "-X", "-q", "-h", self.sock, "-p", self.port, "-U", "postgres", "-d", "postgres", "-c",
-                        "CREATE DATABASE %s OWNER %s" % (db, self.role)],
+                        "CREATE DATABASE %s OWNER %s%s" % (db, self.role, lc)],
                        check=True, env=clean_env())
         return {"PGHOST": self.sock, "PGPORT": self.port, "PGUSER": self.role, "PGDATABASE": db}
 
@@ -297,9 +301,9 @@ class Postgres:
 
 
 class Msqld:
-    def __init__(self, msqld, role="postgres"):
+    def __init__(self, msqld, role="postgres", locale="C"):
         self.role = role
-        self.p = subprocess.Popen([msqld, "--superuser-for-unknown", "--listen", "127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([msqld, "--superuser-for-unknown", "--listen", "127.0.0.1:0", "--locale", locale], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.p.stdout.readline()
         self.port = line.split("127.0.0.1:")[1].split(",")[0]
 
@@ -312,6 +316,17 @@ class Msqld:
             self.p.wait(timeout=30)
         except subprocess.TimeoutExpired:
             self.p.kill()
+
+
+def input_locale(path):
+    # L1: "-- pgdiff: locale C.UTF-8" among an input's first lines runs it in
+    # C.UTF-8 databases on both sides; else C (initdb's --locale=C).
+    with open(path, encoding="utf-8") as f:
+        for _, line in zip(range(5), f):
+            m = re.match(r"--\s*pgdiff:\s*locale\s+(\S+)", line)
+            if m:
+                return "C.UTF-8" if m.group(1).lower() in ("c.utf-8", "c.utf8") else "C"
+    return "C"
 
 
 def clean_env(extra=None):
@@ -423,12 +438,13 @@ def main():
             # psql's working directory: an empty one of the run's per server, so
             # a script's files (\\copy, \\!) are its own, not the inputs'.
             mcwd, pcwd = tempfile.mkdtemp(dir=tmp), tempfile.mkdtemp(dir=tmp)
-            ms = Msqld(a.msqld, role)
+            locale = input_locale(f)
+            ms = Msqld(a.msqld, role, locale)
             try:
                 mout, mto = run_psql(a.psql, ms.env(), script, mcwd, a.timeout)
             finally:
                 ms.stop()
-            pout, pto = run_psql(a.psql, pg.fresh(a.psql), script, pcwd, a.timeout)
+            pout, pto = run_psql(a.psql, pg.fresh(a.psql, locale), script, pcwd, a.timeout)
             mparts, pparts = split_output(normalize(mout)), split_output(normalize(pout))
             counts = {"equal": 0, "refused": 0, "different": 0}
             diffs = []

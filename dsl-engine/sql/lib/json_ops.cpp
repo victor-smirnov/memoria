@@ -1280,6 +1280,21 @@ Expected<Value> path_call(JsonFn fn, std::span<const Value> args, TextPool& pool
 
 Expected<Value> json_call(JsonFn fn, std::span<const Value> args, SqlType result, TextPool& pool, const JsonEnv& env)
 {
+    if (fn == JsonFn::populate_record) [[unlikely]] {
+        // populate_record_worker: a NULL json is the base.
+        if (args[1].null) return args[0].null ? Value::null_of(TypeId::record) : args[0];
+        std::vector<Value> base;
+        if (!args[0].null) base = record_fields(args[0].s);
+        std::span<const RecordField> fields = record_shape_fields(result.mod);
+        std::vector<RecordField> own;
+        if (!args[0].null && !record_shape_name(result.mod) && base.size() != fields.size()) {
+            own = record_value_fields(base, result.mod);   // a ROW(...) of another shape than the column's first
+            fields = own;
+        }
+        LOGOS_TRY(auto rows, json_populate(args[1], fields, args[0].null ? nullptr : &base, false,
+                                           args[1].type == TypeId::jsonb ? "jsonb_populate_record" : "json_populate_record", pool));
+        return Value::of_text(TypeId::record, pool.keep(make_record(rows[0])));
+    }
     if (fn >= JsonFn::path_exists && fn <= JsonFn::path_query_first) return path_call(fn, args, pool, env);
     if (fn >= JsonFn::to_json) return json_construct(fn, args, result, pool);
     if (fn == JsonFn::set_lax) {
@@ -1563,6 +1578,256 @@ Expected<std::vector<std::vector<Value>>> json_rows(JsonSrf fn, std::span<const 
     const Value& arg = args[0];
     if (arg.type == TypeId::json) return json_rows_json(fn, arg, pool);
     return json_rows_jsonb(fn, arg, pool);
+}
+
+namespace {
+
+// PB1 (docs/sql-pgboss-design.md): PostgreSQL's jsonfuncs.c populate_record,
+// over a JTree (a jsonb's text parsed: its keys unique, its numbers its own
+// output's).
+struct Populate {
+    const JTree& t;
+    bool jsonb;   // the input's type (a json column's text: jsonb_out's then)
+    TextPool& pool;
+
+    // A key's node: the last of equal keys (json's hash, jsonb's own).
+    const JNode* field(const JNode& obj, std::string_view k) const
+    {
+        for (size_t i = obj.keys.size(); i-- > 0;) {
+            if (obj.keys[i] == k) return &t.nodes[obj.kids[i]];
+        }
+        return nullptr;
+    }
+
+    // populate_scalar: the type's input of the node's text.
+    Expected<Value> scalar(const JNode& n, SqlType type) const
+    {
+        std::string text;
+        if (type.id == TypeId::json || type.id == TypeId::jsonb) {
+            if (n.k == JNode::string) json_escape(text, n.str);
+            else text = std::string(n.raw);
+            const Value j = Value::of_text(TypeId::json, pool.keep(std::move(text)));
+            if (type.id == TypeId::json) return j;
+            return cast(j, type, pool, true);
+        }
+        text = n.k == JNode::string ? n.str : std::string(n.raw);
+        return cast(Value::of_text(TypeId::text, pool.keep(std::move(text))), type, pool, true);
+    }
+
+    // populate_array: dimensions as populate_array_dim_jsonb finds them.
+    struct Dims {
+        int ndims = 0;
+        int dims[MaxArrayDims]{};
+        int sizes[MaxArrayDims]{};
+    };
+
+    Unexpected expected_array(const Dims& d, int ndim, std::string_view col) const
+    {
+        Error e = sql_error("22P02", "expected JSON array").error();
+        if (ndim <= 0) {
+            if (!col.empty()) e = sql_error_fields("22P02", "expected JSON array", "", std::format("See the value of key \"{}\".", col), "").error();
+            return Unexpected(std::move(e));
+        }
+        std::string idx;
+        for (int i = 0; i < ndim; i++) idx += std::format("[{}]", d.sizes[i]);
+        return sql_error_fields("22P02", "expected JSON array", "",
+                                col.empty() ? std::format("See the array element {}.", idx)
+                                            : std::format("See the array element {} of key \"{}\".", idx, col), "");
+    }
+
+    Expected<void> assign_ndims(Dims& d, int ndims, std::string_view col) const
+    {
+        if (ndims <= 0) return expected_array(d, ndims, col);
+        if (ndims > int(MaxArrayDims)) {
+            return sql_error("54000", std::format("number of array dimensions ({}) exceeds the maximum allowed ({})", ndims, MaxArrayDims));
+        }
+        d.ndims = ndims;
+        for (int i = 0; i < ndims; i++) d.dims[i] = -1, d.sizes[i] = 0;
+        return {};
+    }
+
+    Expected<void> check_dimension(Dims& d, int ndim) const
+    {
+        const int dim = d.sizes[ndim];
+        if (d.dims[ndim] == -1) d.dims[ndim] = dim;
+        else if (d.dims[ndim] != dim) {
+            return sql_error_detail("22P02", "malformed JSON array", "Multidimensional arrays must have sub-arrays with matching dimensions.");
+        }
+        d.sizes[ndim] = 0;
+        if (ndim > 0) d.sizes[ndim - 1]++;
+        return {};
+    }
+
+    Expected<void> array_dim(const JNode& n, int ndim, Dims& d, SqlType elem, ArrayBuilder& out, std::string_view col, int depth) const
+    {
+        if (depth > 1000 || stack_too_deep()) return stack_depth_error();
+        if (n.k != JNode::array) return expected_array(d, ndim - 1, col);
+        const bool first_scalar = !n.kids.empty() && t.nodes[n.kids[0]].k != JNode::array;
+        if (d.ndims <= 0 && (n.kids.empty() || first_scalar)) {
+            LOGOS_TRY_VOID(assign_ndims(d, ndim, col));
+        }
+        for (uint32_t k: n.kids) {
+            const JNode& x = t.nodes[k];
+            if (d.ndims > 0 && ndim >= d.ndims) {
+                LOGOS_TRY(auto v, field_value(x, elem, {}, nullptr, depth + 1));
+                if (!v.null && (v.type != elem.id || elem.id == TypeId::array)) {
+                    LOGOS_TRY(v, cast(v, elem, pool, true));
+                }
+                out.push(v);
+                d.sizes[ndim - 1]++;
+            }
+            else {
+                LOGOS_TRY_VOID(array_dim(x, ndim + 1, d, elem, out, col, depth + 1));
+                LOGOS_TRY_VOID(check_dimension(d, ndim));
+            }
+        }
+        return {};
+    }
+
+    Expected<Value> array(const JNode& n, SqlType type, std::string_view col, int depth) const
+    {
+        Dims d;
+        const SqlType elem = type.element();
+        ArrayBuilder out(elem.id);
+        LOGOS_TRY_VOID(array_dim(n, 1, d, elem, out, col, depth));
+        d.dims[0] = d.sizes[0];
+        if (out.size() == 0) return Value::of_text(TypeId::array, pool.keep(empty_array(elem.id)));
+        ArrayShape sh;
+        sh.ndim = d.ndims;
+        for (int i = 0; i < d.ndims; i++) sh.dims[i] = uint32_t(d.dims[i]), sh.lbs[i] = 1;
+        out.set_shape(sh);
+        return std::move(out).value(pool);
+    }
+
+    // populate_record_field: a column's value from its node (null: no key or
+    // JSON null); `dflt` a composite column's base value.
+    Expected<Value> field_value(const JNode& n, SqlType type, std::string_view col, const Value* dflt, int depth) const
+    {
+        if (n.k == JNode::null) return Value::null_of(type.id);
+        const auto fields = type.id == TypeId::record ? record_shape_fields(type.mod) : std::span<const RecordField>{};
+        if (n.k == JNode::string || (type.id != TypeId::array && fields.empty())) return scalar(n, type);
+        if (type.id == TypeId::array) return array(n, type, col, depth);
+        // A composite's object (JsValueToJsObject).
+        if (n.k != JNode::object) return param_error(std::format("cannot call populate_composite on {}", n.k == JNode::array ? "an array" : "a scalar"));
+        std::vector<Value> base;
+        if (dflt && !dflt->null && dflt->type == TypeId::record) base = record_fields(dflt->s);
+        LOGOS_TRY(auto row, record(n, fields, base.empty() ? nullptr : &base, depth + 1));
+        return Value::of_text(TypeId::record, pool.keep(make_record(row)));
+    }
+
+    // populate_record: each column by its key, else the base's value.
+    Expected<std::vector<Value>> record(const JNode& obj, std::span<const RecordField> fields, const std::vector<Value>* base, int depth) const
+    {
+        if (depth > 1000 || stack_too_deep()) return stack_depth_error();
+        std::vector<Value> row;
+        row.reserve(fields.size());
+        for (size_t i = 0; i < fields.size(); i++) {
+            const Value* dflt = base && i < base->size() ? &(*base)[i] : nullptr;
+            const JNode* n = field(obj, fields[i].name);
+            if (!n) {
+                row.push_back(dflt ? *dflt : Value::null_of(fields[i].type.id));
+                continue;
+            }
+            LOGOS_TRY(auto v, field_value(*n, fields[i].type, fields[i].name, dflt, depth));
+            if (!v.null && (v.type != fields[i].type.id || v.type == TypeId::array)) {
+                LOGOS_TRY(v, cast(v, fields[i].type, pool, true));
+            }
+            row.push_back(v);
+        }
+        return row;
+    }
+};
+
+}
+
+namespace {
+constexpr std::string_view json_record_names[] = {"json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset",
+                                                  "json_populate_record", "jsonb_populate_record", "json_populate_recordset",
+                                                  "jsonb_populate_recordset"};
+}
+
+std::vector<RecordField> record_value_fields(std::span<const Value> values, int32_t shape)
+{
+    const auto sf = record_shape_fields(shape);
+    std::vector<RecordField> r;
+    for (size_t j = 0; j < values.size(); j++) {
+        if (sf.size() == values.size()) r.push_back(sf[j]);
+        else r.push_back(RecordField{std::format("f{}", j + 1), SqlType{values[j].type}});
+    }
+    return r;
+}
+
+Expected<void> row_shape_matched(std::span<const RecordField> got, std::span<const RecordField> want)
+{
+    static constexpr std::string_view msg = "function return row and query-specified return row do not match";
+    if (got.size() != want.size()) {
+        return sql_error_detail("42804", std::string(msg),
+                                std::format("Returned row contains {} attribute{}, but query expects {}.", got.size(), got.size() == 1 ? "" : "s",
+                                            want.size()));
+    }
+    for (size_t i = 0; i < got.size(); i++) {
+        if (got[i].type.id == want[i].type.id && got[i].type.elem == want[i].type.elem) continue;
+        return sql_error_detail("42804", std::string(msg),
+                                std::format("Returned type {} at ordinal position {}, but query expects {}.", type_name(unmodified(got[i].type)),
+                                            i + 1, type_name(unmodified(want[i].type))));
+    }
+    return {};
+}
+
+int json_record_fn(std::string_view name) noexcept
+{
+    for (int i = 0; i < 8; i++) {
+        if (json_record_names[i] == name) return i;
+    }
+    return -1;
+}
+
+std::string_view json_record_fn_name(int code) noexcept
+{
+    return code >= 0 && code < 8 ? json_record_names[code] : std::string_view();
+}
+
+Expected<std::vector<std::vector<Value>>> json_populate(const Value& json, std::span<const RecordField> fields, const std::vector<Value>* base,
+                                                        bool set, std::string_view fname, TextPool& pool)
+{
+    std::vector<std::vector<Value>> rows;
+    if (json.null) {
+        // populate_record_worker: a NULL json is the base (or a row of NULLs);
+        // populate_recordset_worker: no rows.
+        if (set) return rows;
+        std::vector<Value> row;
+        for (size_t i = 0; i < fields.size(); i++) row.push_back(base && i < base->size() ? (*base)[i] : Value::null_of(fields[i].type.id));
+        rows.push_back(std::move(row));
+        return rows;
+    }
+    std::string text;
+    const bool jsonb = json.type == TypeId::jsonb;
+    if (jsonb) {
+        LOGOS_TRY(auto t, cast(json, SqlType{TypeId::text}, pool, true));
+        text = std::string(t.s);
+    }
+    LOGOS_TRY(auto t, tree_of(jsonb ? std::string_view(text) : json.s, true));
+    Populate p{t, jsonb, pool};
+    const JNode& root = t.nodes[0];
+    if (!set) {
+        if (root.k != JNode::object) return param_error(std::format("cannot call populate_composite on {}", root.k == JNode::array ? "an array" : "a scalar"));
+        LOGOS_TRY(auto row, p.record(root, fields, base, 0));
+        rows.push_back(std::move(row));
+        return rows;
+    }
+    // N-R8: PostgreSQL 19's words (jsonfuncs.c): jsonb's any non-array, json's an object's.
+    if (root.k != JNode::array && jsonb) return param_error(std::format("cannot call {} on a non-array", fname));
+    if (root.k == JNode::object) return param_error(std::format("cannot call {} on an object", fname));
+    if (root.k != JNode::array) return param_error(std::format("cannot call {} on a scalar", fname));
+    for (uint32_t k: root.kids) {
+        const JNode& x = t.nodes[k];
+        if (x.k != JNode::object) {
+            return param_error(std::format("argument of {} must be an array of objects", fname));
+        }
+        LOGOS_TRY(auto row, p.record(x, fields, base, 0));
+        rows.push_back(std::move(row));
+    }
+    return rows;
 }
 
 std::optional<std::pair<JsonSrf, bool>> json_srf_of(std::string_view name) noexcept

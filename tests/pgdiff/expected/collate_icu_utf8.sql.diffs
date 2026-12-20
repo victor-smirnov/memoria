@@ -114,33 +114,16 @@
 620   # the unique key was refused (nondeterministic collation), so this differs - D
 621   # the unique key was refused (nondeterministic collation), so this differs - D
 622   # the unique key was refused (nondeterministic collation), so this differs - D
-623   # PARTITION BY / PARTITION OF: out of scope - D
-624   # PARTITION BY / PARTITION OF: out of scope - D
-625   # the partitioned table was refused - D
 626   # the partitioned table was refused - D
 627   # the partitioned table was refused - D
-628   # PARTITION BY / PARTITION OF: out of scope - D
-629   # PARTITION BY / PARTITION OF: out of scope - D
 630   # the partitioned table was refused - D
-631   # the partitioned table was refused - D
 632   # the partitioned table was refused - D
-633   # PARTITION BY / PARTITION OF: out of scope - D
-634   # PARTITION BY / PARTITION OF: out of scope - D
-635   # PARTITION BY / PARTITION OF: out of scope - D
-636   # the partitioned table was refused - D
-637   # the partitioned table was refused - D
-638   # the partitioned table was refused - D
 639   # PARTITION BY / PARTITION OF: out of scope - D
 640   # PARTITION BY / PARTITION OF: out of scope - D
 641   # PARTITION BY / PARTITION OF: out of scope - D
 642   # the partitioned table was refused - D
 643   # the partitioned table was refused - D
 644   # the partitioned table was refused - D
-645   # PARTITION BY / PARTITION OF: out of scope - D
-646   # PARTITION BY / PARTITION OF: out of scope - D
-647   # PARTITION BY / PARTITION OF: out of scope - D
-648   # the partitioned table was refused - D
-649   # the partitioned table was refused - D
 650   # the partitioned table was refused - D
 651   # PARTITION BY / PARTITION OF: out of scope - D
 652   # PARTITION BY / PARTITION OF: out of scope - D
@@ -148,74 +131,28 @@
 654   # the partitioned table was refused - D
 655   # the partitioned table was refused - D
 656   # the partitioned table was refused - D
-657   # PARTITION BY / PARTITION OF: out of scope - D
-658   # PARTITION BY / PARTITION OF: out of scope - D
-659   # the partitioned table was refused - D
 660   # the partitioned table was refused - D
 661   # the partitioned table was refused - D
-662   # PARTITION BY / PARTITION OF: out of scope - D
-663   # PARTITION BY / PARTITION OF: out of scope - D
 664   # the partitioned table was refused - D
-665   # the partitioned table was refused - D
 666   # the partitioned table was refused - D
-667   # PARTITION BY / PARTITION OF: out of scope - D
-668   # PARTITION BY / PARTITION OF: out of scope - D
-669   # PARTITION BY / PARTITION OF: out of scope - D
-670   # the partitioned table was refused - D
-671   # the partitioned table was refused - D
-672   # the partitioned table was refused - D
-673   # PARTITION BY / PARTITION OF: out of scope - D
-674   # PARTITION BY / PARTITION OF: out of scope - D
-675   # PARTITION BY / PARTITION OF: out of scope - D
-676   # the partitioned table was refused - D
-677   # the partitioned table was refused - D
 678   # the partitioned table was refused - D
-681   # PARTITION BY / PARTITION OF: out of scope - D
-682   # PARTITION BY / PARTITION OF: out of scope - D
-683   # PARTITION BY / PARTITION OF: out of scope - D
-684   # the partitioned table was refused - D
-685   # the partitioned table was refused - D
 687   # EXPLAIN's plan text is the engine's own - D
-688   # the partitioned table was refused - D
 690   # EXPLAIN's plan text is the engine's own - D
-691   # the partitioned table was refused - D
 692   # EXPLAIN's plan text is the engine's own - D
-693   # the partitioned table was refused - D
 695   # EXPLAIN's plan text is the engine's own - D
 696   # the partitioned table was refused - D
 698   # EXPLAIN's plan text is the engine's own - D
 699   # the partitioned table was refused - D
 700   # EXPLAIN's plan text is the engine's own - D
-701   # the partitioned table was refused - D
 703   # EXPLAIN's plan text is the engine's own - D
-704   # the partitioned table was refused - D
-706   # PARTITION BY / PARTITION OF: out of scope - D
-707   # PARTITION BY / PARTITION OF: out of scope - D
-708   # PARTITION BY / PARTITION OF: out of scope - D
-709   # the partitioned table was refused - D
-710   # the partitioned table was refused - D
 711   # EXPLAIN's plan text is the engine's own - D
 712   # the partitioned table was refused - D
-713   # PARTITION BY / PARTITION OF: out of scope - D
-714   # PARTITION BY / PARTITION OF: out of scope - D
-715   # PARTITION BY / PARTITION OF: out of scope - D
-716   # the partitioned table was refused - D
-717   # the partitioned table was refused - D
-718   # the partitioned table was refused - D
-719   # PARTITION BY / PARTITION OF: out of scope - D
-720   # PARTITION BY / PARTITION OF: out of scope - D
-721   # PARTITION BY / PARTITION OF: out of scope - D
 722   # the partitioned table was refused - D
 723   # the partitioned table was refused - D
-724   # the partitioned table was refused - D
 725   # EXPLAIN's plan text is the engine's own - D
 726   # the partitioned table was refused - D
 728   # EXPLAIN's plan text is the engine's own - D
 729   # the partitioned table was refused - D
-730   # the partitioned table was refused - D
-731   # the partitioned table was refused - D
-732   # the partitioned table was refused - D
-733   # the partitioned table was refused - D
 744   # EXPLAIN's plan text is the engine's own - D
 746   # EXPLAIN's plan text is the engine's own - D
 753   # EXPLAIN's plan text is the engine's own - D

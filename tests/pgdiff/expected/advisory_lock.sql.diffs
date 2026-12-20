@@ -1,0 +1,5 @@
+# advisory_lock.sql: the units known to differ from PostgreSQL 19 (docs/msqld-concurrency-design.md, CC4).
+3      # a transaction's pg_advisory_xact_lock takes the branch's writer and no advisory lock: pg_locks has none of it
+5      # the same
+11     # the same
+27     # the same

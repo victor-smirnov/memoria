@@ -256,11 +256,6 @@ public:
         fibers_(size_t(reactor::engine().cpu_num())), exec_cpu_(cpu_) {}
     // Its database (none before the startup chose it).
     const std::shared_ptr<Hosted>& host() const noexcept { return host_; }
-    void wake_waiters()
-    {
-        if (host_) srv_.wake(host_);
-    }
-
     void run();
     void abort() noexcept
     {
@@ -285,10 +280,6 @@ public:
         terminating_ = true;
         goodbye();
         cancel_running();
-        if (waiting) {
-            cancel_requested = true;
-            wake_waiters();
-        }
         // Blocked writing to a client that does not read (a streamed result,
         // docs/sql-streaming-results.md): its cancel is seen at the next row,
         // which never comes; the connection closed, the write fails and the
@@ -298,11 +289,10 @@ public:
 
     int32_t pid{}, key{};
     bool cancel_requested{};
-    bool waiting{};   // in acquire(): a cancel ends the wait; at another time it is dropped (Q-R9)
-    // In a transaction (or a statement's span): acquire() to release(). With
-    // the memory store it holds the database (owner_); with the OLTP store
-    // nothing is held by the server: the store's writer is waited for by
-    // the statement that writes (P4), readers do not wait.
+    // In a transaction (or a statement's span): acquire() to release().
+    // Nothing is held by the server: the store's writer is waited for by the
+    // statement that writes (P4; CC8: the memory store's too), readers do
+    // not wait.
     bool held{};
     // A cancel of a statement running (it may wait for the writer).
     // Its client gone while a statement runs (or waits): cancelled, as by
@@ -310,13 +300,7 @@ public:
     void check_client()
     {
         if (idle || ending_ || closing_ || !io_ || !io_->tcp().peer_gone()) return;
-        if (waiting) {
-            cancel_requested = true;
-            wake_waiters();
-        }
-        else {
-            cancel_running();
-        }
+        cancel_running();
     }
     void cancel_running()
     {
@@ -857,6 +841,8 @@ bool Session::runs_here(const pgwire::Frame& f)
             if (!stmts) return true;                              // its error, here
             if (stmts->size() > 1) return false;                  // an implicit transaction
             if (stmts->size() == 1 && !reads((*stmts)[0]->kind)) return false;
+            // A data-modifying CTE writes (WITH x AS (UPDATE ...) SELECT ...).
+            if (stmts->size() == 1 && sql::writes_in_with(*(*stmts)[0])) return false;
             // nextval and setval write (docs/sql-sequences-design.md, W): by
             // the text, before it is bound, or a view's that calls them.
             if (stmts->size() == 1 && (calls_sequence_write(text) || db_->views_write_sequences())) return false;
@@ -872,7 +858,7 @@ bool Session::runs_here(const pgwire::Frame& f)
             if (it == portals_.end() || !it->second.prep) return true;   // its error
             const auto& p = *it->second.prep;
             // G-R1: a function that names memoria_ by Execute too.
-            return p.empty || (reads(p.kind) && !(p.st && p.st->writes_sequences()) && !calls_sequence_write(p.text)
+            return p.empty || (reads(p.kind) && !(p.st && (p.st->writes_sequences() || p.st->writes_in_with())) && !calls_sequence_write(p.text)
                                && !db_->calls_writing_function(p.text));
         }
         default:
@@ -1370,11 +1356,6 @@ Expected<void> Session::ready()
         if (status == 'I') {
             portals_.clear();   // a transaction's portals end with it
             srv_.release(*this);
-        }
-        // CC2: a failed transaction that holds nothing lets the others go on
-        // (PostgreSQL releases its locks at the error): a deadlock's other side.
-        else if (status == 'E' && db_->transaction_released()) {
-            srv_.release_owner(*this);
         }
     }
     if (status == 'I') checkout();
@@ -2453,13 +2434,22 @@ Expected<std::shared_ptr<Hosted>> Server::host(std::string name, std::string pat
     h->name = std::move(name);
     h->path = std::move(path);
     auto r = on(h->home, [&]() -> Expected<void> {
+        // L1: a database made here now (in memory, or its file new) in the server's locale.
+        std::error_code fec;
+        const bool fresh = h->path.empty() || !std::filesystem::exists(h->path, fec);
         LOGOS_TRY(auto db, h->path.empty() ? sql::Database::open() : sql::Database::open(h->path, options_.store));
         if (many()) db.set_name(h->name);
         if (oid) {
             LOGOS_TRY_VOID(db.set_database_oid(oid));
         }
+        if (fresh && db.locale() != options_.locale) {
+            LOGOS_TRY_VOID(db.set_locale(options_.locale));
+        }
         h->oid = db.database_oid();
         h->shared = db.store_kind() != sql::StoreKind::memory;
+        // CC8: a memory store's sessions are its home thread's fibers; they
+        // wait for a writer as fibers (no database lock).
+        if (!h->shared) db.set_fiber_sessions();
         if (db.has_branches()) db.set_history_retention(options_.history_retention);
         h->db = std::make_shared<sql::Database>(std::move(db));
         return {};
@@ -2538,9 +2528,10 @@ void Server::set_hooks(const std::shared_ptr<Hosted>& h)
         // session's (alive while it is).
         std::weak_ptr<Hosted> w = h;
         hooks.databases = [this] { return database_rows(); };
-        hooks.create_database = [this, w](int32_t pid, const std::string& name, const std::string& templ) -> Expected<void> {
+        hooks.create_database = [this, w](int32_t pid, const std::string& name, const std::string& templ,
+                                          const std::string& locale) -> Expected<void> {
             auto from = w.lock();
-            return on(main_, [&] { return create_database(*from, pid, name, templ); });
+            return on(main_, [&] { return create_database(*from, pid, name, templ, locale); });
         };
         hooks.drop_database = [this, w](int32_t pid, const std::string& name, bool force) -> Expected<bool> {
             auto from = w.lock();
@@ -2788,7 +2779,8 @@ void Server::wait_others(const std::string& name, int32_t pid)
     }
 }
 
-Expected<void> Server::create_database(const Hosted& from, int32_t pid, const std::string& name, const std::string& templ)
+Expected<void> Server::create_database(const Hosted& from, int32_t pid, const std::string& name, const std::string& templ,
+                                       const std::string& locale)
 {
     std::unique_lock ddl(ddl_);
     if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
@@ -2828,6 +2820,18 @@ Expected<void> Server::create_database(const Hosted& from, int32_t pid, const st
     if (std::filesystem::exists(path, ec)) {
         return sql_failure("58P02", std::format("file \"{}\" already exists", path));
     }
+    // L1: a copy keeps its template's locale (PostgreSQL's 22023 for another
+    // one, but from template0); a new database the one asked, or the server's.
+    std::string lc = locale.empty() ? options_.locale : locale;
+    if (src) {
+        const std::string had = on(src->home, [&] { return src->db->locale(); });
+        if (!locale.empty() && locale != had) {
+            return sql::sql_error_detail_hint("22023", std::format("new LC_CTYPE ({}) is incompatible with the LC_CTYPE of the template database ({})",
+                                                                   locale, had),
+                                              "", "Use the same LC_CTYPE as in the template database, or use template0 as template.");
+        }
+        lc = had;
+    }
     auto made_file = [&]() -> Expected<void> {
         // A copy that fails leaves no NAME.mdb.new either (A-R10).
         if (src) {
@@ -2835,6 +2839,9 @@ Expected<void> Server::create_database(const Hosted& from, int32_t pid, const st
         }
         LOGOS_TRY(auto db, sql::Database::open(tmp, options_.store));
         LOGOS_TRY_VOID(db.set_database_oid(oid));
+        if (db.locale() != lc) {
+            LOGOS_TRY_VOID(db.set_locale(lc));
+        }
         return db.close();
     }();
     if (made_file) {
@@ -3131,123 +3138,23 @@ void Server::serve(std::unique_ptr<http::TcpStream> tcp)
 
 Expected<void> Server::acquire(Session& s)
 {
-    Hosted& h = *s.host();
-    auto& owner_ = h.owner;
-    auto& cv_ = h.cv;
-    if (h.shared) {
-        if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
-        s.cancel_requested = false;
-        s.held = true;
-        return {};
-    }
-    std::unique_lock lk(h.mutex);
-    std::chrono::milliseconds timeout = options_.lock_timeout;
-    if (auto v = s.setting("lock_timeout")) {
-        // 0 set: no limit, PostgreSQL's (Q-R27: the server's default).
-        timeout = *v == "0" ? std::chrono::milliseconds(std::chrono::hours(24 * 365)) : parse_ms(*v, options_.lock_timeout);
-    }
-    // statement_timeout bounds the wait too (Q-R26: only lock_timeout did).
-    std::optional<std::chrono::milliseconds> stmt_timeout;
-    if (auto v = s.setting("statement_timeout")) {
-        const auto t = parse_ms(*v, std::chrono::milliseconds(0));
-        if (t.count() > 0 && t < timeout) stmt_timeout = t;
-    }
-    const auto deadline = std::chrono::steady_clock::now() + (stmt_timeout ? *stmt_timeout : timeout);
-    s.waiting = true;
-    const bool blocked = owner_ && owner_ != &s;
-    // CC2 (docs/msqld-concurrency-design.md): the wait is an edge to the
-    // holder in the waits-for graph, kept as the holder changes; the cycle
-    // through it looked for once deadlock_timeout has passed.
-    std::chrono::milliseconds deadlock_after{1000};
-    if (auto v = s.setting("deadlock_timeout")) deadlock_after = parse_ms(*v, deadlock_after);
-    Session* seen = nullptr;
-    auto since = std::chrono::steady_clock::now();
-    bool checked = false;
-    if (blocked) {
-        seen = owner_;
-        s.entry.set_waiting(true, true, &seen->entry);
-    }
-    struct Waiting {
-        Session& s;
-        bool blocked, acquired = false;
-        ~Waiting()
-        {
-            s.waiting = false;
-            if (blocked) s.entry.set_waiting(false, acquired);
-        }
-    } waiting{s, blocked};
-    while (owner_ && owner_ != &s) {
-        if (s.cancel_requested) {
-            s.cancel_requested = false;
-            return sql_failure("57014", "canceling statement due to user request");
-        }
-        if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
-        if (owner_ != seen) {
-            seen = owner_;
-            checked = false;
-            since = std::chrono::steady_clock::now();
-            s.entry.set_waiting(true, true, &seen->entry);
-            continue;
-        }
-        if (!checked && std::chrono::steady_clock::now() - since >= deadlock_after) {
-            checked = true;
-            lk.unlock();
-            auto cycle = s.entry.deadlock_cycle();
-            lk.lock();
-            if (!cycle.empty()) {
-                return sql::sql_error_detail_hint("40P01", "deadlock detected", cycle, "See server log for query details.");
-            }
-            continue;
-        }
-        auto until = deadline;
-        if (!checked && since + deadlock_after < until) until = since + deadlock_after;
-        if (cv_.wait_until(lk, until) == fibers::cv_status::timeout && owner_ && owner_ != &s &&
-            std::chrono::steady_clock::now() >= deadline) {
-            if (stmt_timeout) return sql_failure("57014", "canceling statement due to statement timeout");
-            // PostgreSQL's message; why, in the DETAIL: one transaction at a time.
-            return sql::sql_error_detail("55P03", "canceling statement due to lock timeout",
-                                         "Another session's transaction holds the database (one writer at a time).");
-        }
-    }
-    // A server stopping does not run a statement that waited (Q-R16: it ran
-    // and was written after its connection was closed).
+    // CC8 (docs/msqld-concurrency-design.md): no database lock, for every
+    // store; a statement that writes waits for its branch's writer in the
+    // store (lock_timeout, statement_timeout, a cancel, the waits-for graph).
     if (stopping_) return sql_failure("57P01", "terminating connection due to administrator command");
     s.cancel_requested = false;
-    owner_ = &s;
     s.held = true;
-    waiting.acquired = true;
     return {};
-}
-
-// CC2: a failed transaction holding nothing lets the others go on, the
-// session still in its block (only its end runs, nothing of the database's
-// read or written).
-void Server::release_owner(Session& s)
-{
-    Hosted& h = *s.host();
-    if (h.shared || h.owner != &s) return;
-    h.owner = nullptr;
-    h.cv.notify_all();
 }
 
 void Server::release(Session& s)
 {
-    Hosted& h = *s.host();
-    if (h.shared) {
-        s.held = false;
-        return;
-    }
-    if (h.owner != &s) {
-        s.held = false;   // its database let go of before its end (release_owner)
-        return;
-    }
     s.held = false;
-    h.owner = nullptr;
-    // A checkpoint due is written between two transactions: under steady
-    // load the timer's tick rarely finds the database free (Q-R16: a file
-    // not written for the whole of a load).
-    checkpoint_if_due(h, false);
-    h.cv.notify_all();
+    // A memory store's checkpoint due is written between two transactions:
+    // under steady load the timer's tick rarely finds no writer (Q-R16: a
+    // file not written for the whole of a load).
+    Hosted& h = *s.host();
+    if (!h.shared) checkpoint_if_due(h, false);
 }
 
 void Server::cancel(int32_t pid, int32_t key)
@@ -3288,14 +3195,9 @@ void Server::cancel_here(int cpu, int32_t pid, int32_t key)
     auto it = sessions.find(pid);
     if (it == sessions.end() || it->second->key != key) return;
     // PostgreSQL ignores a cancel when nothing runs: one sent while the
-    // session was idle cancelled its next wait. A statement running (with
-    // the OLTP store, one waiting for the writer) is interrupted.
-    if (!it->second->waiting) {
-        it->second->cancel_running();
-        return;
-    }
-    it->second->cancel_requested = true;
-    it->second->wake_waiters();
+    // session was idle cancelled its next wait. A statement running (one
+    // waiting for the writer too) is interrupted.
+    it->second->cancel_running();
 }
 
 void Server::checkpoint_if_due(Hosted& h, bool force)
@@ -3307,8 +3209,11 @@ void Server::checkpoint_if_due(Hosted& h, bool force)
     // Its own reference: a DROP's close (on this thread, at the statement
     // lock) may let the database go while the checkpoint waits for that lock.
     const auto db = h.db;
-    if (h.path.empty() || !db || h.owner) return;
-    if (h.shared ? !(db->store_kind() != sql::StoreKind::memory && db->dirty()) : !(h.dirty || db->dirty())) return;
+    if (h.path.empty() || !db) return;
+    if (h.shared ? !db->dirty() : !(h.dirty || db->dirty())) return;
+    // CC8: a memory store's image is not written while a session holds or
+    // waits for a writer (an active snapshot); a reader does not hold it back.
+    if (!h.shared && db->writing()) return;
     if (!force && std::chrono::steady_clock::now() - h.last_checkpoint < options_.checkpoint_interval) return;
     if (auto r = db->checkpoint(); !r) {
         std::fprintf(stderr, "msqld: %s not written: %s\n", h.path.c_str(), to_string(r.error()).c_str());
@@ -3501,17 +3406,6 @@ void Server::stop()
             }
         });
     }
-    for (auto& h: hosts()) wake(h);
-}
-
-void Server::wake(const std::shared_ptr<Hosted>& h)
-{
-    if (h->shared) return;
-    if (reactor::engine().cpu() == h->home) {
-        h->cv.notify_all();
-        return;
-    }
-    reactor::engine().run_at_async(h->home, [h] { h->cv.notify_all(); });
 }
 
 void Server::abort_all()

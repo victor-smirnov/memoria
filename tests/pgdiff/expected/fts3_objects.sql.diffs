@@ -1,0 +1,5 @@
+# fts3_objects.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, FTS3).
+15    # a stop word file's path: the engine's share/tsearch_data, not an installation's
+29    # an OID in a DETAIL: PostgreSQL's failed CREATE of a duplicate took an OID first
+98    # DROP of a built-in snowball configuration: the built-ins are the engine's, not the database's (initdb's are droppable)
+100   # DROP of the snowball template: refused as a built-in (PostgreSQL lists its dependents)

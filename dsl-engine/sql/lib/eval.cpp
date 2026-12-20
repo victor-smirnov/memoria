@@ -21,6 +21,10 @@
 #include "external_sort.hpp"
 #include "formatting.hpp"
 #include "pg_regex.hpp"
+#include "pg_trgm.hpp"
+#include "pg_tsearch.hpp"
+#include "pg_varbit.hpp"
+#include "ts_objects.hpp"
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/enum.hpp>
 #include <memoria/sql/range.hpp>
@@ -28,6 +32,7 @@
 #include <memoria/sql/record.hpp>
 
 #include <memoria/sql/md5.hpp>
+#include <memoria/core/tools/sha2.hpp>
 #include <memoria/core/tools/sha256.hpp>
 #include <memoria/fibers/fibers.hpp>
 
@@ -427,16 +432,16 @@ Expected<bool> like(std::string_view s, std::string_view p, std::string_view esc
         }
     }
     std::string ls, lp;
-    if (fold && coll) {
+    if (fold && ctype_collation(coll)) {
         // G15: ILIKE under a collation: Generic_Text_IC_like's, the text and
         // the pattern lowered by its case mapping (ICU's, Unicode's), then LIKE.
         if (coll == CollIndeterminate) {
             return sql_error_detail_hint("42P22", "could not determine which collation to use for ILIKE", "",
                                          "Use the COLLATE clause to set the collation explicitly.");
         }
-        if (collation_desc(coll).casing != 'a') {
-            ls = collate_case(coll, s, 'l');
-            lp = collate_case(coll, p, 'l');
+        if (collation_desc(ctype_collation(coll)).casing != 'a') {
+            ls = collate_case(ctype_collation(coll), s, 'l');
+            lp = collate_case(ctype_collation(coll), p, 'l');
             s = ls;
             p = lp;
             fold = false;
@@ -767,6 +772,21 @@ uint64_t pg_hash_bytes_extended(std::string_view s, uint64_t seed) noexcept
     return uint64_t(h.b) << 32 | h.c;
 }
 
+// hash_bytes_uint32_extended (src/common/hashfn.c): hashint4extended's.
+uint64_t pg_hash_u32_extended(uint32_t k, uint64_t seed) noexcept
+{
+    const uint32_t init = 0x9e3779b9u + uint32_t(sizeof(uint32_t)) + 3923095u;
+    Lookup3 h{init, init, init};
+    if (seed != 0) {
+        h.a += uint32_t(seed >> 32);
+        h.b += uint32_t(seed);
+        h.mix();
+    }
+    h.a += k;
+    h.final();
+    return uint64_t(h.b) << 32 | h.c;
+}
+
 bool all_digits(std::string_view s)
 {
     return !s.empty() && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
@@ -786,7 +806,7 @@ uint32_t find_procedure(Storage& st, std::string_view schema, std::string_view n
         schemas.push_back(*o);
     }
     else {
-        schemas = st.search_schema_oids();
+        schemas = st.function_schema_oids();
     }
     for (uint64_t sc: schemas) {
         if (sc == PgCatalogOid && args.size() == 1 && args[0] == CstringOid) {
@@ -850,7 +870,9 @@ std::string reg_out(TypeId t, uint32_t oid, Storage& st)
         }
         case TypeId::regtype: {
             if (auto p = pseudo_type_name(oid); !p.empty()) return std::string(p);
-            if (auto u = st.user_type_of_pg_oid(oid); u && u->kind == 'd') return u->shown.empty() ? u->name : u->shown;   // G3b
+            if (auto u = st.user_type_of_pg_oid(oid); u && u->kind == 'd') {   // G3b
+                return visible_type_name(u->shown.empty() ? u->name : u->shown, u->schema == PublicOid);
+            }
             auto ty = st.type_of_pg_oid(oid);
             return ty ? type_name(*ty) : std::string{};
         }
@@ -858,9 +880,17 @@ std::string reg_out(TypeId t, uint32_t oid, Storage& st)
             for (const auto& p: pg_procs()) {
                 if (p.oid == oid) return std::string(p.name);
             }
+            if (oid == 3752) return "tsvector_update_trigger";          // FTS2: the built-in triggers' (Trigger::builtin)
+            if (oid == 3753) return "tsvector_update_trigger_column";
             if (auto f = st.function_of_pg_oid(oid)) return sql_ident(f->name);
             return {};
         case TypeId::regprocedure: return procedure_out(oid, st);
+        case TypeId::regconfig:   // FTS2, FTS3: qualified unless visible
+            if (st.ts().object('c', oid)) return st.ts().shown('c', oid);
+            return {};
+        case TypeId::regdictionary:
+            if (st.ts().object('d', oid)) return st.ts().shown('d', oid);
+            return {};
         default: return {};
     }
 }
@@ -914,6 +944,14 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
                 if (const auto* r = relation_ref_by_key(st, rel_key(sc, parts.back()))) return made(uint32_t(r->oid));
             }
             return sql_error("42P01", std::format("relation \"{}\" does not exist", text));
+        }
+        case TypeId::regconfig: case TypeId::regdictionary: {
+            // FTS2: regconfigin, regdictionaryin (FTS3: the database's by the search path too).
+            if (parts.empty() || parts.size() > 2) return sql_error("42601", "improper qualified name (too many dotted names): " + std::string(text));
+            const std::string_view schema = parts.size() == 2 ? std::string_view(parts[0]) : std::string_view();
+            const bool cfg = t == TypeId::regconfig;
+            if (auto o = st.ts().oid_of(cfg ? 'c' : 'd', schema, parts.back())) return made(*o);
+            return sql_error("42704", std::format("text search {} \"{}\" does not exist", cfg ? "configuration" : "dictionary", text));
         }
         case TypeId::regnamespace: {
             if (parts.size() != 1) return sql_error("42601", std::format("invalid name syntax"));
@@ -970,7 +1008,7 @@ Expected<Value> reg_in(const Value& v, TypeId t, Ctx& ctx)
                     if (auto sc = ctx.st->schema_oid(parts[0])) fs = ctx.st->functions(*sc, n);
                 }
                 else {
-                    for (uint64_t sc: ctx.st->search_schema_oids()) {
+                    for (uint64_t sc: ctx.st->function_schema_oids()) {
                         fs = ctx.st->functions(sc, n);
                         if (!fs.empty()) break;
                     }
@@ -1674,6 +1712,230 @@ Expected<void> collation_known(uint16_t coll, const Value& v, std::string_view w
                                  "Use the COLLATE clause to set the collation explicitly.");
 }
 
+namespace {
+
+// PostgreSQL's trigonometric functions (ported from PostgreSQL 19.0's
+// src/backend/utils/adt/float.c, PostgreSQL License, NOTICE; its degree variants exact
+// at 30, 45, 60, 90 degrees): op the index of sin, cos, tan, cot, asin,
+// acos, atan, atan2, sind, ..., atan2d, sinh, cosh, tanh, asinh, acosh, atanh.
+namespace trig {
+
+volatile double c_thirty = 30.0, c_forty_five = 45.0, c_sixty = 60.0, c_one_half = 0.5, c_one = 1.0;
+constexpr double RadiansPerDegree = 0.0174532925199432957692;
+
+struct Consts {
+    double sin_30, one_minus_cos_60, asin_0_5, acos_0_5, atan_1_0, tan_45, cot_45;
+};
+
+double sind_0_to_30(const Consts& k, double x)
+{
+    volatile double sin_x = std::sin(x * RadiansPerDegree);
+    return (sin_x / k.sin_30) / 2.0;
+}
+
+double cosd_0_to_60(const Consts& k, double x)
+{
+    volatile double one_minus_cos_x = 1.0 - std::cos(x * RadiansPerDegree);
+    return 1.0 - (one_minus_cos_x / k.one_minus_cos_60) / 2.0;
+}
+
+double sind_q1(const Consts& k, double x) { return x <= 30.0 ? sind_0_to_30(k, x) : cosd_0_to_60(k, 90.0 - x); }
+double cosd_q1(const Consts& k, double x) { return x <= 60.0 ? cosd_0_to_60(k, x) : sind_0_to_30(k, 90.0 - x); }
+
+const Consts& consts()
+{
+    static const Consts k = [] {
+        Consts c{};
+        c.sin_30 = std::sin(c_thirty * RadiansPerDegree);
+        c.one_minus_cos_60 = 1.0 - std::cos(c_sixty * RadiansPerDegree);
+        c.asin_0_5 = std::asin(c_one_half);
+        c.acos_0_5 = std::acos(c_one_half);
+        c.atan_1_0 = std::atan(c_one);
+        c.tan_45 = sind_q1(c, c_forty_five) / cosd_q1(c, c_forty_five);
+        c.cot_45 = cosd_q1(c, c_forty_five) / sind_q1(c, c_forty_five);
+        return c;
+    }();
+    return k;
+}
+
+double asind_q1(const Consts& k, double x)
+{
+    if (x <= 0.5) {
+        volatile double asin_x = std::asin(x);
+        return (asin_x / k.asin_0_5) * 30.0;
+    }
+    volatile double acos_x = std::acos(x);
+    return 90.0 - (acos_x / k.acos_0_5) * 60.0;
+}
+
+double acosd_q1(const Consts& k, double x)
+{
+    if (x <= 0.5) {
+        volatile double asin_x = std::asin(x);
+        return 90.0 - (asin_x / k.asin_0_5) * 30.0;
+    }
+    volatile double acos_x = std::acos(x);
+    return (acos_x / k.acos_0_5) * 60.0;
+}
+
+}   // namespace trig
+
+Expected<double> pg_trig(int op, double x, double y)
+{
+    using namespace trig;
+    auto out_of_range = [] { return sql_error("22003", "input is out of range"); };
+    auto overflow = [] { return sql_error("22003", "value out of range: overflow"); };
+    auto checked = [&](double r) -> Expected<double> {
+        if (std::isinf(r)) return overflow();
+        return r;
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    // The degrees' sign and quadrant: x reduced into [0, 90].
+    auto reduce = [](double& v, int& sign, bool flip_lo, bool flip_mid, bool flip_hi) {
+        v = std::fmod(v, 360.0);
+        if (v < 0.0) {
+            v = -v;
+            if (flip_lo) sign = -sign;
+        }
+        if (v > 180.0) {
+            v = 360.0 - v;
+            if (flip_mid) sign = -sign;
+        }
+        if (v > 90.0) {
+            v = 180.0 - v;
+            if (flip_hi) sign = -sign;
+        }
+    };
+    switch (op) {
+        case 0: case 1: case 2: case 3: {   // sin, cos, tan, cot
+            if (std::isnan(x)) return nan;
+            if (std::isinf(x)) return out_of_range();
+            if (op == 0) return checked(std::sin(x));
+            if (op == 1) return checked(std::cos(x));
+            if (op == 2) return std::tan(x);
+            return 1.0 / std::tan(x);
+        }
+        case 4: case 5:   // asin, acos
+            if (std::isnan(x)) return nan;
+            if (x < -1.0 || x > 1.0) return out_of_range();
+            return checked(op == 4 ? std::asin(x) : std::acos(x));
+        case 6:
+            if (std::isnan(x)) return nan;
+            return checked(std::atan(x));
+        case 7:
+            if (std::isnan(x) || std::isnan(y)) return nan;
+            return checked(std::atan2(x, y));
+        case 8: case 9: case 10: case 11: {   // sind, cosd, tand, cotd
+            if (std::isnan(x)) return nan;
+            if (std::isinf(x)) return out_of_range();
+            const Consts& k = consts();
+            int sign = 1;
+            if (op == 8) {
+                reduce(x, sign, true, true, false);
+                return checked(sign * sind_q1(k, x));
+            }
+            if (op == 9) {
+                reduce(x, sign, false, false, true);
+                return checked(sign * cosd_q1(k, x));
+            }
+            reduce(x, sign, true, true, true);
+            double r;
+            if (op == 10) {
+                volatile double t = sind_q1(k, x) / cosd_q1(k, x);
+                r = sign * (t / k.tan_45);
+            }
+            else {
+                volatile double t = cosd_q1(k, x) / sind_q1(k, x);
+                r = sign * (t / k.cot_45);
+            }
+            return r == 0.0 ? 0.0 : r;   // no -0
+        }
+        case 12: case 13: {   // asind, acosd
+            if (std::isnan(x)) return nan;
+            const Consts& k = consts();
+            if (x < -1.0 || x > 1.0) return out_of_range();
+            if (op == 12) return checked(x >= 0.0 ? asind_q1(k, x) : -asind_q1(k, -x));
+            return checked(x >= 0.0 ? acosd_q1(k, x) : 90.0 + asind_q1(k, -x));
+        }
+        case 14: case 15: {   // atand, atan2d
+            if (std::isnan(x) || (op == 15 && std::isnan(y))) return nan;
+            const Consts& k = consts();
+            volatile double t = op == 14 ? std::atan(x) : std::atan2(x, y);
+            return checked((t / k.atan_1_0) * 45.0);
+        }
+        case 16: {   // sinh
+            errno = 0;
+            double r = std::sinh(x);
+            if (errno == ERANGE) r = x < 0 ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+            return r;
+        }
+        case 17: {   // cosh
+            errno = 0;
+            double r = std::cosh(x);
+            if (errno == ERANGE) r = std::numeric_limits<double>::infinity();
+            if (r == 0.0) return sql_error("22003", "value out of range: underflow");
+            return r;
+        }
+        case 18: return checked(std::tanh(x));
+        case 19: return std::asinh(x);
+        case 20:
+            if (x < 1.0) return out_of_range();
+            return std::acosh(x);
+        default:   // atanh
+            if (x < -1.0 || x > 1.0) return out_of_range();
+            if (x == -1.0) return -std::numeric_limits<double>::infinity();
+            if (x == 1.0) return std::numeric_limits<double>::infinity();
+            return std::atanh(x);
+    }
+}
+
+// N-R5: satisfies_hash_partition(parent, modulus, remainder, keys...)
+// (partbounds.c's): the keys' row hash, remainder of the modulus.
+Expected<Value> satisfies_hash_partition(const BExpr& e, const Value& parent, RowRef row, Ctx& ctx)
+{
+    LOGOS_TRY(auto m, eval(*e.args[2], row, ctx));
+    LOGOS_TRY(auto r, eval(*e.args[3], row, ctx));
+    if (parent.null || m.null || r.null) return Value::of_bool(false);
+    auto value_error = [](std::string msg) { return sql_error("22023", std::move(msg)); };
+    if (m.i <= 0) return value_error("modulus for hash partition must be an integer value greater than zero");
+    if (r.i < 0) return value_error("remainder for hash partition must be an integer value greater than or equal to zero");
+    if (r.i >= m.i) return value_error("remainder for hash partition must be less than modulus");
+    auto rid = ctx.st->rid_of_pg_oid(uint32_t(parent.i));
+    std::shared_ptr<const PartTree> tree;
+    if (rid) { LOGOS_TRY(tree, partition_tree(*ctx.st, *rid)); }
+    const PartNode* node = nullptr;
+    if (tree) {
+        if (auto it = tree->nodes.find(*rid); it != tree->nodes.end()) node = it->second;
+    }
+    if (!node || node->strategy != 'h') {
+        if (rid) return value_error(std::format("\"{}\" is not a hash partitioned table", ctx.st->object_named(*rid).value_or(std::pair<std::string, std::string>{}).second));
+        // A catalog's relation (regclass names it unqualified).
+        LOGOS_TRY(auto name, reg_in(Value::of_int(TypeId::oid, parent.i), TypeId::regclass, ctx));
+        const std::string_view shown = name.null ? std::string_view() : reg_name(name.s);
+        if (shown.empty() || std::ranges::all_of(shown, [](char c) { return c >= '0' && c <= '9'; })) {
+            return sql_error("XX000", std::format("could not open relation with OID {}", parent.i));
+        }
+        return value_error(std::format("\"{}\" is not a hash partitioned table", shown));
+    }
+    const size_t nargs = e.args.size() - 4;
+    if (node->keys.size() != nargs) {
+        return value_error(std::format("number of partitioning columns ({}) does not match number of partition keys provided ({})", node->keys.size(), nargs));
+    }
+    std::vector<Value> keys(nargs);
+    for (size_t i = 0; i < nargs; i++) {
+        const SqlType at = e.args[i + 4]->type;
+        if (at.id != node->keys[i].type.id) {
+            return value_error(std::format("column {} of the partition key has type {}, but supplied value is of type {}", i + 1,
+                                           type_name(node->keys[i].type), type_name(at)));
+        }
+        LOGOS_TRY(keys[i], eval(*e.args[i + 4], row, ctx));
+    }
+    LOGOS_TRY(const uint64_t h, partition_row_hash(keys));
+    return Value::of_bool(h % uint64_t(m.i) == uint64_t(r.i));
+}
+
+}
+
 Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
 {
     if (stack_too_deep()) [[unlikely]] return stack_depth_error();
@@ -1877,6 +2139,22 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (!arr || arr->size() == 0) return Value::of_bool(all);
             if (x.null) return Value::null_of(TypeId::boolean);
             bool unknown = false;
+            if (e.fn == Fn::ts_fn) {
+                // FTS2: tsvector @@ ANY (tsquery[]) (the binder's any_all_rest):
+                // the operator's function an element.
+                const int sig = int(e.args[2]->val.i);
+                for (Value v: *arr) {
+                    if (v.null) {
+                        unknown = true;
+                        continue;
+                    }
+                    const Value pair[2] = {x, v};
+                    LOGOS_TRY(auto r, tsearch::call(sig, pair, ctx));
+                    if (r.null) unknown = true;
+                    else if (r.b != all) return Value::of_bool(r.b);
+                }
+                return unknown ? Value::null_of(TypeId::boolean) : Value::of_bool(all);
+            }
             for (Value v: *arr) {
                 if (v.null) {
                     unknown = true;
@@ -1960,6 +2238,35 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             LOGOS_TRY(auto a, eval(*e.args[0], row, ctx));
             if (a.null) return a;
             return Value::of_bool(!a.b);
+        }
+        case Fn::partition_info: {
+            // P1b: pg_get_partkeydef, pg_get_partition_constraintdef, pg_partition_root.
+            LOGOS_TRY(auto o, eval(*e.args[0], row, ctx));
+            LOGOS_TRY(auto op, eval(*e.args[1], row, ctx));
+            if (op.i == 4) return satisfies_hash_partition(e, o, row, ctx);
+            if (o.null) return Value::null_of(e.type.id);
+            auto rid = ctx.st->rid_of_pg_oid(uint32_t(o.i));
+            if (!rid) return Value::null_of(e.type.id);
+            LOGOS_TRY(auto tree, partition_tree(*ctx.st, *rid));
+            if (!tree) return Value::null_of(e.type.id);
+            if (op.i == 2) return reg_in(Value::of_int(TypeId::oid, int64_t(ctx.st->pg_oid(tree->root->oid))), TypeId::regclass, ctx);
+            if (op.i == 3) {   // tableoid: the row's leaf partition
+                Row r(e.args.size() - 2);
+                for (size_t i = 0; i < r.size(); i++) {
+                    LOGOS_TRY(r[i], eval(*e.args[i + 2], row, ctx));
+                }
+                Row scratch;   // (E4: the scanned relation's row as the root's)
+                LOGOS_TRY(uint64_t leaf, partition_route(*tree, rel_row(*tree, *rid, tree->root->oid, r, scratch), ctx));
+                return leaf ? Value::of_int(TypeId::oid, int64_t(ctx.st->pg_oid(leaf))) : o;
+            }
+            if (op.i == 0) {
+                auto n = tree->nodes.find(*rid);
+                if (n == tree->nodes.end()) return Value::null_of(e.type.id);
+                return Value::of_text(TypeId::text, ctx.pool.keep(partition_key_text(*n->second)));
+            }
+            auto t = partition_constraint_text(*ctx.st, *tree, *rid);
+            if (!t) return Value::null_of(e.type.id);
+            return Value::of_text(TypeId::text, ctx.pool.keep(*t));
         }
         case Fn::coalesce: {
             for (const auto& a: e.args) {
@@ -2250,7 +2557,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                 // A domain's name (G3b), its array's; no modifier of its own.
                 for (const auto& u: ctx.st->user_types()) {
                     if (u->kind != 'd') continue;
-                    const auto& n = u->shown.empty() ? u->name : u->shown;
+                    const auto n = visible_type_name(u->shown.empty() ? u->name : u->shown, u->schema == PublicOid);
                     if (ctx.st->pg_oid(u->oid) == uint32_t(o.i)) return Value::of_text(TypeId::text, ctx.pool.keep(n));
                     if (ctx.st->key_pg_oid(u->oid, 'a') == uint32_t(o.i)) return Value::of_text(TypeId::text, ctx.pool.keep(n + "[]"));
                 }
@@ -2262,7 +2569,11 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             const TypeId base = st.id == TypeId::array ? st.elem : st.id;
             if (tm >= 0) {
                 if (base == TypeId::varchar || base == TypeId::bpchar || base == TypeId::numeric) st.mod = tm - 4;   // VARHDRSZ
-                else if (is_datetime(base) || base == TypeId::interval) st.mod = tm;
+                else if (is_datetime(base) || base == TypeId::interval || is_bitstring(base)) st.mod = tm;
+            }
+            if (base == TypeId::bit && st.mod < 0 && !m.null) {
+                // PB3: format_type's: bit with typmod -1 is not bit (bit(1)), "bit" quoted.
+                return Value::of_text(TypeId::text, ctx.pool.keep(std::string("\"bit\"") + (st.id == TypeId::array ? "[]" : "")));
             }
             if (base == TypeId::bpchar && st.mod < 0) {
                 // PostgreSQL's: "character" is character(1); a modifier given as
@@ -2405,12 +2716,18 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                                                pl.null ? std::string_view{} : std::string_view(pl.s)));
             return Value::of_text(TypeId::text, "");
         }
+        case Fn::valid_or_false: {
+            auto r = eval(*e.args[0], row, ctx);
+            if (r) return Value::of_bool(true);
+            if (sqlstate(r.error()).starts_with("22")) return Value::of_bool(false);
+            return Unexpected(std::move(r.error()));
+        }
         case Fn::json_fn: {
             // jsonb_set_lax, json(b)_build_object, _array and SQL/JSON's constructors
             // (their flags after a NULL value) are not strict.
             const auto jf = JsonFn(e.args[0]->val.i);
             if (jf != JsonFn::set_lax && jf != JsonFn::build_object && jf != JsonFn::build_array && jf != JsonFn::sql_object
-                && jf != JsonFn::sql_array && jf != JsonFn::parse && jf != JsonFn::is_json) {
+                && jf != JsonFn::sql_array && jf != JsonFn::parse && jf != JsonFn::is_json && jf != JsonFn::populate_record) {
                 break;
             }
             std::vector<Value> xs(e.args.size() - 1);
@@ -2437,6 +2754,22 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (null) return Value::null_of(e.type.id);
             pgre::CollationScope coll_scope(e.coll);   // G15
             return pgre::call(e.fn, std::span<const Value>(xs, n), ctx);
+        }
+        case Fn::trgm_similarity: case Fn::trgm_word_similarity: case Fn::trgm_strict_word_similarity:
+        case Fn::trgm_similarity_dist: case Fn::trgm_similarity_op: case Fn::trgm_word_similarity_op:
+        case Fn::trgm_word_similarity_commutator_op: case Fn::trgm_word_similarity_dist_op:
+        case Fn::trgm_word_similarity_dist_commutator_op: case Fn::trgm_strict_word_similarity_op:
+        case Fn::trgm_strict_word_similarity_commutator_op: case Fn::trgm_strict_word_similarity_dist_op:
+        case Fn::trgm_strict_word_similarity_dist_commutator_op: case Fn::trgm_show_limit: case Fn::trgm_set_limit:
+        case Fn::trgm_show: {
+            // R1: pg_trgm's (pg_trgm.cpp), strict.
+            Value xs[2];
+            const size_t n = std::min<size_t>(e.args.size(), 2);
+            for (size_t i = 0; i < n; i++) {
+                LOGOS_TRY(xs[i], eval(*e.args[i], row, ctx));
+                if (xs[i].null) return Value::null_of(e.type.id);
+            }
+            return trgm::call(e.fn, std::span<const Value>(xs, n), ctx);
         }
         case Fn::array_set:
         case Fn::array_set_slice: {
@@ -2527,6 +2860,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         const bool local = n > 2 && !av[2].null && av[2].b;
         std::optional<std::string_view> v;
         if (!av[1].null) v = av[1].s;
+        ctx.trgm_limits_read = false;   // R2: pg_trgm's thresholds read again
         LOGOS_TRY(auto r, ctx.session->set_config(av[0].s, v, local));
         return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
     }
@@ -2536,6 +2870,8 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
     const TypeId t = e.type.id;
 
     switch (e.fn) {
+        case Fn::ts_fn: return tsearch::call(int(a.i), std::span<const Value>(av + 1, n - 1), ctx);
+        case Fn::bit_fn: return varbit::call(varbit::Op(a.i), std::span<const Value>(av + 1, n - 1), ctx);
         case Fn::json_fn:
             return json_call(JsonFn(a.i), std::span<const Value>(av + 1, n - 1), e.type, ctx.pool, JsonEnv{&ctx.zone(), ctx.notices});
         case Fn::range_fn: {
@@ -3140,6 +3476,11 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::trigger_depth: return Value::of_int(TypeId::int4, ctx.session ? ctx.session->trigger_depth : 0);
         case Fn::backend_pid:
             return Value::of_int(TypeId::int4, ctx.session ? ctx.session->backend_pid() : int32_t(::getpid()));
+        case Fn::export_snapshot: {
+            if (!ctx.session) return sql_error("0A000", "no session here");
+            LOGOS_TRY(auto id, ctx.session->export_snapshot());
+            return Value::of_text(TypeId::text, ctx.pool.keep(std::move(id)));
+        }
         case Fn::reload_conf: {
             if (!ctx.session) return Value::of_bool(true);
             LOGOS_TRY(bool ok, ctx.session->reload_conf());
@@ -3154,6 +3495,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         case Fn::set_config: {
             // is_local: the transaction's, as SET LOCAL.
             if (!ctx.session) return sql_error("0A000", "no session here");
+            ctx.trgm_limits_read = false;   // R2: pg_trgm's thresholds read again
             LOGOS_TRY(auto v, ctx.session->set_config(a.s, b.s, e.args.size() > 2 && av[2].b));
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(v)));
         }
@@ -3204,7 +3546,8 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     static constexpr std::pair<std::string_view, int64_t> cats[] = {
                         {"pg_class", 1259}, {"pg_namespace", 2615}, {"pg_proc", 1255}, {"pg_type", 1247},
                         {"pg_constraint", 2606}, {"pg_trigger", 2620}, {"pg_authid", 1260}, {"pg_database", 1262},
-                        {"pg_collation", 3456}, {"pg_policy", 3256}};
+                        {"pg_collation", 3456}, {"pg_policy", 3256}, {"pg_ts_dict", 3600}, {"pg_ts_parser", 3601},
+                        {"pg_ts_config", 3602}, {"pg_ts_template", 3764}, {"pg_extension", 3079}};
                     classoid = -1;
                     for (const auto& [nm, o]: cats) {
                         if (c.s == nm) classoid = o;
@@ -3256,6 +3599,18 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             }
             return Value::of_bool(false);
         }
+        case Fn::relation_is_updatable:
+        case Fn::column_is_updatable: {   // P1a: PostgreSQL's relation_is_updatable
+            if (!ctx.st) return sql_error("0A000", "no catalog here");
+            const auto* r = relation_ref(*ctx.st, uint64_t(a.i));
+            const bool col = e.fn == Fn::column_is_updatable;
+            if (!r) return col ? Value::of_bool(false) : Value::of_int(TypeId::int4, 0);
+            const bool triggers = av[col ? 2 : 1].b;
+            if (!col) return Value::of_int(TypeId::int4, relation_updatable_events(*ctx.st, rel_key(r->schema, r->name), triggers, nullptr));
+            const std::vector<int> cols{int(b.i) - 1};
+            const int ev = relation_updatable_events(*ctx.st, rel_key(r->schema, r->name), triggers, &cols);
+            return Value::of_bool((ev & (8 | 4)) == (8 | 4));
+        }
         case Fn::is_other_temp_schema: {
             if (!ctx.st) return sql_error("0A000", "no catalog here");
             const auto rid = ctx.st->rid_of_pg_oid(uint32_t(a.i));
@@ -3291,6 +3646,23 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (!ctx.st) return sql_error("0A000", "no catalog here");
             auto d = constraint_definition(*ctx.st, uint64_t(a.i));
             if (!d) return Value::null_of(TypeId::text);
+            // pretty (psql's \d): a CHECK's expression without the parentheses
+            // around its whole (pg_get_constraintdef's PRETTYFLAG_PAREN).
+            if (n > 1 && !b.null && b.b && d->starts_with("CHECK ((") && d->ends_with("))")) {
+                const std::string_view x(d->data() + 7, d->size() - 8);   // "(...)"
+                int depth = 0;
+                bool whole = true;
+                for (size_t i = 0; i < x.size() && whole; i++) {
+                    const char c = x[i];
+                    if (c == '\'' || c == '"') {
+                        for (i++; i < x.size() && x[i] != c; i++) {}
+                        continue;
+                    }
+                    if (c == '(') depth++;
+                    else if (c == ')' && --depth == 0 && i + 1 < x.size()) whole = false;
+                }
+                if (whole) *d = "CHECK (" + std::string(x.substr(1, x.size() - 2)) + ")";
+            }
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(*d)));
         }
         case Fn::function_args: {
@@ -3314,7 +3686,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                 if (auto f = found ? nullptr : ctx.st->function_of_pg_oid(oid)) {
                     // FunctionIsVisible: its schema on the path, no function of
                     // its name and inputs in one before.
-                    const auto path = ctx.st->search_schema_oids();
+                    const auto path = ctx.st->function_schema_oids();
                     const auto id = function_identity(*f);
                     bool vis = false;
                     for (uint64_t sc: path) {
@@ -3327,8 +3699,15 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                     return Value::of_bool(vis);
                 }
             }
-            else {
+            else if (b.i == 1) {
                 found = oid == 100 || oid == 950 || oid == 951 || oid == 962;
+            }
+            else {
+                // TSConfigIsVisible's and the like: the name finds the object by the path.
+                const char k = char(b.i);
+                auto o = ctx.st->ts().object(k, oid);
+                if (!o) return Value::null_of(TypeId::boolean);
+                return Value::of_bool(ctx.st->ts().oid_of(k, {}, o->name) == oid);
             }
             return found ? Value::of_bool(true) : Value::null_of(TypeId::boolean);
         }
@@ -3357,6 +3736,12 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             auto f = ctx.st->function_of_pg_oid(uint32_t(a.i));
             if (!f) return Value::null_of(TypeId::text);
             return Value::of_text(TypeId::text, ctx.pool.keep(function_definition(*f, ctx.st->schema_name(f->schema))));
+        }
+        case Fn::function_sqlbody: {
+            if (!ctx.st) return Value::null_of(TypeId::text);
+            auto f = ctx.st->function_of_pg_oid(uint32_t(a.i));
+            if (!f || (f->body_kind != 'r' && f->body_kind != 'a')) return Value::null_of(TypeId::text);
+            return Value::of_text(TypeId::text, ctx.pool.keep(function_sqlbody(*f)));
         }
         case Fn::function_result: {
             if (ctx.st) {
@@ -3495,14 +3880,14 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
         }
         case Fn::lower:
         case Fn::upper: {
-            if (e.coll) {
+            if (const uint16_t cc = ctype_collation(e.coll)) {
                 // G15: the collation's case mapping (PostgreSQL's str_tolower / str_toupper).
                 if (e.coll == CollIndeterminate) {
                     return sql_error_detail_hint("42P22", std::format("could not determine which collation to use for {}() function",
                                                                       e.fn == Fn::lower ? "lower" : "upper"),
                                                  "", "Use the COLLATE clause to set the collation explicitly.");
                 }
-                return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(e.coll, a.s, e.fn == Fn::lower ? 'l' : 'u')));
+                return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(cc, a.s, e.fn == Fn::lower ? 'l' : 'u')));
             }
             std::string r(a.s);
             for (auto& c: r) {
@@ -3524,6 +3909,13 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             const size_t p0 = utf8_offset(a.s, s0 - 1);
             const size_t p1 = end == std::numeric_limits<int64_t>::max() ? a.s.size() : utf8_offset(a.s, end - 1);
             return Value::of_text(TypeId::text, a.s.substr(p0, p1 - p0));
+        }
+        case Fn::name_byte: {
+            // PostgreSQL's name is char[64]: name[i] is its byte i, "\0" past the
+            // text (an empty "char"), NULL out of [0, 63].
+            if (b.i < 0 || b.i >= 64) return Value::null_of(TypeId::char_);
+            const size_t i = size_t(b.i);
+            return Value::of_text(TypeId::char_, i < a.s.size() ? a.s.substr(i, 1) : std::string_view{});
         }
         case Fn::bytea_substr: {
             // PostgreSQL: bytes [from, from + len) of 1-based bytes.
@@ -3598,9 +3990,14 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             for (int64_t i = 0; i < b.i; i++) r.append(a.s);
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
         }
-        case Fn::sha256: {
-            const auto d = Sha256::hash(a.s);
-            return Value::of_text(TypeId::bytea, ctx.pool.keep(std::string(reinterpret_cast<const char*>(d.data()), d.size())));
+        case Fn::sha256: case Fn::sha224: case Fn::sha384: case Fn::sha512: {
+            auto bytes = [&](const auto& d) {
+                return Value::of_text(TypeId::bytea, ctx.pool.keep(std::string(reinterpret_cast<const char*>(d.data()), d.size())));
+            };
+            if (e.fn == Fn::sha256) return bytes(Sha256::hash(a.s));
+            if (e.fn == Fn::sha224) return bytes(Sha224::hash(a.s));
+            if (e.fn == Fn::sha384) return bytes(Sha384::hash(a.s));
+            return bytes(Sha512::hash(a.s));
         }
         case Fn::translate: {
             // PostgreSQL's: a character of `from` becomes the one at its place in
@@ -3638,12 +4035,12 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(r)));
         }
         case Fn::initcap: {
-            if (e.coll) {
+            if (const uint16_t cc = ctype_collation(e.coll)) {
                 if (e.coll == CollIndeterminate) {
                     return sql_error_detail_hint("42P22", "could not determine which collation to use for initcap() function", "",
                                                  "Use the COLLATE clause to set the collation explicitly.");
                 }
-                return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(e.coll, a.s, 't')));
+                return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(cc, a.s, 't')));
             }
             std::string r(a.s);
             bool word = false;
@@ -3696,7 +4093,7 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
                 return sql_error_detail_hint("42P22", "could not determine which collation to use for casefold() function", "",
                                              "Use the COLLATE clause to set the collation explicitly.");
             }
-            return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(e.coll, a.s, 'f')));
+            return Value::of_text(TypeId::text, ctx.pool.keep(collate_case(ctype_collation(e.coll), a.s, 'f')));
         }
         case Fn::md5: return Value::of_text(TypeId::text, ctx.pool.keep(md5_hex(a.s)));
         case Fn::hashtext: return Value::of_int(TypeId::int4, int32_t(pg_hash_bytes(a.s)));
@@ -3899,6 +4296,8 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             if (!r) return Value::null_of(TypeId::text);
             return Value::of_text(TypeId::text, ctx.pool.keep(std::move(*r)));
         }
+        case Fn::xid_age:   // PB5: TransactionIdIsNormal's (3 and on) 0, a permanent one's INT_MAX
+            return Value::of_int(TypeId::int4, uint32_t(a.i) < 3 ? int64_t(INT32_MAX) : 0);
         case Fn::age: {
             int64_t from = b.i;
             if (n == 1) {
@@ -4113,6 +4512,10 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
             for (size_t i = 1; i < e.args.size(); i++) r = (r << 1) | (av[0].i >> e.args[i]->val.i & 1);
             return Value::of_int(TypeId::int4, r);
         }
+        case Fn::trig: {
+            LOGOS_TRY(double r, pg_trig(int(a.i), b.f, e.args.size() > 2 ? av[2].f : 0.0));
+            return Value::of_float(TypeId::float8, r);
+        }
         case Fn::cbrt: return Value::of_float(TypeId::float8, std::cbrt(a.f));
         case Fn::degrees: return Value::of_float(TypeId::float8, a.f * (180.0 / M_PI));
         case Fn::radians: return Value::of_float(TypeId::float8, a.f * (M_PI / 180.0));
@@ -4180,6 +4583,30 @@ Expected<Value> eval(const BExpr& e, RowRef row, Ctx& ctx)
 
 namespace memoria::sql {
 
+std::vector<RecordField> options_table_columns()
+{
+    return {{"option_name", SqlType{TypeId::text}}, {"option_value", SqlType{TypeId::text}}};
+}
+
+std::vector<std::vector<Value>> options_table_rows(const Value& opts, TextPool& pool)
+{
+    std::vector<std::vector<Value>> rows;
+    auto av = ArrayView::of(opts.s);
+    if (opts.null || !av) return rows;
+    for (const Value x: *av) {
+        if (x.null) continue;
+        const std::string_view s = x.s;
+        const auto eq = s.find('=');
+        if (eq == std::string_view::npos) {
+            rows.push_back({Value::of_text(TypeId::text, pool.keep(std::string(s))), Value::null_of(TypeId::text)});
+            continue;
+        }
+        rows.push_back({Value::of_text(TypeId::text, pool.keep(std::string(s.substr(0, eq)))),
+                        Value::of_text(TypeId::text, pool.keep(std::string(s.substr(eq + 1))))});
+    }
+    return rows;
+}
+
 std::vector<RecordField> aclexplode_columns()
 {
     return {{"grantor", SqlType{TypeId::oid}}, {"grantee", SqlType{TypeId::oid}}, {"privilege_type", SqlType{TypeId::text}},
@@ -4222,3 +4649,10 @@ bool function_on_path(Storage& st, const Function& f)
 }
 
 }  // namespace memoria::sql
+
+namespace memoria::sql {
+
+uint64_t pg_hash_any_extended(std::string_view s, uint64_t seed) noexcept { return pg_hash_bytes_extended(s, seed); }
+uint64_t pg_hash_uint32_extended(uint32_t k, uint64_t seed) noexcept { return pg_hash_u32_extended(k, seed); }
+
+}   // namespace memoria::sql

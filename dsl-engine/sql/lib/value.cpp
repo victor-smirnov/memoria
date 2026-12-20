@@ -22,6 +22,8 @@
 #include <memoria/sql/json.hpp>
 #include <memoria/sql/acl.hpp>
 #include <memoria/sql/database.hpp>
+#include "tsearch_types.hpp"
+#include "varbit_types.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -157,22 +159,29 @@ const char* type_word(TypeId t)
         case TypeId::interval: return "interval";
         case TypeId::bytea: return "bytea";
         case TypeId::oid: return "oid";
+        case TypeId::xid: return "xid";
         case TypeId::name: return "name";
         case TypeId::record: return "record";
         case TypeId::regclass: return "regclass";
         case TypeId::regproc: return "regproc";
         case TypeId::regtype: return "regtype";
         case TypeId::regnamespace: return "regnamespace";
+        case TypeId::regconfig: return "regconfig";
+        case TypeId::regdictionary: return "regdictionary";
         case TypeId::regprocedure: return "regprocedure";
         case TypeId::json: return "json";
         case TypeId::jsonb: return "jsonb";
         case TypeId::jsonpath: return "jsonpath";
         case TypeId::enum_: return "anyenum";
         case TypeId::uuid: return "uuid";
+        case TypeId::tsvector: return "tsvector";
+        case TypeId::tsquery: return "tsquery";
         case TypeId::aclitem: return "aclitem";
         case TypeId::char_: return "char";
         case TypeId::range: return "anyrange";
         case TypeId::multirange: return "anymultirange";
+        case TypeId::bit: return "bit";
+        case TypeId::varbit: return "varbit";
         default: return "text";
     }
 }
@@ -440,7 +449,7 @@ std::optional<std::string> format(const Value& v)
         case TypeId::bytea: return format_bytea(v.s);
         case TypeId::array: return format_array(v.s);
         case TypeId::record: return format_record(v.s);
-        case TypeId::oid: return std::to_string(uint32_t(v.i));
+        case TypeId::oid: case TypeId::xid: return std::to_string(uint32_t(v.i));
         case TypeId::name: return std::string(v.s);
         case TypeId::json: return std::string(v.s);
         case TypeId::jsonb: {
@@ -451,8 +460,12 @@ std::optional<std::string> format(const Value& v)
             auto t = jsonpath_out(v.s);
             return t ? std::optional<std::string>(std::move(*t)) : std::nullopt;
         }
+        case TypeId::tsvector: case TypeId::tsquery: {
+            auto t = v.type == TypeId::tsvector ? tsearch::vector_out(v.s) : tsearch::query_out(v.s);
+            return t ? std::optional<std::string>(std::move(*t)) : std::nullopt;
+        }
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
-        case TypeId::regprocedure: {
+        case TypeId::regconfig: case TypeId::regdictionary: case TypeId::regprocedure: {
             const auto n = reg_name(v.s);
             return n.empty() ? std::to_string(reg_oid(v.s)) : std::string(n);
         }
@@ -460,6 +473,7 @@ std::optional<std::string> format(const Value& v)
         case TypeId::range: return format_range(v.s);
         case TypeId::multirange: return format_multirange(v.s);
         case TypeId::uuid: return format_uuid(v.s);
+        case TypeId::bit: case TypeId::varbit: return varbit::output(v.s);
         case TypeId::aclitem: return std::string(v.s);
         case TypeId::char_: {
             // charout: a byte past ASCII as \ooo (PostgreSQL 15's).
@@ -509,15 +523,18 @@ int compare(const Value& a, const Value& b) noexcept
             return a.f < b.f ? -1 : a.f > b.f;
         }
         case TypeId::numeric: return compare(a.n, b.n);
-        case TypeId::oid: return a.i < b.i ? -1 : a.i > b.i;
+        case TypeId::oid: case TypeId::xid: return a.i < b.i ? -1 : a.i > b.i;
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
-        case TypeId::regprocedure:
+        case TypeId::regconfig: case TypeId::regdictionary: case TypeId::regprocedure:
             return compare_regs(a.s, b.s);
         case TypeId::array: return compare_arrays(a.s, b.s);
         case TypeId::record: return compare_records(a.s, b.s);
         case TypeId::range: return compare_ranges(a.s, b.s);
         case TypeId::multirange: return compare_multiranges(a.s, b.s);
         case TypeId::jsonb: return jsonb_compare(a.s, b.s);
+        case TypeId::tsvector: return tsearch::vector_compare(a.s, b.s);
+        case TypeId::tsquery: return tsearch::query_compare(a.s, b.s);
+        case TypeId::bit: case TypeId::varbit: return varbit::compare(a.s, b.s);
         case TypeId::bpchar: {
             const int c = rtrim_spaces(a.s).compare(rtrim_spaces(b.s));
             return c < 0 ? -1 : c > 0;
@@ -560,7 +577,7 @@ uint64_t hash(const Value& v) noexcept
         case TypeId::time:
         case TypeId::timestamp:
         case TypeId::timestamptz:
-        case TypeId::oid: return mix(uint64_t(v.i));
+        case TypeId::oid: case TypeId::xid: return mix(uint64_t(v.i));
         case TypeId::interval: return hash_interval(v.iv);
         case TypeId::array: return hash_array(v.s);
         case TypeId::record: return hash_record(v.s);
@@ -578,6 +595,7 @@ uint64_t hash(const Value& v) noexcept
             // hash (sql_bench's group, +13 instructions a call).
             if (is_reg(v.type)) [[unlikely]] return hash_reg(v.s);
             if (v.type == TypeId::jsonb) [[unlikely]] return mix(jsonb_hash(v.s));
+            if (is_tsearch(v.type)) [[unlikely]] return v.type == TypeId::tsvector ? tsearch::vector_hash(v.s) : tsearch::query_hash(v.s);
             if (v.type == TypeId::range) [[unlikely]] return mix(hash_range(v.s));
             if (v.type == TypeId::multirange) [[unlikely]] return mix(hash_multirange(v.s));
             const std::string_view s = v.type == TypeId::bpchar ? rtrim_spaces(v.s) : v.s;
@@ -768,6 +786,17 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             LOGOS_TRY(auto b, parse_bytea(text));
             return Value::of_text(t.id, pool.keep(std::move(b)));
         }
+        case TypeId::xid: {
+            // PB5: xidin (strtoul's: decimal, 0x hex, 0 octal; the low 32 bits).
+            const auto s = trim(text);
+            if (s.empty()) return invalid_input(t.id, text);
+            errno = 0;
+            const std::string z(s);
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(z.c_str(), &end, 0);
+            if (end == z.c_str() || end != z.c_str() + z.size()) return invalid_input(t.id, text);   // ('-1': its bits, strtoul's)
+            return Value::of_int(t.id, int64_t(uint32_t(v)));
+        }
         case TypeId::oid: {
             // oidin: an unsigned 32-bit number, or a negative int4 (its bits).
             const auto s = trim(text);
@@ -794,6 +823,14 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             LOGOS_TRY(auto image, jsonpath_in(text));
             return Value::of_text(t.id, pool.keep(std::move(image)));
         }
+        case TypeId::tsvector: case TypeId::tsquery: {
+            LOGOS_TRY(auto image, t.id == TypeId::tsvector ? tsearch::vector_in(text) : tsearch::query_in(text));
+            return Value::of_text(t.id, pool.keep(std::move(image)));
+        }
+        case TypeId::bit: case TypeId::varbit: {
+            LOGOS_TRY(auto image, varbit::input(text, t.id == TypeId::varbit, t.mod));
+            return Value::of_text(t.id, pool.keep(std::move(image)));
+        }
         case TypeId::uuid: {
             auto b = parse_uuid(text);
             if (!b) return invalid_input(t.id, text);
@@ -816,13 +853,28 @@ Expected<Value> parse_value(std::string_view text, SqlType t, TextPool& pool)
             return Value::of_text(t.id, pool.keep(std::move(a)));
         }
         case TypeId::regclass: case TypeId::regproc: case TypeId::regtype: case TypeId::regnamespace:
-        case TypeId::regprocedure: {
+        case TypeId::regconfig: case TypeId::regdictionary: case TypeId::regprocedure: {
             // A number only: a name is looked up in the catalog where the
             // statement runs (the binder's Fn::reg_in).
             LOGOS_TRY(auto o, parse_value(text, SqlType{TypeId::oid}, pool));
             return Value::of_text(t.id, pool.keep(make_reg(uint32_t(o.i), {})));
         }
-        case TypeId::array: return parse_array(text, t.element(), pool);
+        case TypeId::array: {
+            if (!t.is_vector()) return parse_array(text, t.element(), pool);
+            // int2vectorin's, oidvectorin's: the numbers apart by spaces.
+            ArrayBuilder b(t.elem);
+            size_t i = 0;
+            while (i < text.size()) {
+                while (i < text.size() && std::isspace(uint8_t(text[i]))) i++;
+                const size_t j = i;
+                while (i < text.size() && !std::isspace(uint8_t(text[i]))) i++;
+                if (j == i) break;
+                LOGOS_TRY(auto e, parse_value(text.substr(j, i - j), t.element(), pool));
+                b.push(e);
+            }
+            auto v = array_as_vector(std::move(b).finish());
+            return Value::of_text(TypeId::array, pool.keep(std::move(*v)));
+        }
         case TypeId::record: {
             // G3c: a composite type's text, its fields read as their types'.
             const auto fields = record_shape_fields(t.mod);
@@ -897,6 +949,13 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
         return apply_string_mod(Value::of_text(to.id, kept), to, pool, assignment);
     }
     if (is_string(from)) {
+        if ((to.id == TypeId::bit || to.id == TypeId::varbit) && to.mod >= 0) [[unlikely]] {
+            // PB5: CoerceViaIO (bit_in of any length) then the length's coercion
+            // (an explicit cast pads or truncates: ('x' || hex)::bit(64)).
+            LOGOS_TRY(auto any, parse_value(from == TypeId::bpchar ? rtrim_spaces(v.s) : v.s, SqlType{to.id}, pool));
+            LOGOS_TRY(auto image, varbit::coerce(any.s, to.id == TypeId::varbit, to.mod, !assignment));
+            return Value::of_text(to.id, pool.keep(std::move(image)));
+        }
         return parse_value(from == TypeId::bpchar ? rtrim_spaces(v.s) : v.s, to, pool);
     }
     if (from == TypeId::enum_ && to.id == TypeId::enum_) return v;   // one type's (the binder's)
@@ -923,7 +982,20 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
         return Value::of_text(TypeId::record, pool.keep(make_record(vs)));
     }
     if (to.id == TypeId::array) {
-        if (from == TypeId::array) return cast_array(v.s, to.element(), pool, assignment);
+        if (from == TypeId::array) {
+            LOGOS_TRY(auto r, cast_array(v.s, to.element(), pool, assignment));
+            const bool was = ArrayView::of(r.s) && ArrayView::of(r.s)->vector();
+            if (to.is_vector() && !was) {
+                // docs/sql-pg-dump-design.md: one dimension of no NULL, from 0.
+                auto vec = array_as_vector(r.s);
+                if (!vec) return sql_error_detail("22004", std::format("cannot cast to {}", type_name(to)), "The array must have one dimension and no NULL.");
+                r.s = pool.keep(std::move(*vec));
+            }
+            else if (!to.is_vector() && was) {
+                r.s = pool.keep(vector_as_array(r.s));
+            }
+            return r;
+        }
         return make_error(ErrorCode::INVALID_ARGUMENT, "cannot cast type {} to {} (SQLSTATE 42846)", type_name(SqlType{from}), type_name(to));
     }
     if (to.id == TypeId::oid) {
@@ -1005,11 +1077,30 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
             if (from == TypeId::boolean) return v;
             if (from == TypeId::int4) return Value::of_bool(v.i != 0);
             break;
+        case TypeId::bit:
+        case TypeId::varbit:
+            // PB3: a bit string to a length (bit(), varbit(): an explicit cast pads
+            // or truncates); int4 and int8 to bit (bitfromint4, bitfromint8). In
+            // the switch: off the other casts' paths.
+            if (is_bitstring(from)) {
+                if (to.mod < 0) return Value::of_text(to.id, v.s);
+                LOGOS_TRY(auto image, varbit::coerce(v.s, to.id == TypeId::varbit, to.mod, !assignment));
+                return Value::of_text(to.id, pool.keep(std::move(image)));
+            }
+            if (to.id == TypeId::bit && (from == TypeId::int4 || from == TypeId::int8)) {
+                LOGOS_TRY(auto image, varbit::from_int(v.i, from == TypeId::int8, to.mod));
+                return Value::of_text(to.id, pool.keep(std::move(image)));
+            }
+            break;
         case TypeId::int2:
         case TypeId::int4:
         case TypeId::int8: {
             if (is_integer(from)) {
                 LOGOS_TRY(auto x, check_range(to.id, v.i));
+                return Value::of_int(to.id, x);
+            }
+            if (from == TypeId::bit && to.id != TypeId::int2) [[unlikely]] {   // PB3: bittoint4, bittoint8
+                LOGOS_TRY(auto x, varbit::to_int(v.s, to.id == TypeId::int8));
                 return Value::of_int(to.id, x);
             }
             if (from == TypeId::boolean && to.id == TypeId::int4) return Value::of_int(to.id, v.b ? 1 : 0);
@@ -1082,6 +1173,7 @@ Expected<Value> cast(const Value& v, SqlType to, TextPool& pool, bool assignment
             break;
     }
     if ((from == TypeId::bytea || from == TypeId::json || from == TypeId::jsonb || from == TypeId::jsonpath || from == TypeId::uuid
+         || from == TypeId::tsvector || from == TypeId::tsquery
          || from == TypeId::aclitem)
         && to.id == from) {
         return v;

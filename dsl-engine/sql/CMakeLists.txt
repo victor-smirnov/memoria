@@ -56,7 +56,7 @@ set_source_files_properties(${MEMORIA_SQL_GEN_DIR}/datalog_parser.cpp ${MEMORIA_
 # PostgreSQL's regular expressions, ported (docs/sql-regex-design.md): their
 # sources include the server's headers by name, the stand-ins in lib/pg_regex.
 set(MEMORIA_SQL_PG_REGEX ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regcomp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regexec.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regerror.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regfree.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regerror.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regfree.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regexport.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regex_c.cpp)
 # The sources are C: -fpermissive takes their void* conversions, -w its warnings of them.
 # C++26 zeroes their uninitialized locals (P2795): pg_regexec's `struct vars` and
@@ -65,6 +65,26 @@ set(MEMORIA_SQL_PG_REGEX ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regcomp.cpp ${CMAKE_
 set_source_files_properties(${MEMORIA_SQL_PG_REGEX} PROPERTIES
   INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_regex
   COMPILE_OPTIONS "-fpermissive;-w;-ftrivial-auto-var-init=uninitialized")
+# pg_trgm and full text search, ported (docs/sql-fts-extensions-design.md): the
+# sources (lib/pg_port) include the server's headers by name, the stand-ins
+# there; C's semantics as the regex port's.
+set(MEMORIA_SQL_PG_PORT ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port_rt.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_trgm.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port_crc.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_tsearch.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_tsearch_port.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_ts_cache.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_tsearch_dicts.cpp ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_varbit.cpp)
+set_source_files_properties(${MEMORIA_SQL_PG_PORT} PROPERTIES
+  INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port
+  COMPILE_OPTIONS "-fpermissive;-w;-ftrivial-auto-var-init=uninitialized")
+# Snowball's stemmers (FTS2): dict_snowball.c and libstemmer's UTF-8 modules,
+# a translation unit each (their static names repeat), C as C++; their
+# snowball_runtime.h is PostgreSQL's wrapper (lib/pg_port/snowball_inc).
+file(GLOB MEMORIA_SQL_SNOWBALL CONFIGURE_DEPENDS lib/pg_port/snowball/*.c lib/pg_port/snowball/libstemmer/*.c)
+target_sources(MemoriaSql PRIVATE ${MEMORIA_SQL_SNOWBALL})
+set_source_files_properties(${MEMORIA_SQL_SNOWBALL} PROPERTIES
+  LANGUAGE CXX
+  INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port;${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port/snowball_inc/snowball;${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port/snowball_inc/snowball/libstemmer;${CMAKE_CURRENT_SOURCE_DIR}/lib/pg_port/snowball_inc"
+  COMPILE_DEFINITIONS MEMORIA_PORT=1
+  COMPILE_OPTIONS "-xc++;-fpermissive;-w;-ftrivial-auto-var-init=uninitialized")
 target_link_libraries(MemoriaSql PUBLIC MemoriaEE AppInit Stores Containers)
 # numeric power, sqrt, exp, ln in binary128 (numeric.cpp)
 target_link_libraries(MemoriaSql PRIVATE quadmath)

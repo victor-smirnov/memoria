@@ -1,0 +1,2 @@
+# p1b_partitions.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1b).
+107   # pg_partitioned_table.partattrs: an int2vector is int2[] here ({1,2}, PostgreSQL's 1 2)

@@ -17,8 +17,6 @@
 319   # the EXCLUDE table was refused (314) - D
 322   # timestamptz is shown in UTC (the test sets the time zone to -08; the engine has no zone output) - D
 389   # ALTER TYPE ... ADD ATTRIBUTE is not supported (G3c composites are made whole) - D
-391   # varbit: not a type of the engine - D
-393   # varbitrange was refused (391) - D
 408   # EXPLAIN's plan text is the engine's own - D
 409   # EXPLAIN's plan text is the engine's own - D
 410   # EXPLAIN's plan text is the engine's own - D

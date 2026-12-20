@@ -26,3 +26,60 @@ src/backend/utils/adt/numeric.c and is under the PostgreSQL License,
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group,
 Portions Copyright (c) 1994, The Regents of the University of California;
 the license's text is in the file's header.
+
+The SQL engine's trigonometric functions (pg_trig in dsl-engine/sql/lib/eval.cpp:
+sin ... atanh and the degree variants sind ... atan2d) are ported from
+PostgreSQL 19.0's src/backend/utils/adt/float.c under the PostgreSQL License,
+with the copyright notices above.
+
+The SQL engine's partitioned tables (dsl-engine/sql/lib/partition.cpp, the
+partition checks of dsl-engine/sql/lib/database.cpp, the hash functions of
+dsl-engine/sql/lib/eval.cpp) follow PostgreSQL 19.0's
+src/backend/partitioning/partbounds.c (check_new_partition_bound,
+partition_rbound_cmp, partition_range_bsearch, get_qual_for_list,
+get_qual_for_range, compute_partition_hash_value), src/common/hashfn.c
+(hash_bytes_extended, hash_bytes_uint32_extended) and
+src/include/common/hashfn.h (hash_combine64), under the PostgreSQL License,
+with the copyright notices above.
+
+The SQL engine's pg_trgm, its full text search and its port of PostgreSQL's
+code (dsl-engine/sql/lib/pg_port/, dsl-engine/sql/lib/pg_trgm.cpp,
+dsl-engine/sql/lib/pg_tsearch.cpp, dsl-engine/sql/lib/pg_tsearch_port.cpp,
+dsl-engine/sql/lib/pg_ts_cache.cpp, dsl-engine/sql/lib/ts_objects.cpp,
+dsl-engine/sql/lib/pg_tsearch_dicts.cpp, dsl-engine/sql/lib/pg_tsearch_data.cpp,
+dsl-engine/sql/lib/pg_port_rt.cpp, dsl-engine/sql/lib/pg_varbit.cpp,
+docs/sql-fts-extensions-design.md, docs/sql-pgboss-design.md) are
+PostgreSQL 19.0's contrib/pg_trgm, src/backend/utils/adt's tsvector.c,
+tsvector_parser.c, tsvector_op.c, tsquery.c, tsquery_op.c, tsquery_util.c,
+tsquery_cleanup.c, tsquery_rewrite.c, tsrank.c and varbit.c (with
+src/include/utils/varbit.h), src/backend/tsearch's
+wparser_def.c, wparser.c, ts_parse.c, ts_utils.c, dict.c, dict_simple.c,
+dict_synonym.c, dict_thesaurus.c, dict_ispell.c, spell.c, regis.c and to_tsany.c,
+the sample dictionaries of src/backend/tsearch/dicts (ispell_sample,
+hunspell_sample*, synonym_sample, thesaurus_sample),
+src/backend/commands/tsearchcmds.c's deserialize_deflist and
+buildDefItem, src/backend/commands/define.c's defGet functions, the objects
+of src/include/catalog's pg_ts_*.dat and of
+src/backend/snowball/snowball_create.pl, src/backend/snowball/dict_snowball.c,
+src/backend/nodes/list.c, src/include/tsearch (ts_type.h, ts_utils.h,
+ts_public.h, ts_cache.h, dicts/spell.h, dicts/regis.h), src/include/nodes/pg_list.h, src/include/lib
+(qunique.h, sort_template.h), src/include/common/int.h and the Unicode width
+tables of src/include/common, the CRC-32 table of
+src/backend/utils/hash/pg_crc.c and the function declarations generated from
+src/include/catalog/pg_proc.dat, compiled as C++ with stand-ins for the
+server's headers (written for Memoria after PostgreSQL's; the errcodes
+generated from its errcodes.txt). They are under the PostgreSQL License,
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group,
+Portions Copyright (c) 1994, The Regents of the University of California;
+the license's text is in pg_port/COPYRIGHT and the files' headers.
+
+The SQL engine's stemmers and stop word lists (dsl-engine/sql/lib/pg_port/
+snowball/libstemmer, snowball/stopwords, snowball_inc/snowball/libstemmer)
+are the Snowball project's (https://snowballstem.org/), as PostgreSQL 19.0
+distributes them (Snowball 3.0.0, src/backend/snowball), under Snowball's
+BSD license; its text is in dsl-engine/sql/lib/pg_port/snowball/COPYING.
+
+Some of the SQL engine's differential tests (tests/pgdiff/inputs/*_regress.sql,
+tests/pgdiff/inputs/regress_*.sql) are PostgreSQL 19.0's regression tests
+(src/test/regress/sql, contrib/pg_trgm/sql and its data), their data inlined, under
+the PostgreSQL License as above.

@@ -297,6 +297,7 @@ class OLTPReadContextImpl final: public IOLTPReadContext<ApiProfileT> {
     std::shared_ptr<OLTPReaderHub::Slot> slot_;   // before hub_ is released
     SharedPtr<StoreT> store_;
     uint64_t followed_{};
+    OLTPPoint opened_{};   // the last open's (X2)
     // P3.3, P3.4: the second level, the domain's: the thread's domain (set
     // by what bound it, msqld), else the node it runs on. A thread moved to
     // another domain takes that one's at its next open().
@@ -432,6 +433,7 @@ public:
         if (domain_bound_ && domain_key() != domain_key_) take_domain();
         const auto head = announce();
         follow(head);
+        opened_ = OLTPPoint{head.sequence, head.superblock_pos, head.file_size};
         return store_->open();
     }
 
@@ -441,12 +443,38 @@ public:
         if (domain_bound_ && domain_key() != domain_key_) take_domain();
         const auto head = announce(std::string_view(branch.data(), branch.size()));
         follow(head);
+        opened_ = OLTPPoint{head.sequence, head.superblock_pos, head.file_size};
         return store_->open();
     }
 
     void release() override
     {
         hub_->announce(*slot_, store_->in_use_sequences());
+    }
+
+    ReadOnlySnapshotPtr open_at(const OLTPPoint& point) override
+    {
+        apply_cache_bounds();
+        if (domain_bound_ && domain_key() != domain_key_) take_domain();
+        // Announced with the snapshots in use (the caller's pin keeps it
+        // until then); the freed log taken up to it if it is past the
+        // followed head.
+        auto held = store_->in_use_sequences();
+        held.push_back(point.sequence);
+        hub_->announce(*slot_, std::move(held));
+        const OLTPReaderHub::Head head{point.sequence, point.superblock_pos, point.file_size};
+        follow(head);
+        opened_ = point;
+        auto snp = store_->open();
+        if (MMA_UNLIKELY(snp->sequence_id() != point.sequence)) {
+            MEMORIA_MAKE_GENERIC_ERROR("The point at {} is sequence {}, not {}",
+                                       point.superblock_pos, snp->sequence_id(), point.sequence).do_throw();
+        }
+        return snp;
+    }
+
+    OLTPPoint opened() const override {
+        return opened_;
     }
 
     uint64_t sequence() const override {

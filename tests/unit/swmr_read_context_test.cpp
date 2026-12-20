@@ -37,6 +37,8 @@
 #include <string>
 #include <thread>
 
+#include "read_context_pin_law.hpp"
+
 using namespace memoria;
 namespace fs = std::filesystem;
 
@@ -306,5 +308,34 @@ TEST_CASE("swmr read context: branches and their misuse (RC-L2)", "[swmr][read-c
     reader2.join();
     INFO(failure);
     CHECK(failure.empty());
+    store->close();
+}
+
+TEST_CASE("swmr read context: a pinned point opened by another thread's context (X2)", "[swmr][read-context]")
+{
+    init_memoria();
+    ::setenv("MEMORIA_SWMR_CACHE_BOUND", "0", 1);
+    struct Unset {
+        ~Unset() { ::unsetenv("MEMORIA_SWMR_CACHE_BOUND"); }
+    } unset;
+    TempDir dir;
+    const U8String path = U8String((dir.path() / "store").string());
+    const CtrID id{CtrID::make_random()};
+    auto store = make_store(path, id, 32);
+    auto hub = store->reader_hub();
+    for (uint64_t seed: {1u, 2u, 3u}) {
+        CAPTURE(seed);
+        const auto failure = test::pinned_point_law(
+            hub, [&](int64_t v, bool cp) { write_version(*store, "main", id, 1000 * int64_t(seed) + v, cp); },
+            [](test::PinContext& c) { return c->open(U8StringView("main")); },
+            [&](const test::PinSnapshot& s) {
+                const int64_t v = version_of(s, id);
+                return v == 0 ? int64_t(0) : v - 1000 * int64_t(seed);
+            },
+            seed);
+        INFO(failure);
+        REQUIRE(failure.empty());
+        write_version(*store, "main", id, 1000 * int64_t(seed + 1), true);
+    }
     store->close();
 }

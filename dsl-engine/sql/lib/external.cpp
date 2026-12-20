@@ -62,7 +62,7 @@ Value value_of(lw::AnyVal a, SqlType t, TextPool& pool)
         return Value::null_of(t.id);
     }
     switch (t.id) {
-        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid:
+        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid: case TypeId::xid:
             if (auto i = o.as_i64()) return Value::of_int(t.id, *i);
             break;
         case TypeId::boolean:
@@ -105,7 +105,7 @@ Expected<lw::AnyVal> cell_of(const Value& v, SqlType t, lw::Arena& arena)
         return lw::AnyVal{};
     }
     switch (t.id) {
-        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid: return ::memoria::detail::dt_make_int(arena, v.i);
+        case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::oid: case TypeId::xid: return ::memoria::detail::dt_make_int(arena, v.i);
         case TypeId::boolean: return lw::AnyVal::pod_bool(v.b, uint8_t(lw::tc::WA_BOOL));
         case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz:
             return temporal_cell(arena, t.id, v.i);

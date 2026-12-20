@@ -33,7 +33,7 @@ Enc enc_of(TypeId t) noexcept
     switch (t) {
         case TypeId::boolean: return Enc::byte;
         case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::ubigint: case TypeId::float4: case TypeId::float8:
-        case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid:
+        case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid: case TypeId::xid:
             return Enc::word;
         case TypeId::numeric: return Enc::numeric;
         case TypeId::interval: return Enc::interval;
@@ -90,8 +90,9 @@ bool valid_array(std::string_view b) noexcept
     ArrayShape shape;
     const size_t at = read_header(b, &shape);
     if (!at) return false;
-    const auto elem = uint8_t(uint8_t(b[0]) & ~ArrayShapedBit);
-    if (elem > uint8_t(TypeId::regprocedure) || TypeId(elem) == TypeId::array) return false;
+    const auto elem = uint8_t(uint8_t(b[0]) & ArrayElemMask);
+    if (elem > uint8_t(TypeId::xid) || TypeId(elem) == TypeId::array) return false;   // xid: the last TypeId
+    if ((uint8_t(b[0]) & ArrayVectorBit) && TypeId(elem) != TypeId::int2 && TypeId(elem) != TypeId::oid) return false;
     const uint32_t n = load<uint32_t>(b.data() + at);
     if (at != 1) {
         // A shape: canonical (not P1's), its count n, within the limits.
@@ -146,10 +147,35 @@ bool valid_array(std::string_view b) noexcept
 std::optional<ArrayView> ArrayView::of(std::string_view b) noexcept
 {
     if (b.size() < Header) [[unlikely]] return std::nullopt;
-    if (!(uint8_t(b[0]) & ArrayShapedBit)) [[likely]] return ArrayView(b, TypeId(uint8_t(b[0])), load<uint32_t>(b.data() + 1), Header);
+    if (!(uint8_t(b[0]) & ArrayShapedBit)) [[likely]] {
+        return ArrayView(b, TypeId(uint8_t(b[0]) & ArrayElemMask), load<uint32_t>(b.data() + 1), Header);
+    }
     const size_t at = read_header(b, nullptr);
     if (!at) return std::nullopt;
-    return ArrayView(b, TypeId(uint8_t(b[0]) & ~ArrayShapedBit), load<uint32_t>(b.data() + at), at + 4);
+    return ArrayView(b, TypeId(uint8_t(b[0]) & ArrayElemMask), load<uint32_t>(b.data() + at), at + 4);
+}
+
+bool ArrayView::vector() const noexcept { return uint8_t(bytes_[0]) & ArrayVectorBit; }
+
+std::optional<std::string> array_as_vector(std::string_view bytes)
+{
+    auto a = ArrayView::of(bytes);
+    if (!a || (a->elem() != TypeId::int2 && a->elem() != TypeId::oid) || a->ndim() > 1) return std::nullopt;
+    for (Value v: *a) {
+        if (v.null) return std::nullopt;
+    }
+    ArrayShape s;
+    if (a->size()) s.ndim = 1, s.dims[0] = uint32_t(a->size()), s.lbs[0] = 0;
+    std::string out = reshape_array(bytes, s);
+    out[0] = char(uint8_t(out[0]) | ArrayVectorBit);
+    return out;
+}
+
+std::string vector_as_array(std::string_view bytes)
+{
+    std::string out(bytes);
+    if (!out.empty()) out[0] = char(uint8_t(out[0]) & ~ArrayVectorBit);
+    return out;
 }
 
 ArrayShape ArrayView::shape() const noexcept
@@ -667,6 +693,15 @@ std::string format_array(std::string_view bytes)
 {
     auto a = ArrayView::of(bytes);
     if (!a) return "?";
+    if (a->vector()) [[unlikely]] {
+        // int2vectorout's, oidvectorout's: the elements apart by spaces.
+        std::string r;
+        for (Value v: *a) {
+            if (!r.empty()) r += ' ';
+            r += format(v).value_or("");
+        }
+        return r;
+    }
     if (!a->shaped()) [[likely]] {
         std::string r = "{";
         bool first = true;
@@ -972,6 +1007,7 @@ uint32_t pg_array_oid(TypeId elem) noexcept
         case TypeId::float4: return 1021;
         case TypeId::float8: return 1022;
         case TypeId::oid: return 1028;
+        case TypeId::xid: return 1011;   // PB5
         case TypeId::name: return 1003;
         case TypeId::date: return 1182;
         case TypeId::time: return 1183;
@@ -985,12 +1021,18 @@ uint32_t pg_array_oid(TypeId elem) noexcept
         case TypeId::regtype: return 2211;
         case TypeId::regnamespace: return 4090;
         case TypeId::regprocedure: return 2207;
+        case TypeId::regconfig: return 3735;
+        case TypeId::regdictionary: return 3770;
         case TypeId::json: return 199;
         case TypeId::jsonb: return 3807;
         case TypeId::jsonpath: return 4073;
         case TypeId::uuid: return 2951;
+        case TypeId::tsvector: return 3643;
+        case TypeId::tsquery: return 3645;
         case TypeId::aclitem: return 1034;
         case TypeId::char_: return 1002;
+        case TypeId::bit: return 1561;
+        case TypeId::varbit: return 1563;
         default: return 0;
     }
 }
@@ -1000,7 +1042,7 @@ std::optional<TypeId> elem_of_array_oid(uint32_t oid) noexcept
     for (TypeId t: {TypeId::boolean, TypeId::bytea, TypeId::int2, TypeId::int4, TypeId::text, TypeId::bpchar, TypeId::varchar,
                     TypeId::int8, TypeId::float4, TypeId::float8, TypeId::oid, TypeId::name, TypeId::date, TypeId::time,
                     TypeId::timestamp, TypeId::timestamptz, TypeId::interval, TypeId::numeric, TypeId::regclass,
-                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace, TypeId::regprocedure, TypeId::json, TypeId::jsonb, TypeId::jsonpath, TypeId::uuid, TypeId::aclitem, TypeId::char_}) {
+                    TypeId::regproc, TypeId::regtype, TypeId::regnamespace, TypeId::regprocedure, TypeId::regconfig, TypeId::regdictionary, TypeId::json, TypeId::jsonb, TypeId::jsonpath, TypeId::tsvector, TypeId::tsquery, TypeId::uuid, TypeId::aclitem, TypeId::char_, TypeId::bit, TypeId::varbit, TypeId::xid}) {
         if (pg_array_oid(t) == oid) return t;
     }
     return std::nullopt;

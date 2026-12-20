@@ -55,6 +55,7 @@ struct RangeDesc {
     std::string mr_name;
     SqlType subtype;
     bool discrete{};           // int4range, int8range, daterange: canonical [a, b)
+    bool in_public{}, mr_in_public{};   // public's (visible_type_name)
 };
 
 // The built-in ranges' descriptions (their ids).

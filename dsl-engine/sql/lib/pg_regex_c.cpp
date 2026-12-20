@@ -6,6 +6,7 @@
 
 #include "pg_regex/postgres.h"
 #include "pg_regex/regex/regex.h"
+#include "pg_regex/regex/regexport.h"
 #include "pg_regex/utils/pg_locale.h"
 
 #include "pg_regex_raw.hpp"
@@ -157,6 +158,24 @@ void release(Regex* re) noexcept
     if (!re) return;
     pg_regfree(&re->re);
     delete re;
+}
+
+static_assert(sizeof(NfaArc) == sizeof(regex_arc_t) && ColorWhite == COLOR_WHITE && ColorRainbow == COLOR_RAINBOW);
+int nfa_states(const Regex& re) noexcept { return pg_reg_getnumstates(&re.re); }
+int nfa_initial(const Regex& re) noexcept { return pg_reg_getinitialstate(&re.re); }
+int nfa_final(const Regex& re) noexcept { return pg_reg_getfinalstate(&re.re); }
+int nfa_out_count(const Regex& re, int st) noexcept { return pg_reg_getnumoutarcs(&re.re, st); }
+void nfa_out(const Regex& re, int st, NfaArc* arcs, int n) noexcept
+{
+    pg_reg_getoutarcs(&re.re, st, reinterpret_cast<regex_arc_t*>(arcs), n);
+}
+int colors(const Regex& re) noexcept { return pg_reg_getnumcolors(&re.re); }
+bool color_is_begin(const Regex& re, int co) noexcept { return pg_reg_colorisbegin(&re.re, co); }
+bool color_is_end(const Regex& re, int co) noexcept { return pg_reg_colorisend(&re.re, co); }
+int color_char_count(const Regex& re, int co) noexcept { return pg_reg_getnumcharacters(&re.re, co); }
+void color_chars(const Regex& re, int co, char32_t* chars, int n) noexcept
+{
+    pg_reg_getcharacters(&re.re, co, reinterpret_cast<pg_wchar*>(chars), n);
 }
 
 std::string error_text(int code, const Regex* re)

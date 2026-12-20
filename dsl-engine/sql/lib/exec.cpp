@@ -24,6 +24,9 @@
 #include "external_sort.hpp"
 #include "gin.hpp"
 #include "pg_regex.hpp"
+#include "pg_trgm.hpp"
+#include "pg_tsearch.hpp"
+#include "varbit_types.hpp"
 #include <memoria/sql/range.hpp>
 #include <memoria/sql/array.hpp>
 #include <memoria/sql/record.hpp>
@@ -392,6 +395,21 @@ Expected<void> accumulate(const AggSpec& a, AggState& s, const Value& v, TextPoo
             break;
         }
         case AggFn::bool_and: s.flag = s.count == 1 ? v.b : s.flag && v.b; break;
+        case AggFn::bit_and:
+        case AggFn::bit_or:
+        case AggFn::bit_xor: {
+            // PB3: int2and, int4or, ..., bit_and, bitxor's.
+            const char op = a.fn == AggFn::bit_and ? '&' : a.fn == AggFn::bit_or ? '|' : '#';
+            if (v.type == TypeId::bit) {
+                if (s.count == 1) s.text.assign(v.s);
+                else {
+                    LOGOS_TRY(s.text, varbit::bitwise(op, s.text, v.s));
+                }
+            }
+            else if (s.count == 1) s.isum = v.i;
+            else s.isum = op == '&' ? (s.isum & v.i) : op == '|' ? (s.isum | v.i) : (s.isum ^ v.i);
+            break;
+        }
         case AggFn::bool_or: s.flag = s.count == 1 ? v.b : s.flag || v.b; break;
         case AggFn::var_samp:
         case AggFn::var_pop:
@@ -507,6 +525,12 @@ Expected<Value> result(const AggSpec& a, const AggState& s, TextPool& pool)
         case AggFn::bool_and:
         case AggFn::bool_or:
             return s.count ? Value::of_bool(s.flag) : Value::null_of(TypeId::boolean);
+        case AggFn::bit_and:
+        case AggFn::bit_or:
+        case AggFn::bit_xor:
+            if (!s.count) return Value::null_of(a.type.id);
+            if (a.type.id == TypeId::bit) return Value::of_text(TypeId::bit, s.text);   // a view into the state, as string_agg's
+            return Value::of_int(a.type.id, int64_t(s.isum));
         case AggFn::var_samp:
         case AggFn::var_pop:
         case AggFn::stddev_samp:
@@ -973,15 +997,66 @@ Expected<void> window_values(const WinSpec& ws, const Rows& kv, std::span<const 
 
 // A table read by an index (C5): the rows index_row_ids finds, in row-id
 // order as a scan would give them.
+// P1e E2: a partitioned table's leaves the conjuncts admit, each by its
+// index or its scan, in partition-bound order.
+Expected<bool> run_part_scan(const Plan& p, RowRef outer, Ctx& ctx, const Sink& sink)
+{
+    const PartRead& r = *p.part;
+    std::vector<uint32_t> at;
+    LOGOS_TRY_VOID(part_read_leaves(r, outer, ctx, at));
+    bool stopped = false;
+    auto give_row = [&](int64_t, RowRef row) -> Expected<bool> {
+        if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
+        LOGOS_TRY(bool more, give(sink, row, ctx));
+        stopped = !more;
+        return more;
+    };
+    // E4: a leaf of another column order than the scanned relation's: its
+    // rows as the relation's, the columns read its own.
+    Row conv;
+    std::vector<uint8_t> lu;
+    for (uint32_t i: at) {
+        const PartLeafRead& lf = r.leaves[i];
+        const auto m = r.tree->orders.empty() ? ColMap{} : col_map(*r.tree, lf.table->oid, r.node->oid);
+        const std::vector<uint8_t>* used = p.cols_used.get();
+        std::function<Expected<bool> (int64_t, RowRef)> conv_row;
+        if (!m.same()) [[unlikely]] {
+            if (used) {
+                lu = m.used_from(*used, lf.table->cols.size());
+                used = &lu;
+            }
+            conv_row = [&](int64_t id, RowRef row) -> Expected<bool> {
+                m.apply(row, conv);
+                return give_row(id, conv);
+            };
+        }
+        const auto& each = m.same() ? std::function<Expected<bool> (int64_t, RowRef)>(give_row) : conv_row;
+        if (lf.ix.ctr) {
+            LOGOS_TRY(auto ids, index_row_ids(*ctx.st, lf.ix.ctr, lf.ix.vals, lf.ix.lo, lf.ix.lo_strict, lf.ix.hi, lf.ix.hi_strict,
+                                              lf.ix.in_items, outer, ctx));
+            LOGOS_TRY_VOID(ctx.st->fetch(*lf.table, ids, each, used));
+        }
+        else {
+            LOGOS_TRY_VOID(ctx.st->stream(*lf.table, each, used));
+        }
+        if (stopped) return false;
+    }
+    return true;
+}
+
 Expected<bool> run_index_scan(const Plan& p, RowRef outer, Ctx& ctx, const Sink& sink)
 {
+    if (p.part) return run_part_scan(p, outer, ctx, sink);
     std::vector<int64_t> ids;
     bool stopped = false;
     if (p.gin) {
         // GIN (docs/sql-gin-design.md, G3): the query's entries' rows; with no entry
         // that restricts, every row (the table's scan).
         LOGOS_TRY(auto q, eval(*p.gin->query, outer, ctx));
-        LOGOS_TRY(auto gq, gin_query(GinOpclass(p.gin->opclass), GinStrategy(p.gin->strategy), q));
+        // R2: pg_trgm's by the session's thresholds and the database's ctype.
+        LOGOS_TRY(auto gq, GinOpclass(p.gin->opclass) == GinOpclass::trgm_ops
+                               ? trgm::gin_query(GinStrategy(p.gin->strategy), q, ctx)
+                               : gin_query(GinOpclass(p.gin->opclass), GinStrategy(p.gin->strategy), q));
         if (gq.mode == GinQuery::Mode::none) return true;
         if (gq.mode == GinQuery::Mode::scan) {
             LOGOS_TRY_VOID(ctx.st->stream(*p.table, [&](int64_t, RowRef row) -> Expected<bool> {
@@ -2521,6 +2596,38 @@ static Expected<bool> run_window(const Plan& p, Ctx& ctx, const Sink& sink,
     return true;
 }
 
+// PB1: json[b]_populate_record[set]'s and json[b]_to_record[set]'s rows of an
+// input row (out of run's loop: its code there cost the other SRFs).
+[[gnu::noinline]] static Expected<std::shared_ptr<const std::vector<std::vector<Value>>>> json_record_rows(const SrfCall& c, RowRef r, Ctx& ctx)
+{
+    std::vector<Value> ja(c.args.size());
+    for (size_t j = 0; j < c.args.size(); j++) {
+        LOGOS_TRY(ja[j], eval(*c.args[j], r, ctx));
+    }
+    std::vector<Value> base;
+    const bool has_base = (c.jrec & 4) && !ja[0].null && ja[0].type == TypeId::record;
+    if (has_base) base = record_fields(ja[0].s);
+    std::span<const RecordField> fields = record_shape_fields(c.shape);
+    std::vector<RecordField> own;
+    if ((c.jrec & 8) && has_base) {
+        // A record of no type: its own fields' names and types, the column
+        // definition list's to match (tupledesc_match).
+        own = record_value_fields(base, c.bshape);
+        LOGOS_TRY_VOID(row_shape_matched(own, fields));
+        fields = own;
+    }
+    else if (has_base && !record_shape_name(c.shape) && base.size() != fields.size()) {
+        own = record_value_fields(base, c.shape);   // a ROW(...) of another shape than the column's first
+        fields = own;
+    }
+    LOGOS_TRY(auto rows, json_populate(ja.back(), fields, has_base ? &base : nullptr, c.jrec & 2, json_record_fn_name(c.jrec & 7), ctx.pool));
+    if (c.col < 0) {
+        // The select list's: a row a record (of one field too).
+        for (auto& row: rows) row = {Value::of_text(TypeId::record, ctx.pool.keep(make_record(row)))};
+    }
+    return std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+}
+
 Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
 {
     if (p.jit) [[unlikely]] {
@@ -2530,7 +2637,7 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
         case PK::one: return sink(RowRef{});
 
         case PK::scan: {
-            if (p.index) return run_index_scan(p, RowRef{}, ctx, sink);
+            if (p.index || p.part) return run_index_scan(p, RowRef{}, ctx, sink);
             bool stopped = false;
             LOGOS_TRY_VOID(ctx.st->stream(*p.table, [&](int64_t, RowRef row) -> Expected<bool> {
                 if (ctx.due()) [[unlikely]] { LOGOS_TRY_VOID(ctx.poll_interrupt()); }
@@ -2578,6 +2685,11 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                                  [&](const Sink& to) { return run(*p.in, ctx, to); }, 0);
 
         case PK::aggregate:
+            if (p.count_rows) {
+                LOGOS_TRY(int64_t n, ctx.st->row_count(*p.in->table));
+                Row out(p.aggs.size(), Value::of_int(TypeId::int8, n));
+                return sink(out);
+            }
             return run_aggregate(p, ctx, sink, [&](const Sink& to) { return run(*p.in, ctx, to); }, 0);
 
         case PK::sort: return run_sort(p, ctx, sink, -1);
@@ -3071,6 +3183,19 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                         g.live = !g.rows->empty();
                         continue;
                     }
+                    if (c.kind == SrfCall::Kind::json_record) [[unlikely]] {
+                        // PB1: their rows made once for a FROM's columns (a NULL
+                        // base or json is the function's to take).
+                        const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::json_record && prev->args == c.args) {
+                            g.rows = gens[k - 1].rows;
+                        }
+                        else {
+                            LOGOS_TRY(g.rows, json_record_rows(c, r, ctx));
+                        }
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
                     if (c.kind == SrfCall::Kind::user) {
                         // docs/sql-functions-design.md: its rows from the session; a
                         // FROM's columns share one call.
@@ -3103,6 +3228,19 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     if (c.kind == SrfCall::Kind::none) {
                         continue;
                     }
+                    if (c.kind == SrfCall::Kind::partition) {
+                        // P1b: their rows made once for a FROM's columns.
+                        const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::partition && prev->args == c.args) {
+                            g.rows = gens[k - 1].rows;
+                        }
+                        else {
+                            LOGOS_TRY(auto rows, partition_srf_rows(c.tsrf, uint32_t(a[0].i), ctx));
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        }
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
                     if (c.kind == SrfCall::Kind::regexp_matches) {
                         pgre::CollationScope coll_scope(c.args.empty() ? uint16_t(0) : c.args[0]->type.coll);   // G15: the text's
                         LOGOS_TRY(auto rows, pgre::matches_rows(std::span<const Value>(a, c.args.size()), ctx));
@@ -3112,11 +3250,28 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                     }
                     if (c.kind == SrfCall::Kind::aclexplode) {
                         const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
-                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::aclexplode && prev->args[0] == c.args[0]) {
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::aclexplode && prev->tsrf == c.tsrf && prev->args[0] == c.args[0]) {
                             g.rows = gens[k - 1].rows;
+                        }
+                        else if (c.tsrf == 1) {   // PB5: pg_options_to_table
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(options_table_rows(a[0], ctx.pool));
                         }
                         else {
                             LOGOS_TRY(auto rows, aclexplode_rows(a[0], ctx));
+                            g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
+                        }
+                        g.live = !g.rows->empty();
+                        continue;
+                    }
+                    if (c.kind == SrfCall::Kind::tsearch) {
+                        // FTS1, FTS2: unnest(tsvector), ts_parse, ts_token_type,
+                        // ts_debug, ts_stat; their rows made once for a FROM's columns.
+                        const SrfCall* prev = k > 0 ? &p.srfs[k - 1] : nullptr;
+                        if (prev && c.col > 0 && prev->kind == SrfCall::Kind::tsearch && prev->tsrf == c.tsrf && prev->args == c.args) {
+                            g.rows = gens[k - 1].rows;
+                        }
+                        else {
+                            LOGOS_TRY(auto rows, tsearch::srf_rows(tsearch::Srf(c.tsrf), std::span<const Value>(a, c.args.size()), ctx));
                             g.rows = std::make_shared<const std::vector<std::vector<Value>>>(std::move(rows));
                         }
                         g.live = !g.rows->empty();
@@ -3210,11 +3365,14 @@ Expected<bool> run(const Plan& p, Ctx& ctx, const Sink& sink)
                             case SrfCall::Kind::none: break;
                             case SrfCall::Kind::regexp_matches:
                             case SrfCall::Kind::aclexplode:
+                            case SrfCall::Kind::tsearch:
+                            case SrfCall::Kind::partition:
                             case SrfCall::Kind::user:
+                            case SrfCall::Kind::json_record:
                             case SrfCall::Kind::json: {
                                 const auto& row = (*g.rows)[size_t(g.pos++)];
                                 if (c.col >= 0) o = row[size_t(c.col)];
-                                else if (row.size() == 1) o = row[0];
+                                else if (row.size() == 1) o = row[0];   // (json_record's: its record, json_record_rows')
                                 else {
                                     g.rec = make_record(row);
                                     o = Value::of_text(TypeId::record, g.rec);

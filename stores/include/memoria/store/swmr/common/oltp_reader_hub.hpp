@@ -214,6 +214,18 @@ public:
         });
     }
 
+    // X2 (docs/sql-fts-extensions-design.md 8): a point a snapshot reads now
+    // (its context announced it) kept from reuse and eviction while the pin
+    // lives, for a context of another thread to open (IOLTPReadContext::open_at).
+    // It follows no head: the freed log is not kept for it.
+    std::shared_ptr<Slot> pin(uint64_t sequence)
+    {
+        auto slot = add_slot(sequence);
+        slot->followed.store(NONE, std::memory_order_seq_cst);
+        announce(*slot, {sequence});
+        return slot;
+    }
+
     // The runs freed while the head was in [from, to).
     template <typename Fn>
     void for_each_freed(uint64_t from, uint64_t to, Fn&& fn) const

@@ -225,8 +225,18 @@ def connection_limit_burst(s):
         c.terminate()
     check(logs_in_soon(s.port, "lim", "lu") == {}, "a login once the sessions left")
     # ALLOW_CONNECTIONS false with a session in: it goes on; a template copied
-    # with a session in it is refused (55006).
-    y = connect(s.port, "lim", "lu")
+    # with a session in it is refused (55006). The probe's session above
+    # leaves the server a moment after its client ends it (limit 1): retried.
+    y = None
+    for _ in range(50):
+        try:
+            y = connect(s.port, "lim", "lu")
+            break
+        except PgError as e:
+            if e.fields.get("C") != "53300":
+                raise
+            time.sleep(0.05)
+    check(y is not None, "a login once the probe's session left")
     q(pg, "ALTER DATABASE lim ALLOW_CONNECTIONS false")
     check(q(y, "SELECT 2") == [["2"]], "a session in a database closed to logins goes on")
     e = error_of(pg, "CREATE DATABASE lim2 TEMPLATE lim")

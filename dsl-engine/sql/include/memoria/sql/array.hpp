@@ -97,6 +97,8 @@ public:
     ArrayShape shape() const noexcept;
     int ndim() const noexcept { return shaped() ? int(uint8_t(bytes_[1])) : n_ ? 1 : 0; }
     bool shaped() const noexcept { return start_ != 5; }
+    // docs/sql-pg-dump-design.md: an int2vector's or an oidvector's.
+    bool vector() const noexcept;
     // The elements' bytes (after the header).
     std::string_view elements() const noexcept { return bytes_.substr(start_); }
 
@@ -154,6 +156,17 @@ private:
 
 // The high bit of an array's first byte: a shape follows (G12).
 inline constexpr uint8_t ArrayShapedBit = 0x80;
+// The next bit (docs/sql-pg-dump-design.md, 2): PostgreSQL's int2vector or
+// oidvector, its text the elements apart by spaces; the rest the element's TypeId.
+inline constexpr uint8_t ArrayVectorBit = 0x40;
+inline constexpr uint8_t ArrayElemMask = 0x3f;
+
+// An array of int2 or oid as a vector: one dimension from 0, ArrayVectorBit
+// set (an empty one's too); nullopt for another array or a NULL element
+// (PostgreSQL's "array must not contain nulls").
+std::optional<std::string> array_as_vector(std::string_view bytes);
+// A vector's array without the mark (its lower bound 0 kept); another array's bytes as they are.
+std::string vector_as_array(std::string_view bytes);
 
 // An array's bytes with another shape (of the same element count), its
 // elements' bytes copied.

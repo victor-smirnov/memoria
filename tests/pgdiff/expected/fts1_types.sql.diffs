@@ -1,0 +1,2 @@
+# fts1_types.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, FTS1).
+65    # an empty tsquery's NOTICE: a literal's input runs without the statement's notices

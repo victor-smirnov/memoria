@@ -1,4 +1,3 @@
-// Copyright 2026 Victor Smirnov
 // Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,5 +28,17 @@
 namespace memoria::sql {
 
 Expected<std::vector<ast::StmtP>> parse_sql(std::string_view source);
+
+// A statement with a data-modifying CTE in its top-level WITH (PostgreSQL's
+// only place for one): WITH x AS (UPDATE ... RETURNING ...) SELECT ... writes
+// though its kind is select.
+inline bool writes_in_with(const ast::Stmt& s)
+{
+    auto dml = [](const std::vector<ast::Cte>& with) {
+        for (const auto& c: with) if (c.dml) return true;
+        return false;
+    };
+    return dml(s.with) || (s.query && dml(s.query->with));
+}
 
 }

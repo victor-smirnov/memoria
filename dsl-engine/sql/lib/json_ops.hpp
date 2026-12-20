@@ -59,6 +59,9 @@ enum class JsonFn: uint8_t {
     // 1 SCALAR, 2 ARRAY, 3 OBJECT); to_bytes(text) convert_to's of UTF8, from_bytes(bytea)
     // convert_from's
     sql_object, sql_array, parse, is_json, to_bytes, from_bytes,
+    // PB1: json[b]_populate_record(base, json) (not strict): a record of the
+    // result's shape, absent keys the base's
+    populate_record,
 };
 
 // datum_to_json: a value's JSON text, PostgreSQL's (`t` its type, a record's
@@ -120,6 +123,25 @@ Expected<Value> json_call(JsonFn fn, std::span<const Value> args, SqlType result
 enum class JsonSrf: uint8_t { each, each_text, object_keys, array_elements, array_elements_text, path_query };
 Expected<std::vector<std::vector<Value>>> json_rows(JsonSrf fn, std::span<const Value> args, TextPool& pool,
                                                    const JsonEnv& env = {});
+
+// PB1 (docs/sql-pgboss-design.md): json[b]_populate_record[set]'s and
+// json[b]_to_record[set]'s rows of the columns `fields`: `json` an object
+// (`set` false) or an array of objects; `base` the values of absent keys (a
+// populate's base row) or null; `fname` the function's name (errors).
+Expected<std::vector<std::vector<Value>>> json_populate(const Value& json, std::span<const RecordField> fields, const std::vector<Value>* base,
+                                                        bool set, std::string_view fname, TextPool& pool);
+
+// PB1: a base record's fields against a column definition list (execSRF.c's
+// tupledesc_match: 42804).
+Expected<void> row_shape_matched(std::span<const RecordField> got, std::span<const RecordField> want);
+
+// PB1: a record of no type's fields as its value has them (a column of
+// ROW(...)s of several shapes): the static shape's where they agree, else f1, f2, ...
+std::vector<RecordField> record_value_fields(std::span<const Value> values, int32_t shape);
+
+// PB1: json_to_record 0, jsonb_ +1, _recordset +2, json_populate_ +4; -1: another name.
+int json_record_fn(std::string_view name) noexcept;
+std::string_view json_record_fn_name(int code) noexcept;
 
 // PostgreSQL's name of the function a JsonSrf is for the type (errors).
 std::string_view json_srf_name(JsonSrf fn, TypeId t) noexcept;

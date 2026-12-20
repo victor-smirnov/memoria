@@ -56,6 +56,7 @@ struct ServerOptions {
     // files the databases; `db` then unused.
     std::string data;
     sql::StoreKind store{sql::StoreKind::oltp};        // a new file's
+    std::string locale{"C.UTF-8"};                     // L1: a new database's ("C" or "C.UTF-8")
     std::chrono::seconds history_retention{7 * 24 * 3600};   // a swmr database's points (BR3)
     std::map<std::string, pgwire::ScramVerifier> users;   // none: trust
     std::shared_ptr<http::TlsContext> tls;             // none: SSLRequest answered 'N'
@@ -94,11 +95,7 @@ struct Hosted {
     std::shared_ptr<sql::Database> db;                 // the server's session of it (its core)
     int home{};                                        // its writer's thread
     uint32_t oid{};                                    // pg_database.oid (D2)
-    bool shared{};                                     // an OLTP or SWMR store (P0): no transaction lock
-    // The memory store's transaction lock (its home thread's).
-    fibers::mutex mutex;
-    fibers::condition_variable cv;
-    Session* owner{};
+    bool shared{};                                     // an OLTP or SWMR store (P0): its sessions on any thread
     bool dirty{};                                      // changes since the last checkpoint
     std::chrono::steady_clock::time_point last_checkpoint{std::chrono::steady_clock::now()};
     // Under Server::dbs_mutex_: its sessions' process IDs; dropped or
@@ -209,25 +206,20 @@ private:
     void set_hooks(const std::shared_ptr<Hosted>& h);
     std::string file_of(std::string_view name) const;
     // CREATE, DROP, ALTER DATABASE (ServerHooks; D3), from a session of `from`.
-    Expected<void> create_database(const Hosted& from, int32_t pid, const std::string& name, const std::string& templ);
+    Expected<void> create_database(const Hosted& from, int32_t pid, const std::string& name, const std::string& templ,
+                                   const std::string& locale);
     Expected<bool> drop_database(const Hosted& from, int32_t pid, const std::string& name, bool force);
     Expected<void> rename_database(const Hosted& from, const std::string& name, const std::string& target);
     std::vector<sql::Database::DatabaseRow> database_rows() const;
     // The other sessions of `h` (under dbs_mutex_): 55006's detail.
     static std::string others_detail(size_t n);
 
-    // The waiters of h's transaction lock woken, on its home thread (its
-    // fibers' primitives are that thread's scheduler's; A-R1: a cancel's
-    // and the stop's wakes from other threads aborted msqld). None with the
-    // OLTP store: nothing waits for its lock.
-    void wake(const std::shared_ptr<Hosted>& h);
     void wait_others(const std::string& name, int32_t pid);
 
-    // The transaction lock: waits while another session holds it.
-    // ErrorCode as 55P03 at the timeout, 57014 when the waiter is canceled.
+    // A session's transaction marked (CC8: nothing taken; a writer is
+    // waited for in the store); 57P01 when the server stops.
     Expected<void> acquire(Session& s);
     void release(Session& s);
-    void release_owner(Session& s);
     void cancel(int32_t pid, int32_t key);
     void cancel_here(int cpu, int32_t pid, int32_t key);
     // pg_cancel_backend, pg_terminate_backend (P-R10): false: no session `pid`.

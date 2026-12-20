@@ -15,8 +15,9 @@
 // msqld: a Memoria SQL database served over PostgreSQL's protocol
 // (docs/msql-design.md, M3).
 //
-//   msqld [--db FILE | --data DIR] [--store oltp|memory] [--listen HOST:PORT] [--passwords FILE]
+//   msqld [--db FILE | --data DIR] [--store oltp|memory] [--locale C.UTF-8|C] [--listen HOST:PORT] [--passwords FILE]
 //         [--tls-cert FILE --tls-key FILE] [--lock-timeout MS] [--checkpoint-interval S] [--temp-dir DIR]
+//         [--tsearch-data DIR]
 //   msqld --make-verifier        a password from stdin -> its SCRAM verifier
 //
 // It prints "msqld: listening on HOST:PORT" when it takes connections (PORT 0:
@@ -165,6 +166,15 @@ int serve()
         }
         (void)sql::Database::remove_dead_session_files(tmp.empty() ? sql::Database::temp_dir() : tmp);
     }
+    // FTS3b: text search dictionaries' files (docs/sql-fts-extensions-design.md).
+    if (opts.count("tsearch-data")) {
+        const std::string dir = opts["tsearch-data"].as<std::string>();
+        if (!std::filesystem::is_directory(dir)) {
+            std::cerr << "msqld: --tsearch-data " << dir << " is not a directory\n";
+            return 2;
+        }
+        sql::Database::set_tsearch_data(dir);
+    }
 
     std::string listen = opts["listen"].as<std::string>();
     const auto colon = listen.rfind(':');
@@ -218,6 +228,17 @@ int serve()
         return 2;
     }
     so.store = store == "oltp" ? sql::StoreKind::oltp : store == "swmr" ? sql::StoreKind::swmr : sql::StoreKind::memory;
+    {
+        std::string lc = opts["locale"].as<std::string>();
+        std::string low = lc;
+        for (char& c: low) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (low == "c" || low == "posix") so.locale = "C";
+        else if (low == "c.utf8" || low == "c.utf-8") so.locale = "C.UTF-8";
+        else {
+            std::cerr << "msqld: --locale C.UTF-8 or C, not " << lc << "\n";
+            return 2;
+        }
+    }
     // A store of branches' history (docs/sql-branches-design.md, BR3).
     so.history_retention = std::chrono::seconds(opts["history-retention"].as<int64_t>());
     if (so.history_retention.count() < 0) {
@@ -441,6 +462,9 @@ int main(int argc, char** argv)
         ("store", boost::program_options::value<std::string>()->default_value("oltp"),
          "a new database file's store (CREATE DATABASE's too): oltp (each commit durable), swmr (oltp's and branches and history: "
          "docs/sql-branches-design.md) or memory (written at checkpoints)")
+        ("locale", boost::program_options::value<std::string>()->default_value("C.UTF-8"),
+         "a new database's locale (docs/sql-fts-extensions-design.md, L1): C.UTF-8 (Unicode's character classes and case) or C "
+         "(ASCII's); the order is code points' either way")
         ("history-retention", boost::program_options::value<int64_t>()->default_value(7 * 24 * 3600),
          "seconds a swmr database keeps each commit as a point of its history (0: none)")
         ("listen", boost::program_options::value<std::string>()->default_value("127.0.0.1:5433"), "HOST:PORT (IPv4; port 0: a free one)")
@@ -459,6 +483,9 @@ int main(int argc, char** argv)
         ("no-sync", "no fdatasync and FUA writes: a commit is not durable (PostgreSQL's fsync = off); for measurements")
         ("lock-timeout", boost::program_options::value<int64_t>()->default_value(30000), "ms a statement waits for another session's transaction (a session's lock_timeout overrides)")
         ("checkpoint-interval", boost::program_options::value<int64_t>()->default_value(60), "s between writes of a changed database file")
+        ("tsearch-data", boost::program_options::value<std::string>(),
+         "text search dictionaries' files (NAME.dict, .affix, .syn, .ths, .stop: PostgreSQL's share/tsearch_data), read before "
+         "the built-in ones (Snowball's stop words, PostgreSQL's samples)")
         ("temp-dir", boost::program_options::value<std::string>(),
          "the sessions' stores' and spill files' directory (temporary tables, sorts past work_mem); none: TMPDIR, else /tmp")
         ("statement-slice", boost::program_options::value<int64_t>()->default_value(500),

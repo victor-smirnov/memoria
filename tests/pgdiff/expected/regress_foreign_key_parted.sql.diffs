@@ -1,0 +1,14 @@
+# regress_foreign_key_parted.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1c4).
+39    # a foreign key's RI triggers are not pg_trigger's rows
+43    # a foreign key's RI triggers are not pg_trigger's rows
+170   # a partition of another column order: psql lists the root's (E4)
+177   # a partition of another column order: psql lists the root's (E4)
+182   # a partition of another column order: psql lists the root's (E4)
+225   # PostgreSQL's error is incidental (its test says so): a table referenced by the key attached under it, 0A000 here
+313   # DROP SCHEMA of several: a NOTICE for each (PostgreSQL: one of them all)
+422   # pg_describe_object not built
+653   # constraint triggers not built (F5)
+654   # constraint triggers not built (F5)
+655   # constraint triggers not built (F5)
+656   # constraint triggers not built (F5)
+657   # constraint triggers not built (F5)

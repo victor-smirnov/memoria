@@ -45,7 +45,7 @@ Kind kind_of(TypeId t) noexcept
         case TypeId::time:
         case TypeId::timestamp:
         case TypeId::timestamptz:
-        case TypeId::oid: return Kind::integer;
+        case TypeId::oid: case TypeId::xid: return Kind::integer;
         case TypeId::float4:
         case TypeId::float8: return Kind::real;
         case TypeId::numeric:
@@ -143,6 +143,8 @@ RowLayout::RowLayout(std::span<const SqlType> t): types(t.begin(), t.end()), non
         bytes_order.push_back(k == Kind::string && ty.id != TypeId::bpchar && ty.id != TypeId::array &&
                               ty.id != TypeId::record && ty.id != TypeId::jsonb && !is_reg(ty.id) &&
                               ty.id != TypeId::range && ty.id != TypeId::multirange &&
+                              ty.id != TypeId::tsvector && ty.id != TypeId::tsquery &&   // FTS1: their keys' order
+                              !is_bitstring(ty.id) &&                                     // PB3: bitcmp's
                               (ty.coll == 0 || ty.coll == CollIndeterminate || collation_desc(ty.coll).bytes_order()));
         slot.push_back(at);
         at += k == Kind::numeric ? 3 : 1;

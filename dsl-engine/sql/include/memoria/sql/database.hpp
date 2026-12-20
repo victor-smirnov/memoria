@@ -227,6 +227,9 @@ public:
     // A SELECT that calls nextval or setval: it writes the snapshot (a
     // server runs it on the database's thread; docs/sql-sequences-design.md, W).
     bool writes_sequences() const;
+    // A statement with a data-modifying CTE (WITH x AS (UPDATE ...) SELECT ...):
+    // it writes, whatever its kind (a server runs it on the database's thread).
+    bool writes_in_with() const;
 
     // COPY ... FROM STDIN | TO STDOUT (docs/sql-copy-design.md): its streams,
     // given before its step; its direction, its format binary or not, its
@@ -434,8 +437,10 @@ public:
         // one (pg_database lists it; CREATE, DROP, ALTER DATABASE: 0A000).
         // Every database the server serves, this one too.
         std::function<std::vector<DatabaseRow>()> databases;
-        // CREATE DATABASE: an empty database, or a copy of `templ`'s last commit.
-        std::function<Expected<void>(int32_t pid, const std::string& name, const std::string& templ)> create_database;
+        // CREATE DATABASE: an empty database, or a copy of `templ`'s last commit;
+        // `locale` (L1) "C" or "C.UTF-8", empty: the template's, or the server's default.
+        std::function<Expected<void>(int32_t pid, const std::string& name, const std::string& templ, const std::string& locale)>
+            create_database;
         // DROP DATABASE: false when there is none of that name; `force`: its
         // sessions ended first (WITH (FORCE)).
         std::function<Expected<bool>(int32_t pid, const std::string& name, bool force)> drop_database;
@@ -471,6 +476,12 @@ public:
     std::string name() const;
     uint32_t database_oid() const;
     Expected<void> set_database_oid(uint32_t oid);
+    // L1 (docs/sql-fts-extensions-design.md): the database's locale, "C" (ASCII's
+    // classes and case, a new database's here) or "C.UTF-8" (PostgreSQL's
+    // builtin: Unicode's classes and simple case mappings; the same order);
+    // set outside a transaction, written to its store.
+    std::string locale() const;
+    Expected<void> set_locale(std::string_view locale);
 
     // CL3 (docs/msqld-cluster-design.md, C2, C3): a cluster's system database
     // (an OLTP store at `path`, made when there is none): the roles of the
@@ -523,6 +534,14 @@ public:
     // The store changed since its file was written (a memory store's commits
     // since its last checkpoint; S-R14: a SELECT nextval commits too).
     bool dirty() const;
+    // CC8 (docs/msqld-concurrency-design.md): the store's sessions are fibers
+    // of one thread (a server's memory store, at its home): they wait for a
+    // branch's writer as fibers, as an OLTP store's do. Set before a session
+    // writes; a durable store's sessions wait so already.
+    void set_fiber_sessions();
+    // A session holds or waits for a branch's writer (a memory store's image
+    // is written when none does: CC8).
+    bool writing() const;
     // The calling thread's read contexts: release lets the writer reuse the
     // blocks of heads no session of the thread reads (an idle thread's
     // call); close closes them (before the thread's runtime ends; a thread's
@@ -616,6 +635,11 @@ public:
     static void set_temp_dir(std::string dir);
     static std::string temp_dir();
     static size_t remove_dead_session_files(const std::string& dir);
+    // FTS3b (docs/sql-fts-extensions-design.md): the directory a text search
+    // dictionary's files (DictFile, AffFile, Synonyms, StopWords: NAME.dict,
+    // .affix, .syn, .ths, .stop) are read from before the built-in ones
+    // (msqld's --tsearch-data; none by default), set before the sessions run.
+    static void set_tsearch_data(std::string dir);
     // A server's implicit transaction block of statements run without its
     // transaction lock (a Query's or an extended batch's settings-only statements):
     // SET LOCAL and set_config(..., true) last to its end, as PostgreSQL's

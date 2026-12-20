@@ -144,7 +144,7 @@ def against_msqld():
                     "\\c nope\nSELECT current_database();\n\\c postgres tester\nSELECT current_database(), current_user;\n")
         r = msql("-h", "127.0.0.1", "-p", s.port, "-U", "tester", "-d", "postgres", "-A", "-t", "-q", "-f", script)
         # The databases' owner: the cluster's bootstrap superuser (CL4).
-        check(r.stdout == "app|postgres|UTF8|C|C\npostgres|postgres|UTF8|C|C\napp\napp\napp\npostgres|tester\n"
+        check(r.stdout == "app|postgres|UTF8|C.UTF-8|C.UTF-8\npostgres|postgres|UTF8|C.UTF-8|C.UTF-8\napp\napp\napp\npostgres|tester\n"
               and 'database "nope" does not exist' in r.stderr and "Previous connection kept" in r.stdout + r.stderr,
               "\\l and \\c DBNAME: %r %r" % (r.stdout, r.stderr))
         # A-R6: names with a '.', a space, quotes, as psql's \c reads them

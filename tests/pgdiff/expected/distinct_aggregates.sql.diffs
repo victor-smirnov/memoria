@@ -6,7 +6,5 @@
 38
 # WITHIN GROUP, bit_or: not supported
 23
-24
 51
-52
 # array_agg of arrays: refused with Memoria's message

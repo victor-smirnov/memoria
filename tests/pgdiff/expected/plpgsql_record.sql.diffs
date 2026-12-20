@@ -20,31 +20,10 @@
 37    # differs: select getq1(row(1,2));
 46    # composite types and domains: not in the engine
 47    # differs: do $$
-50    # RETURNS record with a column definition list (F1 open)
-51    # differs: select returnsrecord(42);
-52    # differs: select * from returnsrecord(42) as r(x int, y int);
-53    # differs: select * from returnsrecord(42) as r(x int, y int, z int);
-54    # differs: select * from returnsrecord(42) as r(x int, y bigint);
-55    # RETURNS record with a column definition list (F1 open)
-56    # differs: select returnsrecord(42);
-57    # differs: select * from returnsrecord(42) as r(x int, y int);
-58    # differs: select * from returnsrecord(42) as r(x int, y int, z int);
-59    # differs: select * from returnsrecord(42) as r(x int, y bigint);
-62    # RETURNS record with a column definition list (F1 open)
-63    # differs: select returnsrecord(42);
-64    # differs: select * from returnsrecord(42) as r(x int, y int);
-65    # differs: select * from returnsrecord(42) as r(x int, y int, z int);
-66    # differs: select * from returnsrecord(42) as r(x int, y bigint);
-67    # RETURNS record with a column definition list (F1 open)
-68    # differs: select returnsrecord(42);
-69    # differs: select * from returnsrecord(42) as r(x int, y int);
-70    # differs: select * from returnsrecord(42) as r(x int, y int, z int);
-71    # differs: select * from returnsrecord(42) as r(x int, y bigint);
 76    # composite types and domains: not in the engine
 78    # composite types and domains: not in the engine
 82    # differs: select getf2(row(1,2));
 84    # composite types and domains: not in the engine
-87    # composite types and domains: not in the engine
 89    # differs: select returnssetofholes();
 91    # differs: select returnssetofholes();
 102   # composite types and domains: not in the engine
@@ -55,8 +34,6 @@
 125   # debug_discard_caches: not a setting here
 127   # composite types and domains: not in the engine
 129   # debug_discard_caches: not a setting here
-134   # differs: drop schema recmut2 cascade;
-135   # differs: drop schema recmut1 cascade;
 137   # differs: do $$
 140   # differs: do $$
 143   # differs: do $$

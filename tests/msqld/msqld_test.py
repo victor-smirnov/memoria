@@ -1233,7 +1233,7 @@ def review_q38(port):
     res, err = c.query("SELECT count(*) FROM q38")
     check(rows_of(res) == [["5"]], "the failed batch undone: %s" % rows_of(res))
     # A view's and a catalog's DML: not "does not exist".
-    c.query("CREATE VIEW q38v AS SELECT * FROM q38")
+    c.query("CREATE VIEW q38v AS SELECT DISTINCT * FROM q38")   # not automatically updatable (P1a)
     for q, code in [("INSERT INTO q38v VALUES (1)", "55000"), ("UPDATE q38v SET id = 1", "55000"), ("DELETE FROM q38v", "55000"),
                     ("TRUNCATE q38v", "42809"), ("DELETE FROM pg_class WHERE false", "42501"), ("TRUNCATE pg_class", "42501")]:
         res, err = c.query(q)
@@ -1922,6 +1922,47 @@ def readers_beside_writers(db):
         s.stop()
 
 
+def writing_ctes_beside(db):
+    """P3.2: a SELECT whose WITH has a data-modifying CTE writes (pg-boss's
+    complete: WITH results AS (UPDATE ... RETURNING id) SELECT count(*) FROM
+    results). From a session of any thread it runs on the database's thread,
+    by Query and by Parse/Bind/Execute; it was refused on the others (0A000,
+    "a statement that writes runs on the database's own thread")."""
+    if os.path.exists(db):
+        os.remove(db)
+    threads = [] if "--threads" in os.environ.get("MSQLD_ARGS", "") else ["--threads", "4"]
+    s = Server("--db", db, *threads)
+    try:
+        c = Client(s.port)
+        c.query("CREATE TABLE wc(k int PRIMARY KEY, v int)")
+        c.query("INSERT INTO wc VALUES (1, 0), (2, 0)")
+        # Sessions on every thread (they are spread over them).
+        clients = [Client(s.port) for _ in range(8)]
+        errors = []
+        for i, r in enumerate(clients):
+            res, err = r.query("WITH u AS (UPDATE wc SET v = v + 1 WHERE k = ANY('{1,2}'::int[]) RETURNING k) SELECT count(*) FROM u")
+            if err is not None or rows_of(res) != [["2"]]:
+                errors.append("query %d: %s %s" % (i, res, err and err.fields))
+            r.parse("WITH d AS (DELETE FROM wc WHERE k = $1 RETURNING k), i AS (INSERT INTO wc VALUES ($1, $2) RETURNING k) "
+                    "SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM i)", types=(23, 23))
+            r.bind([100 + i, i])
+            r.execute()
+            res, err = r.sync()
+            got = [x[1] for x in res if x[1]]
+            if err is not None or not got or [v.decode() for v in got[0][0]] != ["0", "1"]:
+                errors.append("execute %d: %s %s" % (i, res, err and err.fields))
+        check(not errors, "writing CTEs from every thread: %s" % errors[:3])
+        res, err = c.query("SELECT v FROM wc WHERE k <= 2 ORDER BY k")
+        check(rows_of(res) == [["8"], ["8"]], "writing CTEs: the updates: %s" % rows_of(res))
+        res, err = c.query("SELECT count(*) FROM wc WHERE k >= 100")
+        check(rows_of(res) == [["8"]], "writing CTEs: the inserts: %s" % rows_of(res))
+        for r in clients:
+            r.terminate()
+        c.terminate()
+    finally:
+        s.stop()
+
+
 def domains(db):
     """P3.4 (docs/msqld-parallelism-design.md): the threads on the domains
     given, msql_domains lists them with their caches, msql_set_domains
@@ -1960,7 +2001,8 @@ def domains(db):
         res, err = c.query("SELECT count(*), sum(threads) FROM msql_domains")
         check(rows_of(res) == [["1", "4"]], "msql_domains after a change: %s" % rows_of(res))
         for r in readers:
-            res, err = r.query("SELECT count(*) FROM d")
+            # (count(v) reads the rows: count(*) is the table's size)
+            res, err = r.query("SELECT count(v) FROM d")
             check(err is None and rows_of(res) == [["2000"]], "a read after a change of the domains: %s %s" % (rows_of(res), err and err.fields))
         res, err = c.query("SELECT domain, cache_bytes FROM msql_domains")
         check(err is None and rows_of(res)[0][1] is not None and int(rows_of(res)[0][1]) > 0,
@@ -3690,6 +3732,7 @@ def main():
     oltp_durable(os.path.join(WORK, "oltp.db"))
     oltp_no_sync(os.path.join(WORK, "ons.db"))
     readers_beside_writers(os.path.join(WORK, "rw.db"))
+    writing_ctes_beside(os.path.join(WORK, "wc.db"))
     domains(os.path.join(WORK, "dom.db"))
     workers(os.path.join(WORK, "wk.db"))
     rebalancing(os.path.join(WORK, "rb.db"))

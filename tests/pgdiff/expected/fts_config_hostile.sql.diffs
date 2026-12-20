@@ -1,0 +1,5 @@
+# fts_config_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R3).
+41    # a missing file's path: the engine's built-in share/tsearch_data/, not an installation's - D
+48    # a missing file's path: the engine's built-in share/tsearch_data/, not an installation's - D
+70    # the configuration's OID in the unique key's DETAIL - D
+101    # DROP SCHEMA ... CASCADE of a configuration an expression names: refused (docs/sql-fts-extensions-design.md, FTS3a) - D

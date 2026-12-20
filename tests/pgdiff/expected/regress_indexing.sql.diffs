@@ -1,0 +1,68 @@
+# regress_indexing.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1c2).
+98   # a hash index shown as btree; psql's \d of index keys: pg_get_indexdef(oid, 0, true)'s pretty form not built
+130  # psql's \d of index keys: pg_get_indexdef(oid, 0, true)'s pretty form not built
+133  # psql's \d of index keys: pg_get_indexdef(oid, 0, true)'s pretty form not built
+157  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+158  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+161  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+163  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+164  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+165  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+175  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+176  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+177  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+178  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+180  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+181  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+182  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+329  # pg_attribute's attnums of a partition are the root's (E4), no dropped columns shown
+341  # pg_attribute's attnums of a partition are the root's (E4), no dropped columns shown
+357  # EXCLUDE constraints not built
+358  # EXCLUDE constraints not built
+359  # EXCLUDE constraints not built
+360  # EXCLUDE constraints not built
+361  # EXCLUDE constraints not built
+362  # EXCLUDE constraints not built
+363  # EXCLUDE constraints not built
+364  # EXCLUDE constraints not built
+365  # EXCLUDE constraints not built
+366  # EXCLUDE constraints not built
+367  # EXCLUDE constraints not built
+368  # EXCLUDE constraints not built
+369  # EXCLUDE constraints not built
+385  # EXCLUDE constraints not built
+388  # EXCLUDE constraints not built
+391  # EXCLUDE constraints not built
+394  # EXCLUDE constraints not built
+397  # EXCLUDE constraints not built
+400  # EXCLUDE constraints not built
+403  # EXCLUDE constraints not built
+406  # EXCLUDE constraints not built
+415  # pg_attribute's attnums of a partition of another column order are the root's (E4)
+504  # brin and spgist not built
+505  # brin and spgist not built
+506  # brin and spgist not built
+507  # brin and spgist not built
+508  # brin and spgist not built
+509  # brin and spgist not built
+511  # EXPLAIN's plan of a partitioned table of one partition (an Append kept)
+606  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+607  # a failed CREATE INDEX CONCURRENTLY leaves no invalid index here (the plain build, rolled back); REINDEX CONCURRENTLY not built
+615  # REPLICA IDENTITY not built
+616  # REPLICA IDENTITY not built
+617  # REPLICA IDENTITY not built
+618  # REPLICA IDENTITY not built
+619  # REPLICA IDENTITY not built
+620  # REPLICA IDENTITY not built
+621  # REPLICA IDENTITY not built
+622  # REPLICA IDENTITY not built
+623  # REPLICA IDENTITY not built
+624  # REPLICA IDENTITY not built
+639  # an index over a whole-row function call of a SQL function not built
+641  # an index over a whole-row function call of a SQL function not built
+647  # EXCLUDE constraints not built
+648  # EXCLUDE constraints not built
+649  # EXCLUDE constraints not built
+650  # EXCLUDE constraints not built
+651  # EXCLUDE constraints not built
+652  # EXCLUDE constraints not built

@@ -30,6 +30,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <format>
 
 namespace memoria::sql {
@@ -626,6 +627,7 @@ private:
             const auto schema = ident(get(n, T::SCHEMA));
             if (schema != "pg_catalog") t.name = schema + "." + t.name;
         }
+        if (!get(n, T::OP).is_null()) t.name += " varying";   // PB3: bit varying
         AnyVal tz = get(n, T::TZ);
         if (!tz.is_null() && lower(text_of(get(tz, T::OP))) == "with") {
             t.name += " with time zone";
@@ -793,6 +795,11 @@ private:
         case T::LIT_DEC: return literal(Lit::decimal, p, std::string(text_of(get(n, T::VALUE))));
         case T::LIT_STR: {
             return literal(Lit::string, p, str_value(n));
+        }
+        case T::LIT_BIT: {
+            // PB3: B'0101', X'1F' as bit_in's input ("b0101", "x1F").
+            const auto t = text_of(get(n, T::VALUE));
+            return literal(Lit::bitstr, p, std::string(1, char(std::tolower(static_cast<unsigned char>(t[0])))) + std::string(t.substr(2, t.size() - 3)));
         }
         case T::LIT_NULL: return literal(Lit::null, p, "NULL");
         case T::DEFAULT_EXPR: return node(EK::default_, p);
@@ -1337,6 +1344,13 @@ private:
             // as strpos(s, a).
             const auto kw = lower(text_of(get(tail, T::OP)));
             auto a = expr(get(tail, T::LHS));
+            if (kw == "placing" && name == "overlay" && args.size() == 1) {
+                // PB3: overlay(s, r, a[, b]).
+                args.push_back(std::move(a));
+                args.push_back(expr(get(tail, T::RHS)));
+                if (has(tail, T::VALUE)) args.push_back(expr(get(tail, T::VALUE)));
+                return func("overlay", p, std::move(args));
+            }
             if (kw == "in" && name == "position" && args.size() == 1) {
                 return func("position", p, {std::move(a), std::move(args[0])});   // PostgreSQL's position(text, text): strpos
             }
@@ -1561,8 +1575,22 @@ private:
     void alias(TableRef& t, AnyVal a)
     {
         if (a.is_null()) return;
-        t.alias = ident(get(a, T::NAME));
+        if (has(a, T::NAME)) t.alias = ident(get(a, T::NAME));
         t.col_aliases = names(get(a, T::COLS));
+        if (has(a, T::ITEMS)) {
+            t.has_col_defs = true;
+            for (AnyVal c: items_of(get(a, T::ITEMS))) {
+                if (!t.col_defs_pos) t.col_defs_pos = pos(c);
+                TableRef::ColDef d;
+                d.name = ident(get(c, T::NAME));
+                d.type = type(get(c, T::TYPE));
+                if (has(c, T::RHS)) {
+                    d.type.collation = collation_text(get(get(c, T::RHS), T::NAME));
+                    d.type.coll_pos = pos(get(c, T::RHS));
+                }
+                t.col_defs.push_back(std::move(d));
+            }
+        }
     }
 
     TableRefP table(AnyVal n)
@@ -1611,6 +1639,7 @@ private:
                 t->args = call_args(get(get(n, T::ARGS), T::ARGS), t->arg_names, t->arg_name_pos, t->variadic);
             }
             t->ordinality = has(n, T::OP);
+            t->only = has(n, T::KIND);   // P1b
             alias(*t, get(n, T::ALIAS));
             return t;
         }
@@ -1759,6 +1788,14 @@ private:
     {
         Stmt* s = &st;
         switch (code_of(a)) {
+            case T::ALTER_PARTITION: {
+                // P1d (E3): ATTACH PARTITION name FOR VALUES ... | DETACH PARTITION name [CONCURRENTLY | FINALIZE].
+                s->alter_op = lower(text_of(get(a, T::OP)));
+                std::tie(s->part_child_schema, s->part_child) = qname(get(a, T::NAME));
+                if (has(a, T::VALUE)) s->part_bound = part_bound(get(a, T::VALUE));
+                if (has(a, T::KIND)) s->part_detach = lower(text_of(get(a, T::KIND)));
+                break;
+            }
             case T::ADD_COLUMN: {
                 s->alter_op = "add";
                 s->column_if = has(a, T::IF_EXISTS);
@@ -1766,6 +1803,7 @@ private:
                 s->columns.push_back(column(cs, get(a, T::VALUE), s->name));
                 s->unique_keys = std::move(cs.keys);
                 s->key_names = std::move(cs.key_names);
+                s->key_includes = std::move(cs.includes);
                 s->checks = std::move(cs.checks);
                 s->has_pk = cs.has_pk;
                 s->fkeys = std::move(cs.fkeys);
@@ -1788,6 +1826,7 @@ private:
                 }
                 s->unique_keys = std::move(cs.keys);
                 s->key_names = std::move(cs.key_names);
+                s->key_includes = std::move(cs.includes);
                 s->checks = std::move(cs.checks);
                 s->has_pk = cs.has_pk;
                 s->fkeys = std::move(cs.fkeys);
@@ -1868,6 +1907,7 @@ private:
                 // G2: the new type in a column's definition (columns[0]).
                 s->alter_op = "type";
                 s->column = ident(get(a, T::NAME));
+                s->column_pos = pos(get(a, T::NAME));
                 ColumnDef c;
                 c.name = s->column;
                 c.type = type(get(a, T::TYPE));
@@ -1968,11 +2008,35 @@ private:
             auto s = make(SK::maintenance, n);
             s->object_kind = lower(text_of(get(n, T::OP)));
             if (s->object_kind == "analyse") s->object_kind = "analyze";
+            if (s->object_kind == "reindex") {
+                // PB5: CONCURRENTLY, as a word or an option (its Boolean value);
+                // VERBOSE and TABLESPACE taken, another option 42601 at its place
+                // (values' "!name", reloptions_pos).
+                s->target = lower(text_of(get(n, T::VALUE)));
+                s->concurrently = has(n, T::KIND);
+                for (AnyVal o: items_of(get(n, T::ITEMS))) {
+                    const std::string name = lower(text_of(get(o, T::NAME)));
+                    std::string v = has(o, T::VALUE) ? lower(text_of(get(o, T::VALUE))) : "true";
+                    if (v.size() >= 2 && v.front() == '\'') v = lower(string_value(v));
+                    if (name == "concurrently") {
+                        if (v == "true" || v == "on" || v == "1") s->concurrently = true;
+                        else if (v == "false" || v == "off" || v == "0") s->concurrently = false;
+                        else if (s->values.empty()) {
+                            s->values.push_back("!" + name + "=" + v);
+                            s->reloptions_pos = pos(o);
+                        }
+                    }
+                    else if (name != "verbose" && name != "tablespace" && s->values.empty()) {
+                        s->values.push_back("!" + name);
+                        s->reloptions_pos = pos(o);
+                    }
+                }
+            }
             if (has(n, T::NAME)) {
                 // REINDEX TABLE | INDEX name: the relation; SCHEMA, DATABASE, SYSTEM: not one.
                 const auto k = lower(text_of(get(n, T::VALUE)));
                 s->target = k;
-                if (k == "schema") s->name = ident(get(n, T::NAME));
+                if (k == "schema" || k == "database" || k == "system") s->name = ident(get(n, T::NAME));
                 if (k == "table" || k == "index") {
                     auto [sch, nm] = qname(get(n, T::NAME));
                     s->schemas.push_back(std::move(sch));
@@ -1996,6 +2060,11 @@ private:
         }
         case T::SET_TRANSACTION: {
             auto s = make(SK::set_transaction, n);
+            if (has(n, T::VALUE)) {   // X2: SET TRANSACTION SNAPSHOT 'id'
+                s->object_kind = "snapshot";
+                s->target = str_value(get(n, T::VALUE));
+                return s;
+            }
             s->or_replace = has(n, T::OP);
             s->values = txn_modes(get(n, T::ITEMS));
             return s;
@@ -2004,6 +2073,8 @@ private:
         case T::CREATE_INDEX: {
             auto s = make(SK::create_index, n);
             s->unique = has(n, T::UNIQUE);
+            s->only = has(n, T::ALL);   // P1c2a: ON ONLY
+            s->concurrently = has(n, T::VALUE);
             s->if_not_exists = has(n, T::IF_EXISTS);
             if (has(n, T::NAME)) s->name = ident(get(n, T::NAME));
             std::tie(s->table_schema, s->table) = qname(get(n, T::TABLE));
@@ -2046,21 +2117,34 @@ private:
                 bool nulls_first = desc;
                 if (has(c, T::NULLS)) nulls_first = lower(text_of(get(get(c, T::NULLS), T::OP))) == "first";
                 s->index_options.push_back(int16_t((desc ? 1 : 0) | (nulls_first ? 2 : 0)));
+                s->index_order_written.push_back(uint8_t((has(c, T::DESC) ? 1 : 0) | (has(c, T::NULLS) ? 2 : 0)));
                 std::string oc;
                 if (has(c, T::OP)) {
                     const AnyVal o = get(c, T::OP);
-                    if (code_of(o) == T::QNAME) {
+                    oc = ident(get(o, T::NAME));
+                    if (has(o, T::SCHEMA)) {
                         const auto schema = ident(get(o, T::SCHEMA));
-                        oc = ident(get(o, T::NAME));
                         if (schema != "pg_catalog") oc = schema + "." + oc;
                     }
-                    else oc = ident(o);
+                    if (has(o, T::WITH)) {
+                        // R2: its parameters, as reloptions are lowered.
+                        Stmt params;
+                        rel_options(params, get(o, T::WITH));
+                        s->opclass_params.resize(s->opclasses.size() + 1);
+                        s->opclass_params.back() = std::move(params.reloptions);
+                    }
                 }
                 s->opclasses.push_back(std::move(oc));
             }
             rel_options(*s, get(n, T::WITH));
             s->where = opt_expr(get(n, T::WHERE));
             s->nulls_not_distinct = has(n, T::NULLS) && has(get(n, T::NULLS), T::NEG);   // H-R7
+            for (AnyVal c: items_of(get(n, T::TAIL))) {   // PB4: INCLUDE's (the grammar's TAIL)
+                s->index_include.push_back(has(c, T::NAME) ? ident(get(c, T::NAME)) : std::string());
+                s->index_include_pos.push_back(pos(c));
+                s->index_include_bad.push_back(has(c, T::VALUE) ? 1 : has(c, T::RHS) ? 2 : has(c, T::OP) ? 3 : has(c, T::DESC) ? 4
+                                               : has(c, T::NULLS) ? 5 : 0);
+            }
             return s;
         }
         case T::CREATE_VIEW: {
@@ -2074,7 +2158,14 @@ private:
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->cols = names(get(n, T::COLS));
             rel_options(*s, get(n, T::WITH));   // H-R5
-            if (auto qt = text(get(n, T::QUERY)); qt.data()) s->query_at = uint32_t(qt.data() - src_.data());
+            if (has(n, T::VALUE)) {   // P1a: WITH [CASCADED | LOCAL] CHECK OPTION, DefineView's check_option
+                const auto w = lower(text_of(get(get(n, T::VALUE), T::VALUE)));
+                s->reloptions.emplace_back("check_option", w == "local" ? "local" : "cascaded");
+            }
+            if (auto qt = text(get(n, T::QUERY)); qt.data()) {
+                s->query_at = uint32_t(qt.data() - src_.data());
+                s->query_end = uint32_t(s->query_at + qt.size());
+            }
             s->query = query(get(n, T::QUERY));
             return s;
         }
@@ -2084,6 +2175,10 @@ private:
             s->if_exists = has(n, T::IF_EXISTS);
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->alter_op = lower(text_of(get(n, T::OP)));
+            if (s->alter_op == "attach") {   // P1c2a: ALTER INDEX ... ATTACH PARTITION
+                std::tie(s->part_child_schema, s->part_child) = qname(get(n, T::TARGET));
+                return s;
+            }
             rel_options(*s, get(n, T::WITH));
             if (s->alter_op == "reset") {
                 for (AnyVal o: items_of(get(n, T::WITH))) {
@@ -2287,6 +2382,7 @@ private:
             s->if_exists = has(n, T::IF_EXISTS);
             qnames(get(n, T::COLS), *s);
             s->cascade = has(n, T::OP) && lower(text_of(get(n, T::OP))) == "cascade";
+            s->concurrently = has(n, T::ALL);   // P1c2a: DROP INDEX CONCURRENTLY
             return s;
         }
         case T::ALTER_RENAME: {
@@ -2301,6 +2397,7 @@ private:
             auto s = make(SK::alter_table, n);
             s->matview = has(n, T::KIND);   // G11: ALTER MATERIALIZED VIEW ... RENAME COLUMN
             s->if_exists = has(n, T::IF_EXISTS);
+            s->only = has(n, T::ALL);   // P1c2b: ALTER TABLE ONLY
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             alter_action(*s, get(n, T::VALUE));
             // G2: several actions, each an ALTER TABLE of its own in the table's SQL.
@@ -2311,6 +2408,7 @@ private:
                 for (AnyVal a: rest) {
                     auto m = make(SK::alter_table, n);
                     m->if_exists = s->if_exists;
+                    m->only = s->only;
                     m->schema = s->schema;
                     m->name = s->name;
                     alter_action(*m, a);
@@ -2327,6 +2425,22 @@ private:
             // CREATE SCHEMA AUTHORIZATION r: the schema named as the role.
             s->name = has(n, T::NAME) ? ident(get(n, T::NAME)) : s->target;
             if (!has(n, T::NAME) && s->name.starts_with('\x01')) s->name.clear();   // the engine's: the role's name
+            // P1c4: its elements, as statements (gram.y's schema_stmt kinds).
+            if (has(n, T::ITEMS)) {
+                for (AnyVal e: items_of(get(n, T::ITEMS))) {
+                    auto x = stmt(e);
+                    if (!x) continue;
+                    const bool ok = x->kind == SK::create_table || x->kind == SK::create_view || x->kind == SK::create_index
+                        || x->kind == SK::create_sequence || x->kind == SK::create_trigger || x->kind == SK::grant_priv;
+                    if (!ok && !literal_error) {
+                        literal_error = LiteralError{"42601", "syntax error in CREATE SCHEMA element", {}, std::nullopt};
+                    }
+                    s->more.push_back(std::move(x));
+                }
+                if (s->if_not_exists && !s->more.empty() && !literal_error) {
+                    literal_error = LiteralError{"0A000", "CREATE SCHEMA IF NOT EXISTS cannot include schema elements", {}, std::nullopt};
+                }
+            }
             return s;
         }
         case T::CREATE_ROLE: case T::ALTER_ROLE: case T::DROP_ROLE: {
@@ -2467,6 +2581,7 @@ private:
             const AnyVal t = get(n, T::OP);
             s->object_kind = lower(text_of(get(t, T::OP)));
             if (s->object_kind == "materialized") s->object_kind = "materialized view";   // G11
+            if (has(t, T::DESC)) s->object_kind = "text search " + s->object_kind;      // FTS3
             if (has(t, T::COLS)) {
                 s->names = names(get(t, T::COLS));
                 s->name_pos = pos(get(t, T::COLS));
@@ -2483,7 +2598,7 @@ private:
             else if (code_of(get(t, T::NAME)) == T::QNAME || s->object_kind == "table" || s->object_kind == "index"
                      || s->object_kind == "materialized view"
                      || s->object_kind == "view" || s->object_kind == "sequence" || s->object_kind == "type" || s->object_kind == "domain"
-                     || s->object_kind == "collation") {
+                     || s->object_kind == "collation" || s->object_kind.starts_with("text search ")) {
                 std::tie(s->schema, s->name) = qname(get(t, T::NAME));
                 s->name_pos = pos(get(t, T::NAME));
             }
@@ -2548,7 +2663,8 @@ private:
             if (has(n, T::OP)) {
                 const auto op = lower(text_of(get(n, T::OP)));
                 s->alter_op = op == "rename" ? "rename" : op == "schema" ? "schema" : "owner";
-                s->target = ident(get(n, T::TARGET));
+                // N-R9: OWNER TO CURRENT_USER | SESSION_USER (a role specification).
+                s->target = s->alter_op == "owner" ? role_spec(get(n, T::TARGET)) : ident(get(n, T::TARGET));
             }
             else {
                 s->alter_op = "options";
@@ -2855,6 +2971,118 @@ private:
             if (has(n, T::VALUE)) s->values.push_back(str_value(get(n, T::VALUE)));
             return s;
         }
+        case T::EXTENSION_STMT: {
+            auto s = make(SK::extension, n);
+            s->alter_op = std::string(text_of(get(n, T::OP)));
+            auto version = [&](AnyVal v) {
+                return code_of(v) == T::LIT_STR ? str_value(v) : ident(v);
+            };
+            if (s->alter_op == "drop") {
+                s->if_exists = has(n, T::IF_EXISTS);
+                s->cascade = has(n, T::KIND) && lower(text_of(get(n, T::KIND))) == "cascade";
+                for (AnyVal q: items_of(get(n, T::ITEMS))) s->names.push_back(ident(q));
+                return s;
+            }
+            s->name = ident(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            if (s->alter_op == "update") {
+                if (has(n, T::VALUE)) s->values.push_back(version(get(get(n, T::VALUE), T::VALUE)));
+                return s;
+            }
+            if (s->alter_op == "schema") {
+                s->target = ident(get(n, T::TARGET));
+                return s;
+            }
+            s->if_not_exists = has(n, T::IF_EXISTS);
+            bool schema = false, ver = false;
+            for (AnyVal o: items_of(get(n, T::ITEMS))) {
+                const auto op = lower(text_of(get(o, T::OP)));
+                bool& seen = op == "schema" ? schema : op == "version" ? ver : s->cascade;
+                if (seen) lowering_error("42601", "conflicting or redundant options", pos(o));
+                seen = true;
+                if (op == "schema") s->target = ident(get(o, T::VALUE));
+                else if (op == "version") s->values.push_back(version(get(o, T::VALUE)));
+            }
+            return s;
+        }
+        case T::TS_STMT: {
+            // FTS3: text search's objects.
+            auto s = make(SK::text_search, n);
+            s->object_kind = lower(text_of(get(n, T::KIND)));
+            const std::string op(text_of(get(n, T::OP)));
+            auto defs = [&](AnyVal list) {
+                for (AnyVal o: items_of(list)) {
+                    std::string name = ident(get(o, T::NAME));
+                    std::string value;
+                    char kind = 0;
+                    if (has(o, T::VALUE)) {
+                        const AnyVal v = get(o, T::VALUE);
+                        switch (code_of(v)) {
+                            case T::LIT_STR: value = str_value(v); kind = 's'; break;
+                            case T::WORD: value = lower(text_of(get(v, T::VALUE))); kind = 'k'; break;
+                            case T::QNAME: value = ident(get(v, T::SCHEMA)) + "." + ident(get(v, T::NAME)); kind = 'q'; break;
+                            case T::IDENTIFIER: value = ident(v); kind = 'n'; break;
+                            default: {
+                                value = (has(v, T::OP) ? "-" : "") + std::string(text_of(get(v, T::VALUE)));
+                                kind = value.find_first_of(".eE") == std::string::npos ? 'i' : 'f';
+                            }
+                        }
+                    }
+                    s->reloptions.emplace_back(std::move(name), std::move(value));
+                    s->option_kinds.push_back(kind);
+                    s->option_pos.push_back(pos(o));
+                }
+            };
+            auto qnames = [&](AnyVal list) {
+                for (AnyVal q: items_of(list)) {
+                    auto [sc, nm] = qname(q);
+                    s->schemas.push_back(std::move(sc));
+                    s->names.push_back(std::move(nm));
+                }
+            };
+            if (op == "drop") {
+                s->alter_op = "drop";
+                s->if_exists = has(n, T::IF_EXISTS);
+                s->cascade = has(n, T::DESC) && lower(text_of(get(n, T::DESC))) == "cascade";
+                qnames(get(n, T::ITEMS));
+                return s;
+            }
+            std::tie(s->schema, s->name) = qname(get(n, T::NAME));
+            s->name_pos = pos(get(n, T::NAME));
+            if (op == "create") {
+                s->alter_op = "create";
+                defs(get(n, T::VALUE));
+                return s;
+            }
+            const AnyVal a = get(n, T::VALUE);
+            s->alter_op = std::string(text_of(get(a, T::OP)));
+            if (s->alter_op == "owner") {
+                // ALTER ... OWNER TO: the other objects' statement.
+                auto o = make(SK::alter_owner, n);
+                o->object_kind = "text search " + s->object_kind;
+                o->schema = s->schema;
+                o->name = s->name;
+                o->name_pos = s->name_pos;
+                o->target = role_spec(get(a, T::TARGET));
+                return o;
+            }
+            if (s->alter_op == "rename" || s->alter_op == "schema") s->target = ident(get(a, T::TARGET));
+            if (s->alter_op == "options") defs(get(a, T::ITEMS));
+            if (has(a, T::COLS)) {
+                s->cols = names(get(a, T::COLS));
+                s->reloptions_pos = pos(get(a, T::COLS));
+            }
+            if (has(a, T::ITEMS) && s->alter_op != "options") qnames(get(a, T::ITEMS));
+            if (s->alter_op == "replace") {
+                // REPLACE old WITH new: old in table, new the one name.
+                std::tie(s->table_schema, s->table) = qname(get(a, T::VALUE));
+                auto [sc, nm] = qname(get(a, T::RHS));
+                s->schemas.push_back(std::move(sc));
+                s->names.push_back(std::move(nm));
+            }
+            s->if_exists = has(a, T::IF_EXISTS);
+            return s;
+        }
         case T::LOCK_TABLE: {
             auto s = make(SK::lock_table, n);
             for (AnyVal i: items_of(get(n, T::COLS))) {
@@ -3001,6 +3229,7 @@ private:
         }
         case T::UPDATE: {
             auto s = make(SK::update, n);
+            s->only = has(n, T::KIND);   // P1b
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
@@ -3013,6 +3242,7 @@ private:
         }
         case T::DELETE: {
             auto s = make(SK::delete_, n);
+            s->only = has(n, T::KIND);   // P1b
             std::tie(s->schema, s->name) = qname(get(n, T::NAME));
             s->name_pos = pos(get(n, T::NAME));
             if (has(n, T::ALIAS)) s->alias = ident(get(n, T::ALIAS));
@@ -3114,7 +3344,13 @@ private:
         }
         case T::TRUNCATE: {
             auto s = make(SK::truncate, n);
-            qnames(get(n, T::COLS), *s);
+            for (AnyVal i: items_of(get(n, T::COLS))) {
+                const bool only = code_of(i) == T::TABLE_REF;   // P1b: ONLY name
+                auto [sch, nm] = qname(only ? get(i, T::NAME) : i);
+                s->schemas.push_back(std::move(sch));
+                s->names.push_back(std::move(nm));
+                s->only_names.push_back(only);
+            }
             // RESTART IDENTITY: the tables' owned sequences restarted (SQ2).
             if (has(n, T::OP)) {
                 s->restart_identity = lower(text_of(get(get(n, T::OP), T::OP))) == "restart";
@@ -3281,6 +3517,7 @@ private:
     struct Constraints {
         std::vector<std::vector<std::string>> keys;
         std::vector<std::string> key_names;
+        std::vector<std::vector<std::string>> includes;   // PB4: the keys' INCLUDE columns
         std::vector<CheckDef> checks;
         bool has_pk{}, multiple_pk{};
         Pos multiple_pk_pos{};   // H-R4: the second PRIMARY KEY's
@@ -3288,19 +3525,21 @@ private:
         int last{};   // 1: a key (last_key), 2: the last check, 3: the last foreign key
         size_t last_key{};
 
-        void key(bool primary, std::vector<std::string> cols, std::string name, Pos at = {})
+        void key(bool primary, std::vector<std::string> cols, std::string name, Pos at = {}, std::vector<std::string> include = {})
         {
             if (primary) {
                 if (has_pk && !multiple_pk) multiple_pk_pos = at;
                 multiple_pk |= has_pk;
                 keys.insert(keys.begin(), std::move(cols));
                 key_names.insert(key_names.begin(), std::move(name));
+                includes.insert(includes.begin(), std::move(include));
                 has_pk = true;
                 last_key = 0;
             }
             else {
                 keys.push_back(std::move(cols));
                 key_names.push_back(std::move(name));
+                includes.push_back(std::move(include));
                 last_key = keys.size() - 1;
             }
             last = 1;
@@ -3332,8 +3571,8 @@ private:
             }
         }
         switch (code_of(c)) {
-        case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}, pos(c)); break;
-        case T::UNIQUE_KEY: cs.key(false, names(get(c, T::COLS)), {}); break;
+        case T::PRIMARY_KEY: cs.key(true, names(get(c, T::COLS)), {}, pos(c), names(get(c, T::TAIL))); break;
+        case T::UNIQUE_KEY: cs.key(false, names(get(c, T::COLS)), {}, {}, names(get(c, T::TAIL))); break;
         case T::CHECK: cs.check(expr(get(c, T::VALUE)), {}); break;
         case T::FOREIGN_KEY: {
             cs.fkeys.push_back(foreign_key(get(c, T::VALUE), names(get(c, T::COLS)), {}, true));
@@ -3642,11 +3881,70 @@ private:
         return ident(c);
     }
 
+    // P1b: PARTITION BY strategy (keys).
+    std::shared_ptr<PartSpecDef> part_spec(AnyVal n)
+    {
+        auto r = std::make_shared<PartSpecDef>();
+        r->strategy = lower(ident(get(n, T::NAME)));
+        r->pos = pos(get(n, T::NAME));
+        for (AnyVal e: items_of(get(n, T::ITEMS))) {
+            PartKeyDef k;
+            k.pos = pos(e);
+            if (has(e, T::VALUE)) k.expr = expr(get(e, T::VALUE));
+            else k.col = ident(get(e, T::NAME));
+            // "(column)": a column's key (ComputePartitionAttrs' simple Var).
+            if (k.expr && k.expr->kind == EK::column && k.expr->qual.empty() && k.expr->args.empty()) {
+                k.col = k.expr->text;
+                k.expr = nullptr;
+            }
+            if (has(e, T::RHS)) k.collation = collation_text(get(get(e, T::RHS), T::NAME));
+            if (has(e, T::OP)) {
+                const auto [sch, nm] = qname(get(e, T::OP));
+                k.opclass = sch.empty() ? nm : sch + "." + nm;
+            }
+            r->keys.push_back(std::move(k));
+        }
+        return r;
+    }
+
+    // P1b: FOR VALUES IN (...) | FROM (...) TO (...) | WITH (...) | DEFAULT.
+    std::shared_ptr<PartBoundDef> part_bound(AnyVal n)
+    {
+        auto r = std::make_shared<PartBoundDef>();
+        r->pos = token_pos(n, get(n, T::KIND), 0);   // IN, FROM, WITH, DEFAULT: PostgreSQL's location
+        const auto k = lower(std::string(text_of(get(n, T::KIND))));
+        r->kind = k == "in" ? 'l' : k == "from" ? 'r' : k == "with" ? 'h' : 'd';
+        if (r->kind == 'h') {
+            for (AnyVal e: items_of(get(n, T::ITEMS))) {
+                AnyVal v = get(e, T::VALUE);
+                const auto t = std::string(text_of(get(v, T::VALUE)));
+                int64_t x = 0;
+                for (char c: t) {
+                    if (c < '0' || c > '9' || x > std::numeric_limits<int32_t>::max()) {
+                        x = -3;
+                        break;
+                    }
+                    x = x * 10 + (c - '0');
+                }
+                if (x > std::numeric_limits<int32_t>::max()) x = -3;   // N-R5: not an Iconst (PostgreSQL's grammar)
+                if (has(v, T::OP)) x = -2;
+                r->hash.emplace_back(lower(ident(get(e, T::NAME))), std::make_pair(x, x < -1 ? pos(v) : pos(e)));
+                r->hash_text.push_back(t);
+            }
+            return r;
+        }
+        if (r->kind == 'd') return r;
+        for (AnyVal e: items_of(get(n, T::ITEMS))) (r->kind == 'l' ? r->values : r->lower).push_back(expr(e));
+        for (AnyVal e: items_of(get(n, T::COLS))) r->upper.push_back(expr(e));
+        return r;
+    }
+
     ColumnDef column(Constraints& cs, AnyVal n, std::string_view table)
     {
         ColumnDef c;
         c.name = ident(get(n, T::NAME));
-        c.type = type(get(n, T::TYPE));
+        if (has(n, T::TYPE)) c.type = type(get(n, T::TYPE));
+        else c.options_only = true;   // P1b: a partition's column options
         std::string cname;
         // NULL / NOT NULL (PRIMARY KEY's too) declared: 1 null, 2 not null.
         int nullness = 0;
@@ -3668,7 +3966,10 @@ private:
                 }
                 has_default = true;
             }
-            if (code == T::NOT_NULL) c.not_null = true;
+            if (code == T::NOT_NULL) {
+                c.not_null = true;
+                if (!cname.empty()) c.nn_name = cname;   // E3: CONSTRAINT name NOT NULL
+            }
             if (code == T::COLL_CLAUSE) {
                 if (!c.type.collation.empty()) {
                     lowering_error("42601", "multiple COLLATE clauses not allowed", pos(k));
@@ -3766,6 +4067,13 @@ private:
             s->no_data = has(body, T::VALUE) && lower(text_of(get(get(body, T::VALUE), T::VALUE))) == "no";
             return s;
         }
+        // P1b: PARTITION BY; PARTITION OF parent FOR VALUES.
+        if (has(n, T::PARTITION)) s->part_spec = part_spec(get(n, T::PARTITION));
+        if (has(n, T::TARGET)) {
+            std::tie(s->part_parent_schema, s->part_parent) = qname(get(n, T::TARGET));
+            s->part_parent_pos = pos(get(n, T::TARGET));
+            s->part_bound = part_bound(get(n, T::VALUE));
+        }
         Constraints cs;
         for (AnyVal e: items_of(get(body, T::ITEMS))) {
             switch (code_of(e)) {
@@ -3803,6 +4111,12 @@ private:
                 break;
             }
             case T::NAMED_CONSTRAINT:
+                if (has(e, T::NEG)) {   // P1c1: a partition's CHECK added NOT VALID (its SQL's)
+                    cs.check(expr(get(e, T::VALUE)), {});
+                    cs.name_last(ident(get(e, T::NAME)));
+                    cs.checks.back().not_valid = true;
+                    break;
+                }
                 table_constraint(cs, get(e, T::VALUE));
                 cs.name_last(ident(get(e, T::NAME)));
                 break;
@@ -3815,12 +4129,17 @@ private:
             for (size_t i = 1; i < cs.keys.size();) {
                 bool dup = false;
                 size_t j = 0;
-                for (; j < i && !dup; j++) dup = cs.keys[j] == cs.keys[i];
+                for (; j < i && !dup; j++) dup = cs.keys[j] == cs.keys[i] && cs.includes[j] == cs.includes[i];   // PB4: and INCLUDE's
                 if (dup) {
                     // An unnamed one takes the later one's name.
                     if (cs.key_names[j - 1].empty()) cs.key_names[j - 1] = std::move(cs.key_names[i]);
+                    else if (!cs.key_names[i].empty()) {
+                        s->dup_keys.emplace_back(cs.key_names[i], cs.keys[i]);
+                        s->dup_key_includes.push_back(cs.includes[i]);
+                    }
                     cs.keys.erase(cs.keys.begin() + ptrdiff_t(i));
                     cs.key_names.erase(cs.key_names.begin() + ptrdiff_t(i));
+                    cs.includes.erase(cs.includes.begin() + ptrdiff_t(i));
                 }
                 else {
                     i++;
@@ -3829,6 +4148,7 @@ private:
         }
         s->unique_keys = std::move(cs.keys);
         s->key_names = std::move(cs.key_names);
+        s->key_includes = std::move(cs.includes);
         s->fkeys = std::move(cs.fkeys);
         s->checks = std::move(cs.checks);
         s->has_pk = cs.has_pk;

@@ -72,18 +72,39 @@ enum class TypeId: uint8_t {
     // G17: as regproc, shown as the function's name and argument types. Last:
     // an array's, a record's and a range's bytes keep TypeId's numbers.
     regprocedure,
+    // docs/sql-fts-extensions-design.md, FTS1: s: PostgreSQL's image without
+    // its varlena header (lib/pg_tsearch.hpp).
+    tsvector,
+    tsquery,
+    // FTS2: reg types (as regclass) of a text search configuration and a
+    // dictionary (lib/ts_objects.hpp).
+    regconfig,
+    regdictionary,
+    // docs/sql-pgboss-design.md, PB3: s: PostgreSQL's VarBit without its
+    // varlena header (lib/pg_varbit.hpp); SqlType::mod the length (-1 none).
+    bit,
+    varbit,
+    // PB5 (docs/sql-pgboss-design.md): i: a transaction number, unsigned 32 bits
+    // (msqld numbers no transactions: the catalog's are NULL).
+    xid,
+    // A new one last: array.cpp's valid_array checks an element's TypeId by xid.
 };
 
 // The reg types (P4, G17): one bit of a mask (compare's and hash's default
 // branch), as cheap as the range check of the first four it was.
 inline constexpr uint64_t RegTypes = (uint64_t(1) << uint8_t(TypeId::regclass)) | (uint64_t(1) << uint8_t(TypeId::regproc))
                                    | (uint64_t(1) << uint8_t(TypeId::regtype)) | (uint64_t(1) << uint8_t(TypeId::regnamespace))
-                                   | (uint64_t(1) << uint8_t(TypeId::regprocedure));
-static_assert(uint8_t(TypeId::regprocedure) < 64, "is_reg's mask holds every TypeId");
+                                   | (uint64_t(1) << uint8_t(TypeId::regprocedure)) | (uint64_t(1) << uint8_t(TypeId::regconfig))
+                                   | (uint64_t(1) << uint8_t(TypeId::regdictionary));
+static_assert(uint8_t(TypeId::regdictionary) < 64, "is_reg's mask holds every TypeId");
 constexpr bool is_reg(TypeId t) noexcept
 {
     return (RegTypes >> (uint8_t(t) & 63)) & 1;
 }
+
+// An array's mod naming PostgreSQL's int2vector or oidvector (docs/sql-pg-dump-design.md, 2):
+// an int2[] or oid[] of lower bound 0, its text the elements apart by spaces.
+inline constexpr int32_t VectorMod = -2;
 
 struct SqlType {
     TypeId id{TypeId::unknown};
@@ -107,9 +128,12 @@ struct SqlType {
         a.coll = e.coll;
         return a;
     }
+    // int2vector (of int2), oidvector (of oid).
+    static constexpr SqlType vector_of(TypeId e) noexcept { return SqlType{TypeId::array, VectorMod, e}; }
+    constexpr bool is_vector() const noexcept { return id == TypeId::array && mod == VectorMod; }
     constexpr SqlType element() const noexcept
     {
-        SqlType t{elem, mod};
+        SqlType t{elem, mod == VectorMod ? -1 : mod};
         t.coll = coll;
         return t;
     }
@@ -123,11 +147,18 @@ static_assert(sizeof(SqlType) == 8);
 constexpr SqlType unmodified(SqlType t) noexcept
 {
     const TypeId b = t.id == TypeId::array ? t.elem : t.id;
-    if (b == TypeId::enum_ || b == TypeId::record || b == TypeId::range || b == TypeId::multirange) return t;
+    if (b == TypeId::enum_ || b == TypeId::record || b == TypeId::range || b == TypeId::multirange || t.is_vector()) return t;
     SqlType r{t.id, -1, t.elem};
     r.coll = t.coll;
     return r;
 }
+
+// FTS1: tsvector or tsquery (one comparison: their ids are adjacent).
+constexpr bool is_tsearch(TypeId t) noexcept { return uint8_t(uint8_t(t) - uint8_t(TypeId::tsvector)) <= 1; }
+// PB3: bit or bit varying.
+constexpr bool is_bitstring(TypeId t) noexcept { return uint8_t(uint8_t(t) - uint8_t(TypeId::bit)) <= 1; }
+static_assert(uint8_t(TypeId::varbit) == uint8_t(TypeId::bit) + 1);
+static_assert(uint8_t(TypeId::tsquery) == uint8_t(TypeId::tsvector) + 1);
 
 constexpr bool is_integer(TypeId t) noexcept { return t == TypeId::int2 || t == TypeId::int4 || t == TypeId::int8; }
 constexpr bool is_float(TypeId t) noexcept { return t == TypeId::float4 || t == TypeId::float8; }
@@ -145,8 +176,8 @@ constexpr bool collatable(SqlType t) noexcept
 constexpr bool has_bytes(TypeId t) noexcept
 {
     return is_string(t) || t == TypeId::bytea || t == TypeId::array || t == TypeId::record || t == TypeId::unknown || t == TypeId::json || t == TypeId::jsonb
-        || t == TypeId::jsonpath || t == TypeId::enum_ || t == TypeId::uuid || t == TypeId::range || t == TypeId::multirange
-        || is_reg(t);
+        || t == TypeId::jsonpath || t == TypeId::tsvector || t == TypeId::tsquery || t == TypeId::enum_ || t == TypeId::uuid || t == TypeId::range || t == TypeId::multirange
+        || is_reg(t) || is_bitstring(t);
 }
 // Dates, times and timestamps: an int64 in Value::i.
 constexpr bool is_datetime(TypeId t) noexcept
@@ -155,7 +186,16 @@ constexpr bool is_datetime(TypeId t) noexcept
 }
 
 // PostgreSQL's name of the type: "integer", "character varying(10)", ...
+// A user type of public's is qualified while public is not on the running
+// statement's search path (PostgreSQL's TypeIsVisible; pg_dump's search_path '').
 std::string type_name(SqlType t);
+// Whether public is on the running statement's search path (true outside one):
+// the thread's, set by Storage at a statement's start and at SET search_path.
+bool public_on_search_path() noexcept;
+void set_public_on_search_path(bool on) noexcept;
+// A user type's name as format_type shows it: `name` (qualified outside
+// public), public's own qualified while public is not on the search path.
+std::string visible_type_name(const std::string& name, bool in_public);
 // PostgreSQL's OID of the type (pg_type; docs/msql-design.md M4): 705 (unknown)
 // for a type PostgreSQL has not.
 uint32_t pg_type_oid(TypeId t) noexcept;
@@ -171,7 +211,7 @@ constexpr int32_t pg_typmod(SqlType t) noexcept
     const TypeId b = t.id == TypeId::array ? t.elem : t.id;
     if (t.mod < 0) return -1;
     if (b == TypeId::varchar || b == TypeId::bpchar || b == TypeId::numeric) return t.mod + 4;
-    if (is_datetime(b) || b == TypeId::interval) return t.mod;
+    if (is_datetime(b) || b == TypeId::interval || b == TypeId::bit || b == TypeId::varbit) return t.mod;   // PB3: a bit string's its length
     return -1;
 }
 // A name as SQL text: quoted unless a plain lower-case identifier.

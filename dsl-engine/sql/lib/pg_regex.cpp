@@ -112,7 +112,7 @@ Expected<std::shared_ptr<const Compiled>> compile(std::string_view pattern, int 
         return sql_error_detail_hint("42P22", "could not determine which collation to use for regular expression", "",
                                      "Use the COLLATE clause to set the collation explicitly.");
     }
-    const auto& cd = collation_desc(coll);
+    const auto& cd = collation_desc(ctype_collation(coll));   // L1: the default's in the database's ctype
     if (!cd.deterministic) [[unlikely]] {
         return sql_error("0A000", "nondeterministic collations are not supported for regular expressions");
     }

@@ -14,4 +14,3 @@
 186    # COPY TO of a matview: the rows in the store's order (a refreshed matview's heap order in PostgreSQL)
 193    # ALTER ... SET SCHEMA of a relation is not implemented
 204    # pg_matviews.definition after RENAME COLUMN: the text form, PostgreSQL's pretty deparse
-293    # pg_index.indkey: int2[], not int2vector

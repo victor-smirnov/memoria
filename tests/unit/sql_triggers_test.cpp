@@ -170,7 +170,10 @@ TEST_CASE("triggers: a reopen of a file store", "[sql][fn][trigger]")
             auto db = Database::open(f.path.string(), kind);
             REQUIRE(db);
             CHECK(rows(*db, "SELECT tgname FROM pg_trigger ORDER BY tgname") == "b\noff\ns2");
-            CHECK(error_of(*db, "INSERT INTO v VALUES (4, 'r')").starts_with("55000: cannot insert into view \"v\""));
+            // The INSTEAD OF trigger gone: v is automatically updatable (P1a),
+            // its row the table's (vi's a + 100 no more), t's own trigger b fired.
+            CHECK(error_of(*db, "INSERT INTO v VALUES (4, 'r')") == "none");
+            CHECK(rows(*db, "SELECT a, b FROM t WHERE a IN (4, 104)") == "4|R");
             exec(*db, "DROP FUNCTION lg() CASCADE");
             CHECK(rows(*db, "SELECT count(*) FROM pg_trigger") == "0");
         }

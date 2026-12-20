@@ -20,7 +20,9 @@
 
 #include "rows.hpp"
 #include "json_ops.hpp"
+#include "ts_objects.hpp"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <memoria/sql/ast.hpp>
@@ -89,6 +91,32 @@ Expected<SqlType> type_named(const ast::TypeName& t, const TypeScope* scope = nu
 // built-ins, a user one's by the scope); 42704 when there is none.
 Expected<uint16_t> collation_named(std::string_view name, const TypeScope* scope = nullptr);
 // G15: a user collation (CREATE COLLATION's): its registry id, its canonical SQL.
+// E1 (docs/sql-fts-extensions-design.md): the extensions the engine has
+// built in (no loadable modules): PostgreSQL's control files' facts.
+struct BuiltinExtension {
+    std::string_view name;
+    std::string_view default_version;
+    std::span<const std::string_view> versions;   // installable, oldest first
+    std::string_view comment;
+    bool relocatable;
+    bool trusted;
+    bool superuser;
+};
+std::span<const BuiltinExtension> builtin_extensions();
+const BuiltinExtension* builtin_extension(std::string_view name);
+// plpgsql's pg_extension row (initdb's; always there).
+inline constexpr uint32_t PlpgsqlExtOid = 13584;
+
+// E1: a built-in extension turned on (CREATE EXTENSION): its name, the schema
+// and version it was given (shown in pg_extension; its objects are the
+// engine's), the object's RID.
+struct Extension {
+    std::string name;
+    uint64_t schema{};
+    std::string version;
+    uint64_t oid{};
+};
+
 struct UserCollation {
     std::string name;
     uint64_t schema{};
@@ -190,6 +218,8 @@ private:
     const Session* session_;
     Storage* storage_;
     int float_digits_;
+    bool ctype_utf8_{};   // L1: the thread's default ctype
+    bool public_visible_{true};   // docs/sql-pg-dump-design.md: public_on_search_path
     bool locked_;
     bool foreign_{};   // H-R13: another fiber's statement owns the thread's state: nothing set aside
     pgre_raw::RegexThreadState regex_;
@@ -239,6 +269,7 @@ struct Column {
     // column became NOT NULL (its table's name then: a renamed table's keep
     // theirs); given by name_not_nulls at each step of the table's replay.
     std::string nn_name;
+    bool nn_merged{};   // P1c2b: a partition's NOT NULL merged into its parent's at ATTACH (its name kept, conislocal false)
     ast::ExprP default_;
     // PostgreSQL's attnum: given when the column is made, kept when columns
     // before it are dropped (Q-R19: the later columns moved down, a client
@@ -273,6 +304,18 @@ struct UniqueKey {
     uint64_t ctr{};          // its index's container; 0: none (a key of several columns, C10);
                              // the table's own when the table is clustered by it (T1, T-f)
     bool primary{};          // the PRIMARY KEY
+    bool index{};            // a unique index's (CREATE UNIQUE INDEX), not a constraint's
+    // P1c2b (docs/sql-fts-extensions-design.md): a partition's key attached
+    // to its parent's key `parent` (its name; empty: none); made for its
+    // parent's (connoinherit false); a partitioned table's key not attached
+    // in each partition (indisvalid false).
+    std::string parent;
+    bool made_inh{};
+    bool invalid{};
+    // PB4 (docs/sql-pgboss-design.md): its INCLUDE columns, kept with the key's
+    // index in PostgreSQL's (indnatts), not in its uniqueness; the engine's
+    // container holds the key alone.
+    std::vector<int> include;
 };
 
 // A relation's key in the engine's catalog: its schema's OID and its name
@@ -323,6 +366,13 @@ struct ForeignKey {
     bool validated{true};
     bool enforced{true};               // NOT ENFORCED (PostgreSQL 18): never checked, no actions
     std::string sql;                   // its ALTER TABLE ... ADD CONSTRAINT as made (names then)
+    // P1c4a (docs/sql-fts-extensions-design.md): a partition's clone of its
+    // parent table's foreign key: that one's name (conparentid; empty: its own).
+    std::string parent_fk;
+    // P1c4b: a key referencing a partitioned table: its constraint for each
+    // partition of it (the partition's RID, the constraint's name), depth
+    // first in partition-bound order; none for a clone (P1c4a).
+    std::vector<std::pair<uint64_t, std::string>> ref_parts;
 };
 
 // F5 (docs/sql-functions-design.md 7): a trigger, an object of its own
@@ -331,10 +381,22 @@ struct Function;
 struct TriggerWhen {
     std::shared_ptr<const Function> fn;
 };
+// FTS2: the built-in trigger function of the name (Trigger::builtin), 0: none.
+inline uint8_t builtin_trigger_function(std::string_view schema, std::string_view name) noexcept
+{
+    if (!schema.empty() && schema != "pg_catalog") return 0;
+    if (name == "tsvector_update_trigger") return 1;
+    if (name == "tsvector_update_trigger_column") return 2;
+    return 0;
+}
+
 struct Trigger {
     std::string name;
     uint64_t oid{};                    // its object in the catalog
-    uint64_t fn{};                     // its function's RID
+    uint64_t fn{};                     // its function's RID (0: a built-in's, `builtin`)
+    // FTS2: PostgreSQL's built-in trigger functions: 1 tsvector_update_trigger,
+    // 2 tsvector_update_trigger_column (no function object; named by CREATE's text).
+    uint8_t builtin{};
     char timing{'b'};                  // 'b' BEFORE, 'a' AFTER
     uint8_t events{};                  // ast::TrigInsert | TrigDelete | TrigUpdate | TrigTruncate
     bool row{};                        // FOR EACH ROW
@@ -342,6 +404,9 @@ struct Trigger {
     std::string when;                  // WHEN's condition as written; empty: none
     std::vector<std::string> args;     // the function's arguments (TG_ARGV)
     char enabled{'O'};                 // pg_trigger's tgenabled: 'O', 'D', 'A', 'R'
+    // P1c3: a partition's clone of its parent's row trigger: the parent's
+    // trigger's name (tgparentid; empty: none).
+    std::string parent;
     // WHEN's condition compiled (a PL/pgSQL expression over NEW and OLD), made
     // at its first firing; shared by the catalog's copies.
     std::shared_ptr<TriggerWhen> when_fn = std::make_shared<TriggerWhen>();
@@ -372,6 +437,10 @@ struct Table {
         std::string name;
         ast::ExprP expr;              // over the table's row, bound per statement
         bool validated{true};         // G2: ADD ... NOT VALID's false until VALIDATE CONSTRAINT
+        // P1e: a partition's: its parent's (coninhcount 1), its own too
+        // (conislocal: a CHECK of its SQL, merged or not).
+        bool local{true};
+        int16_t inherited{};
     };
     std::vector<Check> checks;        // CHECK constraints (docs 6.6)
     std::vector<ForeignKey> fkeys;     // FK1: its foreign keys (objects of their own)
@@ -399,6 +468,24 @@ struct Table {
 
     bool matview() const noexcept { return !mv_sql.empty(); }
     bool unlogged{};                   // H-R8: CREATE UNLOGGED TABLE (pg_class.relpersistence 'u'; its SQL's)
+    // P1b (docs/sql-fts-extensions-design.md): PARTITION BY's key (its SQL's).
+    // P1e: a partitioned table (the root or a partition with PARTITION BY) has
+    // no containers: its rows are its leaves'; a row of it is read and
+    // written by a RID tagged with its leaf (part_rid).
+    std::shared_ptr<const ast::PartSpecDef> part_spec;
+    // P1e: a partition: its parent's RID, its bound, its SQL (CREATE TABLE ...
+    // PARTITION OF, its own column options and CHECKs). Its columns are the
+    // root's, its CHECKs its parent's and its own, its unique keys its
+    // parent's (its own containers).
+    uint64_t part_parent{};
+    std::shared_ptr<const ast::PartBoundDef> part_bound;
+    std::shared_ptr<const ast::Stmt> part_stmt;
+    // E4: a partition of its own column order (an attached table's): its
+    // columns' attnums (its root's: a column's identity in the tree) in its
+    // order; empty: its parent's order (apply_col_order).
+    std::vector<int16_t> col_order;
+    bool partition() const noexcept { return part_parent != 0; }
+    bool partitioned() const noexcept { return bool(part_spec); }
     int find(std::string_view col) const noexcept;
 };
 
@@ -438,6 +525,7 @@ struct Index {
     uint64_t schema{};       // its table's
     std::string table;       // its table's key (rel_key)
     std::vector<int> cols;
+    std::vector<int> include;   // PB4: its INCLUDE columns (not in its container)
     bool unique{};
     std::string sql;
     uint64_t ctr{};          // Set<Varchar> of the columns' values and the RID as ordered bytes (T3); 0: none
@@ -445,7 +533,14 @@ struct Index {
     // GIN (docs/sql-gin-design.md, G2): one column; the container's keys an entry's
     // (a T3 string) and the RID's.
     bool gin{};
-    std::string opclass;     // gin's: jsonb_ops, jsonb_path_ops, array_ops
+    std::string opclass;     // gin's: jsonb_ops, jsonb_path_ops, array_ops, gin_trgm_ops, tsvector_ops, ...
+    // USING gist: built as GIN (gist_trgm_ops, tsvector_ops, tsquery_ops; R2,
+    // FTS4 of docs/sql-fts-extensions-design.md), shown as gist.
+    bool gist{};
+    std::vector<std::pair<std::string, std::string>> opclass_params;   // (siglen = n), as written
+    // pg_get_indexdef's key suffix of a GIN-built index: its operator class
+    // unless the type's default, its parameters.
+    std::string gin_key_suffix() const;
     // H-R7: a btree key's operator class as written (text_pattern_ops, ...;
     // empty: the default), by key; none: all defaults.
     std::vector<std::string> opclasses;
@@ -460,6 +555,11 @@ struct Index {
     // H-R7: NULLS NOT DISTINCT: a key with NULLs a value like another (a
     // derived index's check, unique_check's).
     bool nulls_not_distinct{};
+    // P1c2a (docs/sql-fts-extensions-design.md): the index it is a partition
+    // of (its object's RID; 0: none), and indisvalid (false: an index ON ONLY
+    // a partitioned table whose partitions' indexes are not all attached).
+    uint64_t parent{};
+    bool valid = true;
     // Its keys are computed (an expression, a predicate): index_keys'.
     bool derived() const noexcept
     {
@@ -479,6 +579,9 @@ class TextPool;
 // G10: a derived index's key of a row of its table (database.cpp): false when
 // the row has no entry (its predicate not true).
 Expected<bool> index_keys(Storage& st, const Table& t, const Index& ix, const Row& row, Row& vals, TextPool& pool);
+// FTS4: a derived index's first key expression's key (set_key's, bound over
+// the table's columns: $i its i-th) and type.
+Expected<std::pair<std::string, SqlType>> index_key_expr(Storage& st, const Table& t, const Index& ix);
 // G10: an index's keys as SQL ("lower(s), b"), its columns by name.
 std::string index_key_names(const Index& ix, const Table& t);
 // G10: CREATE INDEX's text of an index, as the catalog keeps it.
@@ -492,6 +595,11 @@ struct GinIndex {
     int col{};
     uint8_t opclass{};       // GinOpclass
     std::string name;
+    // FTS4: an index on an expression (col -1): its catalog object (the value
+    // computed, index_keys'), the expression's key bound over the table's
+    // columns (set_key's, a column $i its i-th).
+    const Index* ix{};
+    std::string expr_key;
 };
 
 // Columns that can have an index container: any (T3: every type has ordered bytes).
@@ -671,6 +779,10 @@ const PredefinedRole* predefined_role_of_oid(uint32_t oid) noexcept;
 // row, the items in order, the privileges in their bits' order).
 std::vector<RecordField> aclexplode_columns();
 Expected<std::vector<std::vector<Value>>> aclexplode_rows(const Value& acl, Ctx& ctx);
+// pg_options_to_table(text[]) (PB5): its columns; "name=value" items split at
+// the first '=' (none: the value NULL), a NULL item skipped.
+std::vector<RecordField> options_table_columns();
+std::vector<std::vector<Value>> options_table_rows(const Value& opts, TextPool& pool);
 constexpr uint64_t db_rid(uint32_t datoid) noexcept { return DbRidBase | datoid; }
 constexpr bool is_db_rid(uint64_t rid) noexcept { return (rid >> 32) == (DbRidBase >> 32); }
 
@@ -757,7 +869,7 @@ class Storage;
 
 // ---- bound expressions
 
-enum class Fn: uint8_t {
+enum class Fn: uint16_t {
     add, sub, mul, div, mod, pow, neg, concat,
     eq, ne, lt, le, gt, ge,
     and_, or_, not_,
@@ -765,13 +877,13 @@ enum class Fn: uint8_t {
     replace, position, ltrim, rtrim, btrim, char_length, regex, regex_i, ceil, floor, sqrt, power, exp, ln, mod_fn,
     // Q6 (6.5, R6)
     concat_fn, concat_ws, format_fn, quote_literal, quote_nullable, split_part, left, right, repeat, reverse, starts_with, lpad, rpad, initcap, casefold, convert_enc, normalize_fn,
-    md5, hashtext, hashtextextended, sha256, translate, to_hex, div_int, log, log_base, pi, chr, ascii, cbrt, degrees, radians, gcd, lcm,
+    md5, hashtext, hashtextextended, sha256, sha224, sha384, sha512, translate, to_hex, div_int, log, log_base, pi, chr, ascii, cbrt, degrees, radians, gcd, lcm,
     // J0 (docs/sql-numeric-design.md): numeric's own
     scale, min_scale, trim_scale, factorial, width_bucket,
     // R5 (6.5): dates, times, intervals, bytes
     date_pli, date_mii, date_mi, ts_pl_iv, ts_mi_iv, ts_mi, date_pl_time, time_pl_iv, time_mi_iv, time_mi,
     iv_pl, iv_mi, iv_mul, iv_div, iv_neg, extract, date_part, date_trunc, now_fn, stmt_now, make_date, make_time,
-    make_timestamp, to_timestamp, to_timestamp_fmt, to_date_fmt, to_char_fn, age, justify_days, justify_hours, justify_interval, make_interval, date_bin,
+    make_timestamp, to_timestamp, to_timestamp_fmt, to_date_fmt, to_char_fn, age, xid_age, justify_days, justify_hours, justify_interval, make_interval, date_bin,
     // G9: timezone(zone, x) (AT TIME ZONE): args[0] the zone (text or interval),
     // args[1] a timestamp (a timestamptz made) or a timestamptz (a timestamp);
     // one argument (AT LOCAL): the session's zone.
@@ -779,6 +891,7 @@ enum class Fn: uint8_t {
     isfinite_fn,   // G9: a date, timestamp, timestamptz or interval finite
     description_fn,   // G10: obj_description, col_description, shobj_description (args[0]: which)
     bytea_concat, octet_length, encode, decode, get_byte, bytea_substr,
+    name_byte,   // name[i]: the "char" of byte i (0-based) of NAMEDATALEN's 64, else NULL
     // T-d: a relation's bytes in the store (args: its name, the part: RelPart)
     relation_size,
     database_size,
@@ -804,14 +917,21 @@ enum class Fn: uint8_t {
                   // (items: their names' constants), flag: NOT NULL, name: the domain's
     enum_range,   // G3a: enum_range(a, b): the labels from a to b (NULL: open), the type's (args[0]'s mod)
     // P4: the catalog's functions
-    format_type, pg_get_indexdef, table_is_visible, type_is_visible, pg_get_constraintdef, pg_get_triggerdef, function_result,
+    format_type, pg_get_indexdef, table_is_visible, type_is_visible, relation_is_updatable, column_is_updatable, trig, partition_info, pg_get_constraintdef, pg_get_triggerdef, function_result,
     get_userbyid, get_viewdef, encoding_to_char, function_args, size_pretty, object_visible,
     // P2: ROW(args...) (its shape the type's mod); args[0]'s field args[1] (an int4 constant)
     record_ctor, record_field,
     // J2: json's and jsonb's operators and functions, args[0] the JsonFn (an int4 constant)
     json_fn,
+    // FTS1: tsvector's and tsquery's functions and operators, args[0] the
+    // signature's index (an int4 constant, lib/pg_tsearch.hpp); strict
+    ts_fn,
     // PostgreSQL's pg_input_is_valid, pg_input_error_info: args[1]'s type the type
     input_is_valid, input_error_info,
+    // PB3: bit strings' functions (args[0] the varbit::Op; lib/pg_varbit.hpp); strict
+    bit_fn,
+    // PB1: args[0] made without an error of its data (22xxx): jsonb_populate_record_valid's
+    valid_or_false,
     // V6: GROUPING(args) as bound (regroup replaces it); grouping_bits(gid, i...):
     // the bits of gid's group indexes i, the first the highest
     grouping, grouping_bits,
@@ -820,6 +940,7 @@ enum class Fn: uint8_t {
     // pg_notify(channel, payload); pg_listening_channels()'s array (unnested)
     notify, listening_channels,
     backend_pid,   // pg_backend_pid()
+    export_snapshot,   // X2: pg_export_snapshot()
     trigger_depth, // pg_trigger_depth() (F5)
     sleep,         // pg_sleep(float8) (P-R10)
     cancel_backend, terminate_backend,   // pg_cancel_backend(pid), pg_terminate_backend(pid[, timeout]) (P-R10)
@@ -836,11 +957,18 @@ enum class Fn: uint8_t {
     backend_thread,   // msql_backend_thread(): the server's thread running the statement (P5d)
     // PostgreSQL's regexp.c (docs/sql-regex-design.md, R2): evaluated by pg_regex.cpp
     regexp_match, regexp_replace, regexp_split, regexp_split_table, regexp_like, regexp_count, regexp_instr, regexp_substr,
+    // R1 (docs/sql-fts-extensions-design.md): pg_trgm's functions and its operators' (pg_trgm.cpp).
+    trgm_similarity, trgm_word_similarity, trgm_strict_word_similarity, trgm_similarity_dist, trgm_similarity_op,
+    trgm_word_similarity_op, trgm_word_similarity_commutator_op, trgm_word_similarity_dist_op,
+    trgm_word_similarity_dist_commutator_op, trgm_strict_word_similarity_op, trgm_strict_word_similarity_commutator_op,
+    trgm_strict_word_similarity_dist_op, trgm_strict_word_similarity_dist_commutator_op, trgm_show_limit, trgm_set_limit,
+    trgm_show,
     regex_substring,     // substring(text, text): textregexsubstr (R3)
     similar_to_escape,   // similar_to_escape(pattern[, escape]): SIMILAR TO's ARE
     similar_escape,      // similar_escape(pattern, escape): the old one, NULL escape the default
     user,                // a user-defined function (docs/sql-functions-design.md): BExpr::ufn
     functiondef,         // pg_get_functiondef(oid)
+    function_sqlbody,    // pg_get_function_sqlbody(oid): an SQL-standard body's text, else NULL
     random,              // random(): [0, 1), volatile
     advisory,            // G13: pg_advisory_* (flags: AdvExcl, AdvXact, AdvTry, AdvUnlock, AdvAll; key), volatile
     uuid_random,         // gen_random_uuid(), uuidv4(): volatile (G5)
@@ -978,6 +1106,9 @@ struct Function {
     std::string poly_key;
     SqlType poly_elem, poly_common;
     mutable const void* pl_key{};      // its PL/pgSQL caches' key, found at its first call
+    // PB1 (docs/sql-pgboss-design.md): a function returning record specialized
+    // to a call's column definition list (`cols` the list's).
+    bool col_defs{};
     bool polymorphic() const noexcept
     {
         if (ret_poly) return true;
@@ -1051,6 +1182,10 @@ struct Function {
         return r;
     }
 };
+
+// PB1 (docs/sql-pgboss-design.md): RETURNS [SETOF] record without OUT
+// parameters (its columns a call's column definition list's).
+bool anonymous_record(const Function& f) noexcept;
 using FunctionP = std::shared_ptr<const Function>;
 
 // A table's row type, as a function's argument or result type: the table
@@ -1087,6 +1222,8 @@ std::shared_ptr<Function> specialize(const Function& f, SqlType elem, SqlType co
 std::string function_args_text(const Function& f, bool with_names, bool with_defaults, bool outs);
 // pg_get_functiondef's text (`schema_name` its schema's).
 std::string function_definition(const Function& f, std::string_view schema_name);
+// An SQL-standard body's text (RETURN expr, BEGIN ATOMIC ... END); empty for an AS body.
+std::string function_sqlbody(const Function& f);
 // An argument's type in DROP | ALTER FUNCTION's list: the type, a row type's table.
 Expected<std::pair<SqlType, uint64_t>> function_arg_type(const ast::TypeName& t, const RowTypeLookup& rows,
                                                          const TypeScope* scope = nullptr);
@@ -1176,6 +1313,7 @@ enum class AggFn: uint8_t {
     array_agg,   // docs/sql-pg-compat-design.md, P1
     json_agg, json_object_agg,   // J2.3: json or jsonb by the result's type; arg a JSON text (arg the key, arg2 the value)
     range_agg, range_intersect_agg,   // G14: of ranges or multiranges
+    bit_and, bit_or, bit_xor,         // PB3: of integers (isum) or bit strings (text)
     dl_count, dl_sum, dl_min, dl_max, dl_mean,   // Datalog's: last (accumulate_dl from dl_count on)
 };
 
@@ -1295,6 +1433,7 @@ enum class LookupView: uint8_t { cur, old, delta, neg_delta };
 
 // A compiled push fragment (9.1, J2): its input's plan and its function.
 struct JitFragment;
+struct PartRead;
 
 // A set-returning function of a select list (docs/sql-pg-compat-design.md, P3).
 // JSON_TABLE's plan (J4.3): PostgreSQL's JsonTablePlan, a path's scan (its columns,
@@ -1324,11 +1463,21 @@ struct SrfCall {
         none,          // no rows (pg_partition_ancestors: no partitions here)
         json,          // json(b)_each, _object_keys, _array_elements (J2): `jsrf`'s rows
         regexp_matches,   // regexp_matches(string, pattern[, flags]): a text[] a match
-        aclexplode,    // aclexplode(aclitem[]) (CL7): (grantor, grantee, privilege_type, is_grantable) a privilege
+        aclexplode,    // aclexplode(aclitem[]) (CL7): (grantor, grantee, privilege_type, is_grantable) a privilege;
+                       // tsrf 1: pg_options_to_table(text[]) (PB5): (option_name, option_value) an option
         user,          // a user function's rows (docs/sql-functions-design.md): `ufn`
+        tsearch,       // FTS1: unnest(tsvector), FTS2: ts_parse, ts_token_type, ts_debug, ts_stat (`tsrf`; col as json's)
+        partition,     // P1b: pg_partition_ancestors (`tsrf` 0), pg_partition_tree (1; col as json's)
+        json_record,   // PB1: json[b]_to_record[set], json[b]_populate_record[set] (`jrec`; col as json's)
     };
     Kind kind{};
+    uint8_t tsrf{};   // tsearch: the function (tsearch::Srf)
     JsonSrf jsrf{};
+    // json_record: json_record_fn's code (1 jsonb, 2 a set, 4 populate's base
+    // first), `shape` the columns' record shape.
+    uint8_t jrec{};   // (8: the base a record of no type, the shape a column definition list's)
+    int32_t shape = -1;
+    int32_t bshape = -1;   // json_record: such a base's own shape (-1: its values')
     int col = -1;   // json: the rows' column; -1 a record of them (one column: it)
     std::shared_ptr<const JsonTableSpec> jtable;   // json: JSON_TABLE's rows (J4.3)
     FunctionP ufn;                                 // user: the function (col as json's)
@@ -1379,12 +1528,18 @@ struct Plan {
     BExprP lo, hi;                    // scan by an index: the range of the column after bind_cols
     bool lo_strict{}, hi_strict{};
     std::vector<BExprP> in_items;     // scan by an index: or that column's values (IN)
+    // scan of a partitioned table (P1e E2): its leaves pruned, each by its
+    // index or its scan; none: every leaf's scan.
+    std::shared_ptr<const PartRead> part;
     // Set by jit_compile: this node is the top of a compiled fragment.
     std::shared_ptr<JitFragment> jit;
     mutable int64_t index_slot{-1};   // lookup: the relation's index of key_cols
     LookupView view{};
     int8_t sign{1};                   // delta: the weight's sign (a negated literal's -1)
     std::vector<uint32_t> neg_cols;   // neg_delta: the columns whose values decide presence
+    // aggregate: count(*)s only, of `in`, a table's whole scan: the table's
+    // row count, its containers' sizes (Storage::row_count).
+    bool count_rows{};
 };
 
 // ---- reads by an index (C5, 12.1)
@@ -1397,7 +1552,7 @@ struct GinRead {
     uint64_t ctr{};
     uint8_t opclass{};    // GinOpclass
     uint8_t strategy{};   // GinStrategy
-    uint32_t col{};
+    uint32_t col{};       // UINT32_MAX: an expression's index (FTS4)
     BExprP query;         // over no slots of the table
     std::string index;    // the index's name (EXPLAIN's)
 };
@@ -1775,9 +1930,12 @@ public:
         std::vector<std::shared_ptr<SessionEntry>> sessions;
         int64_t bytes{};   // pg_database_size: its file's
         bool branch{};     // a branch's or a point's (only with_sessions lists them)
+        bool utf8{};       // L1: its locale C.UTF-8
     };
     virtual std::vector<DatabaseActivity> databases(bool with_sessions) const { (void)with_sessions; return {}; }
     virtual int32_t backend_pid() const { return 0; }
+    // X2: pg_export_snapshot(), the transaction's snapshot exported.
+    virtual Expected<std::string> export_snapshot() { return sql_error("0A000", "no session here"); }
     // pg_cancel_backend, pg_terminate_backend (P-R10): the session `pid`'s
     // statement cancelled, or the session ended; false: no session has it.
     // The calling session's own: its statement's error (57014, 57P01).
@@ -1831,6 +1989,13 @@ public:
     virtual std::optional<store::DomainCacheStats> domain_cache_stats(int) const { return std::nullopt; }
 };
 
+// P1e: the leaf a row written to a partitioned table goes to (check_row's
+// route, given to the write: Ctx::route_out); none: not routed.
+struct PartRoute {
+    std::shared_ptr<Table> table;
+    uint32_t tag{};
+    bool reordered{};   // E4: the leaf's columns in another order than the written relation's
+};
 struct Ctx {
     Storage* st;                      // none for Datalog (5.5)
     TextPool& pool;
@@ -1856,6 +2021,10 @@ struct Ctx {
     int64_t stmt_now{INT64_MIN};
     Session* session{};               // none for Datalog
     std::vector<Notice>* notices{};   // the statement's warnings (S2); none: dropped
+    // R2: pg_trgm's three thresholds as the session had them at their first
+    // use in the statement (set_config and set_limit forget them; pg_trgm.cpp).
+    std::array<double, 3> trgm_limits{};
+    bool trgm_limits_read{};
     // transaction_read_only, read at the statement's first nextval/setval (S-R8:
     // read at each, 60% of a nextval's cost).
     std::optional<bool> read_only;
@@ -1882,11 +2051,21 @@ struct Ctx {
     static constexpr uint32_t WRITE_TICKS = 32;
     bool due_write() noexcept { return (++ticks & (WRITE_TICKS - 1)) == 0; }
     Expected<void> poll_interrupt();
+    // P1e: where check_row puts a partitioned target's route (the writer's,
+    // for the row it checks next); none: not kept.
+    PartRoute* route_out{};
+    // P1c3: the leaf check_row's route reaches, known (the row routed before
+    // its BEFORE triggers, its keys unchanged by them); 0: routed by check_row.
+    uint64_t route_leaf{};
+    // E2: enable_partition_pruning, read at the statement's first pruning.
+    std::optional<bool> part_pruning;
 };
 
 // A qualified name's parts (regclass input): split at dots outside quotes,
 // unquoted parts in lower case.
 std::vector<std::string> name_parts(std::string_view text);
+// quote_ident's (PostgreSQL's quote_identifier): keywords that are not unreserved quoted too.
+std::string quote_ident_text(std::string_view s);
 
 // A value to a reg type (CAST, a reg type's input): an OID gets its name, a
 // name is looked up in the statement's catalog.
@@ -1950,9 +2129,254 @@ struct Bound {
 // a AND b, boolean (G16: a predicate before another).
 BExprP bool_and(BExprP a, BExprP b);
 
+// P1a (docs/sql-fts-extensions-design.md 7): an automatically updatable
+// view, PostgreSQL's view_query_is_auto_updatable, one level of it: the view
+// reads one relation (a table or such a view), its columns some of the
+// relation's.
+struct ViewLevel {
+    const View* view{};
+    std::string ref;          // its FROM item's name in the view: its alias, or the relation's name
+    std::string ref_schema;   // not aliased: the relation's schema's name (schema.rel.col)
+    std::string key;          // the relation's
+    std::vector<std::string> cols;   // the view's columns
+    std::vector<int> src;            // each one's column of the relation, -1 none
+    std::vector<const char*> why;    // and why not (PostgreSQL's DETAIL)
+};
+
+// A DML statement's target view down to its table.
+struct TargetView {
+    std::vector<ViewLevel> levels;          // the statement's view first
+    std::shared_ptr<const Table> table;     // the base table (instead: the view under it as a table)
+    bool instead{};                         // a view under it with INSTEAD OF triggers of the event writes
+    std::shared_ptr<const Table> shape;     // the statement's view as a table (its columns' names, types)
+    std::vector<int> base;                  // a view column's column of the table, -1 none
+    char cmd{};                             // 'i' INSERT, 'u' UPDATE, 'd' DELETE (errors' words)
+    // The view columns `cols` written (INSERT's, UPDATE SET's): their table
+    // columns; a column of no table's column PostgreSQL's 0A000 at the first
+    // level that has one.
+    Expected<std::vector<int>> written(const std::vector<int>& cols) const;
+};
+
+// F5: a view as a table of its columns; none for no view of the key.
+Expected<std::shared_ptr<Table>> view_table(Storage& st, std::string_view key);
+// Why the view is not automatically updatable (PostgreSQL's DETAIL), for a
+// statement that writes columns (`check_cols`) or not; none: it is.
+const char* view_not_updatable(Storage& st, const View& v, bool check_cols);
+// P1a: PostgreSQL's relation_is_updatable: the events (8 INSERT, 4 UPDATE,
+// 16 DELETE) the relation of `key` takes (with its INSTEAD OF triggers';
+// `cols` its columns asked, 0-based; none: any).
+int relation_updatable_events(Storage& st, std::string_view key, bool include_triggers, const std::vector<int>* cols);
+// P1a: `key` a view's: its target down to its table for `cmd` ('i', 'u',
+// 'd'); PostgreSQL's 55000 when it is not automatically updatable.
+Expected<std::shared_ptr<TargetView>> target_view_of(Storage& st, std::string_view key, char cmd);
+
+// P1b (docs/sql-fts-extensions-design.md): a partitioned table's tree, made
+// from the catalog (the table's PARTITION BY, its partitions' views) and kept
+// while the catalog does not change (Storage::part_trees_).
+struct PartKey {
+    int col{-1};               // a column of the root table's row; -1: `expr`
+    std::string name;          // the column's
+    ast::ExprP expr;           // an expression's, as written
+    BExprP bound;              // `expr` bound over the root table's row
+    SqlType type;
+    std::string collation;     // its COLLATE's as written; empty: the column's or type's
+    std::string opclass;
+};
+// A bound's value: 'v' a value (`null` NULL), 'n' MINVALUE, 'x' MAXVALUE; its
+// ordered bytes (dense::key_append) and its value's text.
+struct PartDatum {
+    char kind{'v'};
+    bool null{};
+    Value value;               // in the tree's pool
+    std::string bytes;
+    std::string text;
+};
+struct PartNode;
+struct PartChild {
+    uint64_t oid{};            // the partition's object
+    std::string key;           // its rel key
+    char kind{};               // 'l' 'r' 'h' 'd' (PartBoundDef's)
+    std::vector<PartDatum> values, lower, upper;
+    int64_t modulus{}, remainder{};
+    std::shared_ptr<const PartNode> sub;   // a partitioned partition's
+};
+struct PartNode {
+    uint64_t oid{};            // the partitioned relation's object
+    std::string key;
+    char strategy{};           // 'l' 'r' 'h'
+    std::vector<PartKey> keys;
+    std::vector<PartChild> children;
+    std::unordered_map<std::string, size_t> list;   // LIST: a value's bytes: its child
+    // LIST of an integer key: a value's child by the value (a row's lookup with
+    // no key bytes made: a third of a leaf's scan).
+    std::unordered_map<int64_t, size_t> list_ints;
+    bool int_list{};
+    int list_null{-1};
+    int def{-1};               // the DEFAULT partition's child
+    std::vector<size_t> ranges;   // RANGE: the children by their lower bounds
+    std::vector<int> hash;        // HASH: a remainder of the greatest modulus: its child, -1 none
+    // P1e: the children in PostgreSQL's partition-bound order (partdesc's:
+    // an Append's): RANGE by lower bound, LIST by least value then the
+    // NULL's, HASH by modulus and remainder; the DEFAULT last.
+    std::vector<size_t> order;
+};
+// P1c1: a leaf's NOT NULLs and CHECKs (its table's: its own and its
+// parents'), bound over its row (the root's columns), for a row written
+// through a partitioned table.
+struct PartRel {
+    std::string name;                 // its relation's (a leaf's errors name it)
+    std::string key;                  // its rel key
+    std::vector<uint8_t> not_null;    // by column
+    // The CHECKs, by name.
+    std::vector<std::pair<std::string, std::shared_ptr<BExpr>>> checks;
+    std::shared_ptr<Table> table;     // P1e: the leaf's table (the tree's catalog version's)
+    uint32_t tag{};                   // its RIDs' tag (part_rid)
+};
+// P1e: a row of a partitioned table is read and written by its leaf's tag
+// (1.., PartTree::leaves' index + 1) and its RID in the leaf.
+inline constexpr int PartTagShift = 40;
+inline int64_t part_rid(uint32_t tag, int64_t rid) noexcept { return int64_t((uint64_t(tag) << PartTagShift) | uint64_t(rid)); }
+inline uint32_t part_tag(int64_t rid) noexcept { return uint32_t(uint64_t(rid) >> PartTagShift); }
+inline int64_t part_local(int64_t rid) noexcept { return int64_t(uint64_t(rid) & ((uint64_t(1) << PartTagShift) - 1)); }
+struct PartTree {
+    std::shared_ptr<const PartNode> root;
+    std::unordered_map<uint64_t, PartRel> rels;   // a leaf's
+    // P1e: the leaves in PostgreSQL's order (the nodes' `order`, depth
+    // first): a partitioned relation's are a span of them.
+    std::vector<uint64_t> leaves;
+    std::unordered_map<uint64_t, uint32_t> tags;                        // a leaf's object: its tag
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> spans;  // a partitioned relation's: its leaves [first, last)
+    // A partition's object: its node's parent node, its index among the children.
+    std::unordered_map<uint64_t, std::pair<const PartNode*, size_t>> parent;
+    // A partitioned relation's object: its node.
+    std::unordered_map<uint64_t, const PartNode*> nodes;
+    std::shared_ptr<TextPool> pool;   // the bound key expressions'
+    // E4: a partition of another column order than the root's: its column i
+    // is the root's column orders[oid][i] (by attnum). Absent: the root's.
+    std::unordered_map<uint64_t, std::vector<int>> orders;
+    std::unordered_map<uint64_t, std::vector<int>> inverse;   // a root column's position in it (-1: none)
+    size_t root_cols{};   // the root's columns
+};
+
+// E4: a row of relation `from` of a tree as a row of relation `to`: out[i] =
+// in[map[i]]; empty: the same order (the row passed as it is).
+struct ColMap {
+    std::vector<int> at;
+    bool same() const noexcept { return at.empty(); }
+    void apply(RowRef in, Row& out) const
+    {
+        out.resize(at.size());
+        for (size_t i = 0; i < at.size(); i++) out[i] = at[i] >= 0 ? in[size_t(at[i])] : Value{};
+    }
+    // A `used` vector (a column read, by position) of `to` as `from`'s.
+    std::vector<uint8_t> used_from(const std::vector<uint8_t>& used, size_t from_cols) const
+    {
+        std::vector<uint8_t> r(from_cols);
+        for (size_t i = 0; i < at.size() && i < used.size(); i++) {
+            if (used[i] && at[i] >= 0) r[size_t(at[i])] = 1;
+        }
+        return r;
+    }
+};
+ColMap col_map(const PartTree& tree, uint64_t from, uint64_t to);
+// E4: `row` of relation `from` as relation `to`'s (`row` itself when the
+// orders are one; else `scratch` filled). The root's: tree.root->oid.
+const Row& rel_row(const PartTree& tree, uint64_t from, uint64_t to, const Row& row, Row& scratch);
+// E4: a partition's columns put in its order (`t.col_order`'s attnums first,
+// the rest after in the order they have), its unique keys' positions moved;
+// `t.col_order` cleared when the order is the one it had.
+void apply_col_order(Table& t);
+// E4: `t`'s columns put in the order `old`'s have (by name, a column renamed
+// by attnum), `t.col_order` set.
+void keep_col_order(Table& t, const Table& old);
+
+// P1e E2 (docs/sql-fts-extensions-design.md): a read of a partitioned table,
+// its leaves pruned by the conjuncts of its keys' columns, each leaf by its
+// index or its scan.
+struct PartLeafRead {
+    uint32_t tag{};
+    std::shared_ptr<Table> table;
+    IndexRead ix;                     // ctr 0: the leaf's scan
+};
+struct PartRead {
+    std::shared_ptr<const PartTree> tree;
+    const PartNode* node{};           // the scanned relation's
+    uint32_t first{};                 // its leaves: tree->leaves[first, first + leaves.size())
+    std::vector<PartLeafRead> leaves;
+    // The conjuncts of the keys' plain columns (the root's columns).
+    std::vector<std::pair<uint32_t, BExprP>> eqs;
+    std::vector<ColumnBound> ranges;
+    int64_t est{};                    // its rows, estimated
+    bool joined{};                    // every leaf's index or the pruning reads eqs[need_from..] or the ranges
+    bool ix_joined{};                 // every leaf's index reads them
+    bool indexed{};                   // a leaf read by an index
+};
+// The read of the partitioned `t` by conjuncts (choose_index's arguments);
+// none when no leaf has an index they serve and none prunes.
+std::shared_ptr<const PartRead> choose_part_read(Storage& st, const Table& t, const std::vector<std::pair<uint32_t, BExprP>>& eqs,
+                                                 size_t need_from, const std::vector<ColumnBound>& ranges);
+// The leaves (indexes of r.leaves, in order) the conjuncts admit, their values
+// over `outer`.
+Expected<void> part_read_leaves(const PartRead& r, RowRef outer, Ctx& ctx, std::vector<uint32_t>& out);
+// A table's rows, estimated: a partitioned table's its leaves'.
+int64_t table_rows(Storage& st, const Table& t);
+
+// The tree of the partitioned table or partition `oid` belongs to (its
+// root's); none when it is neither.
+Expected<std::shared_ptr<const PartTree>> partition_tree(Storage& st, uint64_t oid);
+// The child of `node` a row's key values `keys` (the node's keys') go to;
+// -1: none.
+Expected<int> partition_child(const PartNode& node, std::span<const Value> keys);
+// N-R5: a HASH node's row hash of its key values (NULLs skipped;
+// PostgreSQL's compute_partition_hash_value): a row's remainder of modulus m
+// is it % m.
+Expected<uint64_t> partition_row_hash(std::span<const Value> keys);
+// The node's key values of the root table's row.
+Expected<void> partition_keys(const PartNode& node, const Row& row, Ctx& ctx, std::vector<Value>& keys);
+// The leaf a root table's row goes to (its object); 0: none, `failed` the
+// node where none was found.
+Expected<uint64_t> partition_route(const PartTree& tree, const Row& row, Ctx& ctx, const PartNode** failed = nullptr);
+// PostgreSQL's text of a bound (pg_get_expr(relpartbound)): FOR VALUES ... | DEFAULT.
+std::string partition_bound_text(const PartChild& c, const PartNode& parent);
+// The root table's row goes to the partition `oid` or one under it.
+Expected<bool> partition_row_in(const PartTree& tree, const Row& row, Ctx& ctx, uint64_t oid);
+// The partitions under the partitioned relation `oid` (all levels; none: none).
+std::vector<uint64_t> partition_subtree(const PartTree& tree, uint64_t oid);
+// get_const_expr's text of a bound's value (its type not shown): 1, 'a', MINVALUE.
+std::string partition_value_text(const PartDatum& d, const SqlType& type);
+// pg_get_partkeydef's: LIST (a), RANGE (a, (b + 1)), ...
+std::string partition_key_text(const PartNode& node);
+// pg_get_partition_constraintdef's text of a partition's constraint (its
+// ancestors' and its own); none: none.
+std::optional<std::string> partition_constraint_text(Storage& st, const PartTree& tree, uint64_t oid);
+// pg_partition_ancestors (which 0: regclass rows) and pg_partition_tree (1:
+// partition_tree_columns' rows) of a relation's OID.
+Expected<std::vector<std::vector<Value>>> partition_srf_rows(int which, uint32_t rel, Ctx& ctx);
+std::vector<RecordField> partition_tree_columns();
+uint64_t pg_hash_any_extended(std::string_view s, uint64_t seed) noexcept;
+uint64_t pg_hash_uint32_extended(uint32_t k, uint64_t seed) noexcept;
+
 class Binder {
 public:
     Binder(Storage& st, TextPool& pool, std::vector<SqlType>& params): st_(st), pool_(pool), params_(params) {}
+    // P1a: the DML statement's target a view: its columns the expressions over
+    // the table's row its levels make (bind_over_table, bind_returning, ...).
+    std::shared_ptr<const TargetView> target_view;
+    Storage& storage() noexcept { return st_; }
+    // Each level's WHERE over the table's row, the statement's view's first.
+    Expected<std::vector<BExprP>> target_view_quals();
+    // The table's columns its levels read (their select lists', WHEREs').
+    // P1a: the columns each level's definition reads of its relation (the
+    // innermost's, the table's, last): PostgreSQL's selectedCols of the level.
+    Expected<std::vector<std::shared_ptr<std::vector<uint8_t>>>> target_view_reads();
+    // P1a: one level of `v` into `out`; why it is not automatically updatable (none: it is).
+    const char* view_level(const View& v, bool check_cols, ViewLevel& out);
+    // R1: pg_trgm's functions and operators while the extension is on.
+    std::optional<std::pair<Fn, int>> trgm_function(std::string_view name) const;
+    std::optional<Fn> trgm_operator(std::string_view op) const;
+    // N-R1: pg_trgm's schema is on the search path (its objects found unqualified).
+    bool trgm_on_path(uint64_t schema) const;
+    void empty_tsquery_notice(const Value& v, std::string_view text, uint32_t pos);   // N-R2
 
     Expected<PlanP> bind_query(const ast::Query& q);
     // H-R7: the relations and functions bound from here checked as `role`'s
@@ -1962,11 +2386,14 @@ public:
     // G12: INSERT's t(a[i]...): `v` assigned at the subscripts to a NULL of `type` (array_set).
     Expected<BExprP> bind_array_assignment(SqlType type, BExprP v, std::span<const ast::ExprP> subs, const std::string& col,
                                            BExprP base = nullptr);
-    Expected<BExprP> bind_scalar(const ast::Expr& e);
+    Expected<BExprP> bind_scalar(const ast::Expr& e, const char* what = "VALUES");
     // G7b2 (docs/sql-pg-gaps-design.md, R4): the privileges the statement
     // needs, as the binder finds its relations and functions; a DML
     // statement's target's columns its expressions read (null: none kept).
     std::vector<PermNeed> perms;
+    // X1: the first temporary function the statement calls (a view calling one
+    // is temporary: PostgreSQL's isQueryUsingTempRelation by its dependencies).
+    const Function* temp_function{};
     // G11: an unpopulated materialized view read is refused (off: a
     // statement that does not run its query, CREATE ... WITH NO DATA).
     bool check_populated{true};
@@ -1987,6 +2414,9 @@ public:
                                      std::shared_ptr<std::vector<uint8_t>> used = nullptr, const char* clause = "WHERE");
     // An expression over the table's row followed by a row of its columns named
     // `alias2` (ON CONFLICT's `excluded`, docs 6.6).
+    // N-R5: over the table's own columns, not a target view's names.
+    Expected<BExprP> bind_over_base(const ast::Expr& e, const Table& t, const std::string& alias,
+                                    std::shared_ptr<std::vector<uint8_t>> used = nullptr, const char* clause = "WHERE");
     Expected<BExprP> bind_over_tables(const ast::Expr& e, const Table& t, const std::string& alias, const std::string& alias2);
     // A RETURNING list over the table's row: its expressions, names, types.
     struct Returning {
@@ -2065,7 +2495,14 @@ public:
     // nextval or setval bound: the statement writes (a sequence's state is
     // the snapshot's; docs/sql-sequences-design.md, W).
     bool writes_sequences{};
+    // FOR UPDATE | SHARE over a table of the database (not a temporary one):
+    // in a transaction block the statement is its first write, the branch's
+    // writer taken (docs/msqld-concurrency-design.md, CC4).
+    bool locks_rows{};
     std::vector<uint64_t>* used_fns{};   // K-R5: the user functions bound (DROP FUNCTION's dependencies)
+    // N-R1: pg_trgm's functions and operators bound, as PostgreSQL describes
+    // them ("function similarity(text,text)"; DROP EXTENSION's dependencies).
+    std::vector<std::string>* used_exts{};
     // CALL's procedure (docs/sql-functions-design.md): its call, Fn::user.
     Expected<BExprP> bind_call(const ast::Expr& e);
     // A user function of the name is in the catalog (schema-qualified or not).
@@ -2136,6 +2573,7 @@ private:
     Expected<PlanP> relation_body(const ast::TableRef& t, Scope& s);
     int view_depth_ = 0;   // binding a view's query: its positions are its own text's
     std::vector<std::string> view_keys_;   // the views being bound, outermost first (a cycle: 42P17)
+    std::vector<std::shared_ptr<std::vector<uint8_t>>>* level_used_{};   // P1a: target_view_reads'
     std::vector<uint64_t> perm_as_;   // G7b2: the owners of the views being bound (their relations checked as theirs)
     // H-R5: a security_invoker view's entry: its relations the current user's,
     // whatever view encloses it (PostgreSQL's: as if read directly).
@@ -2146,6 +2584,7 @@ private:
         return perm_as_.back();
     }
     bool locking_{};   // G16: the query being bound has FOR UPDATE | SHARE
+    bool view_locking_{};   // P1a: a view's query bound under FOR UPDATE | SHARE
     std::vector<uint64_t> rls_tables_;   // G16: the tables whose policies are being bound (a recursion's 42P17)
     // G16: a policy's parts: its role gate (null: PUBLIC's) and its USING (or WITH CHECK) bound.
     BExprP rls_applies_expr(const Table& t);
@@ -2156,6 +2595,10 @@ private:
     std::unordered_map<const BExpr*, std::pair<BExprP, ast::Pos>> literal_pos_;
     Expected<PlanP> cte_plan(CteDef& c);
     Expected<BExprP> resolve(const std::string& qual, const std::string& name, Scope& s, ast::Pos pos);
+    // The DML target's relation at `offset` in `s`: the table's, or (P1a) the
+    // target view's columns over the table's row; `quals` its levels' WHEREs.
+    Expected<void> push_target(Scope& s, const Table& t, const std::string& alias, int offset,
+                               std::shared_ptr<std::vector<uint8_t>> used, std::vector<BExprP>* quals = nullptr);
     // An expression; its error at its position (S1) unless an inner one gave one.
     Expected<BExprP> expr(const ast::Expr& e, Scope& s);
     Expected<BExprP> expr_body(const ast::Expr& e, Scope& s);
@@ -2183,6 +2626,15 @@ private:
     // G14: unnest(multirange), range_minus_multi, multirange_minus_multi as
     // unnest of an array: the array's call in args, name "unnest"; false: not one.
     Expected<bool> range_srf(std::string& name, std::vector<BExprP>& args);
+    // FTS1: tsvector's and tsquery's operators; nullptr when neither side is one.
+    Expected<BExprP> ts_binop(std::string_view op, BExprP a, BExprP b);
+    // PB3: bit strings' operators and functions (none: not theirs).
+    Expected<BExprP> bit_binop(std::string_view op, BExprP a, BExprP b);
+    Expected<BExprP> bit_func(const std::string& name, std::vector<BExprP>& args);
+    // Their functions (lib/pg_tsearch.hpp's signatures); nullptr: none of `name`'s fits.
+    Expected<BExprP> ts_func(const std::string& name, std::vector<BExprP>& args);
+    // FTS2: a text search SRF's (tsearch::Srf) arguments coerced, or 42883.
+    Expected<void> ts_srf_args(uint8_t f, std::string_view name, std::vector<BExprP>& args);
     // json's and jsonb's operators (J2); nullptr when `op` is not one of theirs.
     Expected<BExprP> json_binop(std::string_view op, BExprP a, BExprP b);
     Expected<BExprP> json_func(const std::string& name, std::vector<BExprP>& args, bool& found);
@@ -2204,6 +2656,11 @@ private:
     Expected<BExprP> json_func(const ast::Expr& e, Scope& s, const JsonColumnCtx* col = nullptr);
     Expected<BExprP> json_context(const ast::Expr& x, const ast::JsonFormat& f, Scope& s);
     Expected<PlanP> json_table(const ast::TableRef& t, Scope& fs);
+    // PB1 (docs/sql-pgboss-design.md): a FROM function's column definition
+    // list's fields; a function returning record specialized to them.
+    Expected<std::vector<RecordField>> col_def_fields(const ast::TableRef& t);
+    Expected<SqlType> cast_type_named(const ast::TypeName& tn);
+    Expected<FunctionP> col_defs_applied(const ast::TableRef& t, const FunctionP& f, std::span<const RecordField> defs);
     // transformJsonValueExpr's (isarg false, no target type): a value with FORMAT JSON
     // (`f`) as json; `implicit`: the format the default's (JSON(), JSON_SERIALIZE's).
     Expected<BExprP> json_formatted(BExprP v, const ast::JsonFormat& f, bool implicit, uint32_t pos);
@@ -2237,6 +2694,9 @@ private:
 // contain_mutable_functions: no now(), random(), nextval(), a stable or
 // volatile user function, a cast that reads the session's settings).
 bool immutable_expr(const BExpr& e);
+// P1b: PostgreSQL's contain_mutable_functions_after_planning: an SQL
+// function's call that inline_function inlines is as mutable as its body.
+bool immutable_after_planning(Storage& st, const BExpr& e, int depth = 0);
 // G5 (F59): PostgreSQL's 42883 of a call no function matches, its DETAIL by
 // PostgreSQL's functions of the name (lib/pg_builtin_procs.inc).
 Unexpected missing_function(std::string_view signature, std::string_view name, size_t nargs);
@@ -2245,6 +2705,22 @@ Unexpected missing_function(std::string_view signature, std::string_view name, s
 ast::ExprP domain_check_over(const ast::ExprP& check, const std::string& col);
 // The declared table of a CREATE TABLE.
 Expected<std::shared_ptr<Table>> table_of(const ast::Stmt& s, const TypeScope* scope);
+// P1e: a partition's table from its parent's and its SQL (CREATE TABLE ... PARTITION OF).
+// P1c2b: a partition's key as its SQL writes it.
+struct PartKeySql {
+    std::string name;
+    std::vector<std::string> cols;
+    bool primary{};
+    std::vector<std::string> include;   // PB4
+};
+// PB4: " INCLUDE (a, b)" of a key's or an index's included columns (none: empty).
+std::string include_sql(const Table& t, const std::vector<int>& cols);
+std::string include_sql(const std::vector<std::string>& names);
+Expected<std::shared_ptr<Table>> partition_table_of(const Table& parent, const std::shared_ptr<const ast::Stmt>& s, const TypeScope* scope,
+                                                     const Table* old = nullptr);
+// P1c2b: a partition of a store made before P1c2b (its keys its parent's,
+// not its SQL's): its parent's keys appended, attached, its SQL naming them.
+Expected<void> partition_legacy_keys(const Table& parent, Table& t);
 // A bound table's CHECKs without their columns' qualifiers (Q-R7).
 void unqualify_checks(Table& t);
 // The expression has a subquery (a CHECK's or DEFAULT's may not; Q-R7).
@@ -2387,6 +2863,21 @@ struct ParamScope {
     }
 };
 
+// FTS3: the text search objects a storage's statements see (its catalog's and
+// the built-ins), lib/ts_catalog.cpp.
+class StorageTsObjects final: public tsearch::Objects {
+public:
+    explicit StorageTsObjects(const Storage& st) noexcept: st_(st) {}
+    std::shared_ptr<const tsearch::Object> object(char kind, uint32_t oid) const override;
+    std::optional<uint32_t> oid_of(char kind, std::string_view schema, std::string_view name) const override;
+    std::string shown(char kind, uint32_t oid) const override;
+    bool schema_exists(std::string_view name) const override;
+    std::string schema_name(uint64_t schema) const override;
+
+private:
+    const Storage& st_;
+};
+
 class Storage: public TypeScope {
 public:
     // The function body being bound, its parameters' names (none: not in one).
@@ -2401,6 +2892,9 @@ public:
     // it is).
     static Expected<std::unique_ptr<Storage>> open(std::string path, StoreKind kind = StoreKind::memory);
     ~Storage();
+    // ts_view_ refers to the object: not copied, not moved.
+    Storage(const Storage&) = delete;
+    Storage& operator=(const Storage&) = delete;
 
     // The store to its file (written aside, then renamed over it); outside a
     // transaction. Nothing to do for a database without a file.
@@ -2414,11 +2908,22 @@ public:
     void set_name(std::string name);
     uint32_t database_oid() const noexcept;
     Expected<void> set_database_oid(uint32_t oid);
+    // L1: the database's locale C.UTF-8 (else C); set outside a transaction.
+    bool ctype_utf8() const noexcept;
+    Expected<void> set_locale(std::string_view locale);
     bool dirty() const noexcept;
     // Outside a transaction, the committed catalog taken when another
     // session's commit changed it (the version bumped: plans bound again);
     // whether it was.
     Expected<bool> refresh();   // an error: the thread's reads not opened (X-R7)
+    // X2 (docs/sql-fts-extensions-design.md 8): the transaction's snapshot
+    // exported (pg_export_snapshot: the view it reads, the one before its
+    // first write if it wrote, with its catalog), alive until the
+    // transaction's end; its ID. And one imported by this transaction (SET
+    // TRANSACTION SNAPSHOT, the caller's checks before: no query yet, the
+    // isolation level): its view and catalog the transaction's.
+    Expected<std::string> export_snapshot(std::string_view isolation, bool read_only);
+    Expected<void> import_snapshot(std::string_view id, bool serializable, bool read_only);
     // P3.2: the calling thread's read contexts (a thread other than the
     // store's reads the published heads through its own). release: the
     // heads no session reads let go (the writer reuses their blocks);
@@ -2500,6 +3005,10 @@ public:
         std::function<const void* ()> tag;
     };
     void set_wait_hooks(WaitHooks hooks);
+    // CC8: the sessions wait for the writer as fibers (Database::set_fiber_sessions).
+    void set_fiber_sessions() noexcept;
+    // A session holds or waits for a branch's writer.
+    bool writers_busy() const;
     // The holder of the branch's writer (its tag; null: none), for pg_locks.
     const void* writer_holder() const;
     // G16: a key's values are not shown in errors about the table (its
@@ -2586,6 +3095,12 @@ public:
     // written since, applied backwards by ROLLBACK TO; DDL since it is 0A000 then.
     // `internal`: PL/pgSQL's (an EXCEPTION block), in an implicit transaction too.
     Expected<void> savepoint(std::string_view name, bool internal = false);
+    // A savepoint is open (PostgreSQL's subtransaction; X2).
+    bool in_subtransaction() const noexcept;
+    // N-R2: the running statement's notices, for what binding its text says
+    // (PostgreSQL's parse analysis: an empty tsquery literal's NOTICE); none
+    // outside a statement's execution.
+    std::vector<Notice>* bind_notices{};
     Expected<void> rollback_to(std::string_view name, bool internal = false);
     Expected<void> release(std::string_view name, bool internal = false);
 private:
@@ -2677,6 +3192,29 @@ public:
     Expected<void> move_collation(uint64_t rid, std::string_view name, uint64_t schema);
     Expected<void> drop_collation(uint64_t rid);
 
+    // FTS3 (docs/sql-fts-extensions-design.md): text search's objects of the
+    // database (lib/ts_objects.hpp; kinds 'p', 't', 'd', 'c'): one of `kind` in
+    // `schema` by name, by RID, all of a kind (by RID). A new one (`o->rid` 0:
+    // made, its rid and oid set; its owner the creator's for a dictionary and a
+    // configuration) or one written anew (its rid's: name, schema, definition);
+    // one dropped (its comment too).
+    std::shared_ptr<const tsearch::Object> ts_object(char kind, uint64_t schema, std::string_view name) const;
+    std::shared_ptr<const tsearch::Object> ts_object_by_rid(uint64_t rid) const;
+    std::vector<std::shared_ptr<const tsearch::Object>> ts_objects(char kind) const;
+    Expected<void> put_ts_object(std::shared_ptr<tsearch::Object> o);
+    Expected<void> drop_ts_object(uint64_t rid);
+    // The objects the storage's statements see.
+    const tsearch::Objects& ts() const noexcept { return ts_view_; }
+
+    // E1 (docs/sql-fts-extensions-design.md): the built-in extensions turned
+    // on in the database, by name (CREATE EXTENSION).
+    std::shared_ptr<const Extension> extension(std::string_view name) const;
+    std::vector<std::shared_ptr<const Extension>> extensions() const;
+    // An extension turned on (`x->oid` set), its version or schema changed, off.
+    Expected<void> create_extension(std::shared_ptr<Extension> x);
+    Expected<void> update_extension(uint64_t rid, std::string version, uint64_t schema);
+    Expected<void> drop_extension(uint64_t rid);
+
     // PostgreSQL's OIDs (docs/sql-pg-compat-design.md, P4): an object's, 32
     // bits, apart from its RID (the catalog's key, the `oid` members here). 0: none.
     uint32_t pg_oid(uint64_t rid) const;
@@ -2691,6 +3229,10 @@ public:
     // The schemas an unqualified name is looked up in, in order (pg_catalog first
     // unless the path names it).
     std::vector<uint64_t> search_schema_oids() const;
+    // X1 (docs/sql-fts-extensions-design.md 8): a function's or a procedure's: the
+    // path without the session's temporary schema, which is never searched for
+    // them (PostgreSQL's; a pg_temp function is called qualified).
+    std::vector<uint64_t> function_schema_oids() const;
     // A relation's name as PostgreSQL's messages show it: qualified when written so.
     static std::string shown(std::string_view schema, std::string_view name);
     // The schema a relation is made in: the named one, or the first of the
@@ -2702,6 +3244,9 @@ public:
     // The bytes of a relation's blocks (pg_relation_size and its kin): of its
     // heap, of its indexes (the unique keys' too), or both; an index's own.
     Expected<int64_t> relation_size(std::string_view key, RelPart part);
+    // The rows a table has in the statement's snapshot: its heap's (clustered
+    // tree's) size; a partitioned table's its leaves' sum.
+    Expected<int64_t> row_count(const Table& t);
     // The keys of a schema's tables and views.
     std::vector<std::string> relations_in(uint64_t schema) const;
     const std::vector<std::string>& search_path() const noexcept;
@@ -2744,6 +3289,13 @@ public:
     Expected<void> truncate(Table& t);
     Expected<void> create_index(Index ix);
     Expected<void> drop_index(std::string_view key);
+    // P1c2b: the links of the key `name` of the table `table` (UniqueKey::parent, made_inh, invalid).
+    Expected<void> set_key_tree(std::string_view table, std::string_view name, std::string parent, bool made_inh, bool invalid);
+    // P1c2a: an index's parent index (its RID; 0: none) and validity.
+    Expected<void> set_index_tree(std::string_view key, uint64_t parent, bool valid);
+    // P1c4: a foreign key's links (ForeignKey::parent_fk, ref_parts), its object rewritten.
+    Expected<void> set_fkey_links(std::string_view key, std::string_view name, std::string parent_fk,
+                                  std::vector<std::pair<uint64_t, std::string>> ref_parts);
     // H-R7: ALTER INDEX ... SET | RESET (options): its storage parameters.
     Expected<void> set_index_options(std::string_view key, std::vector<std::pair<std::string, std::string>> opts);
     // G7: roles, by name (the catalog's), and owners. An object's owner is a
@@ -2847,10 +3399,19 @@ public:
     Expected<void> replace_policy(std::string_view key, std::string_view name, Policy pol, std::string sql);
     // FK1: the foreign keys that reference the table of RID `parent`: their
     // tables (a pointer into each: the table's fkeys).
+    // The foreign keys referencing the table `parent` (P1c4a: not a partition's clones).
     std::vector<std::pair<std::shared_ptr<const Table>, const ForeignKey*>> referencing(uint64_t parent) const;
     // A view; its SQL's relations are qualified by their schemas here, so that
     // it reads what they named when it was made, whatever the search path.
     Expected<void> create_view(View v);
+    // P1e: a partition's SQL replaced (its own column options and CHECKs, a
+    // renamed column's): its table made again from its parent's, the
+    // partitions under it too.
+    Expected<void> set_partition_sql(std::string_view key, std::string sql);
+    // P1e: the partitions under the table `oid` made again from their
+    // parents' (a parent's columns or CHECKs changed); their containers,
+    // indexes, triggers kept.
+    Expected<void> refresh_partitions(uint64_t oid);
     // CREATE OR REPLACE VIEW's: the view's definition anew, its object (its OID,
     // the views that read it) kept.
     Expected<void> replace_view(std::string_view key, View v);
@@ -2939,7 +3500,19 @@ public:
     Expected<int64_t> insert(Table& t, const Row& row);
     // ALTER TABLE (T-h): the table's definition replaced, its rows as they are
     // (a column renamed, one added that the rows read as NULL).
-    Expected<void> redefine(std::string_view key, std::shared_ptr<Table> nt);
+    // `partitions`: a partitioned table's partitions made of it again (P1e).
+    Expected<void> redefine(std::string_view key, std::shared_ptr<Table> nt, bool partitions = true);
+    // P1d (E3): the table under `key` made the partition (nt->part_parent) or
+    // the table `nt` defines (ATTACH and DETACH PARTITION), its object,
+    // containers, indexes and rows kept; its rows written again only when
+    // their layout changes (its columns in another order, a table clustered
+    // by its key becoming a leaf or a leaf becoming one).
+    Expected<void> reparent(std::string_view key, std::shared_ptr<Table> nt);
+    // P1c4a: the foreign keys of the table `key` and those referencing it
+    // renumbered by column name from `old`'s attnums (ATTACH and DETACH
+    // number a table's columns again).
+    Expected<void> remap_fkeys(std::string_view key, const Table& old);
+    Expected<void> reparent_table(std::string_view key, std::shared_ptr<Table> nt);
     // The table made again of the new definition and rows: its containers new,
     // its indexes kept whose columns it still has, the others dropped. The
     // rows keep their RIDs `rids` (increasing), and the table its next RID
@@ -2967,9 +3540,14 @@ public:
     Expected<std::vector<int64_t>> lookup(uint64_t ctr, std::span<const Value> eq, const Value* lo, bool lo_strict,
                                           const Value* hi, bool hi_strict);
 
+    // P1e: the leaf a row of the partitioned table `t` is in (its RID's tag).
+    Expected<std::shared_ptr<Table>> part_leaf(const Table& t, int64_t rid);
+
 private:
     Expected<void> scan(const Table& t, const std::span<const int64_t>* ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
                         const std::vector<uint8_t>* used, uint64_t from = 0);
+    Expected<void> scan_parted(const Table& t, const std::span<const int64_t>* ids, const std::function<Expected<bool> (int64_t, RowRef)>& fn,
+                               const std::vector<uint8_t>* used, uint64_t from);
 
     Storage() = default;
     friend class Inspection;
@@ -2995,7 +3573,16 @@ private:
     bool implicit_{};   // the transaction is a server's implicit one (set_implicit)
     bool aborted_{};
     uint64_t version_{1};
+public:
+    // P1b: the partition trees made at `version_` (partition_tree's cache).
+    struct PartTrees {
+        uint64_t version{};
+        std::unordered_map<uint64_t, std::shared_ptr<const PartTree>> by_oid;
+    };
+    PartTrees part_trees_;
+private:
     mutable std::shared_ptr<void> catalog_cache_;
+    StorageTsObjects ts_view_{*this};
 };
 
 // FK1: what a foreign key reads of its parent: the table, the unique key its
@@ -3009,7 +3596,9 @@ struct FkTarget {
 };
 Expected<FkTarget> fk_target(const Storage& st, const Table& child, const ForeignKey& fk);
 // PostgreSQL's pg_get_constraintdef of a foreign key, with the names now.
-std::string fk_definition(const Storage& st, const Table& child, const ForeignKey& fk);
+// `shown`: pg_get_constraintdef's (the referenced table qualified when the
+// search path does not find it; else when its schema is not the child's).
+std::string fk_definition(const Storage& st, const Table& child, const ForeignKey& fk, bool shown = false);
 
 // lock_timeout's and statement_timeout's text: milliseconds (0: none).
 std::chrono::milliseconds timeout_of(std::string_view t);

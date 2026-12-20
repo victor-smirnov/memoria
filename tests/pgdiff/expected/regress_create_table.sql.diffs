@@ -1,0 +1,51 @@
+# regress_create_table.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1b).
+0     # a column of type unknown: 42704 here (PostgreSQL's pseudo-type error)
+1     # an attribute of type unknown: 42704 here (PostgreSQL's pseudo-type error)
+5     # pg_class.relpersistence of an unlogged table's index ('p' here)
+8     # pg_class.relpersistence of an unlogged table's index ('p' here)
+12    # CREATE UNLOGGED TABLE pg_temp.x accepted here
+20    # ALTER TABLE SET LOGGED not built
+21    # ALTER TABLE SET UNLOGGED not built
+23    # CREATE TABLE AS SELECT * FROM pg_class: the engine's catalog's rows
+42    # WITHOUT OIDS not parsed
+43    # (the table WITHOUT OIDS not made)
+47    # pg_relation_filenode not built
+49    # a column reference in DEFAULT: the engine's error
+50    # a column reference in DEFAULT: the engine's error
+51    # an aggregate in DEFAULT: the engine's error
+52    # an aggregate in DEFAULT: the engine's error
+53    # an aggregate in DEFAULT: the engine's error
+54    # a subquery in DEFAULT: the error without its position
+55    # a set-returning function in DEFAULT: the engine's error
+73    # INHERITS not built
+93    # type point not built
+94    # type point not built
+95    # type point not built
+96    # type point not built
+97    # NO INHERIT constraints not parsed
+103   # INHERITS not built
+110   # the table's own row type in its partition key: not built
+111   # (the table of its row type in the key not made)
+112   # (the table of its row type in the key not made)
+113   # EXPLAIN's form
+114   # (the table of its row type in the key not made)
+115   # a whole-row reference to the table in its partition key: not built
+116   # (the table of a whole-row key not made)
+117   # (the table of a whole-row key not made)
+118   # EXPLAIN's form
+119   # (the table of a whole-row key not made)
+120   # (the table of a whole-row key not made)
+156   # type money not built
+157   # (type money)
+158   # (type money)
+159   # (type money)
+160   # (type money)
+291   # CREATE OPERATOR CLASS not built
+292   # (the user operator class not made)
+293   # (the user operator class not made)
+294   # (the user operator class not made)
+295   # (the user operator class not made)
+297   # (the user operator class not made)
+298   # DROP OPERATOR CLASS not built
+353   # \d: an index's expression and predicate in the engine's parentheses
+354   # \d: a partition's indexes (P1c), an index's expression in the engine's parentheses

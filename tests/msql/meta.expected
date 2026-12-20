@@ -63,7 +63,7 @@ Indexes:
  id     | integer | 
  total  | numeric | 
 View definition:
- SELECT id, total FROM "app"."orders" WHERE total > 100
+ SELECT id, total FROM "app"."orders" WHERE total > 100;
 
 You are connected to the database file "db.mdb" (embedded; written at \checkpoint and at exit).
 You are connected to the database file "db.mdb" (embedded; written at \checkpoint and at exit).

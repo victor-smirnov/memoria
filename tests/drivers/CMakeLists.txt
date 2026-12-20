@@ -14,7 +14,8 @@
 
 # The stock drivers against msqld and against PostgreSQL (docs/msql-design.md,
 # M-e), label `drivers`: drivers.psycopg, drivers.asyncpg, drivers.node-pg,
-# drivers.pgjdbc. The drivers come from tests/drivers/setup.sh into the build
+# drivers.pgjdbc; drivers.pg-boss, a job queue over node-postgres
+# (docs/sql-pgboss-design.md, PB6). The drivers come from tests/drivers/setup.sh into the build
 # directory's `drivers` (downloads: run once by hand); without them the tests
 # are skipped.
 
@@ -25,7 +26,7 @@ find_program(DRIVERS_PYTHON python3)
 if (NOT DRIVERS_PYTHON)
   return()
 endif()
-foreach (driver psycopg asyncpg node-pg pgjdbc pgjdbc-meta)
+foreach (driver psycopg asyncpg node-pg pg-boss pgjdbc pgjdbc-meta)
   add_test(NAME drivers.${driver}
     COMMAND ${DRIVERS_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/run.py $<TARGET_FILE:msqld> ${CMAKE_BINARY_DIR}/drivers ${driver}
             ${CMAKE_CURRENT_BINARY_DIR}/${driver})

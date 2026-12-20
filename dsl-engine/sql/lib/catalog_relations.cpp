@@ -18,15 +18,18 @@
 // what drivers read (docs/sql-pg-compat-design.md, P5). One role (OID 10, a
 // superuser), no ACLs, no comments.
 
+#include "varbit_types.hpp"
 #include "engine.hpp"
 #include <memoria/sql/enum.hpp>
 #include <memoria/sql/range.hpp>
 #include <memoria/sql/collation.hpp>
 #include "settings.hpp"
+#include "ts_objects.hpp"
 #include "temporal_cells.hpp"
 #include <memoria/sql/parser.hpp>
 
 #include <unordered_map>
+#include <unordered_set>
 #include <memoria/sql/array.hpp>
 
 #include <memoria/tables/relation.hpp>
@@ -53,22 +56,25 @@ using CRows = std::vector<CRow>;
 thread_local const Session* tls_session = nullptr;
 thread_local Storage* tls_storage = nullptr;
 
-// The columns' types: PostgreSQL's ("char" is text here; int2vector and
-// oidvector are int2[] and oid[], of the same text and elements).
-enum class CT: uint8_t { i8, i4, i2, f4, text, boolean, oid, name, chr, regproc, i2v, oidv, textv, tstz, regtypev, regtype, aclv };
+// The columns' types: PostgreSQL's; i2vec and oidvec its int2vector and
+// oidvector (docs/sql-pg-dump-design.md, 2), their cells int2[] and oid[].
+// PB5: f8, xid, interval, f4v (real[]) for the statistics views.
+enum class CT: uint8_t { i8, i4, i2, f4, text, boolean, oid, name, chr, regproc, i2v, oidv, textv, tstz, regtypev, regtype, aclv, f8, xid, interval, f4v,
+                       i2vec, oidvec };
 
 struct Col {
     const char* name;
     CT type;
+    Cell pad{};   // a row shorter than the columns: this column's value (NULL)
 };
 
 tables::ColType col_type(CT t)
 {
     switch (t) {
-        case CT::i8: case CT::oid: return tables::ColType::of<BigInt>();
+        case CT::i8: case CT::oid: case CT::xid: return tables::ColType::of<BigInt>();
         case CT::i4: return tables::ColType::of<Integer>();
         case CT::i2: return tables::ColType::of<SmallInt>();
-        case CT::f4: return tables::ColType::of<Double>();
+        case CT::f4: case CT::f8: return tables::ColType::of<Double>();
         case CT::boolean: return tables::ColType::of<Boolean>();
         case CT::tstz: return tables::ColType::of<TimestampWithTZ>();
         default: break;
@@ -83,6 +89,10 @@ SqlType sql_type(CT t)
         case CT::i4: return SqlType{TypeId::int4};
         case CT::i2: return SqlType{TypeId::int2};
         case CT::f4: return SqlType{TypeId::float4};
+        case CT::f8: return SqlType{TypeId::float8};
+        case CT::xid: return SqlType{TypeId::xid};
+        case CT::interval: return SqlType{TypeId::interval};
+        case CT::f4v: return SqlType::array_of(SqlType{TypeId::float4});
         case CT::boolean: return SqlType{TypeId::boolean};
         case CT::oid: return SqlType{TypeId::oid};
         case CT::name: return SqlType{TypeId::name};
@@ -90,6 +100,8 @@ SqlType sql_type(CT t)
         case CT::regtype: return SqlType{TypeId::regtype};
         case CT::i2v: return SqlType::array_of(SqlType{TypeId::int2});
         case CT::oidv: return SqlType::array_of(SqlType{TypeId::oid});
+        case CT::i2vec: return SqlType::vector_of(TypeId::int2);
+        case CT::oidvec: return SqlType::vector_of(TypeId::oid);
         case CT::textv: return SqlType::array_of(SqlType{TypeId::text});
         case CT::tstz: return SqlType{TypeId::timestamptz};
         case CT::regtypev: return SqlType::array_of(SqlType{TypeId::regtype});
@@ -128,7 +140,13 @@ public:
                     cells[c] = types_[c] == CT::tstz ? made(temporal_cell(out.arena(), TypeId::timestamptz, *i))
                                                      : made(memoria::detail::dt_make_int(out.arena(), *i));
                 }
-                else if (auto s = std::get_if<std::string>(&v)) cells[c] = made(memoria::detail::dt_make_str(out.arena(), *s));
+                else if (auto s = std::get_if<std::string>(&v)) {
+                    if (types_[c] == CT::i2vec || types_[c] == CT::oidvec) {
+                        const auto vec = array_as_vector(*s);
+                        cells[c] = made(memoria::detail::dt_make_str(out.arena(), vec ? *vec : *s));
+                    }
+                    else cells[c] = made(memoria::detail::dt_make_str(out.arena(), *s));
+                }
                 else if (auto b = std::get_if<bool>(&v)) cells[c] = lw::AnyVal::pod_bool(*b, uint8_t(lw::tc::WA_BOOL));
                 else if (auto d = std::get_if<double>(&v)) cells[c] = made(memoria::detail::dt_make_f64(out.arena(), *d));
                 else cells[c] = lw::AnyVal{};
@@ -301,7 +319,11 @@ std::vector<Cell> pg_proc_row(Storage& st, const Function& f, Cell schema)
                 ArrayBuilder cb(TypeId::text);
                 for (const auto& [n, v]: f.config) cb.push(Value::of_text(TypeId::text, n + "=" + v));
                 return Cell(std::move(cb).finish());
-            }()};
+            }(),
+            // prosupport, proargdefaults, protrftypes, probin, prosqlbody (an
+            // SQL-standard body's: PostgreSQL's node tree, its text here).
+            reg(0, ""), Cell{}, Cell{}, Cell{},
+            f.body_kind == 'r' || f.body_kind == 'a' ? Cell{function_sqlbody(f)} : Cell{}};
 }
 
 std::string schema_text(const Storage::Contents& c, uint64_t oid)
@@ -386,6 +408,7 @@ constexpr TypeFacts Types[] = {
     {TypeId::regproc, "regproc", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::text, "text", 'S', true, false, 'i', 'x', 'b'},
     {TypeId::oid, "oid", 'N', true, true, 'i', 'p', 'b'},
+    {TypeId::xid, "xid", 'U', false, true, 'i', 'p', 'b'},   // PB5
     {TypeId::float4, "float4", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::float8, "float8", 'N', true, true, 'd', 'p', 'b'},
     {TypeId::unknown, "unknown", 'X', false, false, 'c', 'p', 'p'},
@@ -401,10 +424,16 @@ constexpr TypeFacts Types[] = {
     {TypeId::regclass, "regclass", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::regtype, "regtype", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::regnamespace, "regnamespace", 'N', false, true, 'i', 'p', 'b'},
+    {TypeId::regconfig, "regconfig", 'N', false, true, 'i', 'p', 'b'},
+    {TypeId::regdictionary, "regdictionary", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::regprocedure, "regprocedure", 'N', false, true, 'i', 'p', 'b'},
     {TypeId::uuid, "uuid", 'U', false, false, 'c', 'p', 'b'},
+    {TypeId::tsvector, "tsvector", 'U', false, false, 'i', 'x', 'b'},
+    {TypeId::tsquery, "tsquery", 'U', false, false, 'i', 'p', 'b'},
     {TypeId::aclitem, "aclitem", 'U', false, false, 'd', 'p', 'b'},
     {TypeId::char_, "char", 'Z', false, false, 'c', 'p', 'b'},
+    {TypeId::bit, "bit", 'V', false, false, 'i', 'x', 'b'},
+    {TypeId::varbit, "varbit", 'V', true, false, 'i', 'x', 'b'},
 };
 
 const TypeFacts* facts_of(TypeId t)
@@ -457,7 +486,7 @@ void attribute_rows(CRows& r, int64_t rel, const std::vector<std::string>& names
         const SqlType t = types[i];
         const auto* f = facts_of(t.id == TypeId::array ? t.elem : t.id);
         const char align = t.id == TypeId::array ? (f && f->align == 'd' ? 'd' : 'i') : (f ? f->align : 'i');
-        const char storage = t.id == TypeId::array ? 'x' : (f ? f->storage : 'x');
+        const char storage = t.id == TypeId::array ? 'x' : t.id == TypeId::enum_ ? 'p' : (f ? f->storage : 'x');   // an enum's: pg_type's 'p'
         const int64_t type_oid = i < type_oids.size() && type_oids[i] ? type_oids[i] : int64_t(pg_type_oid(t));   // a domain's (G3b)
         r.push_back({rel, names[i], type_oid, int64_t(t.id == TypeId::array ? -1 : pg_type_len(t.id)),
                      i < attnums.size() ? attnums[i] : int64_t(i + 1), int64_t(-1), typmod(t), int64_t(t.id == TypeId::array ? 1 : 0), byval_of(t),
@@ -491,9 +520,17 @@ std::optional<ViewCols> view_cols(Storage& st, const View& v)
 // A view's query as its SQL has it: the text after its AS.
 std::string definition_text(const std::string& s);
 
+// PostgreSQL's pg_get_viewdef ends with a semicolon (pg_dump cuts it off).
+std::string with_semicolon(std::string d)
+{
+    while (!d.empty() && std::isspace(uint8_t(d.back()))) d.pop_back();
+    if (d.empty() || d.back() != ';') d += ';';
+    return d;
+}
+
 std::string view_definition(const View& v)
 {
-    return definition_text(v.sql);
+    return with_semicolon(definition_text(v.sql));
 }
 
 // G11: a materialized view's: its query, without WITH [NO] DATA.
@@ -519,8 +556,7 @@ std::string matview_definition(const Table& t)
         }
         if (with != std::string::npos) d.resize(with);
     }
-    while (!d.empty() && std::isspace(uint8_t(d.back()))) d.pop_back();
-    return d;
+    return with_semicolon(std::move(d));
 }
 
 std::string definition_text(const std::string& s)
@@ -642,6 +678,11 @@ std::string expr_sql(const ast::Expr& e)
                     return r + "'";
                 }
                 case ast::Lit::boolean: return e.text == "t" || e.text == "true" || e.text == "TRUE" ? "true" : "false";
+                case ast::Lit::bitstr: {
+                    // PB3: ruleutils' '0101'::"bit".
+                    auto image = varbit::input(e.text, false, -1);
+                    return "'" + (image ? varbit::output(*image) : e.text) + "'::\"bit\"";
+                }
                 case ast::Lit::integer:
                 case ast::Lit::decimal: {
                     // PostgreSQL's: a negative constant, or one past int4 that is
@@ -753,6 +794,8 @@ struct IndexRow {
     std::vector<int64_t> attnums;
     bool gin{};                 // docs/sql-gin-design.md, G2
     std::string opclass;
+    bool gist{};                // built as GIN, shown as gist (R2, FTS4)
+    std::string gin_suffix;     // Index::gin_key_suffix
     int64_t opclass_oid{};      // gin's (pg_opclass's), else 0
     std::vector<std::string> opclasses;   // H-R7: a btree key's, as written
     bool nulls_not_distinct{};            // H-R7
@@ -765,6 +808,21 @@ struct IndexRow {
     std::vector<int16_t> options;
     std::string exprs, pred, with;
     std::vector<std::string> key_text;   // an expression's alone (pg_get_indexdef's of one column)
+    // P1c2a: a partitioned table's (relkind I), the PostgreSQL OID of the
+    // index it is a partition of (0: none), indisvalid, an index attached to it.
+    bool parted{};
+    uint32_t parent{};
+    bool valid = true;
+    bool children{};
+    // P1c2b: a key's: its parent's constraint (conparentid), made for it
+    // (connoinherit false).
+    uint32_t parent_con{};
+    bool made_inh{};
+    // PB4: its INCLUDE columns (after the keys in pg_index.indkey and
+    // pg_attribute, not in indclass, indoption, indcollation).
+    std::vector<std::string> inc_cols;
+    std::vector<int64_t> inc_attnums;
+    std::vector<SqlType> inc_types;
 };
 
 // G10: a storage parameter as PostgreSQL's flatten_reloptions writes it: the
@@ -792,6 +850,13 @@ struct DescRow {
 std::vector<DescRow> description_rows(Storage& st, const Storage::Contents& c)
 {
     std::vector<DescRow> r;
+    // FTS3: the built-in text search objects' (initdb's descriptions).
+    for (const auto& p: tsearch::parsers()) r.push_back(DescRow{p.oid, 3601, 0, p.comment, false});
+    for (const auto& t: tsearch::templates()) r.push_back(DescRow{t.oid, 3764, 0, t.comment, false});
+    for (const auto& d: tsearch::dicts()) r.push_back(DescRow{d.oid, 3600, 0, d.comment, false});
+    for (const auto& cf: tsearch::configs()) r.push_back(DescRow{cf.oid, 3602, 0, cf.comment, false});
+    // plpgsql's (initdb's); another extension's is its object's (CREATE EXTENSION's).
+    if (const auto* b = builtin_extension("plpgsql")) r.push_back(DescRow{PlpgsqlExtOid, 3079, 0, std::string(b->comment), false});
     const auto all = st.comments();
     if (all.empty()) return r;
     // An object's catalog by its RID.
@@ -811,6 +876,11 @@ std::vector<DescRow> description_rows(Storage& st, const Storage::Contents& c)
     for (const auto& f: c.functions) class_of[f->oid] = 1255;
     for (const auto& u: c.types) class_of[u->oid] = 1247;
     for (const auto& uc: st.user_collations()) class_of[uc->oid] = 3456;   // G15: pg_collation
+    for (const auto& x: st.extensions()) class_of[x->oid] = 3079;
+    // FTS3: pg_ts_parser, pg_ts_template, pg_ts_dict, pg_ts_config.
+    for (const auto& [k, cls]: {std::pair{'p', 3601}, {'t', 3764}, {'d', 3600}, {'c', 3602}}) {
+        for (const auto& o: st.ts_objects(k)) class_of[o->rid] = cls;
+    }
     for (const auto& ro: st.roles()) class_of[ro->oid] = -1260;
     class_of[1] = -1262;   // the database's object
     for (const auto& [rid, cm]: all) {
@@ -839,8 +909,44 @@ std::vector<DescRow> description_rows(Storage& st, const Storage::Contents& c)
     return r;
 }
 
+// The default btree operator classes of the engine's types (PostgreSQL's
+// pg_opclass.dat: OID, name, family, input type); pg_range.rngsubopc's
+// (docs/sql-pg-dump-design.md: pg_dump joins it).
+struct BtreeOpclass {
+    int64_t oid;
+    const char* name;
+    int64_t family;
+    int64_t type;
+};
+constexpr BtreeOpclass BtreeOpclasses[] = {
+    {10003, "bool_ops", 424, 16},       {10006, "bytea_ops", 428, 17},      {10007, "char_ops", 429, 18},
+    {10028, "name_ops", 1994, 19},      {3124, "int8_ops", 1976, 20},       {1979, "int2_ops", 1976, 21},
+    {1978, "int4_ops", 1976, 23},       {3126, "text_ops", 1994, 25},       {1981, "oid_ops", 1989, 26},
+    {10032, "oidvector_ops", 1991, 30}, {10012, "float4_ops", 1970, 700},   {3123, "float8_ops", 1970, 701},
+    {10004, "bpchar_ops", 426, 1042},   {3122, "date_ops", 434, 1082},      {10038, "time_ops", 1996, 1083},
+    {3128, "timestamp_ops", 434, 1114}, {3127, "timestamptz_ops", 434, 1184}, {10022, "interval_ops", 1982, 1186},
+    {10002, "bit_ops", 423, 1560},      {10043, "varbit_ops", 2002, 1562},  {3125, "numeric_ops", 1988, 1700},
+    {10034, "record_ops", 2994, 2249},  {10000, "array_ops", 397, 2277},    {10065, "uuid_ops", 2968, 2950},
+    {10069, "enum_ops", 3522, 3500},    {10071, "tsvector_ops", 3626, 3614}, {10074, "tsquery_ops", 3683, 3615},
+    {10088, "jsonb_ops", 4033, 3802},   {10076, "range_ops", 3901, 3831},   {10080, "multirange_ops", 4199, 4537},
+};
+
+// A type's default btree operator class (0: none).
+int64_t btree_opclass_of(SqlType t)
+{
+    uint32_t o = t.is_vector() ? pg_type_oid(t)
+               : t.id == TypeId::array ? 2277 : t.id == TypeId::enum_ ? 3500 : t.id == TypeId::range ? 3831
+               : t.id == TypeId::multirange ? 4537 : t.id == TypeId::record ? 2249 : pg_type_oid(t);
+    if (o == 1043) o = 25;   // varchar: text's (binary coercible)
+    for (const auto& c: BtreeOpclasses) {
+        if (c.type == int64_t(o)) return c.oid;
+    }
+    return 0;
+}
+
 // PostgreSQL 19's pg_opclass OIDs of the gin opclasses (Q-R25).
 constexpr int64_t ArrayOpsOid = 10066, JsonbOpsOid = 10092, JsonbPathOpsOid = 10093;
+constexpr int64_t GistTsvectorOpsOid = 10074, GinTsvectorOpsOid = 10075, GistTsqueryOpsOid = 10077;   // FTS4
 
 std::vector<IndexRow> index_rows(Storage& st, const Storage::Contents& c)
 {
@@ -853,9 +959,28 @@ std::vector<IndexRow> index_rows(Storage& st, const Storage::Contents& c)
             // UNIQUE): its OID given for the session (P4).
             IndexRow row{ix ? st.pg_oid(ix->oid) : st.key_pg_oid(t->oid, 'i', u.name), t->schema, t->oid, schema, t->name, u.name,
                          true, u.primary, ix == nullptr, {}, {}};
+            row.parted = bool(t->part_spec);   // P1c2a, P1c2b
+            if (ix) {
+                row.parent = ix->parent ? st.pg_oid(ix->parent) : 0;
+                row.valid = ix->valid;
+                row.options = ix->options;   // CREATE UNIQUE INDEX's DESC, NULLS FIRST
+            }
+            else {
+                row.valid = !u.invalid;
+                row.made_inh = u.made_inh;
+                if (!u.parent.empty() && t->part_parent) {
+                    row.parent = st.key_pg_oid(t->part_parent, 'i', u.parent);
+                    row.parent_con = st.key_pg_oid(t->part_parent, 'c', u.parent);
+                }
+            }
             for (int col: u.cols) {
                 row.cols.push_back(t->cols[size_t(col)].name);
                 row.attnums.push_back(attnum_of(*t, size_t(col)));
+            }
+            for (int col: u.include) {   // PB4
+                row.inc_cols.push_back(t->cols[size_t(col)].name);
+                row.inc_attnums.push_back(attnum_of(*t, size_t(col)));
+                row.inc_types.push_back(t->cols[size_t(col)].type);
             }
             r.push_back(std::move(row));
         }
@@ -865,7 +990,19 @@ std::vector<IndexRow> index_rows(Storage& st, const Storage::Contents& c)
         auto t = st.table(ix->table);
         if (!t) continue;
         IndexRow row{st.pg_oid(ix->oid), ix->schema, t->oid, schema_text(c, ix->schema), t->name, ix->name, ix->unique, false, false, {}, {},
-                     ix->gin, ix->opclass};
+                     ix->gin, ix->opclass, ix->gist, ix->gin_key_suffix()};
+        row.parted = bool(t->part_spec);   // P1c2a
+        row.parent = ix->parent ? st.pg_oid(ix->parent) : 0;
+        row.valid = ix->valid;
+        if (ix->opclass == "gin_trgm_ops" || ix->opclass == "gist_trgm_ops") {
+            // pg_trgm's class qualified by its schema while the session's search
+            // path does not see it (PostgreSQL's OpclassIsVisible; a dump's
+            // search_path '' restores it).
+            if (auto x = st.extension("pg_trgm"); x && row.gin_suffix.starts_with(" " + ix->opclass)) {
+                const auto sn = schema_text(c, x->schema);
+                if (!std::ranges::contains(st.search_path(), sn)) row.gin_suffix.insert(1, sql_ident(sn) + ".");
+            }
+        }
         TextPool bp;
         std::vector<SqlType> pts;
         Binder binder(st, bp, pts);
@@ -914,6 +1051,11 @@ std::vector<IndexRow> index_rows(Storage& st, const Storage::Contents& c)
             auto b = binder.bind_index_part(*e, *t, false, false);
             row.types.push_back(b ? (*b)->type : SqlType{TypeId::text});
         }
+        for (int col: ix->include) {   // PB4
+            row.inc_cols.push_back(t->cols[size_t(col)].name);
+            row.inc_attnums.push_back(attnum_of(*t, size_t(col)));
+            row.inc_types.push_back(t->cols[size_t(col)].type);
+        }
         row.options = ix->options;
         row.options.resize(ix->cols.size());
         row.opclasses = ix->opclasses;
@@ -923,20 +1065,30 @@ std::vector<IndexRow> index_rows(Storage& st, const Storage::Contents& c)
         row.reloptions = ix->reloptions;
         if (ix->gin && !ix->cols.empty()) {
             const std::string_view oc = ix->opclass;
+            const TypeId ct = t->cols[size_t(ix->cols[0])].type.id;
             row.opclass_oid = oc == "jsonb_path_ops" ? JsonbPathOpsOid
                               : oc == "jsonb_ops"    ? JsonbOpsOid
                               : oc == "array_ops"    ? ArrayOpsOid
-                              : t->cols[size_t(ix->cols[0])].type.id == TypeId::array ? ArrayOpsOid : JsonbOpsOid;
+                              : ct == TypeId::tsvector ? (ix->gist ? GistTsvectorOpsOid : GinTsvectorOpsOid)
+                              : ct == TypeId::tsquery ? GistTsqueryOpsOid
+                              : ct == TypeId::array ? ArrayOpsOid : JsonbOpsOid;
         }
         r.push_back(std::move(row));
     }
+    // P1c2a: an index an index is attached to.
+    std::unordered_set<uint32_t> parents;
+    for (const auto& x: r) {
+        if (x.parent) parents.insert(x.parent);
+    }
+    for (auto& x: r) x.children = parents.contains(x.oid);
     return r;
 }
 
 std::string index_def(const IndexRow& ix)
 {
-    std::string r = std::format("CREATE {}INDEX {} ON {}.{} USING {} (", ix.unique ? "UNIQUE " : "", sql_ident(ix.name),
-                                sql_ident(ix.schema_name), sql_ident(ix.table), ix.gin ? "gin" : "btree");
+    std::string r = std::format("CREATE {}INDEX {} ON {}{}.{} USING {} (", ix.unique ? "UNIQUE " : "", sql_ident(ix.name),
+                                ix.parted ? "ONLY " : "", sql_ident(ix.schema_name), sql_ident(ix.table),
+                                !ix.gin ? "btree" : ix.gist ? "gist" : "gin");   // R2, FTS4: gist built as gin
     for (size_t i = 0; i < ix.cols.size(); i++) {
         r += (i ? ", " : "") + (i < ix.keys.size() ? ix.keys[i] : sql_ident(ix.cols[i]));
         if (i < ix.opclasses.size() && !ix.opclasses[i].empty()) r += " " + ix.opclasses[i];   // H-R7
@@ -945,8 +1097,9 @@ std::string index_def(const IndexRow& ix)
         if ((o & 1) && !(o & 2)) r += " NULLS LAST";
         if (!(o & 1) && (o & 2)) r += " NULLS FIRST";
     }
-    if (ix.gin && !ix.opclass.empty() && ix.opclass != "jsonb_ops" && ix.opclass != "array_ops") r += " " + ix.opclass;
+    r += ix.gin_suffix;
     r += ")";
+    r += include_sql(ix.inc_cols);   // PB4
     if (ix.nulls_not_distinct) r += " NULLS NOT DISTINCT";   // H-R7
     if (!ix.with.empty()) r += " WITH (" + ix.with + ")";
     if (!ix.pred.empty()) r += " WHERE " + ix.pred;
@@ -989,6 +1142,11 @@ struct ConstraintRow {
         std::string def;
     };
     std::optional<Fk> fk;
+    bool local{true};             // P1c1: conislocal, coninhcount (a partition's inherited ones)
+    int64_t inhcount{};
+    uint32_t parent_oid{};        // P1c2b: a key's conparentid, connoinherit
+    bool noinherit{};
+    std::vector<std::string> include;   // PB4: a key's INCLUDE columns
 };
 
 bool reads_column(const ast::Expr& e, std::string_view col);
@@ -1000,7 +1158,8 @@ std::string default_sql(const ast::Expr& e, SqlType type)
     if (e.kind == ast::EK::literal && e.lit == ast::Lit::string) {
         SqlType t = type;
         t = unmodified(t);
-        return expr_sql(e) + "::" + (t.id == TypeId::bpchar ? std::string("bpchar") : type_name(t));
+        // PB3: bit without its length is "bit" (format_type's: bare bit is bit(1)).
+        return expr_sql(e) + "::" + (t.id == TypeId::bpchar ? std::string("bpchar") : t.id == TypeId::bit ? std::string("\"bit\"") : type_name(t));
     }
     return expr_sql(e);
 }
@@ -1014,6 +1173,13 @@ std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents&
         auto t = st.table(rel_key(ix.schema, ix.table));
         r.push_back(ConstraintRow{st.key_pg_oid(ix.table_rid, 'c', ix.name), ix.schema, ix.schema_name, ix.table, ix.name,
                                   st.pg_oid(ix.table_rid), ix.primary ? 'p' : 'u', ix.oid, ix.attnums, ix.cols, {}});
+        r.back().include = ix.inc_cols;   // PB4
+        // P1c2b: index_constraint_create's: attached to its parent's (conislocal
+        // false, coninhcount 1); connoinherit unless made for its parent's.
+        r.back().local = !ix.parent_con;
+        r.back().inhcount = ix.parent_con ? 1 : 0;
+        r.back().parent_oid = ix.parent_con;
+        r.back().noinherit = !ix.made_inh;
     }
     for (const auto& t: c.tables) {
         for (const auto& k: t->checks) {
@@ -1029,7 +1195,21 @@ std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents&
             r.push_back(ConstraintRow{st.key_pg_oid(t->oid, 'c', k.name), t->schema, schema_text(c, t->schema), t->name, k.name,
                                       st.pg_oid(t->oid), 'c', 0, attnums, cols, k.expr ? expr_sql(*k.expr) : std::string(),
                                       k.validated});
+            // P1c1: a partition's inherited ones (conislocal, coninhcount).
+            r.back().local = k.local;
+            r.back().inhcount = k.inherited;
         }
+        // P1c1: a partition's NOT NULLs: its parent's inherited, its own local.
+        std::shared_ptr<const Table> parent;
+        if (t->partition()) {
+            for (const auto& x: c.tables) {
+                if (x->oid == t->part_parent) parent = x;
+            }
+        }
+        auto nn_own = [&](size_t i) {
+            if (!t->part_stmt) return true;
+            return std::ranges::any_of(t->part_stmt->columns, [&](const ast::ColumnDef& cd) { return cd.not_null && cd.name == t->cols[i].name; });
+        };
         // A column NOT NULL, or of the primary key: PostgreSQL's constraint
         // <table>_<column>_not_null.
         std::vector<bool> nn(t->cols.size());
@@ -1043,6 +1223,12 @@ std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents&
             const auto name = t->cols[i].nn_name.empty() ? std::format("{}_{}_not_null", t->name, t->cols[i].name) : t->cols[i].nn_name;
             r.push_back(ConstraintRow{st.key_pg_oid(t->oid, 'n', name), t->schema, schema_text(c, t->schema), t->name, name,
                                       st.pg_oid(t->oid), 'n', 0, {int64_t(attnum_of(*t, i))}, {t->cols[i].name}, {}});
+            if (parent) {
+                const int pc = parent->find(t->cols[i].name);   // (E4: by name)
+                const bool above = pc >= 0 && parent->cols[size_t(pc)].not_null;
+                r.back().local = !above || (nn_own(i) && !t->cols[i].nn_merged);   // (P1c2b: ATTACH's merged: not local)
+                r.back().inhcount = above ? 1 : 0;
+            }
         }
     }
     // FK1: the foreign keys; conindid the referenced key's index.
@@ -1089,9 +1275,58 @@ std::vector<ConstraintRow> constraint_rows(Storage& st, const Storage::Contents&
             x.deferred = f.deferred;
             x.validated = f.validated;
             x.enforced = f.enforced;
-            x.def = fk_definition(st, *t, f);
+            x.def = fk_definition(st, *t, f, true);
             k.fk = std::move(x);
+            // P1c4a: a partition's clone of its parent's (conparentid, conislocal, coninhcount).
+            if (!f.parent_fk.empty() && t->partition()) {
+                if (auto up = st.table_of_rid(t->part_parent)) {
+                    auto pf = std::ranges::find(up->fkeys, f.parent_fk, &ForeignKey::name);
+                    if (pf != up->fkeys.end()) {
+                        k.local = false;
+                        k.inhcount = 1;
+                        k.parent_oid = st.pg_oid(pf->oid);
+                    }
+                }
+            }
+            const ConstraintRow top = k;
             r.push_back(std::move(k));
+            // P1c4b: its constraints for the referenced table's partitions
+            // (confrelid the partition, conparentid its parent's, conindid its key's index).
+            auto part_oid = [&](uint64_t rid) -> uint32_t { return st.key_pg_oid(f.oid, 'r', std::to_string(rid)); };
+            for (const auto& [rid, name]: f.ref_parts) {
+                auto part = st.table_of_rid(rid);
+                if (!part) continue;
+                ConstraintRow cr = top;
+                cr.oid = part_oid(rid);
+                cr.name = name;
+                cr.local = false;
+                cr.inhcount = 1;
+                cr.parent_oid = part->part_parent == f.parent ? st.pg_oid(f.oid) : part_oid(part->part_parent);
+                cr.fk->parent_oid = st.pg_oid(part->oid);
+                cr.fk->parent_schema = schema_text(c, part->schema);
+                cr.fk->parent = part->name;
+                cr.index = 0;
+                for (const auto& u: part->uniques) {
+                    if (u.name.empty() || u.cols.size() != f.parent_cols.size()) continue;
+                    bool same = true;
+                    for (int16_t a: f.parent_cols) {
+                        const int i = column_at(*part, a);
+                        same = same && i >= 0 && std::ranges::find(u.cols, i) != u.cols.end();
+                    }
+                    if (!same) continue;
+                    for (const auto& ix: indexes) {
+                        if (ix.table_rid == part->oid && ix.name == u.name) cr.index = ix.oid;
+                    }
+                    for (size_t j = 0; j < keys && !cr.index; j++) {
+                        if (r[j].table_oid == st.pg_oid(part->oid) && r[j].name == u.name) cr.index = r[j].index;
+                    }
+                    if (cr.index) break;
+                }
+                ForeignKey g = f;
+                g.parent = rid;
+                cr.fk->def = fk_definition(st, *t, g, true);
+                r.push_back(std::move(cr));
+            }
         }
     }
     // H-R3: the domains' constraints (contypid): NOT NULL (PostgreSQL 17's
@@ -1158,7 +1393,7 @@ std::string constraint_def(const ConstraintRow& k)
     if (k.type == 'n') return k.cols.empty() ? std::string("NOT NULL") : "NOT NULL " + sql_ident(k.cols[0]);
     std::string r = k.type == 'p' ? "PRIMARY KEY (" : "UNIQUE (";
     for (size_t i = 0; i < k.cols.size(); i++) r += (i ? ", " : "") + sql_ident(k.cols[i]);
-    return r + ")";
+    return r + ")" + include_sql(k.include);   // PB4
 }
 
 // A table's or a view's row type (pg_class.reltype): its OID given for the
@@ -1182,6 +1417,20 @@ std::string database_name(const Storage& st)
 std::pair<const Session*, Storage*> session_scope_state() noexcept
 {
     return {tls_session, tls_storage};
+}
+
+namespace {
+thread_local bool tl_ctype_utf8 = false;   // L1: the running statement's database's (Storage::begin_statement)
+}
+
+uint16_t default_ctype_collation() noexcept
+{
+    return tl_ctype_utf8 ? CollCUtf8 : CollDefault;
+}
+
+void set_default_ctype_utf8(bool on) noexcept
+{
+    tl_ctype_utf8 = on;
 }
 
 void set_session_scope_state(const Session* s, Storage* st) noexcept
@@ -1402,9 +1651,13 @@ uint64_t external_oid(std::string_view name, size_t place)
         {"pg_collation", 3456},  {"pg_extension", 3079}, {"pg_conversion", 2607}, {"pg_cast", 2605},
         {"pg_operator", 2617},   {"pg_event_trigger", 3466}, {"pg_foreign_data_wrapper", 2328},
         {"pg_foreign_server", 1417}, {"pg_policy", 3256}, {"pg_opclass", 2616}, {"pg_opfamily", 2753},
-        {"pg_statistic_ext", 3381}, {"pg_rewrite", 2618}, {"pg_trigger", 2620}, {"pg_inherits", 2611},
+        {"pg_statistic_ext", 3381}, {"pg_rewrite", 2618}, {"pg_trigger", 2620}, {"pg_inherits", 2611}, {"pg_partitioned_table", 3350},
         {"pg_publication", 6104}, {"pg_publication_rel", 6106}, {"pg_publication_namespace", 6237},
         {"pg_authid", 1260}, {"pg_auth_members", 1261}, {"pg_default_acl", 826}, {"pg_db_role_setting", 2964},
+        {"pg_ts_dict", 3600}, {"pg_ts_parser", 3601}, {"pg_ts_config", 3602}, {"pg_ts_config_map", 3603}, {"pg_ts_template", 3764},
+        {"pg_language", 2612}, {"pg_init_privs", 3394}, {"pg_transform", 3576}, {"pg_subscription", 6100},
+        {"pg_largeobject_metadata", 2995}, {"pg_amop", 2602}, {"pg_amproc", 2603}, {"pg_seclabels", 12320}, {"pg_foreign_table", 3118},
+        {"pg_seclabel", 3596}, {"pg_shseclabel", 3592}, {"pg_parameter_acl", 6243},
     };
     for (const auto& [n, o]: System) {
         if (n == name) return o;
@@ -1481,6 +1734,9 @@ std::optional<std::string> index_definition(Storage& st, uint64_t oid, int colum
     if (it == cache.index_by_oid.end()) return std::nullopt;
     const auto& ix = (*cache.indexes)[it->second];
     if (column > 0) {
+        if (size_t(column) > ix.cols.size() && size_t(column) <= ix.cols.size() + ix.inc_cols.size()) {   // PB4
+            return sql_ident(ix.inc_cols[size_t(column) - ix.cols.size() - 1]);
+        }
         if (size_t(column) > ix.cols.size()) return std::string{};
         if (size_t(column) <= ix.key_text.size() && !ix.key_text[size_t(column - 1)].empty()) return ix.key_text[size_t(column - 1)];
         if (size_t(column) <= ix.keys.size()) return ix.keys[size_t(column - 1)];
@@ -1544,10 +1800,18 @@ Expected<void> attach_catalog_relations(Storage& st)
                    std::function<CRows(Storage&, const Storage::Contents&)> fn) -> Expected<void> {
         // The reading statement's session's storage (another session's
         // catalog is not this one's); the one attached to outside a statement.
-        auto rel = std::make_shared<CatalogRelation>(name, cols, [sp, fn = std::move(fn)] {
+        // A row shorter than the columns: the rest NULL (columns PostgreSQL
+        // has that the engine never sets, appended to a relation).
+        std::vector<Cell> pads;
+        for (const auto& col: cols) pads.push_back(col.pad);
+        auto rel = std::make_shared<CatalogRelation>(name, cols, [sp, fn = std::move(fn), pads = std::move(pads)] {
             Storage& cur = tls_storage ? *tls_storage : *sp;
             const auto c = cur.contents();
-            return fn(cur, c);
+            auto r = fn(cur, c);
+            for (auto& row: r) {
+                for (size_t i = row.size(); i < pads.size(); i++) row.push_back(pads[i]);
+            }
+            return r;
         });
         LOGOS_TRY(auto e, make_external(std::move(name), std::move(rel)));
         // PostgreSQL's types, not the table model's.
@@ -1580,20 +1844,24 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"relhasrules", CT::boolean}, {"relhastriggers", CT::boolean}, {"relhassubclass", CT::boolean},
                         {"relrowsecurity", CT::boolean}, {"relforcerowsecurity", CT::boolean}, {"relispopulated", CT::boolean},
                         {"relreplident", CT::chr}, {"relispartition", CT::boolean}, {"relrewrite", CT::oid},
-                        {"relacl", CT::aclv}, {"reloptions", CT::textv}, {"relpartbound", CT::text}},
+                        {"relacl", CT::aclv}, {"reloptions", CT::textv}, {"relpartbound", CT::text},
+                        {"relfrozenxid", CT::xid, Cell{int64_t(0)}}, {"relminmxid", CT::xid, Cell{int64_t(0)}},
+                        {"relallfrozen", CT::i4, Cell{int64_t(0)}}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         auto row = [&](int64_t oid, const std::string& name, uint64_t schema, int64_t am, char kind, size_t natts,
                        size_t checks, bool has_index, int64_t type, bool has_triggers = false, uint64_t owner_rid = 0,
-                       bool populated = true, bool rls = false, bool rls_force = false, Cell reloptions = {}, bool unlogged = false) {
+                       bool populated = true, bool rls = false, bool rls_force = false, Cell reloptions = {}, bool unlogged = false,
+                       bool subclass = false, bool partition = false, Cell bound = {}) {
             // PostgreSQL's statistics of a relation never analyzed: a table's
             // -1 rows and 0 pages, an index's 0 rows and 1 page (its metapage).
-            const bool ix = kind == 'i';
+            const bool ix = kind == 'i';   // (a partitioned index, I, has no pages: 0, -1 as a partitioned table's)
             r.push_back({oid, name, pg(st, schema), type, int64_t(0), owner_rid ? owner_oid(st, owner_rid) : RoleOid, am, int64_t(0), int64_t(0), int64_t(ix ? 1 : 0),
                          ix ? 0.0 : -1.0, int64_t(0), int64_t(0), has_index, false,
                          std::string(Storage::is_temp_schema(st.schema_name(schema)) ? "t" : unlogged ? "u" : "p"), std::string(1, kind),
-                         int64_t(natts), int64_t(checks), false, has_triggers, false, rls, rls_force, populated, std::string("d"), false,
-                         int64_t(0), kind == 'i' || kind == 'c' || !owner_rid ? Cell{} : obj_acl_cell(st, owner_rid), std::move(reloptions), Cell{}});
+                         int64_t(natts), int64_t(checks), false, has_triggers, subclass, rls, rls_force, populated, std::string("d"), partition,
+                         int64_t(0), kind == 'i' || kind == 'I' || kind == 'c' || !owner_rid ? Cell{} : obj_acl_cell(st, owner_rid), std::move(reloptions),
+                         std::move(bound)});
         };
         // H-R5, H-R7: a relation's options as written (name=value).
         auto options_cell = [](const std::vector<std::pair<std::string, std::string>>& os) -> Cell {
@@ -1603,9 +1871,22 @@ Expected<void> attach_catalog_relations(Storage& st)
             return Cell(std::move(ob).finish());
         };
         for (const auto& t: c.tables) {
-            row(pg(st, t->oid), t->name, t->schema, 2, t->matview() ? 'm' : 'r', std::max<size_t>(size_t(t->natts), t->cols.size()), t->checks.size(),
+            bool subclass = false;
+            Cell bound;
+            if (t->part_spec || t->partition()) {   // P1b
+                auto tree = partition_tree(st, t->oid);
+                if (tree && *tree) {
+                    const auto& tr = **tree;
+                    if (auto nit = tr.nodes.find(t->oid); nit != tr.nodes.end()) subclass = !nit->second->children.empty();
+                    if (auto it = tr.parent.find(t->oid); it != tr.parent.end()) {
+                        bound = Cell{partition_bound_text(it->second.first->children[it->second.second], *it->second.first)};
+                    }
+                }
+            }
+            row(pg(st, t->oid), t->name, t->schema, t->part_spec ? 0 : 2, t->matview() ? 'm' : t->part_spec ? 'p' : 'r',
+                std::max<size_t>(size_t(t->natts), t->cols.size()), t->checks.size(),
                 has_indexes(*t, c), row_type(st, t->oid), !t->triggers.empty(), t->oid, t->populated, t->rls, t->rls_force,
-                options_cell(t->reloptions), t->unlogged);
+                options_cell(t->reloptions), t->unlogged, subclass, t->partition(), std::move(bound));
         }
         for (const auto* v: c.views) {
             auto cols = view_cols(st, *v);
@@ -1614,8 +1895,8 @@ Expected<void> attach_catalog_relations(Storage& st)
                 true, false, false, std::move(opts));
         }
         for (const auto& ix: index_rows(st, c)) {
-            row(int64_t(ix.oid), ix.name, ix.schema, ix.gin ? 2742 : 403, 'i', ix.cols.size(), 0, false, 0, false, ix.table_rid, true, false, false,
-                options_cell(ix.reloptions));
+            row(int64_t(ix.oid), ix.name, ix.schema, ix.gist ? 783 : ix.gin ? 2742 : 403, ix.parted ? 'I' : 'i', ix.cols.size() + ix.inc_cols.size(), 0, false, 0, false,
+                ix.table_rid, true, false, false, options_cell(ix.reloptions), false, ix.children, ix.parent != 0);
         }
         for (const auto& q: c.sequences) row(pg(st, q->oid), q->name, q->schema, 0, 'S', 3, 0, false, 0, false, q->oid);
         for (const auto& u: c.types) {   // a composite type's relation (G3c)
@@ -1635,10 +1916,12 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"attnotnull", CT::boolean}, {"atthasdef", CT::boolean}, {"atthasmissing", CT::boolean},
                         {"attidentity", CT::chr}, {"attgenerated", CT::chr}, {"attisdropped", CT::boolean},
                         {"attislocal", CT::boolean}, {"attinhcount", CT::i2}, {"attcollation", CT::oid},
-                        {"attstattarget", CT::i2}, {"attacl", CT::aclv}, {"attoptions", CT::textv}},
+                        {"attstattarget", CT::i2}, {"attacl", CT::aclv}, {"attoptions", CT::textv},
+                        {"attfdwoptions", CT::textv}, {"attmissingval", CT::text}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& t: c.tables) {
+            const uint64_t rel_oid = t->oid;
             std::vector<std::string> names;
             std::vector<SqlType> types;
             std::vector<bool> nn, def;
@@ -1659,11 +1942,19 @@ Expected<void> attach_catalog_relations(Storage& st)
                 type_oids.push_back(col.domain ? pg(st, col.domain) : col.domain_elem ? int64_t(st.key_pg_oid(col.domain_elem, 'a')) : 0);
             }
             const size_t first = r.size();
-            attribute_rows(r, pg(st, t->oid), names, types, nn, def, nums, std::max<int64_t>(t->natts, int64_t(t->cols.size())), ident,
+            attribute_rows(r, pg(st, rel_oid), names, types, nn, def, nums, std::max<int64_t>(t->natts, int64_t(t->cols.size())), ident,
                            type_oids, gen);
-            if (st.acl_of(t->oid)) {   // G7b: the columns' privileges
+            if (st.acl_of(rel_oid)) {   // G7b: the columns' privileges
                 for (size_t k = first; k < r.size(); k++) {
-                    if (auto* n = std::get_if<int64_t>(&r[k][4]); n && *n > 0) r[k][22] = col_acl_cell(st, t->oid, int16_t(*n));
+                    if (auto* n = std::get_if<int64_t>(&r[k][4]); n && *n > 0) r[k][22] = col_acl_cell(st, rel_oid, int16_t(*n));
+                }
+            }
+            if (t->partition()) {   // P1c1: a partition's columns are inherited
+                for (size_t k = first; k < r.size(); k++) {
+                    if (auto* n = std::get_if<int64_t>(&r[k][4]); n && *n > 0) {
+                        r[k][18] = false;
+                        r[k][19] = int64_t(1);
+                    }
                 }
             }
         }
@@ -1680,7 +1971,11 @@ Expected<void> attach_catalog_relations(Storage& st)
                     types.push_back(col >= 0 ? t->cols[size_t(col)].type : SqlType{TypeId::text});
                 }
             }
-            attribute_rows(r, int64_t(ix.oid), ix.cols, types, {}, {});
+            std::vector<std::string> names = ix.cols;   // PB4: then its INCLUDE columns
+            names.insert(names.end(), ix.inc_cols.begin(), ix.inc_cols.end());
+            types.resize(ix.cols.size(), SqlType{TypeId::text});
+            types.insert(types.end(), ix.inc_types.begin(), ix.inc_types.end());
+            attribute_rows(r, int64_t(ix.oid), names, types, {}, {});
         }
         for (size_t i = 0; i < c.externals.size(); i++) {
             const auto& e = c.externals[i].second;
@@ -1712,7 +2007,11 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"typrelid", CT::oid}, {"typelem", CT::oid}, {"typarray", CT::oid}, {"typinput", CT::regproc},
                         {"typalign", CT::chr}, {"typstorage", CT::chr}, {"typnotnull", CT::boolean}, {"typbasetype", CT::oid},
                         {"typtypmod", CT::i4}, {"typndims", CT::i4}, {"typcollation", CT::oid}, {"typdefault", CT::text},
-                        {"typacl", CT::aclv}},
+                        {"typacl", CT::aclv},
+                        {"typoutput", CT::regproc, reg(0, "")}, {"typreceive", CT::regproc, reg(0, "")},
+                        {"typsend", CT::regproc, reg(0, "")}, {"typmodin", CT::regproc, reg(0, "")},
+                        {"typmodout", CT::regproc, reg(0, "")}, {"typanalyze", CT::regproc, reg(0, "")},
+                        {"typsubscript", CT::regproc, reg(0, "")}, {"typdefaultbin", CT::text}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         // A table's and a view's row type, and its array (PostgreSQL makes both).
@@ -1808,6 +2107,14 @@ Expected<void> attach_catalog_relations(Storage& st)
                              int64_t(-1), int64_t(0), collation_of(f.t), Cell{}, Cell{}});
             }
         }
+        // int2vector, oidvector (docs/sql-pg-dump-design.md, 2): their element's arrays, from 0.
+        for (const auto& [oid, name, elem, in, in_name]: {std::tuple{22, "int2vector", 21, 40, "int2vectorin"},
+                                                          std::tuple{30, "oidvector", 26, 54, "oidvectorin"}}) {
+            r.push_back({int64_t(oid), std::string(name), int64_t(11), RoleOid, int64_t(-1), false, std::string("b"),
+                         std::string("A"), false, true, std::string(","), int64_t(0), int64_t(elem), int64_t(0),
+                         reg(uint32_t(in), in_name), std::string("i"), std::string("p"), false, int64_t(0), int64_t(-1), int64_t(0),
+                         int64_t(0), Cell{}, Cell{}});
+        }
         // G14: the built-in ranges, their multiranges and the arrays of both.
         for (int32_t i = 0; i < BuiltinRanges; i++) {
             const auto& d = range_desc(i);
@@ -1849,8 +2156,10 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"prokind", CT::chr}, {"prosecdef", CT::boolean}, {"proleakproof", CT::boolean},
                         {"proisstrict", CT::boolean}, {"proretset", CT::boolean}, {"provolatile", CT::chr},
                         {"proparallel", CT::chr}, {"pronargs", CT::i2}, {"pronargdefaults", CT::i2}, {"prorettype", CT::oid},
-                        {"proargtypes", CT::oidv}, {"proallargtypes", CT::oidv}, {"proargmodes", CT::textv},
-                        {"proargnames", CT::textv}, {"prosrc", CT::text}, {"proacl", CT::aclv}, {"proconfig", CT::textv}},
+                        {"proargtypes", CT::oidvec}, {"proallargtypes", CT::oidv}, {"proargmodes", CT::textv},
+                        {"proargnames", CT::textv}, {"prosrc", CT::text}, {"proacl", CT::aclv}, {"proconfig", CT::textv},
+                        {"prosupport", CT::regproc, reg(0, "")}, {"proargdefaults", CT::text}, {"protrftypes", CT::oidv},
+                        {"probin", CT::text}, {"prosqlbody", CT::text}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& p: pg_procs()) {
@@ -1877,15 +2186,17 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"indisunique", CT::boolean}, {"indnullsnotdistinct", CT::boolean}, {"indisprimary", CT::boolean},
                         {"indisexclusion", CT::boolean}, {"indimmediate", CT::boolean}, {"indisclustered", CT::boolean},
                         {"indisvalid", CT::boolean}, {"indcheckxmin", CT::boolean}, {"indisready", CT::boolean},
-                        {"indislive", CT::boolean}, {"indisreplident", CT::boolean}, {"indkey", CT::i2v},
-                        {"indcollation", CT::oidv}, {"indclass", CT::oidv}, {"indoption", CT::i2v}, {"indexprs", CT::text},
+                        {"indislive", CT::boolean}, {"indisreplident", CT::boolean}, {"indkey", CT::i2vec},
+                        {"indcollation", CT::oidvec}, {"indclass", CT::oidvec}, {"indoption", CT::i2vec}, {"indexprs", CT::text},
                         {"indpred", CT::text}},
                        [](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& ix: index_rows(st, c)) {
             const int64_t n = int64_t(ix.attnums.size());
-            r.push_back({int64_t(ix.oid), int64_t(st.pg_oid(ix.table_rid)), n, n, ix.unique, ix.nulls_not_distinct, ix.primary, false, true,
-                         false, true, false, true, true, false, int_array(TypeId::int2, ix.attnums),
+            std::vector<int64_t> all = ix.attnums;   // PB4: indkey's INCLUDE columns after the keys
+            all.insert(all.end(), ix.inc_attnums.begin(), ix.inc_attnums.end());
+            r.push_back({int64_t(ix.oid), int64_t(st.pg_oid(ix.table_rid)), int64_t(all.size()), n, ix.unique, ix.nulls_not_distinct, ix.primary,
+                         false, true, false, ix.valid, false, true, true, false, int_array(TypeId::int2, all),
                          int_array(TypeId::oid, std::vector<int64_t>(ix.attnums.size(), 0)),
                          int_array(TypeId::oid, std::vector<int64_t>(ix.attnums.size(), ix.opclass_oid)),
                          int_array(TypeId::int2, ix.options.empty() ? std::vector<int64_t>(ix.attnums.size(), 0)
@@ -1901,21 +2212,23 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"convalidated", CT::boolean}, {"conrelid", CT::oid}, {"contypid", CT::oid}, {"conindid", CT::oid}, {"conparentid", CT::oid},
                         {"confrelid", CT::oid}, {"confupdtype", CT::chr}, {"confdeltype", CT::chr},
                         {"confmatchtype", CT::chr}, {"conislocal", CT::boolean}, {"coninhcount", CT::i2},
-                        {"connoinherit", CT::boolean}, {"conkey", CT::i2v}, {"confkey", CT::i2v}, {"conbin", CT::text}},
+                        {"connoinherit", CT::boolean}, {"conkey", CT::i2v}, {"confkey", CT::i2v}, {"conbin", CT::text},
+                        {"conperiod", CT::boolean, Cell{false}}, {"conpfeqop", CT::oidv}, {"conppeqop", CT::oidv},
+                        {"conffeqop", CT::oidv}, {"confdelsetcols", CT::i2v}, {"conexclop", CT::oidv}},
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& k: constraint_rows(st, c)) {
             if (k.fk) {
                 const auto& f = *k.fk;
                 r.push_back({int64_t(k.oid), k.name, pg(st, k.schema), std::string(1, k.type), f.deferrable, f.deferred, f.enforced, f.validated,
-                             int64_t(k.table_oid), int64_t(0), int64_t(k.index), int64_t(0), int64_t(f.parent_oid), std::string(1, f.upd),
-                             std::string(1, f.del), std::string(1, f.match), true, int64_t(0), true,
+                             int64_t(k.table_oid), int64_t(0), int64_t(k.index), int64_t(k.parent_oid), int64_t(f.parent_oid), std::string(1, f.upd),
+                             std::string(1, f.del), std::string(1, f.match), k.local, k.inhcount, true,
                              int_array(TypeId::int2, k.attnums), int_array(TypeId::int2, f.parent_attnums), Cell{}});
                 continue;
             }
             r.push_back({int64_t(k.oid), k.name, pg(st, k.schema), std::string(1, k.type), false, false, true, k.validated,
-                         int64_t(k.table_oid), int64_t(k.type_oid), int64_t(k.index), int64_t(0), int64_t(0), std::string(" "),
-                         std::string(" "), std::string(" "), true, int64_t(0), k.type == 'c' && !k.type_oid,
+                         int64_t(k.table_oid), int64_t(k.type_oid), int64_t(k.index), int64_t(k.parent_oid), int64_t(0), std::string(" "),
+                         std::string(" "), std::string(" "), k.local, k.inhcount, (k.type == 'c' && !k.type_oid) || k.noinherit,
                          k.attnums.empty() ? Cell{} : int_array(TypeId::int2, k.attnums), Cell{},
                          k.type == 'c' ? Cell{k.check} : Cell{}});
         }
@@ -1927,15 +2240,16 @@ Expected<void> attach_catalog_relations(Storage& st)
                        [pg](Storage& st, const Storage::Contents& c) {
         CRows r;
         for (const auto& t: c.tables) {
+            const uint64_t rel_oid = t->oid;
             for (size_t i = 0; i < t->cols.size(); i++) {
                 const auto& col = t->cols[i];
                 if (col.generated) {   // G4: its expression
-                    r.push_back({int64_t(st.key_pg_oid(t->oid, 'd', col.name)), pg(st, t->oid), int64_t(attnum_of(*t, i)),
+                    r.push_back({int64_t(st.key_pg_oid(rel_oid, 'd', col.name)), pg(st, rel_oid), int64_t(attnum_of(*t, i)),
                                  default_sql(*col.generated, col.type)});
                     continue;
                 }
                 if (!col.default_ || col.identity || col.domain_default) continue;
-                r.push_back({int64_t(st.key_pg_oid(t->oid, 'd', col.name)), pg(st, t->oid), int64_t(attnum_of(*t, i)), default_sql(*col.default_, col.type)});
+                r.push_back({int64_t(st.key_pg_oid(rel_oid, 'd', col.name)), pg(st, rel_oid), int64_t(attnum_of(*t, i)), default_sql(*col.default_, col.type)});
             }
         }
         return r;
@@ -1947,6 +2261,7 @@ Expected<void> attach_catalog_relations(Storage& st)
         return CRows{{int64_t(2), std::string("heap"), reg(3, "heap_tableam_handler"), std::string("t")},
                      {int64_t(403), std::string("btree"), reg(330, "bthandler"), std::string("i")},
                      {int64_t(405), std::string("hash"), reg(331, "hashhandler"), std::string("i")},
+                     {int64_t(783), std::string("gist"), reg(332, "gisthandler"), std::string("i")},   // R2, FTS4: built as GIN
                      {int64_t(2742), std::string("gin"), reg(333, "ginhandler"), std::string("i")}};
     }));
 
@@ -1962,7 +2277,7 @@ Expected<void> attach_catalog_relations(Storage& st)
         CRows r;
         auto opt = [](const std::string& x) { return x.empty() ? Cell{} : Cell{x}; };
         for (const auto& c: builtin_collation_rows()) {
-            r.push_back(CRow{Cell{int64_t(c.oid)}, Cell{c.name}, Cell{int64_t(PgCatalogOid)}, Cell{RoleOid},
+            r.push_back(CRow{Cell{int64_t(c.oid)}, Cell{c.name}, Cell{int64_t(st.pg_oid(PgCatalogOid))}, Cell{RoleOid},
                              Cell{std::string(1, c.provider)}, Cell{true}, Cell{int64_t(c.encoding)}, opt(c.collcollate),
                              opt(c.collcollate), opt(c.locale), Cell{}, opt(c.version)});
         }
@@ -1977,13 +2292,183 @@ Expected<void> attach_catalog_relations(Storage& st)
         return r;
     }));
 
+    // FTS2 (docs/sql-fts-extensions-design.md): text search's objects, the
+    // built-ins (lib/ts_objects.hpp), pg_catalog's and the bootstrap superuser's.
+    auto fn_reg = [](std::string_view f) { return reg(tsearch::function_oid(f), f); };
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_ts_parser",
+                       {{"oid", CT::oid}, {"prsname", CT::name}, {"prsnamespace", CT::oid}, {"prsstart", CT::regproc},
+                        {"prstoken", CT::regproc}, {"prsend", CT::regproc}, {"prsheadline", CT::regproc}, {"prslextype", CT::regproc}},
+                       [fn_reg](Storage& st, const Storage::Contents&) {
+        // FTS3: the built-ins, then the database's (by RID: their creation's order).
+        CRows r;
+        auto row = [&](const tsearch::Parser& p, uint64_t schema) {
+            r.push_back(CRow{Cell{int64_t(p.oid)}, Cell{p.name}, Cell{int64_t(st.pg_oid(schema))}, fn_reg(p.start), fn_reg(p.token),
+                             fn_reg(p.end), p.headline.empty() ? reg(0, "-") : fn_reg(p.headline), fn_reg(p.lextype)});
+        };
+        for (const auto& p: tsearch::parsers()) row(p, PgCatalogOid);
+        for (const auto& o: st.ts_objects('p')) row(static_cast<const tsearch::Parser&>(*o), o->schema);
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_ts_template",
+                       {{"oid", CT::oid}, {"tmplname", CT::name}, {"tmplnamespace", CT::oid}, {"tmplinit", CT::regproc},
+                        {"tmpllexize", CT::regproc}},
+                       [fn_reg](Storage& st, const Storage::Contents&) {
+        CRows r;
+        auto row = [&](const tsearch::Template& t, uint64_t schema) {
+            r.push_back(CRow{Cell{int64_t(t.oid)}, Cell{t.name}, Cell{int64_t(st.pg_oid(schema))}, t.init.empty() ? reg(0, "-") : fn_reg(t.init),
+                             fn_reg(t.lexize)});
+        };
+        for (const auto& t: tsearch::templates()) row(t, PgCatalogOid);
+        for (const auto& o: st.ts_objects('t')) row(static_cast<const tsearch::Template&>(*o), o->schema);
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_ts_dict",
+                       {{"oid", CT::oid}, {"dictname", CT::name}, {"dictnamespace", CT::oid}, {"dictowner", CT::oid},
+                        {"dicttemplate", CT::oid}, {"dictinitoption", CT::text}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        auto row = [&](const tsearch::Dict& d, uint64_t schema, Cell owner) {
+            r.push_back(CRow{Cell{int64_t(d.oid)}, Cell{d.name}, Cell{int64_t(st.pg_oid(schema))}, std::move(owner),
+                             Cell{int64_t(d.tmpl)}, d.options.empty() ? Cell{} : Cell{tsearch::options_text(d.options)}});
+        };
+        for (const auto& d: tsearch::dicts()) row(d, PgCatalogOid, Cell{RoleOid});
+        for (const auto& o: st.ts_objects('d')) row(static_cast<const tsearch::Dict&>(*o), o->schema, Cell{owner_oid(st, o->rid)});
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_ts_config",
+                       {{"oid", CT::oid}, {"cfgname", CT::name}, {"cfgnamespace", CT::oid}, {"cfgowner", CT::oid}, {"cfgparser", CT::oid}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        for (const auto& c: tsearch::configs()) {
+            r.push_back(CRow{Cell{int64_t(c.oid)}, Cell{c.name}, Cell{int64_t(st.pg_oid(PgCatalogOid))}, Cell{RoleOid},
+                             Cell{int64_t(c.parser)}});
+        }
+        for (const auto& o: st.ts_objects('c')) {
+            const auto& c = static_cast<const tsearch::Config&>(*o);
+            r.push_back(CRow{Cell{int64_t(c.oid)}, Cell{c.name}, Cell{int64_t(st.pg_oid(c.schema))}, Cell{owner_oid(st, c.rid)},
+                             Cell{int64_t(c.parser)}});
+        }
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_ts_config_map",
+                       {{"mapcfg", CT::oid}, {"maptokentype", CT::i4}, {"mapseqno", CT::i4}, {"mapdict", CT::oid}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        auto rows = [&](const tsearch::Config& c) {
+            for (const auto& m: c.map) {
+                for (size_t i = 0; i < m.dicts.size(); i++) {
+                    r.push_back(CRow{Cell{int64_t(c.oid)}, Cell{int64_t(m.token)}, Cell{int64_t(i + 1)}, Cell{int64_t(m.dicts[i])}});
+                }
+            }
+        };
+        for (const auto& c: tsearch::configs()) rows(c);
+        for (const auto& o: st.ts_objects('c')) rows(static_cast<const tsearch::Config&>(*o));
+        return r;
+    }));
+
     // Relations of objects the engine has none of (psql's \dx, \dc, \dC, \do,
     // \dy, \des, \dew read them): PostgreSQL's columns, no rows.
     auto none = [](Storage&, const Storage::Contents&) { return CRows{}; };
+    // pg_dump's relations (docs/sql-pg-dump-design.md): the languages
+    // initdb makes (plpgsql's OID pg_proc's prolang gives); no initial
+    // privileges, transforms, subscriptions, large objects, security labels,
+    // operator families' members.
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_language",
+                       {{"oid", CT::oid}, {"lanname", CT::name}, {"lanowner", CT::oid}, {"lanispl", CT::boolean},
+                        {"lanpltrusted", CT::boolean}, {"lanplcallfoid", CT::oid}, {"laninline", CT::oid},
+                        {"lanvalidator", CT::oid}, {"lanacl", CT::aclv}},
+                       [](Storage&, const Storage::Contents&) {
+        CRows r;
+        r.push_back(CRow{Cell{int64_t(12)}, Cell{std::string("internal")}, Cell{RoleOid}, Cell{false}, Cell{false},
+                         Cell{int64_t(0)}, Cell{int64_t(0)}, Cell{int64_t(2246)}, Cell{}});
+        r.push_back(CRow{Cell{int64_t(13)}, Cell{std::string("c")}, Cell{RoleOid}, Cell{false}, Cell{false},
+                         Cell{int64_t(0)}, Cell{int64_t(0)}, Cell{int64_t(2247)}, Cell{}});
+        r.push_back(CRow{Cell{int64_t(14)}, Cell{std::string("sql")}, Cell{RoleOid}, Cell{false}, Cell{true},
+                         Cell{int64_t(0)}, Cell{int64_t(0)}, Cell{int64_t(2248)}, Cell{}});
+        r.push_back(CRow{Cell{int64_t(13617)}, Cell{std::string("plpgsql")}, Cell{RoleOid}, Cell{true}, Cell{true},
+                         Cell{int64_t(13614)}, Cell{int64_t(13615)}, Cell{int64_t(13616)}, Cell{}});
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_init_privs",
+                       {{"objoid", CT::oid}, {"classoid", CT::oid}, {"objsubid", CT::i4}, {"privtype", CT::chr},
+                        {"initprivs", CT::aclv}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_transform",
+                       {{"oid", CT::oid}, {"trftype", CT::oid}, {"trflang", CT::oid}, {"trffromsql", CT::regproc},
+                        {"trftosql", CT::regproc}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_subscription",
+                       {{"oid", CT::oid}, {"subdbid", CT::oid}, {"subskiplsn", CT::text}, {"subname", CT::name},
+                        {"subowner", CT::oid}, {"subenabled", CT::boolean}, {"subbinary", CT::boolean}, {"substream", CT::chr},
+                        {"subtwophasestate", CT::chr}, {"subdisableonerr", CT::boolean}, {"subpasswordrequired", CT::boolean},
+                        {"subrunasowner", CT::boolean}, {"subfailover", CT::boolean}, {"subconninfo", CT::text},
+                        {"subslotname", CT::name}, {"subsynccommit", CT::text}, {"subpublications", CT::textv},
+                        {"suborigin", CT::text}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_foreign_table",
+                       {{"ftrelid", CT::oid}, {"ftserver", CT::oid}, {"ftoptions", CT::textv}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_largeobject_metadata",
+                       {{"oid", CT::oid}, {"lomowner", CT::oid}, {"lomacl", CT::aclv}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_seclabels",
+                       {{"objoid", CT::oid}, {"classoid", CT::oid}, {"objsubid", CT::i4}, {"objtype", CT::text},
+                        {"objnamespace", CT::oid}, {"objname", CT::text}, {"provider", CT::text}, {"label", CT::text}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_seclabel",
+                       {{"objoid", CT::oid}, {"classoid", CT::oid}, {"objsubid", CT::i4}, {"provider", CT::text},
+                        {"label", CT::text}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_shseclabel",
+                       {{"objoid", CT::oid}, {"classoid", CT::oid}, {"provider", CT::text}, {"label", CT::text}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_parameter_acl",
+                       {{"oid", CT::oid}, {"parname", CT::text}, {"paracl", CT::aclv}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_amop",
+                       {{"oid", CT::oid}, {"amopfamily", CT::oid}, {"amoplefttype", CT::oid}, {"amoprighttype", CT::oid},
+                        {"amopstrategy", CT::i2}, {"amoppurpose", CT::chr}, {"amopopr", CT::oid}, {"amopmethod", CT::oid},
+                        {"amopsortfamily", CT::oid}}, none));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_amproc",
+                       {{"oid", CT::oid}, {"amprocfamily", CT::oid}, {"amproclefttype", CT::oid}, {"amprocrighttype", CT::oid},
+                        {"amprocnum", CT::i2}, {"amproc", CT::regproc}}, none));
+    // E1 (docs/sql-fts-extensions-design.md): plpgsql's, as initdb makes it,
+    // then the extensions turned on.
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_extension",
                        {{"oid", CT::oid}, {"extname", CT::name}, {"extowner", CT::oid}, {"extnamespace", CT::oid},
                         {"extrelocatable", CT::boolean}, {"extversion", CT::text}, {"extconfig", CT::oidv}, {"extcondition", CT::textv}},
-                       none));
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        r.push_back(CRow{Cell{int64_t(PlpgsqlExtOid)}, Cell{std::string("plpgsql")}, Cell{RoleOid}, Cell{int64_t(st.pg_oid(PgCatalogOid))},
+                         Cell{false}, Cell{std::string("1.0")}, Cell{}, Cell{}});
+        for (const auto& x: st.extensions()) {
+            const auto* b = builtin_extension(x->name);
+            r.push_back(CRow{Cell{int64_t(st.pg_oid(x->oid))}, Cell{x->name}, Cell{owner_oid(st, x->oid)}, Cell{int64_t(st.pg_oid(x->schema))},
+                             Cell{b ? b->relocatable : true}, Cell{x->version}, Cell{}, Cell{}});
+        }
+        return r;
+    }));
+    // E1: the built-in extensions (PostgreSQL's views over the control files).
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_available_extensions",
+                       {{"name", CT::name}, {"default_version", CT::text}, {"installed_version", CT::text}, {"comment", CT::text}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        for (const auto& b: builtin_extensions()) {
+            Cell inst{};
+            if (b.name == "plpgsql") inst = Cell{std::string("1.0")};
+            else if (auto x = st.extension(b.name)) inst = Cell{x->version};
+            r.push_back(CRow{Cell{std::string(b.name)}, Cell{std::string(b.default_version)}, inst, Cell{std::string(b.comment)}});
+        }
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_available_extension_versions",
+                       {{"name", CT::name}, {"version", CT::text}, {"installed", CT::boolean}, {"superuser", CT::boolean},
+                        {"trusted", CT::boolean}, {"relocatable", CT::boolean}, {"schema", CT::name}, {"requires", CT::textv},
+                        {"comment", CT::text}},
+                       [](Storage& st, const Storage::Contents&) {
+        CRows r;
+        for (const auto& b: builtin_extensions()) {
+            std::string inst = b.name == "plpgsql" ? std::string("1.0") : std::string();
+            if (auto x = st.extension(b.name)) inst = x->version;
+            for (auto v: b.versions) {
+                r.push_back(CRow{Cell{std::string(b.name)}, Cell{std::string(v)}, Cell{inst == v}, Cell{b.superuser}, Cell{b.trusted},
+                                 Cell{b.relocatable}, b.name == "plpgsql" ? Cell{std::string("pg_catalog")} : Cell{}, Cell{},
+                                 Cell{std::string(b.comment)}});
+            }
+        }
+        return r;
+    }));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_conversion",
                        {{"oid", CT::oid}, {"conname", CT::name}, {"connamespace", CT::oid}, {"conowner", CT::oid},
                         {"conforencoding", CT::i4}, {"contoencoding", CT::i4}, {"conproc", CT::regproc}, {"condefault", CT::boolean}},
@@ -2004,7 +2489,7 @@ Expected<void> attach_catalog_relations(Storage& st)
                        none));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_foreign_data_wrapper",
                        {{"oid", CT::oid}, {"fdwname", CT::name}, {"fdwowner", CT::oid}, {"fdwhandler", CT::oid},
-                        {"fdwvalidator", CT::oid}, {"fdwacl", CT::textv}, {"fdwoptions", CT::textv}},
+                        {"fdwvalidator", CT::oid}, {"fdwacl", CT::aclv}, {"fdwoptions", CT::textv}},
                        none));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_policy",
                        {{"oid", CT::oid}, {"polname", CT::name}, {"polrelid", CT::oid}, {"polcmd", CT::chr},
@@ -2027,10 +2512,19 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"opcowner", CT::oid}, {"opcfamily", CT::oid}, {"opcintype", CT::oid}, {"opcdefault", CT::boolean},
                         {"opckeytype", CT::oid}},
                        [](Storage&, const Storage::Contents&) {
-        // GIN's operator classes (docs/sql-gin-design.md, G2), PostgreSQL's OIDs.
-        return CRows{{JsonbOpsOid, int64_t(2742), std::string("jsonb_ops"), int64_t(11), int64_t(10), int64_t(4036), int64_t(3802), true, int64_t(25)},
+        // GIN's operator classes (docs/sql-gin-design.md, G2), PostgreSQL's OIDs;
+        // then btree's defaults.
+        CRows r{{JsonbOpsOid, int64_t(2742), std::string("jsonb_ops"), int64_t(11), int64_t(10), int64_t(4036), int64_t(3802), true, int64_t(25)},
                      {JsonbPathOpsOid, int64_t(2742), std::string("jsonb_path_ops"), int64_t(11), int64_t(10), int64_t(4037), int64_t(3802), false, int64_t(23)},
-                     {ArrayOpsOid, int64_t(2742), std::string("array_ops"), int64_t(11), int64_t(10), int64_t(2745), int64_t(2277), true, int64_t(2283)}};
+                     {ArrayOpsOid, int64_t(2742), std::string("array_ops"), int64_t(11), int64_t(10), int64_t(2745), int64_t(2277), true, int64_t(2283)},
+                     // FTS4: text search's (gist's built as GIN).
+                     {GistTsvectorOpsOid, int64_t(783), std::string("tsvector_ops"), int64_t(11), int64_t(10), int64_t(3655), int64_t(3614), true, int64_t(3642)},
+                     {GinTsvectorOpsOid, int64_t(2742), std::string("tsvector_ops"), int64_t(11), int64_t(10), int64_t(3659), int64_t(3614), true, int64_t(25)},
+                     {GistTsqueryOpsOid, int64_t(783), std::string("tsquery_ops"), int64_t(11), int64_t(10), int64_t(3702), int64_t(3615), true, int64_t(20)}};
+        for (const auto& c: BtreeOpclasses) {
+            r.push_back({c.oid, int64_t(403), std::string(c.name), int64_t(11), int64_t(10), c.family, c.type, true, int64_t(0)});
+        }
+        return r;
     }));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_opfamily",
                        {{"oid", CT::oid}, {"opfmethod", CT::oid}, {"opfname", CT::name}, {"opfnamespace", CT::oid},
@@ -2038,7 +2532,7 @@ Expected<void> attach_catalog_relations(Storage& st)
                        none));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_statistic_ext",
                        {{"oid", CT::oid}, {"stxrelid", CT::oid}, {"stxname", CT::name}, {"stxnamespace", CT::oid},
-                        {"stxowner", CT::oid}, {"stxstattarget", CT::i2}, {"stxkeys", CT::i2v}, {"stxkind", CT::textv},
+                        {"stxowner", CT::oid}, {"stxstattarget", CT::i2}, {"stxkeys", CT::i2vec}, {"stxkind", CT::textv},
                         {"stxexprs", CT::text}},
                        none));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_rewrite",
@@ -2049,14 +2543,25 @@ Expected<void> attach_catalog_relations(Storage& st)
                        {{"oid", CT::oid}, {"tgrelid", CT::oid}, {"tgparentid", CT::oid}, {"tgname", CT::name},
                         {"tgfoid", CT::oid}, {"tgtype", CT::i2}, {"tgenabled", CT::chr}, {"tgisinternal", CT::boolean},
                         {"tgconstrrelid", CT::oid}, {"tgconstrindid", CT::oid}, {"tgconstraint", CT::oid},
-                        {"tgdeferrable", CT::boolean}, {"tginitdeferred", CT::boolean}, {"tgnargs", CT::i2}, {"tgattr", CT::i2v},
+                        {"tgdeferrable", CT::boolean}, {"tginitdeferred", CT::boolean}, {"tgnargs", CT::i2}, {"tgattr", CT::i2vec},
                         {"tgargs", CT::text}, {"tgqual", CT::text}, {"tgoldtable", CT::name}, {"tgnewtable", CT::name}},
                        [pg](Storage& st, const Storage::Contents& c) {
         // F5: the tables' triggers (tgtype: TRIGGER_TYPE_ROW 1, BEFORE 2,
         // INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32; tgargs each ended by \000).
         CRows r;
+        std::unordered_map<uint64_t, const Table*> by_oid;   // P1c3: a clone's parent table
+        for (const auto& t: c.tables) by_oid.emplace(t->oid, t.get());
         auto of = [&](uint64_t rel, const std::vector<Trigger>& list) {
+            const Table* parent = nullptr;
+            if (auto it = by_oid.find(rel); it != by_oid.end() && it->second->partition()) {
+                if (auto pt = by_oid.find(it->second->part_parent); pt != by_oid.end()) parent = pt->second;
+            }
             for (const auto& tr: list) {
+                int64_t parent_oid = 0;
+                if (!tr.parent.empty() && parent) {
+                    auto f = std::ranges::find(parent->triggers, tr.parent, &Trigger::name);
+                    if (f != parent->triggers.end()) parent_oid = pg(st, f->oid);
+                }
                 // (TRIGGER_TYPE_INSTEAD 64.)
                 int64_t type = (tr.row ? 1 : 0) | (tr.timing == 'b' ? 2 : 0) | (tr.timing == 'i' ? 64 : 0);
                 if (tr.events & ast::TrigInsert) type |= 4;
@@ -2066,7 +2571,8 @@ Expected<void> attach_catalog_relations(Storage& st)
                 std::vector<int64_t> attr(tr.update_cols.begin(), tr.update_cols.end());
                 std::string args;
                 for (const auto& a: tr.args) args += a + "\\000";
-                r.push_back({pg(st, tr.oid), pg(st, rel), int64_t(0), tr.name, pg(st, tr.fn), type, std::string(1, tr.enabled), false,
+                r.push_back({pg(st, tr.oid), pg(st, rel), parent_oid, tr.name,
+                             tr.builtin ? int64_t(tr.builtin == 1 ? 3752 : 3753) : pg(st, tr.fn), type, std::string(1, tr.enabled), false,
                              int64_t(0), int64_t(0), int64_t(0), false, false, int64_t(tr.args.size()), int_array(TypeId::int2, attr),
                              std::move(args), tr.when.empty() ? Cell{} : Cell{tr.when}, Cell{}, Cell{}});
             }
@@ -2077,7 +2583,55 @@ Expected<void> attach_catalog_relations(Storage& st)
     }));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_inherits",
                        {{"inhrelid", CT::oid}, {"inhparent", CT::oid}, {"inhseqno", CT::i4}, {"inhdetachpending", CT::boolean}},
-                       none));
+                       [](Storage& st, const Storage::Contents& c) {
+        // P1b: a partition's parent.
+        std::vector<const Table*> ps;
+        for (const auto& t: c.tables) {
+            if (t->partition()) ps.push_back(t.get());
+        }
+        std::ranges::sort(ps, {}, [&](const Table* v) { return st.pg_oid(v->oid); });   // made's order
+        CRows r;
+        for (const auto* v: ps) r.push_back({int64_t(st.pg_oid(v->oid)), int64_t(st.pg_oid(v->part_parent)), int64_t(1), false});
+        // P1c2a: an attached index's.
+        for (const auto& ix: index_rows(st, c)) {
+            if (ix.parent) r.push_back({int64_t(ix.oid), int64_t(ix.parent), int64_t(1), false});
+        }
+        return r;
+    }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_partitioned_table",
+                       {{"partrelid", CT::oid}, {"partstrat", CT::chr}, {"partnatts", CT::i2}, {"partdefid", CT::oid},
+                        {"partattrs", CT::i2vec}, {"partclass", CT::oidvec}, {"partcollation", CT::oidvec}, {"partexprs", CT::text}},
+                       [](Storage& st, const Storage::Contents& c) {
+        // P1b: a partitioned relation's key (its expressions' texts, a key of
+        // one its attnum 0).
+        CRows r;
+        auto add_of = [&](uint64_t oid) {
+            auto tree = partition_tree(st, oid);
+            if (!tree || !*tree) return;
+            auto nit = (*tree)->nodes.find(oid);
+            if (nit == (*tree)->nodes.end()) return;
+            const PartNode& n = *nit->second;
+            auto root = st.table((*tree)->root->key);
+            std::vector<int64_t> attrs, classes, colls;
+            std::string exprs;
+            for (const auto& k: n.keys) {
+                attrs.push_back(k.col >= 0 && root ? attnum_of(*root, size_t(k.col)) : 0);
+                classes.push_back(0);
+                colls.push_back(0);
+                if (k.expr) exprs += (exprs.empty() ? "" : ", ") + expr_sql_text(*k.expr);
+            }
+            r.push_back({int64_t(st.pg_oid(oid)), std::string(1, n.strategy), int64_t(n.keys.size()),
+                         int64_t(n.def >= 0 ? st.pg_oid(n.children[size_t(n.def)].oid) : 0), int_array(TypeId::int2, attrs),
+                         int_array(TypeId::oid, classes), int_array(TypeId::oid, colls), exprs.empty() ? Cell{} : Cell{exprs}});
+        };
+        std::vector<uint64_t> os;
+        for (const auto& t: c.tables) {
+            if (t->part_spec) os.push_back(t->oid);
+        }
+        std::ranges::sort(os, {}, [&](uint64_t o) { return st.pg_oid(o); });
+        for (uint64_t o: os) add_of(o);
+        return r;
+    }));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_publication",
                        {{"oid", CT::oid}, {"pubname", CT::name}, {"pubowner", CT::oid}, {"puballtables", CT::boolean},
                         {"puballsequences", CT::boolean}, {"pubinsert", CT::boolean}, {"pubupdate", CT::boolean},
@@ -2092,7 +2646,7 @@ Expected<void> attach_catalog_relations(Storage& st)
                        none));
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_foreign_server",
                        {{"oid", CT::oid}, {"srvname", CT::name}, {"srvowner", CT::oid}, {"srvfdw", CT::oid},
-                        {"srvtype", CT::text}, {"srvversion", CT::text}, {"srvacl", CT::textv}, {"srvoptions", CT::textv}},
+                        {"srvtype", CT::text}, {"srvversion", CT::text}, {"srvacl", CT::aclv}, {"srvoptions", CT::textv}},
                        none));
 
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_description",
@@ -2142,7 +2696,10 @@ Expected<void> attach_catalog_relations(Storage& st)
         for (const auto& u: c.types) {
             if (u->kind != 'r') continue;
             const auto& d = range_desc(u->mod);
-            r.push_back({int64_t(d.oid), int64_t(pg_type_oid(u->base)), int64_t(d.mr_oid), int64_t(0), int64_t(0), reg(0, ""), reg(0, "")});
+            // Its subtype's default btree class and collation (pg_dump writes
+            // neither then).
+            r.push_back({int64_t(d.oid), int64_t(pg_type_oid(u->base)), int64_t(d.mr_oid), collation_of(u->base),
+                         btree_opclass_of(u->base), reg(0, ""), reg(0, "")});
         }
         return r;
     }));
@@ -2152,22 +2709,26 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"datlocprovider", CT::chr}, {"datistemplate", CT::boolean}, {"datallowconn", CT::boolean},
                         {"datconnlimit", CT::i4}, {"dattablespace", CT::oid}, {"datcollate", CT::text},
                         {"datctype", CT::text}, {"datlocale", CT::text}, {"daticurules", CT::text},
-                        {"datcollversion", CT::text}, {"datacl", CT::aclv}},
+                        {"datcollversion", CT::text}, {"datacl", CT::aclv},
+                        {"dathasloginevt", CT::boolean, Cell{false}}, {"datfrozenxid", CT::xid, Cell{int64_t(0)}},
+                        {"datminmxid", CT::xid, Cell{int64_t(0)}}},
                        [](Storage& st, const Storage::Contents&) {
         // A server's databases (docs/msqld-databases-design.md, D5); else this one.
         // CL5: their owners, limits and ACLs (the cluster's).
-        auto row = [&st](uint32_t oid, std::string name) {
+        // L1: a C.UTF-8 database's the builtin provider's.
+        auto row = [&st](uint32_t oid, std::string name, bool utf8) {
             auto a = st.db_attrs(oid);
             const bool tmpl = a && a->istemplate, allow = !a || a->allowconn;
-            return CRow{int64_t(oid), std::move(name), owner_oid(st, db_rid(oid)), int64_t(6), std::string("c"), tmpl, allow,
-                        int64_t(a ? a->connlimit : -1), int64_t(1663), std::string("C"), std::string("C"), Cell{}, Cell{}, Cell{},
-                        obj_acl_cell(st, db_rid(oid))};
+            const std::string lc = utf8 ? "C.UTF-8" : "C";
+            return CRow{int64_t(oid), std::move(name), owner_oid(st, db_rid(oid)), int64_t(6), std::string(utf8 ? "b" : "c"), tmpl, allow,
+                        int64_t(a ? a->connlimit : -1), int64_t(1663), lc, lc, utf8 ? Cell{lc} : Cell{}, Cell{},
+                        utf8 ? Cell{std::string("1")} : Cell{}, obj_acl_cell(st, db_rid(oid))};
         };
         CRows r;
         if (tls_session) {
-            for (auto& d: tls_session->databases(false)) r.push_back(row(d.oid, std::move(d.name)));
+            for (auto& d: tls_session->databases(false)) r.push_back(row(d.oid, std::move(d.name), d.utf8));
         }
-        if (r.empty()) r.push_back(row(st.database_oid(), database_name(st)));
+        if (r.empty()) r.push_back(row(st.database_oid(), database_name(st), st.ctype_utf8()));
         return r;
     }));
 
@@ -2182,7 +2743,9 @@ Expected<void> attach_catalog_relations(Storage& st)
     LOGOS_TRY_VOID(add(PgCatalogOid, "pg_settings",
                        {{"name", CT::text}, {"setting", CT::text}, {"unit", CT::text}, {"category", CT::text},
                         {"short_desc", CT::text}, {"context", CT::text}, {"vartype", CT::text}, {"source", CT::text},
-                        {"boot_val", CT::text}, {"reset_val", CT::text}, {"pending_restart", CT::boolean}},
+                        {"boot_val", CT::text}, {"reset_val", CT::text}, {"pending_restart", CT::boolean},
+                        {"extra_desc", CT::text}, {"min_val", CT::text}, {"max_val", CT::text}, {"enumvals", CT::textv},
+                        {"sourcefile", CT::text}, {"sourceline", CT::i4}},
                        [](Storage&, const Storage::Contents&) {
         CRows r;
         for (const auto& p: params()) {
@@ -2191,8 +2754,9 @@ Expected<void> attach_catalog_relations(Storage& st)
                 if (auto s = tls_session->show(p.name)) v = std::move(*s);
             }
             const bool fixed = p.kind == ParamDef::Kind::fixed;
-            r.push_back({std::string(p.name), v, Cell{}, std::string(fixed ? "Preset Options" : "Client Connection Defaults"),
-                         Cell{}, std::string(fixed ? "internal" : "user"), std::string(p.kind == ParamDef::Kind::one_of ? "enum" : p.kind == ParamDef::Kind::boolean ? "bool" : "string"),
+            auto [setting, unit] = setting_in_base_unit(p, v);   // PB5
+            r.push_back({std::string(p.name), std::move(setting), unit.empty() ? Cell{} : Cell{std::move(unit)}, std::string(fixed ? "Preset Options" : "Client Connection Defaults"),
+                         Cell{}, std::string(fixed ? "internal" : p.sighup ? "sighup" : "user"), std::string(p.kind == ParamDef::Kind::one_of ? "enum" : p.kind == ParamDef::Kind::boolean ? "bool" : "string"),
                          std::string(fixed ? "default" : "session"), std::string(p.value), std::string(p.value), false});
         }
         // PostgreSQL's limits drivers ask for.
@@ -2206,7 +2770,7 @@ Expected<void> attach_catalog_relations(Storage& st)
 
     // The session's SQL cursors (docs/sql-session-messages-design.md, S3).
     // The engine's live sessions (docs/sql-system-catalog-design.md, SC3).
-    // client_addr, backend_xid and backend_xmin: NULL (text; no inet or xid type).
+    // client_addr: NULL (text; no inet type); backend_xid and backend_xmin NULL xids (PB5).
     // A server's domains (docs/msqld-parallelism-design.md, P3.4): their
     // cores, memory node, threads and cache (the read contexts' second level).
     LOGOS_TRY_VOID(add(PgCatalogOid, "msql_domains",
@@ -2323,7 +2887,7 @@ Expected<void> attach_catalog_relations(Storage& st)
                         {"client_addr", CT::text}, {"client_hostname", CT::text}, {"client_port", CT::i4},
                         {"backend_start", CT::tstz}, {"xact_start", CT::tstz}, {"query_start", CT::tstz},
                         {"state_change", CT::tstz}, {"wait_event_type", CT::text}, {"wait_event", CT::text},
-                        {"state", CT::text}, {"backend_xid", CT::text}, {"backend_xmin", CT::text},
+                        {"state", CT::text}, {"backend_xid", CT::xid}, {"backend_xmin", CT::xid},
                         {"query_id", CT::i8}, {"query", CT::text}, {"backend_type", CT::text}},
                        [](Storage& st, const Storage::Contents&) {
         CRows r;
@@ -2356,6 +2920,95 @@ Expected<void> attach_catalog_relations(Storage& st)
         }
         return r;
     }));
+
+    // PB5 (docs/sql-pgboss-design.md): the cumulative statistics views of
+    // PostgreSQL 19's columns. A table's (r, m, p) and an index's row; the
+    // counters the engine keeps: n_live_tup a table's rows (a partitioned
+    // one's 0, as PostgreSQL's: its leaves have them), the others 0, the times
+    // NULL (no scans counted, no vacuum run). The sys_ views: the catalog's
+    // relations are not tables here (none); the user_ views: the rest.
+    auto sys_schema = [](std::string_view n) { return n == "pg_catalog" || n == "information_schema" || n.starts_with("pg_toast"); };
+    for (int which = 0; which < 3; which++) {   // all, user, sys
+        static constexpr const char* names[] = {"pg_stat_all_tables", "pg_stat_user_tables", "pg_stat_sys_tables"};
+        LOGOS_TRY_VOID(add(PgCatalogOid, names[which],
+                           {{"relid", CT::oid}, {"schemaname", CT::name}, {"relname", CT::name}, {"seq_scan", CT::i8},
+                            {"last_seq_scan", CT::tstz}, {"seq_tup_read", CT::i8}, {"idx_scan", CT::i8}, {"last_idx_scan", CT::tstz},
+                            {"idx_tup_fetch", CT::i8}, {"n_tup_ins", CT::i8}, {"n_tup_upd", CT::i8}, {"n_tup_del", CT::i8},
+                            {"n_tup_hot_upd", CT::i8}, {"n_tup_newpage_upd", CT::i8}, {"n_live_tup", CT::i8}, {"n_dead_tup", CT::i8},
+                            {"n_mod_since_analyze", CT::i8}, {"n_ins_since_vacuum", CT::i8}, {"last_vacuum", CT::tstz},
+                            {"last_autovacuum", CT::tstz}, {"last_analyze", CT::tstz}, {"last_autoanalyze", CT::tstz},
+                            {"vacuum_count", CT::i8}, {"autovacuum_count", CT::i8}, {"analyze_count", CT::i8},
+                            {"autoanalyze_count", CT::i8}, {"total_vacuum_time", CT::f8}, {"total_autovacuum_time", CT::f8},
+                            {"total_analyze_time", CT::f8}, {"total_autoanalyze_time", CT::f8}, {"stats_reset", CT::tstz}},
+                           [which, sys_schema](Storage& st, const Storage::Contents& c) {
+            CRows r;
+            if (which == 2) return r;
+            for (const auto& t: c.tables) {
+                const auto schema = schema_text(c, t->schema);
+                if (which == 1 && sys_schema(schema)) continue;
+                int64_t live = 0;
+                if (!t->part_spec) {
+                    auto n = st.row_count(*t);
+                    live = n ? *n : 0;
+                }
+                const int64_t z = 0;
+                r.push_back({int64_t(st.pg_oid(t->oid)), schema, t->name, z, Cell{}, z, z, Cell{}, z, z, z, z, z, z, live, z, z, z,
+                             Cell{}, Cell{}, Cell{}, Cell{}, z, z, z, z, 0.0, 0.0, 0.0, 0.0, Cell{}});
+            }
+            return r;
+        }));
+    }
+    for (int which = 0; which < 3; which++) {
+        static constexpr const char* names[] = {"pg_stat_all_indexes", "pg_stat_user_indexes", "pg_stat_sys_indexes"};
+        LOGOS_TRY_VOID(add(PgCatalogOid, names[which],
+                           {{"relid", CT::oid}, {"indexrelid", CT::oid}, {"schemaname", CT::name}, {"relname", CT::name},
+                            {"indexrelname", CT::name}, {"idx_scan", CT::i8}, {"last_idx_scan", CT::tstz}, {"idx_tup_read", CT::i8},
+                            {"idx_tup_fetch", CT::i8}, {"stats_reset", CT::tstz}},
+                           [which, sys_schema](Storage& st, const Storage::Contents& c) {
+            CRows r;
+            if (which == 2) return r;
+            for (const auto& ix: index_rows(st, c)) {
+                if (which == 1 && sys_schema(ix.schema_name)) continue;
+                const int64_t z = 0;
+                r.push_back({int64_t(st.pg_oid(ix.table_rid)), int64_t(ix.oid), ix.schema_name, ix.table, ix.name, z, Cell{}, z, z, Cell{}});
+            }
+            return r;
+        }));
+    }
+    // Empty: ANALYZE collects nothing, no index is built beside a statement, no
+    // replication, PREPARE TRANSACTION is refused.
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_stats",
+                       {{"schemaname", CT::name}, {"tablename", CT::name}, {"tableid", CT::oid}, {"attname", CT::name}, {"attnum", CT::i2},
+                        {"inherited", CT::boolean}, {"null_frac", CT::f4}, {"avg_width", CT::i4}, {"n_distinct", CT::f4},
+                        {"most_common_vals", CT::text}, {"most_common_freqs", CT::f4v}, {"histogram_bounds", CT::text},
+                        {"correlation", CT::f4}, {"most_common_elems", CT::text}, {"most_common_elem_freqs", CT::f4v},
+                        {"elem_count_histogram", CT::f4v}, {"range_length_histogram", CT::text}, {"range_empty_frac", CT::f4},
+                        {"range_bounds_histogram", CT::text}},
+                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_stat_progress_create_index",
+                       {{"pid", CT::i4}, {"datid", CT::oid}, {"datname", CT::name}, {"relid", CT::oid}, {"index_relid", CT::oid},
+                        {"command", CT::text}, {"phase", CT::text}, {"lockers_total", CT::i8}, {"lockers_done", CT::i8},
+                        {"current_locker_pid", CT::i8}, {"blocks_total", CT::i8}, {"blocks_done", CT::i8}, {"tuples_total", CT::i8},
+                        {"tuples_done", CT::i8}, {"partitions_total", CT::i8}, {"partitions_done", CT::i8}},
+                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_stat_replication",
+                       {{"pid", CT::i4}, {"usesysid", CT::oid}, {"usename", CT::name}, {"application_name", CT::text},
+                        {"client_addr", CT::text}, {"client_hostname", CT::text}, {"client_port", CT::i4}, {"backend_start", CT::tstz},
+                        {"backend_xmin", CT::xid}, {"state", CT::text}, {"sent_lsn", CT::text}, {"write_lsn", CT::text},
+                        {"flush_lsn", CT::text}, {"replay_lsn", CT::text}, {"write_lag", CT::interval}, {"flush_lag", CT::interval},
+                        {"replay_lag", CT::interval}, {"sync_priority", CT::i4}, {"sync_state", CT::text}, {"reply_time", CT::tstz}},
+                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_replication_slots",
+                       {{"slot_name", CT::name}, {"plugin", CT::name}, {"slot_type", CT::text}, {"datoid", CT::oid}, {"database", CT::name},
+                        {"temporary", CT::boolean}, {"active", CT::boolean}, {"active_pid", CT::i4}, {"xmin", CT::xid},
+                        {"catalog_xmin", CT::xid}, {"restart_lsn", CT::text}, {"confirmed_flush_lsn", CT::text},
+                        {"wal_status", CT::text}, {"safe_wal_size", CT::i8}, {"two_phase", CT::boolean}, {"two_phase_at", CT::text},
+                        {"inactive_since", CT::tstz}, {"conflicting", CT::boolean}, {"invalidation_reason", CT::text},
+                        {"failover", CT::boolean}, {"synced", CT::boolean}, {"slotsync_skip_reason", CT::text}},
+                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
+    LOGOS_TRY_VOID(add(PgCatalogOid, "pg_prepared_xacts",
+                       {{"transaction", CT::xid}, {"gid", CT::text}, {"prepared", CT::tstz}, {"owner", CT::name}, {"database", CT::name}},
+                       [](Storage&, const Storage::Contents&) { return CRows{}; }));
 
     // CL6: the server's pg_hba.conf as it is now (docs/msqld-cluster-design.md,
     // C5); a superuser's (the binder's check, PostgreSQL's REVOKE ALL FROM PUBLIC).
@@ -2743,7 +3396,9 @@ Expected<void> attach_catalog_relations(Storage& st)
                        {{"schemaname", CT::name}, {"viewname", CT::name}, {"viewowner", CT::name}, {"definition", CT::text}},
                        [owner_name](Storage& st, const Storage::Contents& c) {
         CRows r;
-        for (const auto* v: c.views) r.push_back({schema_text(c, v->schema), v->name, owner_name(st, v->oid), view_definition(*v)});
+        for (const auto* v: c.views) {
+            r.push_back({schema_text(c, v->schema), v->name, owner_name(st, v->oid), view_definition(*v)});
+        }
         return r;
     }));
 
@@ -2770,15 +3425,25 @@ Expected<void> attach_catalog_relations(Storage& st)
 
     LOGOS_TRY_VOID(add(InformationSchemaOid, "tables",
                        {{"table_catalog", CT::name}, {"table_schema", CT::name}, {"table_name", CT::name},
-                        {"table_type", CT::text}},
+                        {"table_type", CT::text}, {"self_referencing_column_name", CT::name}, {"reference_generation", CT::text},
+                        {"user_defined_type_catalog", CT::name}, {"user_defined_type_schema", CT::name},
+                        {"user_defined_type_name", CT::name}, {"is_insertable_into", CT::text}, {"is_typed", CT::text},
+                        {"commit_action", CT::text}},
                        [](Storage& st, const Storage::Contents& c) {
         CRows r;
         const auto db = database_name(st);
+        auto row = [&](std::string schema, const std::string& name, const char* type, bool insertable) {
+            r.push_back({db, std::move(schema), name, std::string(type), Cell{}, Cell{}, Cell{}, Cell{}, Cell{},
+                         std::string(insertable ? "YES" : "NO"), std::string("NO"), Cell{}});
+        };
         for (const auto& t: c.tables) {
-            if (!t->matview()) r.push_back({db, schema_text(c, t->schema), t->name, std::string("BASE TABLE")});   // G11: not a matview
+            if (!t->matview()) row(schema_text(c, t->schema), t->name, "BASE TABLE", true);   // G11: not a matview
         }
-        for (const auto* v: c.views) r.push_back({db, schema_text(c, v->schema), v->name, std::string("VIEW")});
-        for (const auto& [schema, e]: c.externals) r.push_back({db, schema_text(c, schema), e->name, std::string("VIEW")});
+        // P1a: a view's INSERT by pg_relation_is_updatable.
+        for (const auto* v: c.views) {
+            row(schema_text(c, v->schema), v->name, "VIEW", relation_updatable_events(st, rel_key(v->schema, v->name), false, nullptr) & 8);
+        }
+        for (const auto& [schema, e]: c.externals) row(schema_text(c, schema), e->name, "VIEW", false);
         return r;
     }));
 
@@ -2858,7 +3523,10 @@ Expected<void> attach_catalog_relations(Storage& st)
             if (auto cols = view_cols(st, *v)) {
                 const auto schema = schema_text(c, v->schema);
                 for (size_t i = 0; i < cols->names.size(); i++) {
-                    add_col(schema, v->name, cols->names[i], int64_t(i + 1), cols->types[i], false, Cell{}, false);
+                    // P1a: pg_column_is_updatable.
+                    const std::vector<int> one{int(i)};
+                    const int ev = relation_updatable_events(st, rel_key(v->schema, v->name), false, &one);
+                    add_col(schema, v->name, cols->names[i], int64_t(i + 1), cols->types[i], false, Cell{}, (ev & 12) == 12);
                 }
             }
         }
@@ -2867,10 +3535,29 @@ Expected<void> attach_catalog_relations(Storage& st)
 
     LOGOS_TRY_VOID(add(InformationSchemaOid, "views",
                        {{"table_catalog", CT::name}, {"table_schema", CT::name}, {"table_name", CT::name},
-                        {"view_definition", CT::text}},
+                        {"view_definition", CT::text}, {"check_option", CT::text}, {"is_updatable", CT::text},
+                        {"is_insertable_into", CT::text}, {"is_trigger_updatable", CT::text}, {"is_trigger_deletable", CT::text},
+                        {"is_trigger_insertable_into", CT::text}},
                        [](Storage& st, const Storage::Contents& c) {
         CRows r;
-        for (const auto* v: c.views) r.push_back({database_name(st), schema_text(c, v->schema), v->name, view_definition(*v)});
+        auto yes = [](bool b) { return std::string(b ? "YES" : "NO"); };
+        for (const auto* v: c.views) {
+            // P1a: PostgreSQL's view: WITH CHECK OPTION, pg_relation_is_updatable, the INSTEAD OF row triggers.
+            std::string check = "NONE";
+            for (const auto& [n, val]: v->options) {
+                if (n == "check_option") check = val == "local" ? "LOCAL" : "CASCADED";
+            }
+            const int ev = relation_updatable_events(st, rel_key(v->schema, v->name), false, nullptr);
+            bool tu = false, td = false, ti = false;
+            for (const auto& tr: v->triggers) {
+                if (tr.timing != 'i') continue;
+                tu = tu || (tr.events & ast::TrigUpdate);
+                td = td || (tr.events & ast::TrigDelete);
+                ti = ti || (tr.events & ast::TrigInsert);
+            }
+            r.push_back({database_name(st), schema_text(c, v->schema), v->name, view_definition(*v), check, yes((ev & 20) == 20),
+                         yes(ev & 8), yes(tu), yes(td), yes(ti)});
+        }
         return r;
     }));
 
@@ -3107,7 +3794,8 @@ std::string trigger_def(const Storage& st, const Table& t, const Trigger& tr, bo
         r += " WHEN (" + w + ")";
     }
     r += " EXECUTE FUNCTION ";
-    if (auto f = st.function(tr.fn)) {
+    if (tr.builtin) r += tr.builtin == 1 ? "tsvector_update_trigger" : "tsvector_update_trigger_column";
+    else if (auto f = st.function(tr.fn)) {
         const auto sch = st.schema_name(f->schema);
         if (sch != "public" && sch != "pg_catalog") r += sql_ident(sch) + ".";
         r += sql_ident(f->name);

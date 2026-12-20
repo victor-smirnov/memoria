@@ -66,7 +66,7 @@ bool in_slot(TypeId t) noexcept
     switch (t) {
         case TypeId::boolean: case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::ubigint:
         case TypeId::float4: case TypeId::float8:
-        case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid:
+        case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid: case TypeId::xid:
             return true;
         default:
             return false;
@@ -264,7 +264,7 @@ Expected<void> decode(std::span<const SqlType> types, std::span<const uint8_t> b
         switch (t) {
             case TypeId::boolean: row[c] = Value::of_bool(s != 0); break;
             case TypeId::int2: case TypeId::int4: case TypeId::int8: case TypeId::ubigint:
-            case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid:
+            case TypeId::date: case TypeId::time: case TypeId::timestamp: case TypeId::timestamptz: case TypeId::oid: case TypeId::xid:
                 row[c] = Value::of_int(t, int64_t(s));
                 break;
             case TypeId::float4: row[c] = Value::of_float(t, double(std::bit_cast<float>(uint32_t(s)))); break;

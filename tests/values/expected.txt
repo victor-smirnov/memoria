@@ -18,3 +18,15 @@ java-package #130 uuid out  -- F56 Java package: uuid, json, jsonb as String
 java-package #131 json out  -- F56 Java package: uuid, json, jsonb as String
 java-package #132 jsonb out  -- F56 Java package: uuid, json, jsonb as String
 java-package jsonb jdbc  -- F56 Java package: uuid, json, jsonb as String
+java-package #133 tsvector out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #134 tsvector out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #135 tsquery out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #136 tsquery out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #137 tsvector[] out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #138 bit(4) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #139 bit varying(10) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #140 bit varying(10) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #141 bit(3)[] out  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package #141 bit(3)[] str  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package bit(3)[] jdbc  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package #141 bit(3)[] back  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)

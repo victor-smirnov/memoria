@@ -15,19 +15,14 @@
 442   # int2vector: not a type of the engine - D
 443   # oidvector: not a type of the engine - D
 444   # oidvector: not a type of the engine - D
-445   # oidvector: not a type of the engine - D
-446   # oidvector: not a type of the engine - D
 447   # oidvector: not a type of the engine - D
 448   # oidvector: not a type of the engine - D
 449   # oidvector: not a type of the engine - D
 450   # oidvector: not a type of the engine - D
-451   # oidvector: not a type of the engine - D
-452   # oidvector: not a type of the engine - D
 454   # SET / INSERT of a field of an array's element (f1[5].q1): not in the grammar - D
 456   # as 454 - D
 474   # timestamptz's special inputs 'yesterday', 'today', 'tomorrow': not in the engine - D
 505   # int2vector: not a type of the engine - D
 514   # int2vector: not a type of the engine - D
-515   # xid: not a type of the engine - D
 516   # xid: not a type of the engine - D
 517   # xid: not a type of the engine - D

@@ -278,6 +278,53 @@ def migration_section():
     s.stop()
 
 
+def locale_section():
+    # L1 (docs/sql-fts-extensions-design.md): a new database's locale, the
+    # server's (--locale, C.UTF-8 by default) unless CREATE DATABASE names one;
+    # a copy keeps its template's; kept across a restart.
+    data = os.path.join(WORK, "data_locale")
+    shutil.rmtree(data, ignore_errors=True)
+    s = Server("--data", data, "--superuser-for-unknown")
+    pg = connect(s.port, "postgres")
+    loc = "SELECT datlocprovider, datctype FROM pg_database WHERE datname = current_database()"
+    check(q(pg, loc) == [["b", "C.UTF-8"]], "postgres, made by the server, is C.UTF-8")
+    check(q(pg, "SELECT lower('ПРИВЕТ'), 'Мир' ILIKE 'мир'") == [["привет", "t"]], "Unicode's case in a C.UTF-8 database")
+    q(pg, "CREATE DATABASE plain LOCALE 'C'")
+    q(pg, "CREATE DATABASE uni LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' TEMPLATE template0")
+    q(pg, "CREATE DATABASE ctype LC_COLLATE 'C' LC_CTYPE 'C.UTF-8'")
+    q(pg, "CREATE DATABASE dflt")
+    check(q(pg, "SELECT datname, datlocprovider, datctype FROM pg_database WHERE datname IN ('plain', 'uni', 'ctype', 'dflt') ORDER BY 1")
+          == [["ctype", "b", "C.UTF-8"], ["dflt", "b", "C.UTF-8"], ["plain", "c", "C"], ["uni", "b", "C.UTF-8"]],
+          "each database's locale in pg_database")
+    e = error_of(pg, "CREATE DATABASE bad LOCALE 'ru_RU.UTF-8'")
+    check(e.get("C") == "0A000", "another locale is refused: %s" % e)
+    p = connect(s.port, "plain")
+    check(q(p, "SELECT lower('ПРИВЕТ'), lower('ABC'), 'ёж' ~ '^[[:alpha:]]+$'") == [["ПРИВЕТ", "abc", "f"]],
+          "a C database's ASCII case and classes")
+    q(p, "CREATE TABLE t (x text)")
+    p.terminate()
+    e = error_of(pg, "CREATE DATABASE copy2 TEMPLATE plain LOCALE 'C.UTF-8'")
+    check(e.get("C") == "22023" and "template0" in e.get("H", ""), "another locale than the template's: %s" % e)
+    q(pg, "CREATE DATABASE copy1 TEMPLATE plain")
+    check(q(pg, "SELECT datctype FROM pg_database WHERE datname = 'copy1'") == [["C"]], "a copy keeps its template's locale")
+    pg.terminate()
+    s.stop()
+
+    s = Server("--data", data, "--superuser-for-unknown", "--locale", "C")
+    pg = connect(s.port, "postgres")
+    check(q(pg, "SELECT datname, datctype FROM pg_database WHERE datname IN ('postgres', 'plain', 'uni') ORDER BY 1")
+          == [["plain", "C"], ["postgres", "C.UTF-8"], ["uni", "C.UTF-8"]], "the locales kept across a restart")
+    q(pg, "CREATE DATABASE c2")
+    check(q(pg, "SELECT datctype FROM pg_database WHERE datname = 'c2'") == [["C"]], "--locale C: a new database's C")
+    u = connect(s.port, "uni")
+    check(q(u, "SELECT upper('ёж')") == [["ЁЖ"]], "uni still C.UTF-8 under --locale C")
+    u.terminate()
+    pg.terminate()
+    s.stop()
+    r = subprocess.run([MSQLD, "--listen", "127.0.0.1:0", "--locale", "de_DE"], capture_output=True, text=True, timeout=60)
+    check(r.returncode == 2 and "--locale C.UTF-8 or C" in r.stderr, "--locale of another: %s" % r.stderr)
+
+
 def main():
     data = os.path.join(WORK, "data")
     shutil.rmtree(data, ignore_errors=True)
@@ -426,6 +473,7 @@ def main():
     hba_section()
     predefined_section()
     migration_section()
+    locale_section()
 
     if failures:
         sys.stderr.write("%d failure(s)\n" % len(failures))

@@ -1337,7 +1337,7 @@ struct Exec {
         if (fn->ret_void) return {};
         LOGOS_TRY(auto r, run_expr(t, 2));
         if (r.rows->size() > 1) return sql_error("21000", "query returned more than one row");
-        if (fn->returns_record() && !fn->cols.empty() && r.rows->arity() > 1) {
+        if (((fn->returns_record() && !fn->cols.empty()) || anonymous_record(*fn)) && r.rows->arity() > 1) {
             std::vector<Value> fs;
             for (size_t c = 0; c < r.rows->arity(); c++) fs.push_back(r.rows->empty() ? Value{} : r.rows->cell(0, c));
             result = Value::of_text(TypeId::record, ctx.pool.keep(make_record(fs)));
@@ -1357,12 +1357,56 @@ struct Exec {
             result = own(v, ctx.pool);
             return {};
         }
+        if (fn->col_defs) [[unlikely]] {
+            // PB1: a call's column definition list's: checked at the exit (shape_checked).
+            if (v.type != TypeId::record) return sql_error("42804", "cannot return non-composite value from function returning composite type");
+            result = own(v, ctx.pool);
+            return {};
+        }
         if (fn->returns_record() && !fn->cols.empty()) {
+            result = own(v, ctx.pool);
+            return {};
+        }
+        if (anonymous_record(*fn)) [[unlikely]] {
+            // PB1: RETURNS record: a row of any shape.
+            if (v.type != TypeId::record) return sql_error("42804", "cannot return non-composite value from function returning composite type");
             result = own(v, ctx.pool);
             return {};
         }
         LOGOS_TRY(auto c, v.type == fn->ret.id && v.type != TypeId::array ? Expected<Value>(v) : cast(v, fn->ret, ctx.pool, true));
         result = own(c, ctx.pool);
+        return {};
+    }
+
+    // PB1: `text` names a record variable (RETURN NEXT r's, not an expression's).
+    bool record_var_named(std::string_view text) const
+    {
+        while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\n')) text.remove_prefix(1);
+        while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\n' || text.back() == ';')) text.remove_suffix(1);
+        for (auto it = vars.rbegin(); it != vars.rend(); ++it) {
+            if (it->name.size() == text.size() && std::ranges::equal(it->name, text, [](char a, char b) { return a == std::tolower(uint8_t(b)); })) {
+                return it->record;
+            }
+        }
+        return false;
+    }
+
+    // PB1: a record's fields against a call's column definition list,
+    // convert_tuples_by_position's: their count, each one's type exactly.
+    Expected<void> shape_checked(std::span<const Value> fs, std::string_view msg) const
+    {
+        // (build_attrmap_by_position: the types of the columns both have first.)
+        for (size_t c = 0; c < fs.size() && c < fn->cols.size(); c++) {
+            const SqlType w = fn->cols[c].second;
+            if (fs[c].type == w.id || (fs[c].null && fs[c].type == TypeId{})) continue;
+            return sql_error_detail("42804", std::string(msg),
+                                    std::format("Returned type {} does not match expected type {} in column \"{}\" (position {}).",
+                                                type_name(SqlType{fs[c].type}), type_name(unmodified(w)), fn->cols[c].first, c + 1));
+        }
+        if (fs.size() != fn->cols.size()) {
+            return sql_error_detail("42804", std::string(msg),
+                                    std::format("Number of returned columns ({}) does not match expected column count ({}).", fs.size(), fn->cols.size()));
+        }
         return {};
     }
 
@@ -1397,6 +1441,11 @@ struct Exec {
                 }
                 row.push_back(own(v, ctx.pool));
             }
+        }
+        else if (anonymous_record(*fn)) [[unlikely]] {
+            // PB1: RETURNS SETOF record called where no column definition list
+            // says its columns (PostgreSQL's: no expectedDesc, a select list's).
+            return sql_error("0A000", "materialize mode required, but it is not allowed in this context");
         }
         else {
             Value v = vals.empty() ? Value::null_of(fn->ret.id) : vals[0];
@@ -1737,6 +1786,12 @@ struct Exec {
                 if (fn->ret.id == TypeId::record && !fn->cols.empty() && r.rows->arity() == 1 && r.types[0].id == TypeId::record) {
                     const Value v = r.rows->cell(0, 0);
                     if (!v.null) vals = record_fields(v.s);
+                    if (fn->col_defs && !v.null) [[unlikely]] {
+                        // PB1: exec_stmt_return_next's: a record variable's, else
+                        // an expression's message.
+                        LOGOS_TRY_VOID(shape_checked(vals, record_var_named(s.expr.sql) ? "wrong record type supplied in RETURN NEXT"
+                                                                                         : "returned record type does not match expected record type"));
+                    }
                 }
                 else {
                     for (size_t c = 0; c < r.rows->arity(); c++) vals.push_back(r.rows->cell(0, c));
@@ -1766,24 +1821,26 @@ struct Exec {
                 // column's type as the result's (no casts; K-R6), its errors
                 // with the query's text.
                 const bool cols = fn->ret.id == TypeId::record && !fn->cols.empty();
-                const size_t want = cols ? fn->cols.size() : 1;
+                const size_t want = cols ? fn->cols.size() : anonymous_record(*fn) ? r.rows->arity() : 1;
                 auto mismatch = [&](std::string detail) {
                     return Unexpected(with_context(sql_error_detail("42804", "structure of query does not match function result type", detail).error(),
                                                    std::format("SQL statement \"{}\"", query_text)));
                 };
-                if (r.rows->arity() != want) {
-                    return mismatch(std::format("Number of returned columns ({}) does not match expected column count ({}).", r.rows->arity(), want));
-                }
-                for (size_t c = 0; c < want && c < r.types.size(); c++) {
+                // (build_attrmap_by_position: the types of the columns both have first.)
+                for (size_t c = 0; c < want && c < r.rows->arity() && c < r.types.size(); c++) {
                     const SqlType w = cols ? fn->cols[c].second : fn->ret;
                     // An unknown literal's column: text (the parser's resolution of a SELECT's output).
                     const SqlType g = r.types[c].id == TypeId::unknown ? SqlType{TypeId::text} : r.types[c];
-                    if (w.id == TypeId::unknown || w.id == TypeId::record || g.id == TypeId::record) continue;
+                    if (w.id == TypeId::unknown || (w.id == TypeId::record && g.id == TypeId::record)) continue;
                     if (w.id != g.id || w.elem != g.elem) {
                         return mismatch(std::format("Returned type {} does not match expected type {} in column \"{}\" (position {}).",
-                                                    type_name(unmodified(g)), type_name(unmodified(w)),
+                                                    type_name(g.id == TypeId::record ? g : unmodified(g)),
+                                                    type_name(w.id == TypeId::record ? w : unmodified(w)),
                                                     cols ? fn->cols[c].first : std::string(), c + 1));
                     }
+                }
+                if (r.rows->arity() != want) {
+                    return mismatch(std::format("Number of returned columns ({}) does not match expected column count ({}).", r.rows->arity(), want));
                 }
                 for (size_t i = 0; i < r.rows->size(); i++) {
                     std::vector<Value> vals;
@@ -2271,6 +2328,15 @@ Expected<Value> plpgsql_call(const sql::Function& f, std::span<const Value> args
     LOGOS_TRY_VOID(run_function(*x, args));
     if (x->has_outs()) return x->result;
     if (f.ret_void) return Value::of_text(TypeId::text, "");
+    if (f.col_defs && x->returned && !x->result.null && x->result.type == TypeId::record) [[unlikely]] {
+        // PB1: plpgsql_exec_function's coerce_function_result_tuple.
+        const auto fs = record_fields(x->result.s);
+        auto ok = x->shape_checked(fs, "returned record type does not match expected record type");
+        if (!ok) {
+            return Unexpected(with_context(std::move(ok.error()),
+                                           std::format("PL/pgSQL function {} while casting return value to function's return type", x->sig())));
+        }
+    }
     if (x->result.null || (!x->returned && !x->has_outs())) return x->result.type == TypeId{} ? Value::null_of(f.ret.id) : x->result;
     return x->result;
 }

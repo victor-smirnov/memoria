@@ -418,9 +418,9 @@ Expected<std::shared_ptr<Function>> function_of_def(const Stmt& s, const RowType
         f->ret_rowtype = declared->rowtype;
         f->ret_domain = declared->domain;
         f->cols = declared->cols;
-        if (f->ret.id == TypeId::record && !f->ret_rowtype && !record_shape_name(f->ret.mod)) {
-            return sql_error("0A000", "a function returning record without OUT parameters is not supported yet");
-        }
+        // PB1 (docs/sql-pgboss-design.md): RETURNS [SETOF] record without OUT
+        // parameters: its rows' columns a call's column definition list's.
+        if (f->ret.id == TypeId::record && !f->ret_rowtype && !record_shape_name(f->ret.mod)) f->ret = SqlType{TypeId::record};
     }
     else if (f->trigger) {
     }
@@ -664,6 +664,14 @@ std::string function_definition(const Function& f, std::string_view schema_name)
         }
         r += " SET " + sql_ident(n) + " TO " + q + "'\n";
     }
+    if (f.body_kind == 'r' || f.body_kind == 'a') r += function_sqlbody(f);
+    else r += "AS " + dollar_quoted(f.body, f.kind == 'p' ? "procedure" : "function");
+    return r + "\n";
+}
+
+std::string function_sqlbody(const Function& f)
+{
+    std::string r;
     if (f.body_kind == 'r') {
         r += "RETURN " + f.body;
     }
@@ -683,10 +691,7 @@ std::string function_definition(const Function& f, std::string_view schema_name)
         }
         r += "END";
     }
-    else {
-        r += "AS " + dollar_quoted(f.body, f.kind == 'p' ? "procedure" : "function");
-    }
-    return r + "\n";
+    return r;
 }
 
 Expected<std::shared_ptr<Function>> function_of_sql(std::string_view sql, const RowTypeLookup& rows, const TypeScope* scope)
@@ -886,6 +891,7 @@ bool implicit_cast(SqlType from, SqlType to) noexcept
     auto str = [](TypeId t) { return t == TypeId::text || t == TypeId::varchar || t == TypeId::bpchar || t == TypeId::name; };
     if (str(a) && str(b)) return true;
     if (a == TypeId::char_ && b == TypeId::text) return true;   // G9: "char" to text
+    if (is_bitstring(a) && is_bitstring(b)) return true;        // PB3: bit <-> varbit (pg_cast's 'i')
     if (a == TypeId::date) return b == TypeId::timestamp || b == TypeId::timestamptz;
     if (a == TypeId::timestamp) return b == TypeId::timestamptz;
     if (a == TypeId::time) return b == TypeId::interval;
@@ -902,5 +908,10 @@ bool preferred_type(TypeId t) noexcept
         || t == TypeId::boolean;
 }
 
+
+bool anonymous_record(const Function& f) noexcept
+{
+    return f.ret.id == TypeId::record && f.cols.empty() && !f.ret_rowtype && !f.trigger && !record_shape_name(f.ret.mod);
+}
 
 }

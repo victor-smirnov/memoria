@@ -380,7 +380,7 @@ TEST_CASE("H-R5: security_invoker views read as the reader, after a reopen too",
             // Misuses in PostgreSQL's words.
             CHECK(error_of(*db, "ALTER VIEW v_inv SET (nosuch = 1)").starts_with("unrecognized parameter \"nosuch\""));
             CHECK(error_of(*db, "ALTER VIEW d SET (security_invoker = true)").starts_with("\"d\" is not a view"));
-            CHECK(state_of(*db, "CREATE VIEW v_chk WITH (check_option = local) AS SELECT id FROM d") == "0A000");
+            CHECK(state_of(*db, "CREATE VIEW v_chk WITH (check_option = local) AS SELECT DISTINCT id FROM d") == "0A000");
             REQUIRE(db->close());
         }
     }

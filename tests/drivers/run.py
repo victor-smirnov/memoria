@@ -19,7 +19,7 @@
 #
 #   run.py MSQLD DRIVERS DRIVER WORKDIR
 #
-# DRIVER: psycopg, asyncpg, node-pg, pgjdbc. DRIVERS: the directory
+# DRIVER: psycopg, asyncpg, node-pg, pg-boss, pgjdbc. DRIVERS: the directory
 # tests/drivers/setup.sh fills; without it (or without the driver's runtime)
 # the test is skipped (exit 77). The test reads PGHOST, PGPORT, PGUSER,
 # PGDATABASE and SERVER (msqld or postgresql).
@@ -50,6 +50,11 @@ def command():
         if not os.path.isdir(os.path.join(mods, "pg")) or not shutil.which("node"):
             return None
         return ["node", os.path.join(HERE, "node_pg_test.js"), mods]
+    if DRIVER == "pg-boss":   # docs/sql-pgboss-design.md, PB6
+        mods = os.path.join(DRIVERS, "node", "node_modules")
+        if not os.path.isdir(os.path.join(mods, "pg-boss")) or not shutil.which("node"):
+            return None
+        return ["node", os.path.join(HERE, "pg_boss_test.mjs"), mods]
     if DRIVER in ("pgjdbc", "pgjdbc-meta"):
         jar = os.path.join(DRIVERS, "java", "postgresql.jar")
         if not os.path.exists(jar) or not shutil.which("java"):
@@ -74,9 +79,15 @@ def run(server, host, port, user, db):
     return r.returncode == 0
 
 
-def against_msqld():
+def against_msqld(store=None):
     cmd = [MSQLD, "--superuser-for-unknown", "--listen", "127.0.0.1:0"]
-    if DRIVER == "pgjdbc-meta":
+    if store:
+        # PB6: pg-boss on a file's store too (OLTP, SWMR), a new file each run.
+        db = os.path.join(WORK, "app-%s.mdb" % store)
+        if os.path.exists(db):
+            os.remove(db)
+        cmd += ["--db", db, "--store", store]
+    elif DRIVER == "pgjdbc-meta":
         # A database named as PostgreSQL's: the dumps name it (TABLE_CAT).
         db = os.path.join(WORK, "app.mdb")
         if os.path.exists(db):
@@ -85,7 +96,7 @@ def against_msqld():
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         port = p.stdout.readline().split("127.0.0.1:")[1].split(",")[0]
-        return run("msqld", "127.0.0.1", port, "tester", "app")
+        return run("msqld" + (" (%s)" % store if store else ""), "127.0.0.1", port, "tester", "app")
     finally:
         p.send_signal(signal.SIGTERM)
         p.wait(timeout=30)
@@ -131,6 +142,9 @@ if command() is None:
 os.makedirs(WORK, exist_ok=True)
 ok = against_postgresql()
 ok = against_msqld() and ok
+if DRIVER == "pg-boss":
+    for store in ("oltp", "swmr"):
+        ok = against_msqld(store) and ok
 if DRIVER == "pgjdbc-meta" and ok and "postgresql" in DUMPS:
     diff = list(difflib.unified_diff(DUMPS["postgresql"].splitlines(), DUMPS["msqld"].splitlines(), "postgresql", "msqld",
                                      lineterm=""))

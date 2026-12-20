@@ -1215,6 +1215,61 @@ TEST_CASE("sql: sessions of one database (P1 step 2c)", "[sql]")
     CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
     CHECK(error_of(a, "INSERT INTO t VALUES (8)").first == "40P01");
     exec(b, "ROLLBACK");
+    // A locking SELECT is the block's first write (CC4): the writer taken,
+    // the head read (another's commit since the snapshot seen); no row locked.
+    for (const char* lock: {"FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"}) {
+        CAPTURE(lock);
+        exec(b, "BEGIN");
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+        exec(a, "INSERT INTO t VALUES (8)");
+        CHECK(rows(b, std::format("SELECT x FROM t WHERE x > 5 ORDER BY x {}", lock)) == std::vector<std::string>{"6", "8"});
+        CHECK(error_of(a, "INSERT INTO t VALUES (9)").first == "40P01");
+        exec(b, "COMMIT");
+        exec(a, "DELETE FROM t WHERE x = 8");
+    }
+    // Not a write: outside a block, in a READ ONLY one, of a temporary table.
+    exec(b, "SELECT x FROM t FOR UPDATE");
+    exec(b, "BEGIN READ ONLY; SELECT x FROM t FOR UPDATE");
+    exec(a, "INSERT INTO t VALUES (8)");
+    exec(b, "COMMIT");
+    exec(b, "BEGIN; CREATE TEMP TABLE tt_cc4(z int); SELECT z FROM tt_cc4 FOR UPDATE");
+    exec(a, "DELETE FROM t WHERE x = 8");
+    exec(b, "ROLLBACK");
+    // A function's locking SELECT takes it too.
+    exec(a, "CREATE FUNCTION f_cc4() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SELECT x INTO v FROM t WHERE x = 6 FOR UPDATE; RETURN v; END $$");
+    exec(b, "BEGIN");
+    CHECK(rows(b, "SELECT f_cc4()") == std::vector<std::string>{"6"});
+    CHECK(error_of(a, "INSERT INTO t VALUES (9)").first == "40P01");
+    exec(b, "COMMIT; DROP FUNCTION f_cc4()");
+    // A transaction's advisory lock, a try form too, takes the writer and
+    // nothing else (no SQL locks in a transaction): what another committed
+    // before it is seen, the other's write waits, pg_locks holds no advisory
+    // lock. A session's lock stays an advisory lock and leaves the block a
+    // reader.
+    for (const char* lock: {"pg_advisory_xact_lock(7)", "pg_advisory_xact_lock_shared(7)", "pg_try_advisory_xact_lock(7)",
+                            "pg_try_advisory_xact_lock_shared(7)"}) {
+        CAPTURE(lock);
+        exec(b, "BEGIN");
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+        exec(a, "INSERT INTO t VALUES (8)");
+        exec(b, std::format("SELECT {}", lock));
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"7"});
+        CHECK(rows(b, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == std::vector<std::string>{"0"});
+        CHECK(error_of(a, "INSERT INTO t VALUES (9)").first == "40P01");
+        exec(b, "COMMIT");
+        exec(a, "DELETE FROM t WHERE x = 8");
+    }
+    for (const char* lock: {"pg_advisory_lock(7)", "pg_try_advisory_lock(7)"}) {
+        CAPTURE(lock);
+        exec(b, "BEGIN");
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+        exec(b, std::format("SELECT {}", lock));
+        CHECK(rows(b, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == std::vector<std::string>{"1"});
+        exec(a, "INSERT INTO t VALUES (8)");
+        CHECK(rows(b, "SELECT count(*) FROM t") == std::vector<std::string>{"6"});
+        exec(b, "COMMIT; SELECT pg_advisory_unlock_all()");
+        exec(a, "DELETE FROM t WHERE x = 8");
+    }
     exec(a, "DROP TABLE w; DELETE FROM t WHERE x > 4");
     CHECK(rows(b, "SELECT x FROM t ORDER BY x") == std::vector<std::string>{"1", "2", "3", "4"});
 

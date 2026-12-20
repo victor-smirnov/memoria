@@ -1,6 +1,5 @@
 # psql_describe.sql: the units known to differ from PostgreSQL (docs/sql-testing-plan.md).
 12   # \dt+: sizes (the engine's pages are not PostgreSQL's) - D
-18   # \dn+: no ACLs nor comments kept - D
 21   # \d shop.orders: an index's DESC is not kept (F11); CHECK's text not deparsed as PostgreSQL's (F12)
 22   # \d+ shop.orders: as 21
 25   # \d+ paris: a view's definition as written, not deparsed (F12)

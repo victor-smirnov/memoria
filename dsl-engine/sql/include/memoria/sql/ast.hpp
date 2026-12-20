@@ -86,7 +86,7 @@ enum class EK: uint8_t {
     is_json,
 };
 
-enum class Lit: uint8_t { null, integer, decimal, string, boolean };
+enum class Lit: uint8_t { null, integer, decimal, string, boolean, bitstr /* PB3: bit_in's input, b0101 or x1F */ };
 
 struct OrderItem {
     ExprP expr;
@@ -242,7 +242,17 @@ struct TableRef {
     std::vector<Pos> arg_name_pos;
     int variadic = -1;
     bool ordinality{};   // a function's WITH ORDINALITY: a bigint column "ordinality" after its own
+    bool only{};         // P1b: FROM ONLY name (a partitioned table's: no rows)
     std::shared_ptr<JsonTable> jtable;   // JSON_TABLE's (kind function, name json_table)
+    // PB1 (docs/sql-pgboss-design.md): a column definition list, AS t (c type, ...)
+    // (a function returning record); `col_defs_pos` its first column's place.
+    struct ColDef {
+        std::string name;
+        TypeName type;
+    };
+    std::vector<ColDef> col_defs;
+    bool has_col_defs{};
+    Pos col_defs_pos{};
 };
 
 
@@ -317,7 +327,9 @@ struct DbOpt {
 struct ColumnDef {
     std::string name;
     TypeName type;
+    bool options_only{};   // P1b: a partition's column options (no type: the parent's)
     bool not_null{};
+    std::string nn_name;   // CONSTRAINT name NOT NULL: its name (empty: the default)
     bool primary{};
     bool unique{};
     ExprP default_;
@@ -433,6 +445,12 @@ enum class SK: uint8_t {
     // LOCK [TABLE] names, schemas [IN alter_op ("access share" ... "access exclusive",
     // the default) MODE] [NOWAIT]: a no-op (docs/msqld-concurrency-design.md, CC4).
     lock_table,
+    // E1 (docs/sql-fts-extensions-design.md): CREATE / DROP / ALTER EXTENSION.
+    // alter_op "create" (name, if_not_exists, target: SCHEMA's, values: {VERSION's},
+    // cascade), "drop" (names, if_exists, cascade), "update" (name, values: {TO's}),
+    // "schema" (name, target).
+    extension,
+    text_search,   // FTS3: CREATE / ALTER / DROP TEXT SEARCH ... (object_kind the object's, alter_op the command)
 };
 
 // G7: a role's option (CREATE / ALTER ROLE's, GRANT role WITH's): its word lower
@@ -526,6 +544,33 @@ inline constexpr uint32_t LikeDefaults = 1, LikeConstraints = 2, LikeIndexes = 4
 struct CheckDef {
     std::string name;
     ExprP expr;
+    bool not_valid{};   // P1c1: a partition's SQL's NOT VALID (PostgreSQL's CREATE TABLE ignores it)
+};
+
+// P1b (docs/sql-fts-extensions-design.md): PARTITION BY's key, a column or an
+// expression, its COLLATE and operator class as written.
+struct PartKeyDef {
+    std::string col;          // empty: `expr`
+    ExprP expr;
+    std::string collation;    // COLLATE's (qualified as written: "schema.name")
+    std::string opclass;
+    Pos pos{};
+};
+struct PartSpecDef {
+    std::string strategy;     // as written, lowered (range, list, hash; another: 42P17 at bind)
+    Pos pos{};
+    std::vector<PartKeyDef> keys;
+};
+// A partition's FOR VALUES: 'l' IN (values), 'r' FROM (lower) TO (upper),
+// 'h' WITH (MODULUS m, REMAINDER r), 'd' DEFAULT.
+struct PartBoundDef {
+    char kind{};
+    Pos pos{};
+    std::vector<ExprP> values, lower, upper;
+    // (name, (value, its position)) as written; the value -2: signed, -3: no
+    // integer constant (hash_text[i] its text), the position then the value's.
+    std::vector<std::pair<std::string, std::pair<int64_t, Pos>>> hash;
+    std::vector<std::string> hash_text;
 };
 
 // FK1 (docs/sql-foreign-keys-design.md): a foreign key as written.
@@ -681,6 +726,15 @@ struct Stmt {
     bool unlogged{};               // H-R8: CREATE UNLOGGED TABLE
     Pos name_pos{};                // CREATE TABLE | VIEW's name
     char on_commit{};              // CREATE TEMP TABLE ... ON COMMIT: 'p' PRESERVE ROWS, 'd' DELETE ROWS, 'x' DROP
+    // P1b: CREATE TABLE's PARTITION BY; PARTITION OF parent FOR VALUES (ATTACH's bound too).
+    std::shared_ptr<PartSpecDef> part_spec;
+    std::string part_parent_schema, part_parent;
+    Pos part_parent_pos{};
+    std::shared_ptr<PartBoundDef> part_bound;
+    // P1d (E3): ALTER TABLE ... ATTACH | DETACH PARTITION's partition (alter_op
+    // "attach" | "detach"); DETACH's CONCURRENTLY | FINALIZE ("concurrently",
+    // "finalize"; empty: none).
+    std::string part_child_schema, part_child, part_detach;
     bool local{};                  // SET LOCAL
     std::vector<FkDef> fkeys;      // CREATE TABLE's, ALTER TABLE ADD's foreign keys (FK1)
     std::shared_ptr<FnDef> fn;     // CREATE FUNCTION's, ALTER FUNCTION's options, DO's
@@ -702,6 +756,14 @@ struct Stmt {
     std::vector<ColumnDef> columns;
     std::vector<std::vector<std::string>> unique_keys;   // primary key first when `has_pk`
     std::vector<std::string> key_names;                  // of unique_keys (empty: the default)
+    // PB4: their INCLUDE columns, parallel to unique_keys (shorter, or an empty
+    // entry: none); CREATE INDEX's in `index_include`.
+    std::vector<std::vector<std::string>> key_includes;
+    std::vector<std::string> index_include;
+    // P1c2b: the keys a CREATE TABLE's dropped as another's of the same columns
+    // (a partition's SQL, all named, keeps them: ALTER TABLE ADD made each).
+    std::vector<std::pair<std::string, std::vector<std::string>>> dup_keys;
+    std::vector<std::vector<std::string>> dup_key_includes;   // PB4: theirs, parallel
     std::vector<CheckDef> checks;
     std::vector<TableLike> likes;        // CREATE TABLE's LIKE sources
     bool has_pk{};
@@ -709,6 +771,8 @@ struct Stmt {
     Pos multiple_pk_pos{};   // H-R4: the second PRIMARY KEY's
     std::vector<std::string> cols;       // insert's columns, index's columns, view's columns
     std::vector<std::string> opclasses;  // index's columns' operator classes (empty: the default)
+    // R2: their parameters, by column (gist_trgm_ops(siglen = 32)); none: none given.
+    std::vector<std::vector<std::pair<std::string, std::string>>> opclass_params;
     // G10: an index's key expressions (null: the column of `cols`, then empty),
     // its keys' options (PostgreSQL's indoption: 1 DESC, 2 NULLS FIRST), its
     // predicate in `where`; CREATE INDEX's and CREATE TABLE's WITH (name, value
@@ -716,17 +780,30 @@ struct Stmt {
     std::vector<ExprP> index_exprs;
     std::vector<int16_t> index_options;
     std::vector<Pos> index_pos;          // each key's place (an expression's errors')
+    // N-R4: each key's ordering written (1: ASC or DESC, 2: NULLS FIRST or LAST),
+    // refused by a method that orders none (gin, gist).
+    std::vector<uint8_t> index_order_written;
+    // PB4: CREATE INDEX's INCLUDE elements' places and what they hold beside a
+    // column (ComputeIndexAttrs' errors, raised as it raises them): 0 none, 1 an
+    // expression, 2 a collation, 3 an operator class, 4 ASC / DESC, 5 NULLS.
+    std::vector<Pos> index_include_pos;
+    std::vector<uint8_t> index_include_bad;
     bool nulls_not_distinct{};           // H-R7: CREATE UNIQUE INDEX ... NULLS NOT DISTINCT
     std::vector<Pos> option_pos;         // G15: CREATE COLLATION's options' places
+    // FTS3: a TEXT SEARCH definition's values' kinds, parallel to reloptions: 's' a
+    // string, 'n' a name (`schema.name` when qualified: 'q'), 'i' an integer, 'f' a
+    // number, 'k' a keyword, 0 none (`(accept)`: the option without a value).
+    std::vector<char> option_kinds;
     std::vector<std::pair<std::string, std::string>> reloptions;
     Pos reloptions_pos{};
     uint32_t query_at{};       // H-R5: CREATE VIEW's query's offset in its text
+    uint32_t query_end{};      // P1a: and its end (WITH CHECK OPTION after it)
     // G11: CREATE MATERIALIZED VIEW (a create_table with `query`), REFRESH
     // MATERIALIZED VIEW (refresh_matview: schema, name): WITH NO DATA,
     // CONCURRENTLY.
     bool matview{};
     bool no_data{};
-    bool concurrently{};
+    bool concurrently{};   // (P1c2a: CREATE INDEX's, DROP INDEX's too)
     // G12: INSERT's t(a[i], ...): each column's subscripts (EK::subscript of
     // {lo[, hi]}, star a slice's), parallel to `cols`; empty: none anywhere.
     std::vector<std::vector<ExprP>> col_subs;
@@ -745,6 +822,7 @@ struct Stmt {
     bool not_valid{};              // ADD CONSTRAINT ... NOT VALID (a CHECK's, G2)
     ExprP using_expr;              // ALTER COLUMN TYPE's USING (G2)
     Pos type_pos{};                // ALTER COLUMN TYPE's, CREATE DOMAIN's type's position (G2, G3b)
+    Pos column_pos{};              // N-R6: ALTER COLUMN TYPE's column's position
     std::vector<TableRefP> from;         // UPDATE's FROM, DELETE's USING (G1)
     std::string alias;
     ExprP where;
@@ -760,6 +838,10 @@ struct Stmt {
     std::vector<SeqOpt> seq;      // CREATE | ALTER SEQUENCE's options; ALTER COLUMN's identity options (SET, RESTART)
     ExprP default_;               // ALTER COLUMN c SET DEFAULT's (alter_op "default"; none: DROP DEFAULT)
     bool restart_identity{};      // TRUNCATE ... RESTART IDENTITY
+    // P1b: UPDATE ONLY, DELETE FROM ONLY; TRUNCATE's ONLY names (by `names`);
+    // P1c2a: CREATE INDEX ... ON ONLY.
+    bool only{};
+    std::vector<uint8_t> only_names;
     // SQ3: ALTER COLUMN's identity (alter_op "identity_add" | "identity_set" | "identity_drop"):
     // ADD's and SET GENERATED's kind ('a', 'd'; none: not set); INSERT's OVERRIDING
     // SYSTEM ('s') | USER ('u') VALUE.

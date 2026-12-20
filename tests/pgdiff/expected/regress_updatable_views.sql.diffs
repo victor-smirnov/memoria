@@ -1,0 +1,37 @@
+# regress_updatable_views.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1a).
+58    # RETURNING old, new (PostgreSQL 18's) not built
+60    # ALTER VIEW ... ALTER COLUMN SET DEFAULT: a view column's default not built
+61    # (a view column's default: the row 4 PostgreSQL's ALTER made an error of)
+64    # (a view column's default: the key 4 the row before would not have had)
+65    # (a view column's default)
+68    # (a view column's default)
+71    # (a view column's default)
+132   # RETURNING old.*, new.* not built
+133   # RETURNING old.*, new.* not built
+134   # (RETURNING old.*: the UPDATE before not run)
+135   # RETURNING old.*, new.* not built
+142   # a view as a composite type (a function's argument of the view's row type) not built
+143   # (the view's row type: its function not made)
+400   # ALTER VIEW ... ALTER COLUMN SET DEFAULT not built
+403   # (a view column's default)
+477   # \d+: the view's definition as the engine keeps it (pg_get_viewdef's form)
+478   # information_schema.views.view_definition: the engine's form
+492   # \d+: the view's definition, the engine's form
+493   # information_schema.views.view_definition: the engine's form
+501   # \d+: the view's definition, the engine's form
+502   # information_schema.views.view_definition: the engine's form
+511   # \d+: the view's definition, the engine's form
+512   # information_schema.views.view_definition: the engine's form
+520   # information_schema.views.view_definition: the engine's form
+578   # a qual's order: PostgreSQL calls the cheaper function first (its COST), the engine the view's qual first
+579   # a qual's order by COST, as 578
+580   # a qual's order by COST, as 578
+629   # CREATE RULE not built
+723   # ALTER VIEW ... ALTER COLUMN SET DEFAULT not built
+725   # (a view column's default)
+774   # ALTER VIEW ... ALTER COLUMN SET DEFAULT not built
+775   # ALTER VIEW ... ALTER COLUMN SET DEFAULT not built
+785   # (a view column's default)
+798   # (a view column's default)
+801   # ALTER VIEW ... ALTER COLUMN SET DEFAULT not built
+803   # (a view column's default)

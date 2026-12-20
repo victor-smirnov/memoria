@@ -21,9 +21,10 @@
 #   A's COMMIT returns (it hung: A's consistency point waited for B's end);
 # - the report's cycle: A holds an advisory lock B then waits for;
 # - many clients in explicit transactions at once.
+# CC8: a reader's open transaction holds nothing, on every store; the memory
+# store's image is written beside a reader, after a writer's end.
 #
-# CC2: one waits-for graph: a wait for the writer (the memory store's
-# database) an edge to its holder, a cycle through it and an advisory
+# CC2: one waits-for graph: a wait for the writer an edge to its holder, a cycle through it and an advisory
 # lock 40P01 after deadlock_timeout; the failed side's writer released at
 # the error (PostgreSQL's), the other goes on; pg_locks and
 # pg_stat_activity show the wait.
@@ -282,6 +283,110 @@ def transaction_kinds(port, what):
     b.terminate()
 
 
+def readers_do_not_wait(port, what, db_file=None):
+    # CC8 (docs/msqld-concurrency-design.md): a reader's open transaction
+    # holds nothing; another session's BEGIN, write, DDL and commit go on at
+    # once, the reader keeps its snapshot. On the memory store its image is
+    # written while a reader is open, not while a writer is (an active
+    # snapshot): after the writer's end.
+    a = connect(port, "postgres")
+    b = connect(port, "postgres")
+    Q(a, "DROP TABLE IF EXISTS t6")
+    Q(a, "DROP TABLE IF EXISTS t6b")
+    Q(a, "CREATE TABLE t6(id int PRIMARY KEY)")
+    Q(a, "INSERT INTO t6 VALUES (1), (2)")
+    Q(b, "SET lock_timeout = '1s'")
+    check(Q(a, "BEGIN ISOLATION LEVEL REPEATABLE READ") == [] and Q(a, "SELECT count(*) FROM t6") == [["2"]], what + ": a reader's snapshot")
+    for sql in ("BEGIN", "INSERT INTO t6 VALUES (3)", "COMMIT", "INSERT INTO t6 VALUES (4)", "CREATE TABLE t6b(x int)",
+                "SELECT count(*) FROM t6"):
+        r, secs = timed(b, sql)
+        check(not (isinstance(r, tuple)) and secs < 0.5, "%s: %s beside a reader's transaction: %r %.2fs" % (what, sql, r, secs))
+    check(Q(a, "SELECT count(*) FROM t6") == [["2"]], what + ": the reader keeps its snapshot")
+    r = Q(a, "SELECT count(*) FROM t6b")
+    check(r[:2] == ("ERR", "42P01"), "%s: the reader does not see a table made after its snapshot: %r" % (what, r))
+    Q(a, "ROLLBACK")
+    check(Q(a, "SELECT count(*) FROM t6") == [["4"]], what + ": the commits seen after the reader's end")
+    if db_file:
+        # A reader open: the image written (CHECKPOINT does not wait).
+        Q(a, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        Q(a, "SELECT count(*) FROM t6")
+        Q(b, "INSERT INTO t6 VALUES (5)")
+        before = os.stat(db_file).st_mtime_ns
+        r, secs = timed(b, "CHECKPOINT")
+        check(r == [] and secs < 5 and os.stat(db_file).st_mtime_ns != before,
+              "%s: CHECKPOINT beside a reader's transaction: %r %.2fs" % (what, r, secs))
+        Q(a, "ROLLBACK")
+        # A writer open: the timer's checkpoint waits for its end.
+        Q(b, "INSERT INTO t6 VALUES (6)")
+        Q(a, "BEGIN")
+        Q(a, "INSERT INTO t6 VALUES (7)")
+        before = os.stat(db_file).st_mtime_ns
+        time.sleep(2.5)
+        check(os.stat(db_file).st_mtime_ns == before, what + ": no image while a writer is open")
+        check(Q(a, "COMMIT") == [], what + ": the writer's COMMIT")
+        deadline = time.time() + 10
+        while os.stat(db_file).st_mtime_ns == before and time.time() < deadline:
+            time.sleep(0.1)
+        check(os.stat(db_file).st_mtime_ns != before, what + ": the image written after the writer's end")
+        # CHECKPOINT beside a writer: written after the writer's end.
+        Q(a, "BEGIN")
+        Q(a, "INSERT INTO t6 VALUES (8)")
+        r = {}
+        th = threading.Thread(target=lambda: r.setdefault("b", timed(b, "CHECKPOINT")))
+        th.start()
+        time.sleep(0.5)
+        check("b" not in r, what + ": CHECKPOINT waits for the writer")
+        check(Q(a, "COMMIT") == [], what + ": the writer's COMMIT")
+        th.join(30)
+        check(r.get("b", (None,))[0] == [], "%s: CHECKPOINT after the writer's end: %r" % (what, r.get("b")))
+        Q(a, "BEGIN")
+        Q(a, "INSERT INTO t6 VALUES (9)")
+        res = Q(b, "CHECKPOINT")
+        check(res[:2] == ("ERR", "55P03"), "%s: CHECKPOINT beside a writer, lock_timeout: %r" % (what, res))
+        Q(a, "ROLLBACK")
+    Q(b, "DROP TABLE t6b")
+    a.terminate()
+    b.terminate()
+
+
+def unique_winner_seen(port, what, rounds=40):
+    # fcs-jobs-races: A commits a row while B waits for the writer; B then
+    # meets 23505 on the key and rolls back; B's read finds the winner's row.
+    # A commit of rows lets the writer go before its group's flush, and B's
+    # writer began on that head: B's end waits until it is published (a read
+    # opens the published head), as PostgreSQL's waiter goes on after the
+    # commit. The ROLLBACK and the read in one message, at once after the error.
+    a = connect(port, "postgres")
+    bs = [connect(port, "postgres") for _ in range(4)]
+    Q(a, "DROP TABLE IF EXISTS t7")
+    Q(a, "CREATE TABLE t7(id int PRIMARY KEY, v text)")
+    misses = []
+    for k in range(rounds):
+        b = bs[k % len(bs)]
+        Q(b, "SELECT count(*) FROM t7")
+        Q(a, "BEGIN")
+        Q(a, "INSERT INTO t7 VALUES (%d, 'a')" % k)
+        out = {}
+
+        def bside():
+            Q(b, "BEGIN")
+            out["insert"] = Q(b, "INSERT INTO t7 VALUES (%d, 'b')" % k)
+            out["seen"] = Q(b, "ROLLBACK; SELECT v FROM t7 WHERE id = %d" % k)
+
+        th = threading.Thread(target=bside)
+        th.start()
+        time.sleep(0.03)
+        Q(a, "COMMIT")
+        th.join(30)
+        r = out.get("insert")
+        if not (isinstance(r, tuple) and r[1] == "23505") or out.get("seen") != [["a"]]:
+            misses.append((k, r, out.get("seen")))
+    check(not misses, "%s: the winner's row read after a 23505 and its rollback: %r" % (what, misses[:3]))
+    a.terminate()
+    for b in bs:
+        b.terminate()
+
+
 def many_clients(port, what, n=8, rounds=25):
     # Explicit transactions of many clients at once: each waits for the
     # writer, none for another's open transaction at its COMMIT.
@@ -321,21 +426,20 @@ def run_store(store):
     d = os.path.join(WORK, store)
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    srv = Server("--data", os.path.join(d, "data"), "--store", store, "--superuser-for-unknown")
+    extra = ["--checkpoint-interval", "1"] if store == "memory" else []
+    srv = Server("--data", os.path.join(d, "data"), "--store", store, "--superuser-for-unknown", *extra)
     stop = threading.Event()
     threading.Thread(target=watchdog, args=(srv, stop), daemon=True).start()
     t0 = time.time()
     try:
         commit_then_waiting_writer(srv.port, store)
-        # The memory store's msqld runs one transaction at a time (P4: its
-        # owner_), so A's unlock waits for B's transaction: a cycle
-        # (writer_deadlock's); a third session's query of pg_locks waits too.
-        if store != "memory":
-            advisory_cycle(srv.port, store)
-            writer_wait_shown(srv.port, store)
-            # The memory store's transactions one at a time: another's DDL
-            # waits for the open one.
-            transaction_kinds(srv.port, store)
+        # CC8: the memory store's as the durable stores' (it ran one
+        # transaction at a time before).
+        advisory_cycle(srv.port, store)
+        writer_wait_shown(srv.port, store)
+        transaction_kinds(srv.port, store)
+        unique_winner_seen(srv.port, store)
+        readers_do_not_wait(srv.port, store, os.path.join(d, "data", "postgres.mdb") if store == "memory" else None)
         writer_deadlock(srv.port, store)
         many_clients(srv.port, store)
         print("%s: %.1fs" % (store, time.time() - t0))

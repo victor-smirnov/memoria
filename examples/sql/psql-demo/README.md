@@ -15,8 +15,8 @@ What it shows: `\dt` and `\d` (psql's catalog queries), joins and aggregates, or
 filtered aggregates, window functions, a recursive CTE, arrays and `generate_series`,
 `EXPLAIN`, an upsert with `RETURNING`, errors with their SQLSTATE, DETAIL and position,
 savepoints, an aborted transaction, cursors, `PREPARE` / `EXECUTE`, notices, psql's
-variables, `\x` and csv output, and one writer at a time (a second session waits at most
-`lock_timeout`).
+variables, `\x` and csv output, and one writer at a time (a second session reads the
+committed rows at once; its write waits at most `lock_timeout`).
 
 ctest runs it as `example.psql_demo` (label `examples`) when psql is installed; a change
 of the transcript is a change of what a psql user sees: check it, then copy the new
