@@ -22,6 +22,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <string>
 
@@ -42,8 +43,14 @@ class PartitionLease {
 public:
     PartitionLease()
     {
-        // A fixed path, not TMPDIR: every build's tests share the partition.
-        fd_ = ::open("/dev/shm/memoria-test-partition.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        // A fixed path, not TMPDIR: every build's tests share the partition,
+        // whoever runs them. The file is made with its maker's umask, so
+        // another user may only read it; flock() takes any open descriptor,
+        // a read-only one too.
+        fd_ = ::open(kLockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (fd_ < 0 && errno == EACCES) {
+            fd_ = ::open(kLockPath, O_RDONLY | O_CLOEXEC);
+        }
         REQUIRE(fd_ >= 0);
         while (::flock(fd_, LOCK_EX) != 0) {}
     }
@@ -56,6 +63,8 @@ public:
     PartitionLease& operator=(const PartitionLease&) = delete("a lease is held by one scope");
 
 private:
+    static constexpr const char* kLockPath = "/dev/shm/memoria-test-partition.lock";
+
     int fd_{-1};
 };
 
