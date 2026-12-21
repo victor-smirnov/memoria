@@ -1,5 +1,6 @@
 
 // Copyright 2012 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,13 +47,13 @@ namespace tests {
 template <typename DataType> struct DTTCxxValueType;
 
 template <>
-struct DTTCxxValueType<Varchar>: HasType<U8String>{};
+struct DTTCxxValueType<Varchar>: std::type_identity<U8String>{};
 
 template <>
-struct DTTCxxValueType<UUID>: HasType<UUID>{};
+struct DTTCxxValueType<UUID>: std::type_identity<UUID>{};
 
 template <>
-struct DTTCxxValueType<UTinyInt>: HasType<uint8_t>{};
+struct DTTCxxValueType<UTinyInt>: std::type_identity<uint8_t>{};
 
 template <typename DataType> struct DTTestTools;
 
@@ -297,8 +298,8 @@ std::vector<T> createRandomBuffer(T fill_value, int32_t max_size)
 template <typename StorePtr>
 void check(StorePtr store, const char* message,  const char* source)
 {
-    store->check([&](CheckSeverity sv, const hermes::HermesCtr& doc){
-        MEMORIA_MAKE_GENERIC_ERROR("Container check failuer: {}", doc.to_pretty_string()).do_throw();
+    store->check([&](CheckSeverity sv, const U8String& msg){
+        MEMORIA_MAKE_GENERIC_ERROR("Container check failuer: {}", msg).do_throw();
     });
 }
 

@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -66,10 +67,9 @@ class PackedAllocatorTest: public TestState {
             return size_;
         }
 
-        VoidResult init(size_t block_size) noexcept
+        void init(size_t block_size) noexcept
         {
             size_ = block_size - sizeof(SimpleStruct);
-            return VoidResult::of();
         }
 
         void fill(uint8_t data)
@@ -105,8 +105,8 @@ class PackedAllocatorTest: public TestState {
         {
             Allocator* alloc = header_.allocator();
             size_t block_size   = alloc->element_size_by_ptr(this);
-            size_t new_size     = alloc->resize_block(this, block_size + delta).get_or_throw();
-            init(new_size).get_or_throw();
+            size_t new_size     = alloc->resize_block(this, block_size + delta);
+            init(new_size);
             fill(data_);
         }
 
@@ -114,9 +114,9 @@ class PackedAllocatorTest: public TestState {
         {
             Allocator* alloc = header_.allocator();
             size_t block_size   = alloc->element_size_by_ptr(this);
-            size_t new_size     = alloc->resize_block(this, block_size - delta).get_or_throw();
+            size_t new_size     = alloc->resize_block(this, block_size - delta);
 
-            init(new_size).get_or_throw();
+            init(new_size);
             fill(data_);
         }
     };
@@ -129,7 +129,7 @@ class PackedAllocatorTest: public TestState {
             return PackedAllocator::block_size(client_area, 3);
         }
 
-        VoidResult init(size_t block_size) noexcept
+        void init(size_t block_size) noexcept
         {
             return PackedAllocator::init(block_size, 3);
         }
@@ -148,7 +148,7 @@ public:
 
         Allocator* alloc = allocate_system_zeroed<Allocator>(block_size).release();
 
-        alloc->init(block_size, elements).get_or_throw();
+        alloc->init(block_size, elements);
         alloc->allocatable().setTopLevelAllocator();
 
         assert_equals(alloc->elements(), elements);
@@ -172,7 +172,7 @@ public:
         {
             size_t size = SimpleStruct::block_size(111 + c*10);
 
-            SimpleStruct* obj = alloc->allocate<SimpleStruct>(c, size).get_or_throw();
+            SimpleStruct* obj = alloc->allocate<SimpleStruct>(c, size);
             assert_ge(alloc->element_size(c), size);
 
             obj->fill(0x55 + c * 16);
@@ -180,15 +180,15 @@ public:
             assert_ge(obj->size(), 111 + c*10);
         }
 
-        AllocationBlock block = alloc->allocate(2, 512, PackedBlockType::ALLOCATABLE).get_or_throw();
+        AllocationBlock block = alloc->allocate(2, 512, PackedBlockType::ALLOCATABLE);
 
         ComplexStruct* cx_struct = ptr_cast<ComplexStruct>(block.ptr());
 
-        cx_struct->init(512).get_or_throw();
+        cx_struct->init(512);
 
         for (size_t c = 0; c < cx_struct->elements(); c++)
         {
-            SimpleStruct* sl_struct = cx_struct->allocate<SimpleStruct>(c, 100).get_or_throw();
+            SimpleStruct* sl_struct = cx_struct->allocate<SimpleStruct>(c, 100);
 
             sl_struct->fill(0x22 + c*16);
         }

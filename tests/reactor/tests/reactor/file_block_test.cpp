@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -60,7 +61,7 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
     auto wd = state.working_directory_;
     wd.append("file.bin");
 
-    File file = open_buffered_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE);
+    File file = assert_ok(open_buffered_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE));
 
     auto buffer = allocate_system<uint8_t>(state.buffer_size);
 
@@ -77,12 +78,12 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
             buffer.get()[c] = stream_state++;
         }
 
-        size_t written = file.write(buffer.get(), write_size);
+        size_t written = assert_ok(file.write(buffer.get(), write_size));
         total_written += written;
     }
 
-    assert_equals(total_written, file.fpos());
-    assert_equals(0, file.seek(0));
+    assert_equals(total_written, assert_ok(file.fpos()));
+    assert_equals(0, assert_ok(file.seek(0)));
 
     engine().coutln("Read file in chunks", "");
 
@@ -94,8 +95,8 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
 
         uint8_t read_stream_state = static_cast<uint8_t>(chunk_pos % 256);
 
-        size_t read = file.read(buffer.get(), chunk_pos, chunk_size);
-        assert_equals(chunk_pos + read, file.fpos());
+        size_t read = assert_ok(file.read(buffer.get(), chunk_pos, chunk_size));
+        assert_equals(chunk_pos + read, assert_ok(file.fpos()));
         assert_equals(read, chunk_size);
 
         for (size_t c = 0; c < read; c++)
@@ -120,8 +121,8 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
             buffer.get()[c] = write_stream_state++;
         }
 
-        size_t written = file.write(buffer.get(), chunk_pos, chunk_size);
-        assert_equals(chunk_pos + written, file.fpos());
+        size_t written = assert_ok(file.write(buffer.get(), chunk_pos, chunk_size));
+        assert_equals(chunk_pos + written, assert_ok(file.fpos()));
         assert_equals(written, chunk_size);
     }
 
@@ -135,8 +136,8 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
 
         uint8_t read_stream_state = static_cast<uint8_t>((chunk_pos - total_written + 1) % 256);
 
-        size_t read = file.read(buffer.get(), chunk_pos, chunk_size);
-        assert_equals(chunk_pos + read, file.fpos());
+        size_t read = assert_ok(file.read(buffer.get(), chunk_pos, chunk_size));
+        assert_equals(chunk_pos + read, assert_ok(file.fpos()));
         assert_equals(read, chunk_size);
 
         for (size_t c = 0; c < read; c++)
@@ -146,7 +147,7 @@ auto file_block_test = register_test_in_suite<FnTest<FileBlockTestState>>("React
         }
     }
 
-    file.close();
+    assert_ok(file.close());
 });
 
 

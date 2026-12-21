@@ -1,0 +1,49 @@
+# regress_insert.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, P1b).
+18    # ALTER COLUMN SET STORAGE not built
+21    # pg_relation_size(rel, fork) not built
+30    # an array element's DEFAULT accepted (PostgreSQL: 0A000)
+37    # a subfield's DEFAULT accepted (PostgreSQL: 0A000)
+38    # an assignment to an array element of a subfield not built
+39    # an assignment to an array element of a subfield not built
+40    # an assignment to an array element of a subfield not built
+41    # an assignment to a subfield of an array element not built
+42    # an assignment to a subfield of an array element not built
+43    # an assignment to a subfield of an array element not built
+44    # (the rows of the assignments above)
+46    # CREATE RULE not built
+47    # CREATE RULE not built
+48    # CREATE RULE not built
+49    # \d+: the rules (not built)
+53    # a domain over a composite type not built
+55    # (the domain over a composite type not made)
+59    # an array element's DEFAULT accepted (PostgreSQL: 0A000)
+63    # (the domain over a composite type not made)
+64    # (the domain over a composite type not made)
+65    # (the domain over a composite type not made)
+66    # (the domain over a composite type not made)
+67    # (the domain over a composite type not made)
+68    # (the domain over a composite type not made)
+69    # (the domain over a composite type not made)
+70    # (the domain over a composite type not made)
+71    # (the domain over a composite type not made)
+72    # (the domain over a composite type not made)
+73    # (the domain over a composite type not made)
+74    # (the domain over a composite type not made)
+75    # (the domain over a composite type not made)
+76    # (an array element's DEFAULT accepted above)
+77    # (the domain over a composite type not made)
+79    # CREATE RULE not built
+80    # CREATE RULE not built
+81    # CREATE RULE not built
+82    # \d+: the rules (not built)
+85    # (the domain over a composite type not made)
+87    # (the domain over a composite type not made)
+89    # a domain over a composite type not built
+93    # (the domain over a composite type not made)
+94    # (the domain over a composite type not made)
+95    # (the domain over a composite type not made)
+97    # (the domain over a composite type not made)
+99    # (the domain over a composite type not made)
+250   # (the leaf's BEFORE trigger not fired: P1c3)
+343   # (the partition's trigger: P1c)
+351   # (the partition's trigger: P1c)

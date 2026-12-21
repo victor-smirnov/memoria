@@ -1,0 +1,1164 @@
+# Memoria's own records of stage Q6 (docs/sql-engine-design.md, 6.5): window
+# functions, LATERAL, ANY/ALL of subqueries, row values, dates and times, more
+# of PostgreSQL's functions. The results are PostgreSQL's, written by
+# tests/sql/pg-oracle.sh.
+hash-threshold 100
+
+statement ok
+CREATE TABLE emp(id integer PRIMARY KEY, name text NOT NULL, dept integer, salary numeric(10,2), boss integer)
+
+statement ok
+INSERT INTO emp VALUES (1, 'ann', 1, 120.50, NULL), (2, 'bob', 1, 99.99, 1), (3, 'cid', 2, 75, 1), (4, 'dan', NULL, 50.25, 3), (5, 'eve', 1, NULL, 2), (6, 'fay', 2, 75, 3), (7, 'gus', 1, 99.99, 2)
+
+statement ok
+CREATE TABLE t(g integer, x integer, f double precision)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 0.5), (1, 2, 1.5), (1, 2, 2.5), (1, 4, NULL), (1, NULL, 3), (2, 10, 1), (2, 20, 2), (2, 30, 3), (3, NULL, NULL)
+
+# ---- ranking
+query TIIIRR nosort
+SELECT name, row_number() OVER (ORDER BY salary DESC, id), rank() OVER (ORDER BY salary DESC), dense_rank() OVER (ORDER BY salary DESC), percent_rank() OVER (ORDER BY salary DESC), cume_dist() OVER (ORDER BY salary DESC) FROM emp ORDER BY id
+----
+ann
+2
+2
+2
+0.167
+0.286
+bob
+3
+3
+3
+0.333
+0.571
+cid
+5
+5
+4
+0.667
+0.857
+dan
+7
+7
+5
+1.000
+1.000
+eve
+1
+1
+1
+0.000
+0.143
+fay
+6
+5
+4
+0.667
+0.857
+gus
+4
+3
+3
+0.333
+0.571
+
+query IIII nosort
+SELECT dept, id, row_number() OVER (PARTITION BY dept ORDER BY id), rank() OVER (PARTITION BY dept ORDER BY salary) FROM emp ORDER BY dept, id
+----
+1
+1
+1
+3
+1
+2
+2
+1
+1
+5
+3
+4
+1
+7
+4
+1
+2
+3
+1
+1
+2
+6
+2
+1
+NULL
+4
+1
+1
+
+query III nosort
+SELECT g, x, ntile(3) OVER (PARTITION BY g ORDER BY x) FROM t ORDER BY g, x
+----
+1
+1
+1
+1
+2
+1
+1
+2
+2
+1
+4
+2
+1
+NULL
+3
+2
+10
+1
+2
+20
+2
+2
+30
+3
+3
+NULL
+1
+
+query II nosort
+SELECT id, ntile(4) OVER (ORDER BY id) FROM emp ORDER BY id
+----
+1
+1
+2
+1
+3
+2
+4
+2
+5
+3
+6
+3
+7
+4
+
+query II nosort
+SELECT id, rank() OVER () FROM emp ORDER BY id
+----
+1
+1
+2
+1
+3
+1
+4
+1
+5
+1
+6
+1
+7
+1
+
+# ---- offsets
+query ITTTT nosort
+SELECT id, lag(name) OVER (ORDER BY id), lead(name) OVER (ORDER BY id), lag(name, 2, 'none') OVER (ORDER BY id), lead(name, 3) OVER (PARTITION BY dept ORDER BY id) FROM emp ORDER BY id
+----
+1
+NULL
+bob
+none
+gus
+2
+ann
+cid
+none
+NULL
+3
+bob
+dan
+ann
+NULL
+4
+cid
+eve
+bob
+NULL
+5
+dan
+fay
+cid
+NULL
+6
+eve
+gus
+dan
+NULL
+7
+fay
+NULL
+eve
+NULL
+
+query IIII nosort
+SELECT g, x, lag(x, 1, -1) OVER (PARTITION BY g ORDER BY x), lead(x) OVER (PARTITION BY g ORDER BY x NULLS FIRST) FROM t ORDER BY g, x
+----
+1
+1
+-1
+2
+1
+2
+1
+2
+1
+2
+2
+4
+1
+4
+2
+NULL
+1
+NULL
+4
+1
+2
+10
+-1
+20
+2
+20
+10
+30
+2
+30
+20
+NULL
+3
+NULL
+-1
+NULL
+
+# ---- values of the frame
+query ITTT nosort
+SELECT id, first_value(name) OVER (PARTITION BY dept ORDER BY id), last_value(name) OVER (PARTITION BY dept ORDER BY id), nth_value(name, 2) OVER (PARTITION BY dept ORDER BY id) FROM emp ORDER BY id
+----
+1
+ann
+ann
+NULL
+2
+ann
+bob
+bob
+3
+cid
+cid
+NULL
+4
+dan
+dan
+NULL
+5
+ann
+eve
+bob
+6
+cid
+fay
+fay
+7
+ann
+gus
+bob
+
+query ITT nosort
+SELECT id, last_value(name) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), nth_value(name, 3) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM emp ORDER BY id
+----
+1
+gus
+NULL
+2
+gus
+cid
+3
+fay
+dan
+4
+dan
+eve
+5
+gus
+fay
+6
+fay
+gus
+7
+gus
+NULL
+
+# ---- aggregates
+query IRRIR nosort
+SELECT id, sum(salary) OVER (), sum(salary) OVER (PARTITION BY dept), count(*) OVER (PARTITION BY dept), avg(salary) OVER (PARTITION BY dept) FROM emp ORDER BY id
+----
+1
+520.730
+320.480
+4
+106.827
+2
+520.730
+320.480
+4
+106.827
+3
+520.730
+150.000
+2
+75.000
+4
+520.730
+50.250
+1
+50.250
+5
+520.730
+320.480
+4
+106.827
+6
+520.730
+150.000
+2
+75.000
+7
+520.730
+320.480
+4
+106.827
+
+query IIIIII nosort
+SELECT g, x, sum(x) OVER (PARTITION BY g ORDER BY x), count(x) OVER (PARTITION BY g ORDER BY x), min(x) OVER (PARTITION BY g ORDER BY x DESC), max(x) OVER (ORDER BY x) FROM t ORDER BY g, x
+----
+1
+1
+1
+1
+1
+1
+1
+2
+5
+3
+2
+2
+1
+2
+5
+3
+2
+2
+1
+4
+9
+4
+4
+4
+1
+NULL
+9
+4
+NULL
+30
+2
+10
+10
+1
+10
+10
+2
+20
+30
+2
+20
+20
+2
+30
+60
+3
+30
+30
+3
+NULL
+NULL
+0
+NULL
+30
+
+query IIIII nosort
+SELECT g, x, sum(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(x) OVER (PARTITION BY g ORDER BY x ROWS 2 PRECEDING), sum(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t ORDER BY g, x
+----
+1
+1
+3
+1
+9
+1
+2
+5
+3
+8
+1
+2
+8
+5
+6
+1
+4
+6
+8
+4
+1
+NULL
+4
+6
+NULL
+2
+10
+30
+10
+60
+2
+20
+60
+30
+50
+2
+30
+50
+60
+30
+3
+NULL
+NULL
+NULL
+NULL
+
+query IIIII nosort
+SELECT g, x, sum(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING), count(*) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN CURRENT ROW AND 10 FOLLOWING), sum(x) OVER (PARTITION BY g ORDER BY x DESC RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY g, x
+----
+1
+1
+5
+4
+5
+1
+2
+5
+3
+8
+1
+2
+5
+3
+8
+1
+4
+4
+1
+4
+1
+NULL
+NULL
+1
+NULL
+2
+10
+10
+2
+10
+2
+20
+20
+2
+20
+2
+30
+30
+1
+30
+3
+NULL
+NULL
+1
+NULL
+
+query IIII nosort
+SELECT g, x, sum(x) OVER (PARTITION BY g ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY x GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t ORDER BY g, x
+----
+1
+1
+1
+3
+1
+2
+5
+2
+1
+2
+5
+2
+1
+4
+8
+2
+1
+NULL
+4
+0
+2
+10
+10
+2
+2
+20
+30
+3
+2
+30
+50
+2
+3
+NULL
+NULL
+0
+
+query IRR nosort
+SELECT g, sum(f) OVER (ORDER BY f RANGE BETWEEN 1 PRECEDING AND 0.5 FOLLOWING), avg(f) OVER (PARTITION BY g) FROM t ORDER BY g, f
+----
+1
+1.500
+1.875
+1
+5.000
+1.875
+1
+12.000
+1.875
+1
+10.500
+1.875
+1
+NULL
+1.875
+2
+3.000
+2.000
+2
+7.000
+2.000
+2
+10.500
+2.000
+3
+NULL
+NULL
+
+query IRR nosort
+SELECT id, sum(salary) OVER (ORDER BY salary RANGE BETWEEN 25 PRECEDING AND CURRENT ROW), max(salary) OVER (ORDER BY salary ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM emp ORDER BY id
+----
+1
+320.480
+99.990
+2
+349.980
+75.000
+3
+200.250
+50.250
+4
+50.250
+NULL
+5
+NULL
+120.500
+6
+200.250
+75.000
+7
+349.980
+99.990
+
+# ---- with grouping, ORDER BY, DISTINCT, expressions
+query IRIR nosort
+SELECT dept, sum(salary), rank() OVER (ORDER BY sum(salary) DESC), sum(sum(salary)) OVER () FROM emp GROUP BY dept ORDER BY dept
+----
+1
+320.480
+1
+520.730
+2
+150.000
+2
+520.730
+NULL
+50.250
+3
+520.730
+
+query TI nosort
+SELECT name, row_number() OVER (ORDER BY name DESC) * 10 + 1 AS r FROM emp ORDER BY r
+----
+gus
+11
+fay
+21
+eve
+31
+dan
+41
+cid
+51
+bob
+61
+ann
+71
+
+query I nosort
+SELECT DISTINCT dense_rank() OVER (ORDER BY dept) FROM emp ORDER BY 1
+----
+1
+2
+3
+
+query TI nosort
+SELECT name, id FROM emp ORDER BY row_number() OVER (ORDER BY name DESC) LIMIT 3
+----
+gus
+7
+fay
+6
+eve
+5
+
+query ITT nosort
+SELECT * FROM (SELECT id, name, row_number() OVER (PARTITION BY dept ORDER BY salary DESC NULLS LAST) AS rn FROM emp) s WHERE rn = 1 ORDER BY id
+----
+1
+ann
+1
+3
+cid
+1
+4
+dan
+1
+
+query IR nosort
+SELECT id, salary - avg(salary) OVER (PARTITION BY dept) FROM emp WHERE dept IS NOT NULL ORDER BY id
+----
+1
+13.673
+2
+-6.837
+3
+0.000
+5
+NULL
+6
+0.000
+7
+-6.837
+
+# ---- errors
+statement error
+SELECT id FROM emp WHERE row_number() OVER () > 1
+
+statement error
+SELECT dept FROM emp GROUP BY rank() OVER ()
+
+statement error
+SELECT dept, count(*) FROM emp GROUP BY dept HAVING rank() OVER () > 1
+
+statement error
+SELECT sum(row_number() OVER ()) FROM emp
+
+statement error
+SELECT row_number() OVER (ORDER BY rank() OVER ()) FROM emp
+
+statement error
+SELECT row_number() FROM emp
+
+statement error
+SELECT lower(name) OVER () FROM emp
+
+statement error
+SELECT ntile(0) OVER () FROM emp
+
+statement error
+SELECT nth_value(name, 0) OVER () FROM emp
+
+statement error
+SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM t
+
+statement error
+SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM t
+
+statement error
+SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t
+
+statement error
+SELECT sum(x) OVER (ORDER BY x, g RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t
+
+statement error
+SELECT count(DISTINCT x) OVER () FROM t
+
+# ---- aggregates' FILTER
+query IIRI nosort
+SELECT count(*) FILTER (WHERE dept = 1), count(salary) FILTER (WHERE salary > 80), sum(salary) FILTER (WHERE name < 'd'), count(DISTINCT dept) FILTER (WHERE id > 2) FROM emp
+----
+4
+3
+295.490
+2
+
+query III nosort
+SELECT dept, count(*) FILTER (WHERE salary IS NULL), max(id) FILTER (WHERE boss = 1) FROM emp GROUP BY dept ORDER BY dept
+----
+1
+1
+2
+2
+0
+3
+NULL
+0
+NULL
+
+statement error
+SELECT lower(name) FILTER (WHERE id > 1) FROM emp
+
+statement error
+SELECT count(*) FILTER (WHERE count(*) > 1) FROM emp
+
+statement error
+SELECT count(*) FILTER (WHERE id) FROM emp
+
+# ---- PostgreSQL's functions (R6)
+query TTTTT nosort
+SELECT concat('a', 1, NULL, 2.5, true), concat_ws('-', 'a', NULL, 'b', 3), concat_ws(NULL, 'a'), split_part('a,b,,c', ',', 2), split_part('a,b,,c', ',', -1)
+----
+a12.5t
+a-b-3
+NULL
+b
+c
+
+query TTTTTT nosort
+SELECT split_part('a,b', ',', 5), left('hello', 2), left('hello', -2), right('hello', 3), right('hello', -1), repeat('ab', 3)
+----
+(empty)
+he
+hel
+llo
+ello
+ababab
+
+query TTTTT nosort
+SELECT reverse('abc'), initcap('hello wORLD-foo bar1x'), md5('abc'), lpad('7', 3, '0'), rpad('ab', 5, 'xy')
+----
+cba
+Hello World-Foo Bar1x
+900150983cd24fb0d6963f7d28e17f72
+007
+abxyx
+
+query TTTIT nosort
+SELECT lpad('hello', 2), rpad('x', 0), to_hex(255), ascii('A'), chr(65)
+----
+he
+(empty)
+ff
+65
+A
+
+query TTRR nosort
+SELECT to_hex(-1), to_hex(4294967296), div(17, 5), div(-17.5, 5)
+----
+ffffffff
+100000000
+3.000
+-3.000
+
+query IIRRR nosort
+SELECT gcd(12, 18), lcm(4, 6), log(100), log(2, 8), round(pi()::numeric, 6)
+----
+6
+12
+2.000
+3.000
+3.142
+
+query RRRB nosort
+SELECT cbrt(27), degrees(pi()), round(radians(180)::numeric, 5), starts_with('alpha', 'al')
+----
+3.000
+180.000
+3.142
+t
+
+query TIT nosort
+SELECT name, length(name), concat(name, '/', dept) FROM emp ORDER BY id LIMIT 3
+----
+ann
+3
+ann/1
+bob
+3
+bob/1
+cid
+3
+cid/2
+
+statement error
+SELECT split_part('a', ',', 0)
+
+statement error
+SELECT chr(0)
+
+statement error
+SELECT div(1, 0)
+
+# ---- aggregates (R6)
+query TTBBB nosort
+SELECT string_agg(name, ', ' ORDER BY id DESC), string_agg(DISTINCT CAST(dept AS text), '|'), bool_and(id > 0), bool_or(id > 6), every(salary > 60) FROM emp
+----
+gus, fay, eve, dan, cid, bob, ann
+1|2
+t
+t
+f
+
+query ITB nosort
+SELECT dept, string_agg(name, ',' ORDER BY name), bool_or(boss IS NULL) FROM emp GROUP BY dept ORDER BY dept
+----
+1
+ann,bob,eve,gus
+t
+2
+cid,fay
+f
+NULL
+dan
+f
+
+query RRRR nosort
+SELECT variance(x), var_pop(x), stddev(x), stddev_pop(x) FROM t
+----
+124.143
+106.408
+11.142
+10.315
+
+query RRRR nosort
+SELECT variance(f), var_pop(f), stddev(f), stddev_pop(f) FROM t
+----
+0.952
+0.816
+0.976
+0.904
+
+query IRRR nosort
+SELECT g, variance(x), stddev(x), stddev_samp(f) FROM t GROUP BY g ORDER BY g
+----
+1
+1.583
+1.258
+1.109
+2
+100.000
+10.000
+1.000
+3
+NULL
+NULL
+NULL
+
+query RR nosort
+SELECT variance(salary), stddev(salary) FROM emp
+----
+619.605
+24.892
+
+query RRR nosort
+SELECT stddev(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), bool_and(x > 2) OVER (PARTITION BY g), var_pop(x) OVER () FROM t WHERE g = 2 ORDER BY x
+----
+NULL
+1.000
+66.667
+7.071
+1.000
+66.667
+7.071
+1.000
+66.667
+
+statement error
+SELECT string_agg(id, ',') FROM emp
+
+statement error
+SELECT bool_and(id) FROM emp
+
+statement error
+SELECT variance(name) FROM emp
+
+# ---- ANY, SOME, ALL of subqueries (R6)
+query T nosort
+SELECT name FROM emp WHERE salary > ALL (SELECT salary FROM emp WHERE dept = 2) ORDER BY name
+----
+ann
+bob
+gus
+
+query T nosort
+SELECT name FROM emp WHERE salary < ANY (SELECT salary FROM emp WHERE dept = 2) ORDER BY name
+----
+dan
+
+query T nosort
+SELECT name FROM emp WHERE id = SOME (SELECT boss FROM emp) ORDER BY name
+----
+ann
+bob
+cid
+
+query T nosort
+SELECT name FROM emp WHERE id <> ALL (SELECT boss FROM emp WHERE boss IS NOT NULL) ORDER BY name
+----
+dan
+eve
+fay
+gus
+
+query BBBBBB nosort
+SELECT 1 < ALL (SELECT x FROM t WHERE g = 2), 5 < ALL (SELECT x FROM t), 5 < ANY (SELECT x FROM t), 1 = ALL (SELECT 1 WHERE false), 1 = ANY (SELECT 1 WHERE false), NULL::int < ANY (SELECT 1)
+----
+t
+f
+t
+t
+f
+NULL
+
+query IB nosort
+SELECT id, salary >= ALL (SELECT salary FROM emp e2 WHERE e2.dept = emp.dept AND e2.salary IS NOT NULL) FROM emp ORDER BY id
+----
+1
+t
+2
+f
+3
+t
+4
+t
+5
+NULL
+6
+t
+7
+f
+
+# ---- row values (R6)
+query BBBBBB nosort
+SELECT (1, 2) = (1, 2), (1, 2) <> (1, 3), (1, 2) < (1, 3), (1, 2) < (0, 9), (1, NULL) = (1, 2), (1, NULL) < (2, 1)
+----
+t
+t
+t
+f
+NULL
+t
+
+query BBBB nosort
+SELECT (1, 2, 3) <= (1, 2, 3), (2, 'a') > (1, 'z'), ROW(1, 2) >= ROW(1, 3), (1, 2) IN ((3, 4), (1, 2))
+----
+t
+t
+f
+t
+
+query II nosort
+SELECT g, x FROM t WHERE (g, x) > (1, 2) AND (g, x) NOT IN ((2, 20), (3, NULL)) ORDER BY g, x
+----
+1
+4
+2
+10
+2
+30
+
+statement error
+SELECT (1, 2) = (1, 2, 3)
+
+query IB nosort
+SELECT id, (dept, boss) IN (SELECT dept, boss FROM emp WHERE id > 3) FROM emp ORDER BY id
+----
+1
+NULL
+2
+f
+3
+f
+4
+NULL
+5
+t
+6
+t
+7
+t
+
+query BBBB nosort
+SELECT (1, 2) IN (SELECT 1, 2), (1, NULL) IN (SELECT 1, 2), (1, 3) NOT IN (SELECT 1, NULL::int), (2, 3) NOT IN (SELECT 1, NULL::int)
+----
+t
+NULL
+NULL
+t
+
+query I nosort
+SELECT count(*) FROM emp WHERE (id, dept) = ANY (SELECT id, dept FROM emp WHERE salary > 60)
+----
+5
+
+statement error
+SELECT (1, 2) IN (SELECT 1)
+
+# ---- LATERAL (R6)
+query TTI nosort
+SELECT e.name, b.name, b.salary FROM emp e, LATERAL (SELECT name, salary FROM emp x WHERE x.id = e.boss) b ORDER BY e.name
+----
+bob
+ann
+120
+cid
+ann
+120
+dan
+cid
+75
+eve
+bob
+99
+fay
+cid
+75
+gus
+bob
+99
+
+query TII nosort
+SELECT e.name, top.id, top.salary FROM emp e CROSS JOIN LATERAL (SELECT id, salary FROM emp x WHERE x.dept = e.dept ORDER BY salary DESC NULLS LAST, id LIMIT 1) top ORDER BY e.id
+----
+ann
+1
+120
+bob
+1
+120
+cid
+3
+75
+eve
+1
+120
+fay
+3
+75
+gus
+1
+120
+
+query TI nosort
+SELECT e.name, c.n FROM emp e LEFT JOIN LATERAL (SELECT count(*) AS n FROM emp x WHERE x.boss = e.id HAVING count(*) > 0) c ON true ORDER BY e.id
+----
+ann
+2
+bob
+2
+cid
+2
+dan
+NULL
+eve
+NULL
+fay
+NULL
+gus
+NULL
+
+query TT nosort
+SELECT e.name, s.name FROM emp e LEFT JOIN LATERAL (SELECT name FROM emp x WHERE x.boss = e.id) s ON s.name <> 'bob' ORDER BY e.id, s.name
+----
+ann
+cid
+bob
+eve
+bob
+gus
+cid
+dan
+cid
+fay
+dan
+NULL
+eve
+NULL
+fay
+NULL
+gus
+NULL
+
+query II nosort
+SELECT t.g, m.mx FROM (SELECT DISTINCT g FROM t) t, LATERAL (SELECT max(x) AS mx FROM t t2 WHERE t2.g = t.g) m ORDER BY t.g
+----
+1
+4
+2
+30
+3
+NULL
+
+query IT nosort
+SELECT d, (SELECT string_agg(l.name, ',' ORDER BY l.name) FROM LATERAL (SELECT name FROM emp WHERE dept = d) l) FROM (VALUES (1), (2), (3)) v(d) ORDER BY d
+----
+1
+ann,bob,eve,gus
+2
+cid,fay
+3
+NULL
+
+query II nosort
+SELECT a.x, b.y FROM (VALUES (1), (2), (3)) a(x), LATERAL (SELECT a.x * 10 AS y UNION ALL SELECT a.x * 100) b WHERE b.y > 15 ORDER BY 1, 2
+----
+1
+100
+2
+20
+2
+200
+3
+30
+3
+300
+
+statement error
+SELECT * FROM emp e RIGHT JOIN LATERAL (SELECT e.id) x ON true
+
+statement error
+SELECT * FROM emp e, (SELECT e.id) x
+

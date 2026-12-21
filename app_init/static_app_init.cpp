@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,12 +34,16 @@ struct StaticInitializer {
     }
 };
 
-namespace {
-StaticInitializer init0;
+// Once per process (X-R10): each call ran every registration again, and
+// Database::open() calls it, so two threads opening databases replaced a
+// type's reflection while the other used it (TSan: a destroyed reflection's
+// vptr read). A function's static is initialised once, the others wait.
+void InitMemoriaExplicit() {
+    static StaticInitializer once;
 }
 
-void InitMemoriaExplicit() {
-    StaticInitializer init0;
+namespace {
+[[maybe_unused]] const bool init0 = (InitMemoriaExplicit(), true);
 }
 
 }

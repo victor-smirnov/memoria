@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,11 +16,12 @@
 
 #pragma once
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <memoria/core/tools/boost_serialization.hpp>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/file_streams.hpp>
+#include <memoria/core/error_adapters.hpp>
 
 
 #include <boost/serialization/serialization.hpp>
@@ -42,16 +44,16 @@ namespace tests {
 
 struct ConfigurationContext {
     virtual ~ConfigurationContext() noexcept {}
-    virtual boost::filesystem::path resource_path(const std::string& name) = 0;
+    virtual std::filesystem::path resource_path(const std::string& name) = 0;
 };
 
 
 template <typename T>
 struct IndirectStateFiledSerializer {
 
-    static void externalize(const T& field, boost::filesystem::path path, ConfigurationContext* context)
+    static void externalize(const T& field, std::filesystem::path path, ConfigurationContext* context)
     {
-        auto file = reactor::open_buffered_file(path, reactor::FileFlags::RDWR | reactor::FileFlags::TRUNCATE | reactor::FileFlags::CREATE, reactor::FileMode::IDEFLT);
+        auto file = value_or_throw(reactor::open_buffered_file(path, reactor::FileFlags::RDWR | reactor::FileFlags::TRUNCATE | reactor::FileFlags::CREATE, reactor::FileMode::IDEFLT));
         reactor::FileOutputStream<> fos { file };
 
         boost::archive::text_oarchive ar(fos);
@@ -60,19 +62,19 @@ struct IndirectStateFiledSerializer {
 
         fos.flush();
 
-        file.close();
+        value_or_throw(file.close());
     }
 
-    static void internalize(T& field, boost::filesystem::path path, ConfigurationContext* context)
+    static void internalize(T& field, std::filesystem::path path, ConfigurationContext* context)
     {
-        auto file = reactor::open_buffered_file(path, reactor::FileFlags::RDONLY , reactor::FileMode::IDEFLT);
+        auto file = value_or_throw(reactor::open_buffered_file(path, reactor::FileFlags::RDONLY , reactor::FileMode::IDEFLT));
         reactor::FileInputStream<> fis { file };
 
         boost::archive::text_iarchive ar(fis);
 
         ar >> field;
 
-        file.close();
+        value_or_throw(file.close());
     }
 };
 

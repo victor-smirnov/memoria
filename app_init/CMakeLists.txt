@@ -1,5 +1,6 @@
 
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -29,7 +30,6 @@ target_sources(AppInit
 )
 
 target_link_libraries(AppInit Core Containers Stores)
-set_target_properties(AppInit PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(AppInit PROPERTIES OUTPUT_NAME memoria_app_init)
 
 install(

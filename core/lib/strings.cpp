@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +17,15 @@
 
 
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/format.hpp>
 
 #include <errno.h>
+#include <cctype>
+#include <cmath>
+#include <type_traits>
 
 namespace memoria {
 
@@ -114,7 +119,7 @@ bool isEmpty(U8StringRef str, size_t start, size_t end, U8StringRef sep)
 {
     if (end == StdString::npos) end = str.length();
 
-    if (start != StdString::npos && start < str.length() && start < end - 1)
+    if (start != StdString::npos && start < str.length() && start < end)
     {
         size_t idx = str.to_std_string().find_first_not_of((sep+"\t ").data(), start);
 
@@ -135,7 +140,7 @@ bool isEmpty(StdStringRef str, size_t start, size_t end, StdStringRef sep)
 {
     if (end == StdString::npos) end = str.length();
 
-    if (start != StdString::npos && start < str.length() && start < end - 1)
+    if (start != StdString::npos && start < str.length() && start < end)
     {
         size_t idx = str.find_first_not_of((sep+"\t ").data(), start);
 
@@ -152,136 +157,121 @@ bool isEmpty(StdStringRef str, size_t start, size_t end, StdStringRef sep)
     }
 }
 
-U8String ReplaceFirst(U8StringRef str, U8StringRef txt) {
-    return str;
-}
-
-U8String ReplaceLast(U8StringRef str, U8StringRef txt) {
-    return str;
-}
-
-U8String ReplaceAll(U8StringRef str, U8StringRef txt) {
-    return str;
-}
 
 
 
 
 
-int32_t getValueMultiplier(const char* chars, const char* ptr)
+namespace {
+
+Expected<int32_t> value_multiplier(const char* chars, const char* ptr)
 {
-    if (*ptr == 0) {
-        return 1;
-    }
-    else if (*ptr == 'K') {
-        return 1024;
-    }
-    else if (*ptr == 'M') {
-        return 1024*1024;
-    }
-    else if (*ptr == 'G') {
-        return 1024*1024*1024;
-    }
-    else if (*ptr == 'k') {
-        return 1000;
-    }
-    else if (*ptr == 'm') {
-        return 1000*1000;
-    }
-    else if (*ptr == 'g') {
-        return 1000*1000*1000;
-    }
-    else {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid number format: {}", chars));
+    switch (*ptr) {
+        case 0:   return 1;
+        case 'K': return 1024;
+        case 'M': return 1024*1024;
+        case 'G': return 1024*1024*1024;
+        case 'k': return 1000;
+        case 'm': return 1000*1000;
+        case 'g': return 1000*1000*1000;
+        default:  return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
     }
 }
 
-void checkError(const char* chars, const char* ptr)
+Expected<void> check_end(const char* chars, const char* ptr)
 {
     if (*ptr != 0) {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid number format: {}", chars));
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
     }
+    return {};
 }
 
+// A number, then one multiplier letter or nothing: no empty number, no
+// trailing text, no value out of T's range, no sign for an unsigned T
+// (M-R2: "12Kx", "", "K", "-1" as unsigned and out-of-range values passed).
+template <typename T, typename Fn>
+Expected<T> convert_integer(U8StringRef str, Fn&& strto)
+{
+    const char* chars = str.data();
+    const char* digits = chars;
+    // As strtoul() skips (M-R15: "\n-1" passed as unsigned).
+    while (std::isspace(static_cast<unsigned char>(*digits))) {
+        digits++;
+    }
+    if (std::is_unsigned_v<T> && *digits == '-') {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
 
-long int ConvertToLongInt(U8StringRef str)
+    char* endptr;
+    errno = 0;
+    T value = strto(chars, &endptr, 0);
+    if (endptr == chars || !(*endptr == 0 || endptr[1] == 0)) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
+    if (errno == ERANGE) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
+    LOGOS_TRY(int32_t multiplier, value_multiplier(chars, endptr));
+    T result;
+    if (__builtin_mul_overflow(value, static_cast<T>(multiplier), &result)) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
+    return result;
+}
+
+template <typename T, typename Fn>
+Expected<T> convert_float(U8StringRef str, Fn&& strto)
 {
     const char* chars = str.data();
     char* endptr;
-
-    long int value = strtol(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
-}
-
-unsigned long int ConvertToULongInt(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    unsigned long int value = strtoul(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
-}
-
-
-long long ConvertToLongLong(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    long long int value = strtoll(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
-}
-
-unsigned long long ConvertToULongLong(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    unsigned long long int value = strtoull(chars, &endptr, 0);
-
-    return value * getValueMultiplier(chars, endptr);
-}
-
-double ConvertToDouble(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    double value = strtod(chars, &endptr);
-
-    checkError(chars, endptr);
-
+    errno = 0;
+    T value = strto(chars, &endptr);
+    if (endptr == chars) {
+        return make_error(ErrorCode::PARSE_ERROR, "invalid number format: {}", chars);
+    }
+    LOGOS_TRY_VOID(check_end(chars, endptr));
+    if (errno == ERANGE && (value == HUGE_VAL || value == -HUGE_VAL)) {
+        return make_error(ErrorCode::PARSE_ERROR, "number out of range: {}", chars);
+    }
     return value;
 }
 
-long double ConvertToLongDouble(U8StringRef str)
-{
-    const char* chars = str.data();
-    char* endptr;
-
-    long double value = strtod(chars, &endptr);
-
-    checkError(chars, endptr);
-
-    return value;
 }
 
-bool ConvertToBool(U8StringRef str)
+
+Expected<long int> ConvertToLongInt(U8StringRef str) {
+    return convert_integer<long int>(str, strtol);
+}
+
+Expected<unsigned long int> ConvertToULongInt(U8StringRef str) {
+    return convert_integer<unsigned long int>(str, strtoul);
+}
+
+Expected<long long> ConvertToLongLong(U8StringRef str) {
+    return convert_integer<long long>(str, strtoll);
+}
+
+Expected<unsigned long long> ConvertToULongLong(U8StringRef str) {
+    return convert_integer<unsigned long long>(str, strtoull);
+}
+
+Expected<double> ConvertToDouble(U8StringRef str) {
+    return convert_float<double>(str, strtod);
+}
+
+Expected<long double> ConvertToLongDouble(U8StringRef str) {
+    return convert_float<long double>(str, strtold);   // M-R2: was strtod
+}
+
+Expected<bool> ConvertToBool(U8StringRef str)
 {
-    if (str == "true" || str == "True" || str == "Yes" || str == "yes" || str == "1")
-    {
+    if (str == "true" || str == "True" || str == "Yes" || str == "yes" || str == "1") {
         return true;
     }
-    else if (str == "false" || str == "False" || str == "No" || str == "no" || str == "0")
-    {
+    else if (str == "false" || str == "False" || str == "No" || str == "no" || str == "0") {
         return false;
     }
-    else {
-        MMA_THROW(Exception()) << WhatInfo(format_u8("Invalid boolean format: {}", str));
-    }
+    return make_error(ErrorCode::PARSE_ERROR, "invalid boolean format: {}", str);
 }
 
 }

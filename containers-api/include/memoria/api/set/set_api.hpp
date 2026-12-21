@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +16,8 @@
 
 #pragma once
 
+#include <memoria/api/common/dt_input.hpp>
+#include <memoria/api/common/ctr_ranges.hpp>
 #include <memoria/api/common/ctr_api_btss.hpp>
 
 #include <memoria/api/collection/collection_api.hpp>
@@ -24,6 +27,12 @@
 #include <memory>
 
 namespace memoria {
+
+// A set's frames: a stream of keys.
+template <typename Key>
+constexpr FrameSpec frame_spec<Set<Key>> = FrameSpecBuilder()
+    .stream("entries").substream("key", ^^Key)
+    .build();
 
 template <typename Key, typename Profile> 
 struct ICtrApi<Set<Key>, Profile>: public ICtrApi<Collection<Key>, Profile> {
@@ -37,19 +46,64 @@ struct ICtrApi<Set<Key>, Profile>: public ICtrApi<Collection<Key>, Profile> {
 
     using ChunkIteratorPtr = IterSharedPtr<CollectionChunk<Key, Profile>>;
 
+    // Removal by position, which remove(key) below would hide.
+    using ICtrApi<Collection<Key>, Profile>::remove;
+
 
     virtual void read_to(CtrInputBuffer& buffer, CtrSizeT start, CtrSizeT length) const = 0;
-    virtual ChunkIteratorPtr insert(CtrSizeT at, const CtrInputBuffer& buffer) MEMORIA_READ_ONLY_API
 
     virtual ApiProfileCtrSizeT<Profile> size() const = 0;
 
     virtual ChunkIteratorPtr find(const KeyView& key) const = 0;
 
-    virtual bool contains(const KeyView& key)  = 0;
 
     virtual bool remove(const KeyView& key) MEMORIA_READ_ONLY_API
 
     virtual bool upsert(const KeyView& key) MEMORIA_READ_ONLY_API
+
+    // The keys of the virtual functions above, as the API profile takes
+    // them (ValueFor, api/common/dt_input.hpp; as Map's).
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    ChunkIteratorPtr find(const K& key) const {
+        return find(dt_input<Key, Profile>(key));
+    }
+
+    // Derived (api/common/ctr_ranges.hpp): find() and the key found.
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    bool contains(const K& key) const {
+        return ctr::contains(*this, key);
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    bool remove(const K& key) {
+        return remove(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K>
+        requires ValueFor<K, Key, Profile>
+    bool upsert(const K& key) {
+        return upsert(dt_input<Key, Profile>(key));
+    }
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    ChunkIteratorPtr find(const K&) const = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    bool contains(const K&) const = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    bool remove(const K&) = delete(MEMORIA_NOT_A_VALUE_FOR);
+
+    template <typename K>
+        requires (!ValueFor<K, Key, Profile>)
+    bool upsert(const K&) = delete(MEMORIA_NOT_A_VALUE_FOR);
 
     virtual ChunkIteratorPtr append(CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
 
@@ -57,18 +111,12 @@ struct ICtrApi<Set<Key>, Profile>: public ICtrApi<Collection<Key>, Profile> {
 
     virtual ChunkIteratorPtr insert(const KeyView& before, CtrBatchInputFn<CtrInputBuffer> producer) MEMORIA_READ_ONLY_API
 
+    // fn(key) for every key. Derived (ctr::entries).
     template <typename Fn>
-    void for_each(Fn&& fn)
+    void for_each(Fn&& fn) const
     {
-        auto ss = this->first_entry();
-        while (is_valid_chunk(ss))
-        {
-            auto keys = ss->keys();
-            for (size_t c = 0; c < keys.size(); c++) {
-                fn(keys[c]);
-            }
-
-            ss = ss->next_chunk();
+        for (auto k: ctr::entries(*this)) {
+            fn(k);
         }
     }
 

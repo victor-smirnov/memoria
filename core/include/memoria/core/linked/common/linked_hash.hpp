@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 #include <memoria/core/tools/span.hpp>
 
 
-#include <boost/utility/string_view.hpp>
+#include <string_view>
 
 #include <memoria/core/memory/ptr_cast.hpp>
 
@@ -177,7 +178,7 @@ void append(FNVHasher<Size, Variant>& hasher, Span<T> span)
 }
 
 template <size_t Size, typename Variant, typename T>
-void append(FNVHasher<Size, Variant>& hasher, boost::basic_string_view<T> view)
+void append(FNVHasher<Size, Variant>& hasher, std::basic_string_view<T> view)
 {
     for (const auto& value: view) {
         append(hasher, value);

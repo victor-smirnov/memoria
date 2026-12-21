@@ -1,0 +1,40 @@
+# Review Q-R12 (docs/sql-ctr-review.md): the JIT against the interpreter
+# (this file runs in both, labels sql and sql-jit). A strict function's
+# arguments are all evaluated before a NULL makes its result: an argument's
+# error is not hidden (PostgreSQL's).
+hash-threshold 1000
+
+statement ok
+create table u(x int4, y int4)
+
+statement ok
+insert into u values (NULL, 2147483647), (1, 1)
+
+statement error
+select x + y*2 from u
+
+statement error
+select 1 from u where (x + 1) < y*2
+
+query I
+select coalesce(x + y, -1) from u order by 1
+----
+-1
+2
+
+# A simple query reading a parameter: 42P02, not NULL.
+statement error
+select $3::int4
+
+# An EXECUTE argument out of the parameter's range: 22003.
+statement ok
+prepare r as select y from u where y > $1
+
+statement error
+execute r(9999999999)
+
+query I rowsort
+execute r(0)
+----
+1
+2147483647

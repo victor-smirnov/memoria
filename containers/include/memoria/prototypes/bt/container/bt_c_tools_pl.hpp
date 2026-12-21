@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,26 +17,29 @@
 
 #pragma once
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/strings/string.hpp>
 
 #include <memoria/prototypes/bt/nodes/branch_node.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 
 #include <iostream>
 
 namespace memoria {
 
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsPLName)
+namespace bt {
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) ToolsPLPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    void ctr_dump_path(const TreePathT& path, size_t level, std::ostream& out = std::cout) const
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+
+    void ctr_dump_path(this const MyType& self, const TreePathT& path, size_t level, std::ostream& out = std::cout)
     {
-        auto& self = this->self();
 
         out << "Path:" << std::endl;
 
@@ -47,77 +51,151 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsPLName)
 
 
 public:
-    TreeNodeConstPtr ctr_get_node_parent(const TreePathT& path, size_t level) const
+    // The parent of a node of the path. Asking for the parent of the root is
+    // a caller bug.
+    TreeNodeConstPtr ctr_get_node_parent(this const MyType& self, const TreePathT& path, size_t level)
     {
-        if (MMA_LIKELY(level + 1 < path.size()))
-        {
-            return path[level + 1];
+        if (MMA_UNLIKELY(level + 1 >= path.size())) {
+            panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Invalid tree path parent access. Requesting level = {}, path size = {}",
-                        level,
-                        path.size()
-            ).do_throw();
-        }
+        return path[level + 1];
     }
 
 
-
-
-
-    TreeNodePtr ctr_get_node_parent_for_update(TreePathT& path, size_t level) const
+    Expected<TreeNodePtr> ctr_get_node_parent_for_update(this const MyType& self, TreePathT& path, size_t level)
     {
-        if (MMA_LIKELY(level + 1 < path.size()))
-        {
-            path[level + 1].update();
-            return path[level + 1].as_mutable();
+        if (MMA_UNLIKELY(level + 1 >= path.size())) {
+            panic("Invalid tree path parent access. Requesting level = {}, path size = {}", level, path.size());
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Invalid tree path parent access. Requesting level = {}, path size = {}",
-                        level,
-                        path.size()
-            ).do_throw();
-        }
+
+        LOGOS_TRY_VOID(path[level + 1].update());
+        return path[level + 1].as_mutable();
     }
 
 
 
 public:
 
-    bool ctr_get_next_node(TreePathT& path, size_t level) const;
-    bool ctr_get_prev_node(TreePathT& path, size_t level) const;
+    // Leaves a walk to the next leaf asks the store to read ahead
+    // (docs/io-stack-design.md, I3 R2).
+    static constexpr size_t READAHEAD_LEAVES = 16;
+    // Windows of READAHEAD_LEAVES the read goes ahead of the walk: as many
+    // reads in flight, less one (the window being entered is resident).
+    static constexpr size_t READAHEAD_WINDOWS = 4;
 
-    void ctr_expect_next_node(TreePathT& path, size_t level) const
+    // The walk at `level` enters child `idx` of its parent, path[level + 1].
+    // At every READAHEAD_LEAVES-th child: the next READAHEAD_WINDOWS windows
+    // of READAHEAD_LEAVES children are prefetched in one batch (a hint to the
+    // store; the windows prefetched the last time are resident or in flight,
+    // so one new window's read starts, as the kernel's asynchronous readahead,
+    // and several are in flight).
+    // At the leaf level the window goes on past the parent's last child into
+    // the next parent's first children (I3 R3): the next parent is read ahead
+    // by the level above, so getting it is a hit.
+    void ctr_read_ahead(this const MyType& self, const TreePathT& path, size_t level, size_t idx)
     {
-        auto has_next = self().ctr_get_next_node(path, level);
-        if (!has_next) {
-            MEMORIA_MAKE_GENERIC_ERROR("Next node not found").do_throw();
+        if (idx % READAHEAD_LEAVES != 0 || !self.store().reads_ahead()) {
+            return;
+        }
+        constexpr size_t WINDOW = READAHEAD_WINDOWS * READAHEAD_LEAVES;
+        const TreeNodeConstPtr& parent = path[level + 1];
+        const size_t size = self.ctr_get_node_size(parent, 0);
+        const size_t end = std::min(size, idx + 1 + WINDOW);
+        // One batch: the store reads adjacent leaves together.
+        using ChildID = decltype(self.ctr_get_child_id(parent, idx));
+        ChildID ids[WINDOW];
+        size_t n = 0;
+        for (size_t c = idx + 1; c < end; c++) {
+            ids[n++] = self.ctr_get_child_id(parent, c);
+        }
+        if (level == 0 && n < WINDOW && level + 2 < path.size()) {
+            const TreeNodeConstPtr& grand = path[level + 2];
+            const size_t pidx = self.ctr_get_child_idx_in_path(path, level + 1);
+            if (pidx + 1 < self.ctr_get_node_size(grand, 0)) {
+                if (auto next = self.ctr_get_node_child(grand, pidx + 1)) {
+                    const size_t nsize = std::min(self.ctr_get_node_size(*next, 0), WINDOW - n);
+                    for (size_t c = 0; c < nsize; c++) {
+                        ids[n++] = self.ctr_get_child_id(*next, c);
+                    }
+                }
+            }
+        }
+        if (n) {
+            self.store().prefetch(std::span<const ChildID>(ids, n));
         }
     }
 
-    void ctr_expect_prev_node(TreePathT& path, size_t level) const
+    Expected<bool> ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level);
+
+    // The next node at the level whose subtree has entries of stream S: the
+    // path moves to it in place. Subtrees of none (a multimap's leaves of
+    // values only, under S = 0) are passed by the sizes in their parents,
+    // not visited; their sizes in every stream are added to `skipped`. The
+    // path's levels below `level` are not changed (the caller descends from
+    // the new node). False when no node after this one has entries; the
+    // path is then unchanged at `level`, and `skipped` is not meaningful.
+    template <size_t S, typename PositionT>
+    Expected<bool> ctr_get_next_node_in(this const MyType& self, TreePathT& path, size_t level, PositionT& skipped)
     {
-        auto has_prev = self().ctr_get_prev_node(path, level);
-        if (!has_prev) {
-            MEMORIA_MAKE_GENERIC_ERROR("Previous node not found").do_throw();
+        TreeNodeConstPtr node = path[level];
+        if (node->is_root()) {
+            return false;
         }
+
+        auto parent = self.ctr_get_node_parent(path, level);
+        const size_t size = self.ctr_get_node_size(parent, 0);
+        const size_t idx = self.ctr_get_child_idx_in_path(path, level);
+        const size_t next = self.template ctr_first_child_with_entries<S>(parent, idx + 1);
+        if (next < size) {
+            self.ctr_add_children_sizes(parent, idx + 1, next, skipped);
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, next, path[level]));
+            path.set_child_idx_hint(level, next);
+            return true;
+        }
+
+        self.ctr_add_children_sizes(parent, idx + 1, size, skipped);
+        LOGOS_TRY(auto has_next_parent, self.template ctr_get_next_node_in<S>(path, level + 1, skipped));
+        if (has_next_parent) {
+            // The parent's subtree has entries of S: one of its children has.
+            const size_t first = self.template ctr_first_child_with_entries<S>(path[level + 1], 0);
+            self.ctr_add_children_sizes(path[level + 1], 0, first, skipped);
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], first, path[level]));
+            path.set_child_idx_hint(level, first);
+            return true;
+        }
+        return false;
+    }
+    Expected<bool> ctr_get_prev_node(this const MyType& self, TreePathT& path, size_t level);
+
+    // The tree has a next (previous) node at the level: the caller knows it
+    // from the sizes it has just read, so its absence is a broken invariant.
+    Expected<void> ctr_expect_next_node(this const MyType& self, TreePathT& path, size_t level)
+    {
+        LOGOS_TRY(auto has_next, self.ctr_get_next_node(path, level));
+        if (MMA_UNLIKELY(!has_next)) {
+            panic("Next node not found at level {} of container {}", level, self.name());
+        }
+        return {};
     }
 
-protected:
+    Expected<void> ctr_expect_prev_node(this const MyType& self, TreePathT& path, size_t level)
+    {
+        LOGOS_TRY(auto has_prev, self.ctr_get_prev_node(path, level));
+        if (MMA_UNLIKELY(!has_prev)) {
+            panic("Previous node not found at level {} of container {}", level, self.name());
+        }
+        return {};
+    }
 
-MEMORIA_V1_CONTAINER_PART_END
+public:
+};
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::ToolsPLName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+} // namespace bt
 
 
-
-M_PARAMS
-bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
+template <typename Ctx>
+Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_next_node(this const MyType& self, TreePathT& path, size_t level)
 {
-    auto& self = this->self();
 
     TreeNodeConstPtr node = path[level];
 
@@ -127,20 +205,26 @@ bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
 
         auto size = self.ctr_get_node_size(parent, 0);
 
-        size_t parent_idx = self.ctr_get_child_idx(parent, node->id());
+        size_t parent_idx = self.ctr_get_child_idx_in_path(path, level);
         if (parent_idx < size - 1)
         {
-            auto child = self.ctr_get_node_child(parent, parent_idx + 1);
-            path[level] = child;
+            if (level <= 1) {
+                self.ctr_read_ahead(path, level, parent_idx + 1);
+            }
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx + 1, path[level]));
+            path.set_child_idx_hint(level, parent_idx + 1);
             return true;
         }
         else {
-            auto has_next_parent = ctr_get_next_node(path, level + 1);
+            LOGOS_TRY(auto has_next_parent, self.ctr_get_next_node(path, level + 1));
 
             if (has_next_parent)
             {
-                auto child = self.ctr_get_node_child(path[level + 1], 0);
-                path[level] = child;
+                if (level <= 1) {
+                    self.ctr_read_ahead(path, level, 0);
+                }
+                LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], 0, path[level]));
+                path.set_child_idx_hint(level, 0);
                 return true;
             }
         }
@@ -150,32 +234,31 @@ bool M_TYPE::ctr_get_next_node(TreePathT& path, size_t level) const
 }
 
 
-M_PARAMS
-bool M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
+template <typename Ctx>
+Expected<bool> bt::ToolsPLPart<Ctx>::ctr_get_prev_node(this const MyType& self, TreePathT& path, size_t level)
 {
-    auto& self = this->self();
 
     TreeNodeConstPtr node = path[level];
 
     if (!node->is_root())
     {
         auto parent = self.ctr_get_node_parent(path, level);
-        auto parent_idx = self.ctr_get_child_idx(parent, node->id());
+        auto parent_idx = self.ctr_get_child_idx_in_path(path, level);
 
         if (parent_idx > 0)
         {
-            auto child = self.ctr_get_node_child(parent, parent_idx - 1);
-            path[level] = child;
+            LOGOS_TRY_VOID(self.ctr_get_node_child_into(parent, parent_idx - 1, path[level]));
+            path.set_child_idx_hint(level, parent_idx - 1);
             return true;
         }
         else {
-            auto has_prev_parent = ctr_get_prev_node(path, level + 1);
+            LOGOS_TRY(auto has_prev_parent, self.ctr_get_prev_node(path, level + 1));
 
             if (has_prev_parent)
             {
                 auto node_size = self.ctr_get_node_size(path[level + 1], 0);
-                auto child = self.ctr_get_node_child(path[level + 1], node_size - 1);
-                path[level] = child;
+                LOGOS_TRY_VOID(self.ctr_get_node_child_into(path[level + 1], node_size - 1, path[level]));
+                path.set_child_idx_hint(level, node_size - 1);
                 return true;
             }
         }
@@ -183,8 +266,5 @@ bool M_TYPE::ctr_get_prev_node(TreePathT& path, size_t level) const
 
     return false;
 }
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

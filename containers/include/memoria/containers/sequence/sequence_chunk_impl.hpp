@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,8 +16,9 @@
 
 #pragma once
 
+#include <memoria/prototypes/bt/bt_leaf_scan.hpp>
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/api/sequence/sequence_api.hpp>
-#include <memoria/containers/sequence/sequence_shuttles.hpp>
 
 #include <memoria/core/tools/arena_buffer.hpp>
 
@@ -25,10 +27,10 @@ namespace memoria {
 
 template<typename Types>
 class SequenceChunkImpl:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public SequenceChunk<Types::AlphabetSize, ApiProfile<typename Types::Profile>>
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
     using MyType = SequenceChunkImpl;
 
 protected:
@@ -52,7 +54,7 @@ protected:
 
     using LeafPath = IntList<Stream, 1>;
 
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
     CtrSizeT size_;
     bool before_start_ {};
@@ -73,33 +75,36 @@ public:
     }
 
     virtual SymbolT current_symbol() const {
-        if (!before_start_ && leaf_position_ < size_) {
-            return seq_struct().access(leaf_position_);
+        if (!before_start_ && leaf_pos() < size_) {
+            return seq_struct().access(leaf_pos());
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR(
                         "Range check in the Sequence chunk iterator: {} {} {}",
-                        before_start_, leaf_position_, size_
+                        before_start_, leaf_pos(), size_
             ).do_throw();
         }
     }
 
     virtual CtrSizeT rank(SymbolT symbol, SeqOpType seq_op) const
     {
-        bt::RankShuttle<ShuttleTypes, LeafPath> shuttle(leaf_position_, symbol, seq_op);
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.rank();
+        if (seq_op == SeqOpType::EQ_NLT) {
+            MEMORIA_MAKE_GENERIC_ERROR("Sequence rank: EQ_NLT is not a symbol class").do_throw();
+        }
+        auto r = value_or_throw(Base::ctr().template ctr_ride_uptree<bt::rides::standard::rank_class>(
+            Base::path(), static_cast<size_t>(leaf_pos()), bt::rides::ClassTarget{0, static_cast<int>(symbol), seq_op}));
+        return static_cast<CtrSizeT>(r.acc.also[0]);
     }
 
     virtual ChunkPtr select_fw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const
     {
-        using ShuttleT = bt::SelectForwardShuttle<ShuttleTypes, LeafPath, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op);
+        return value_or_throw(Base::ctr().template ctr_ride_fw_from<bt::rides::standard::select_class_fw, Stream>(
+            this, bt::rides::ClassTarget{static_cast<uint64_t>(rank), static_cast<int>(symbol), seq_op}));
     }
 
     virtual ChunkPtr select_bw(SymbolT symbol, CtrSizeT rank, SeqOpType seq_op) const {
-        using ShuttleT = bt::SelectBackwardShuttle<ShuttleTypes, LeafPath, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, rank, symbol, seq_op);
+        return value_or_throw(Base::ctr().template ctr_ride_bw_from<bt::rides::standard::select_class_bw, Stream>(
+            this, bt::rides::ClassTarget{static_cast<uint64_t>(rank), static_cast<int>(symbol), seq_op}));
     }
 
     virtual CtrSizeT entry_offset() const {
@@ -112,9 +117,8 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.prefix();
+        // The iterator's prefix in its stream: a read, not a ride.
+        return Base::iter_leaf_prefix(Stream);
     }
 
     virtual size_t chunk_size() const {
@@ -122,7 +126,7 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_;
+        return leaf_pos();
     }
 
 
@@ -131,27 +135,25 @@ public:
     }
 
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_;
+        return leaf_pos() >= size_;
     }
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, num));
     }
 
     virtual ChunkPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, SequenceChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept
@@ -163,14 +165,14 @@ public:
 
     void finish_ride(size_t pos, size_t size, bool before_start)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
     }
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -197,41 +199,33 @@ public:
 
     virtual void iter_reset_caches()
     {
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = seq_struct().size();
         span_ = Span<const RunT>{};
         runs_.clear();
     }
 
+    // The runs of the next `len` symbols, leaf by leaf in one leaf scan.
+    // Returns what is left of `len` (more than 0 past the end).
     virtual CtrSizeT read_to(CtrSizeT len, std::vector<RunT>& sink) const
     {
         CtrSizeT total{};
-        read_to_(len, sink, total);
-
-        if (len)
-        {
-            auto chunk = memoria_static_pointer_cast<MyType>(next_chunk());
-
-            while (is_valid_chunk(chunk))
-            {
-                chunk->read_to_(len, sink, total);
-
-                if (len) {
-                    chunk = memoria_static_pointer_cast<MyType>(chunk->next_chunk());
-                }
-                else {
-                    break;
-                }
-            }
+        if (len) {
+            value_or_throw(Base::ctr().template ctr_scan_leaves<Stream>(this, [&](const MyType& chunk) {
+                chunk.read_to_(len, sink, total);
+                return len ? bt::LeafScanStep::go_on() : bt::LeafScanStep::stop();
+            }));
         }
-
         return len;
     }
 
 private:
     void read_to_(CtrSizeT& len, std::vector<RunT>& sink, CtrSizeT& total) const
     {
-        CtrSizeT limit = (leaf_position_ + len <= size_) ? len : (size_ - leaf_position_);
+        CtrSizeT limit = (leaf_pos() + len <= size_) ? len : (size_ - leaf_pos());
 
-        auto rr = seq_struct().symbol_runs(leaf_position_, limit);
+        auto rr = seq_struct().symbol_runs(leaf_pos(), limit);
         sink.insert(sink.end(), rr.begin(), rr.end());
 
         auto num = count_symbols_in(to_const_span(rr));

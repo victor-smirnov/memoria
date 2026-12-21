@@ -1,0 +1,199 @@
+# Indexes' keys as ordered bytes (docs/sql-tables-design.md, T3 as revised at
+# T-e): lookups and ranges by an index over every key type, negative and
+# positive, equal values of other forms, prefixes. The results are
+# PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE TABLE k(i bigint, n numeric, f double precision, s text, b bytea, d date, iv interval)
+
+statement ok
+INSERT INTO k SELECT x, x / 4.0, x * 0.5, chr(97 + (x + 300) % 26) || (x % 7), decode(lpad(to_hex(x + 300), 4, '0'), 'hex'),
+                     DATE '2026-01-01' + x, x * INTERVAL '1 hour' FROM generate_series(-300, 300) x
+
+statement ok
+CREATE INDEX k_i ON k(i)
+
+statement ok
+CREATE INDEX k_n ON k(n)
+
+statement ok
+CREATE INDEX k_f ON k(f)
+
+statement ok
+CREATE INDEX k_s ON k(s)
+
+statement ok
+CREATE INDEX k_b ON k(b)
+
+statement ok
+CREATE INDEX k_d ON k(d)
+
+statement ok
+CREATE INDEX k_iv ON k(iv)
+
+statement ok
+CREATE INDEX k_si ON k(s, i)
+
+query III nosort
+SELECT count(*), min(i), max(i) FROM k WHERE i BETWEEN -260 AND 3
+----
+264
+-260
+3
+
+query I nosort
+SELECT count(*) FROM k WHERE i < -255
+----
+45
+
+query I nosort
+SELECT count(*) FROM k WHERE i > -1 AND i <= 256
+----
+257
+
+query I nosort
+SELECT i FROM k WHERE n = 1.50
+----
+6
+
+query I nosort
+SELECT count(*) FROM k WHERE n >= -0.75 AND n < 0.25
+----
+4
+
+query I nosort
+SELECT count(*) FROM k WHERE f > -1 AND f < 1
+----
+3
+
+query I nosort
+SELECT i FROM k WHERE f = -0.0 
+----
+0
+
+query I nosort
+SELECT count(*) FROM k WHERE s >= 'm' AND s < 'n'
+----
+23
+
+query I nosort
+SELECT i FROM k WHERE s = 'c3' ORDER BY i
+----
+66
+248
+
+query I nosort
+SELECT i FROM k WHERE s = 'c3' AND i > 0 ORDER BY i
+----
+66
+248
+
+query I nosort
+SELECT i FROM k WHERE b = '\x0100'
+----
+-44
+
+query I nosort
+SELECT count(*) FROM k WHERE b < '\x0001'
+----
+1
+
+query I nosort
+SELECT count(*) FROM k WHERE d BETWEEN DATE '2025-12-01' AND DATE '2026-01-31'
+----
+62
+
+query I nosort
+SELECT i FROM k WHERE iv = INTERVAL '1 day 2 hours'
+----
+26
+
+query I nosort
+SELECT count(*) FROM k WHERE iv < INTERVAL '-10 days'
+----
+60
+
+# unique keys: equal values of other forms are one key
+statement ok
+CREATE TABLE u(n numeric PRIMARY KEY, c char(4) UNIQUE)
+
+statement ok
+INSERT INTO u VALUES (1.5, 'ab')
+
+statement error
+INSERT INTO u VALUES (1.50, 'x')
+
+statement error
+INSERT INTO u VALUES (2, 'ab  ')
+
+statement ok
+INSERT INTO u VALUES (-1.5, 'a')
+
+query TT rowsort
+SELECT n, c FROM u WHERE n > -2
+----
+-1.5
+a   
+1.5
+ab  
+
+# NULLs in an index's columns: the row found by the columns before them; no
+# range has them (NULLs last)
+statement ok
+CREATE TABLE nk(a integer, c numeric, d text)
+
+statement ok
+CREATE INDEX nk_acd ON nk(a, c, d)
+
+statement ok
+INSERT INTO nk VALUES (4, NULL, 'x'), (4, 1, NULL), (4, 2, 'y'), (5, 1, 'z'), (NULL, NULL, NULL), (NULL, 3, 'w')
+
+query IRT nosort
+SELECT a, c, d FROM nk WHERE a = 4 ORDER BY c NULLS FIRST
+----
+4
+NULL
+x
+4
+1.000
+NULL
+4
+2.000
+y
+
+query R nosort
+SELECT c FROM nk WHERE a = 4 AND c > 0 ORDER BY c
+----
+1.000
+2.000
+
+query R nosort
+SELECT c FROM nk WHERE a = 4 AND c >= 2
+----
+2.000
+
+query I nosort
+SELECT count(*) FROM nk WHERE a > 3
+----
+4
+
+query I nosort
+SELECT count(*) FROM nk WHERE a IS NULL
+----
+2
+
+statement ok
+DELETE FROM nk WHERE c IS NULL
+
+statement ok
+UPDATE nk SET d = NULL WHERE d = 'y'
+
+query RT nosort
+SELECT c, d FROM nk WHERE a = 4 ORDER BY c
+----
+1.000
+NULL
+2.000
+NULL
+

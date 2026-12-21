@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,7 +41,7 @@ public:
 
 template <typename Value, typename Profile>
 struct ICtrApiTypes<Vector<Value>, Profile> {
-    using CtrInputBuffer = HermesDTBuffer<Value>;
+    using CtrInputBuffer = BatchDTBuffer<Value>;
 };
 
 
@@ -53,9 +54,7 @@ struct DataTypeTraits<Vector<T>>: DataTypeTraitsBase<Vector<T>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<T>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

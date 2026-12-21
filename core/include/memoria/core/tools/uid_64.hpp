@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,12 @@
 
 #pragma once
 
+#include <compare>
+
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
@@ -109,26 +113,8 @@ public:
         return value() == uuid.value();
     }
 
-    bool operator!=(const UID64& uuid) const noexcept {
-        return value() != uuid.value();
-    }
-
-
-    bool operator<(const UID64& other) const noexcept {
-        return value() < other.value();
-    }
-
-    bool operator<=(const UID64& other) const noexcept {
-        return value() <= other.value();
-    }
-
-    bool operator>(const UID64& other) const noexcept {
-        return value() > other.value();
-    }
-
-    bool operator>=(const UID64& other) const noexcept
-    {
-        return value() >= other.value();
+    std::strong_ordering operator<=>(const UID64& other) const noexcept {
+        return value() <=> other.value();
     }
 
     constexpr operator bool() const noexcept {
@@ -143,7 +129,8 @@ public:
         atom_ = 0;
     }
 
-    static UID64 parse(U8StringView view);
+    // A malformed text is ErrorCode::PARSE_ERROR.
+    static Expected<UID64> parse(U8StringView view);
 
     template <typename... T>
     static constexpr UID64 make(AtomT a0, T&&... atoms) noexcept {
@@ -203,7 +190,7 @@ public:
 
     static UID64 from_raw(AtomT atom) {
         UID64 v;
-        v.atom_ = v;
+        v.atom_ = atom;   // M-R2: was `v`, the null UID by operator bool
         return v;
     }
 };
@@ -227,19 +214,6 @@ inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const UID64& va
     return out;
 }
 
-template <typename T> struct FromString;
-
-template <>
-struct FromString<UID64> {
-    static UID64 convert(U16StringRef str) {
-        return convert(str.to_u8().to_std_string());
-    }
-
-    static UID64 convert(U8StringRef str)
-    {
-        return UID64::parse(str.data());
-    }
-};
 
 template <>
 struct DataTypeTraits<UID64>: FixedSizeDataTypeTraits<UID64, UID64> {};
@@ -247,11 +221,7 @@ struct DataTypeTraits<UID64>: FixedSizeDataTypeTraits<UID64, UID64> {};
 template <>
 struct DataTypeTraits<Uid64>: FixedSizeDataTypeTraits<UID64, Uid64> {};
 
-template <>
-struct ViewToDTMapping<UID64>: HasType<Uid64> {};
 
-template <>
-struct ViewToDTMapping<FxdSizeView<UID64, ViewKind::BY_VALUE>>: HasType<Uid64> {};
 
 std::ostream& operator<<(std::ostream& out, const BlockIDValueHolder<UID64>& block_id_value) noexcept;
 

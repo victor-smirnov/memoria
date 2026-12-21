@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,9 +24,9 @@
 namespace memoria {
 
 template <typename Streams>
-class FLCtrBatchInput: public CtrBatchInputBase<MergeLists<Streams, TL<TL<IOSSRLEBuffer<ListSize<Streams>>>>>> {
-    using Base = CtrBatchInputBase<MergeLists<Streams, TL<TL<IOSSRLEBuffer<ListSize<Streams>>>>>>;
-    static constexpr size_t Symbols = ListSize<Streams>;
+class FLCtrBatchInput: public CtrBatchInputBase<meta::concat<Streams, TL<TL<IOSSRLEBuffer<meta::size<Streams>>>>>> {
+    using Base = CtrBatchInputBase<meta::concat<Streams, TL<TL<IOSSRLEBuffer<meta::size<Streams>>>>>>;
+    static constexpr size_t Symbols = meta::size<Streams>;
 
 public:
     FLCtrBatchInput() {}
@@ -38,7 +39,7 @@ public:
         return Base::template get<Symbols, 1>();
     }
 
-    virtual void check()
+    void check() const override
     {
         Base::check();
 
@@ -54,11 +55,9 @@ public:
         for (size_t c = 0; c < Symbols; c++)
         {
             if (sums[c] != ranks[c]) {
-                MEMORIA_MAKE_GENERIC_ERROR(
-                    "BTFL input buffer Structure mismatch: expected {}, actual {} symbols",
-                    sums[c],
-                    ranks[c]
-                ).do_throw();
+                throw_error(make_error(ErrorCode::INVALID_ARGUMENT,
+                    "a batch's structure does not match its columns: stream {} has {} elements, "
+                    "the structure {}", c, sums[c], ranks[c]));
             }
         }
     }

@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,10 +30,14 @@ using bt::IdxSearchType;
 using bt::StreamTag;
 
 template <typename DataType>
-struct MapKeyStructTF: HasType<PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>> {};
+struct MapKeyStructTF {
+    using Type = PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>;
+};
 
 template <typename DataType>
-struct MapValueStructTF: HasType<PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>> {};
+struct MapValueStructTF {
+    using Type = PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>;
+};
 
 
 template <typename T> struct MapBranchStructTF;
@@ -51,7 +56,7 @@ template <typename KeyType, int32_t Indexes>
 struct MapBranchStructTF<IdxSearchType<PkdSearchType::SUM, KeyType, Indexes>>
 {
     static_assert(
-            IsExternalizable<KeyType>::Value,
+            IsExternalizable<KeyType>::value,
             "Type must either has ValueCodec or FieldFactory defined"
     );
 

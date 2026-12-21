@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,53 +19,57 @@
 
 
 #include "linux_timer.hpp"
+#include "linux_fd.hpp"
 
 #include <sys/timerfd.h>
+
+#include <algorithm>
 
 
 namespace memoria {
 namespace reactor {
 
 
-TimerImpl::TimerImpl(Timer::TimeUnit start_after, Timer::TimeUnit repeat_after, uint64_t count, TimerFn timer_fn):
-    timer_fd_(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)),
-    timer_fn_(timer_fn),
-    epoll_message_(engine().cpu(), timer_fd_, this),
+TimerImpl::TimerImpl(Error& err, Timer::TimeUnit start_after, Timer::TimeUnit repeat_after, uint64_t count, TimerFn timer_fn):
+    timer_fn_(std::make_shared<TimerFn>(std::move(timer_fn))),
+    epoll_message_(engine().cpu(), -1, this),
     count_(count)
 {
-    if (timer_fd_ >= 0)
-    {
-        itimerspec ts = tools::make_zeroed<itimerspec>();
+    MEMORIA_CTOR_TRY_VOID(err, start(start_after, repeat_after));
+}
 
-        ts.it_interval.tv_sec   = repeat_after.count() / 1000;
-        ts.it_interval.tv_nsec  = (repeat_after.count() % 1000) * 1000000;
-
-        ts.it_value.tv_sec  = start_after.count() / 1000;
-        ts.it_value.tv_nsec = (start_after.count() % 1000) * 1000000;
-
-        if (timerfd_settime(timer_fd_, 0, &ts, nullptr) >= 0)
-        {
-            epoll_event event = tools::make_zeroed<epoll_event>();
-            event.events = EPOLLIN ;
-            event.data.ptr = &epoll_message_;
-
-            if (epoll_ctl(engine().io_poller().epoll_fd(), EPOLL_CTL_ADD, timer_fd_, &event) < 0)
-            {
-                int32_t code = errno;
-                ::close(timer_fd_);
-                MMA_THROW(SystemException(code)) << format_ex("Can't configure epoller for Timer {}", timer_fd_);
-            }
-        }
-        else {
-            int32_t code = errno;
-            ::close(timer_fd_);
-            MMA_THROW(SystemException(code)) << format_ex("Can't setup timer {}", timer_fd_);
-
-        }
+Expected<void> TimerImpl::start(Timer::TimeUnit start_after, Timer::TimeUnit repeat_after)
+{
+    timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    if (timer_fd_ < 0) {
+        int err = errno;
+        return make_io_error(err, "can't create a timerfd");
     }
-    else {
-        MMA_THROW(SystemException()) << format_ex("Can't create timerfd timer {}", timer_fd_);
+    epoll_message_.set_fd(timer_fd_);
+
+    itimerspec ts = tools::make_zeroed<itimerspec>();
+
+    ts.it_interval.tv_sec   = repeat_after.count() / 1000;
+    ts.it_interval.tv_nsec  = (repeat_after.count() % 1000) * 1000000;
+
+    ts.it_value.tv_sec  = start_after.count() / 1000;
+    ts.it_value.tv_nsec = (start_after.count() % 1000) * 1000000;
+
+    // An it_value of 0 disarms a timerfd (M-R4: a timer of start 0 never
+    // fired and stayed running): the earliest expiry instead.
+    if (ts.it_value.tv_sec == 0 && ts.it_value.tv_nsec == 0) {
+        ts.it_value.tv_nsec = 1;
     }
+
+    if (timerfd_settime(timer_fd_, 0, &ts, nullptr) < 0) {
+        int err = errno;
+        return make_io_error(err, "can't set timerfd {}", timer_fd_);
+    }
+
+    MEMORIA_TRY_VOID_CONTEXT(epoll_add(timer_fd_, EPOLLIN, &epoll_message_), "timer {}", timer_fd_);
+    registered_ = true;
+
+    return {};
 }
 
 TimerImpl::~TimerImpl() noexcept
@@ -72,94 +77,49 @@ TimerImpl::~TimerImpl() noexcept
     cancel();
 }
 
+// Removing a registered timerfd from the epoll set fails only for a
+// programming error, so cancel() can't fail.
 void TimerImpl::cancel()
 {
     if (!stopped_)
     {
         stopped_ = true;
-        if (epoll_ctl(engine().io_poller().epoll_fd(), EPOLL_CTL_DEL, timer_fd_, nullptr) >= 0)
+        if (registered_)
         {
+            registered_ = false;
+            if (auto removed = epoll_remove(timer_fd_); !removed) {
+                panic("timer {}: {}", timer_fd_, removed.error());
+            }
             engine().drain_pending_io_events(&epoll_message_);
         }
-        else {
-            tools::report_perror(SBuf() << "Can't unregister poller for Timer " << timer_fd_);
-        }
 
-        ::close(timer_fd_);
+        if (timer_fd_ >= 0) {
+            ::close(std::exchange(timer_fd_, -1));
+        }
     }
 }
 
 
 void TimerImpl::on_firing(uint64_t fired_times)
 {
-    if (!stopped_ && (count_ > 0))
+    if (!stopped_ && (count_ > 0) && fired_times > 0)
     {
-        boost::fibers::fiber([&]{
-            timer_fn_();
+        // Firings missed while the reactor was busy come as one count: fn
+        // runs for each, up to the timer's count (M-R4: it ran once for
+        // them all, and the timer stopped short).
+        const uint64_t runs = std::min(fired_times, count_);
+        fibers::fiber([fn = timer_fn_, runs]{
+            for (uint64_t c = 0; c < runs; c++) {
+                (*fn)();
+            }
         }).detach();
 
-        if (fired_times <= count_) {
-            count_ -= fired_times;
-        }
-        else {
-            count_ = 0;
-        }
+        count_ -= runs;
 
         if (count_ == 0) {
             cancel();
         }
     }
 }
-
-void IOPoller::sleep_for(const std::chrono::milliseconds& time)
-{
-    if (time != std::chrono::milliseconds::zero())
-    {
-        int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
-        if (tfd >= 0)
-        {
-            itimerspec ts = tools::make_zeroed<itimerspec>();
-
-            ts.it_value.tv_sec  = time.count() / 1000;
-            ts.it_value.tv_nsec = (time.count() % 1000) * 1000000;
-
-            if (timerfd_settime(tfd, 0, &ts, nullptr) >= 0)
-            {
-                SocketIOMessage message(cpu_);
-
-                epoll_event event = tools::make_zeroed<epoll_event>();
-                event.events = EPOLLIN | EPOLLONESHOT;
-                event.data.ptr = &message;
-
-                if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, tfd, &event) >= 0)
-                {
-                    message.wait_for();
-
-                    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, tfd, nullptr);
-
-                    close(tfd);
-                }
-                else {
-                    int32_t err_code = errno;
-                    close(tfd);
-                    MMA_THROW(SystemException(err_code)) << WhatCInfo("Can't configure epoller for engine.sleep_for()");
-                }
-            }
-            else {
-                int32_t err_code = errno;
-                close(tfd);
-                MMA_THROW(SystemException(err_code)) << WhatCInfo("Can't configure timer for engine.sleep_for()");
-            }
-        }
-        else {
-            int32_t err_code = errno;
-            close(tfd);
-            MMA_THROW(SystemException(err_code)) << WhatCInfo("Can't create timer for engine.sleep_for()");
-        }
-    }
-}
-
-
-
 
 }}

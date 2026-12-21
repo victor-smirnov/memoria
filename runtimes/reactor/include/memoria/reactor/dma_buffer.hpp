@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,23 +24,6 @@
 namespace memoria {
 namespace reactor {
 
-#ifdef _WIN32    
-
-namespace details {
-	template<typename T>
-	struct aligned_delete {
-		void operator()(T* ptr) const {
-			_aligned_free(ptr);
-		}
-	};
-}
-
-using DMABuffer = std::unique_ptr<uint8_t, details::aligned_delete<uint8_t>>;
-
-DMABuffer allocate_dma_buffer(size_t size);
-    
-#else
-    
 namespace details {
 	template<typename T>
 	struct aligned_delete {
@@ -51,9 +35,9 @@ namespace details {
 
 using DMABuffer = std::unique_ptr<uint8_t, details::aligned_delete<uint8_t>>;
 
+// A buffer aligned for O_DIRECT I/O. Out of memory, or a size of 0 (a
+// programming error), terminates.
 DMABuffer allocate_dma_buffer(size_t size);
-
-#endif
     
 }}
 

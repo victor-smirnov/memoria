@@ -1,0 +1,128 @@
+# Review Q-R13 (docs/sql-ctr-review.md): values' input and casts. Values
+# checked against PostgreSQL 19.
+hash-threshold 1000
+
+# round/trunc at a scale far below the value: 0, not a crash or garbage;
+# rounding once, from the value's own digits.
+query TTTT nosort
+select round(5.5, -2147483648)::text, round(5.5, -39)::text, round(-5.5, -39)::text, trunc(5.5, -2147483648)::text
+----
+0
+0
+0
+0
+
+query TTTTT nosort
+select round(14.5, -1)::text, round(15, -1)::text, round(-15, -1)::text, trunc(-19, -1)::text, round(1234.5678, -2)::text
+----
+10
+20
+-20
+-10
+1200
+
+query T nosort
+select round(99999999999999999999999999999999999999::numeric, -38)::text
+----
+100000000000000000000000000000000000000
+
+# SQL's interval forms: Y-M and D H:M:S.
+query TTTTT nosort
+select interval '1-2'::text, interval '2024-01'::text, interval '1 2:03'::text, interval '-1 2:03:04'::text, interval '1-2 3 4:05:06'::text
+----
+1 year 2 mons
+2024 years 1 mon
+1 day 02:03:00
+-1 days +02:03:04
+1 year 2 mons 3 days 04:05:06
+
+statement error
+select interval '1 2'
+
+# A bare bpchar is of no length.
+query TTT nosort
+select 'hello world'::bpchar::text, cast('hello' as bpchar)::text, 'ab'::char::text
+----
+hello world
+hello
+a
+
+# numeric power's scale: 16 significant digits by the result's weight.
+query TTTTTTT nosort
+select (0.1::numeric ^ 20)::text, (2::numeric ^ (-60))::text, power(10::numeric, -20)::text, (10::numeric ^ 25)::text, power(-93.51, 2)::text, (1.5::numeric ^ 2)::text, (2::numeric ^ 0.5)::text
+----
+0.000000000000000000010000000000000000
+0.0000000000000000008673617379884035
+0.000000000000000000010000000000000000
+10000000000000000000000000
+8744.1201000000000
+2.2500000000000000
+1.4142135623730950
+
+# A literal of any number of digits is a numeric of them all
+# (docs/sql-numeric-design.md; before, past 38 digits: refused or a float8).
+query T nosort
+select 12345678901234567890.1234567890123456789::text
+----
+12345678901234567890.1234567890123456789
+
+query T nosort
+select 3.4028235e38::real::text
+----
+3.4028235e+38
+
+# A product or quotient whose digits are all past the 38th: PostgreSQL's
+# digits (before: an error, not 0).
+query T nosort
+select (0.00000000000000000000000000000000000001::numeric * 0.1)::text
+----
+0.000000000000000000000000000000000000001
+
+query T nosort
+select (0.00000000000000000000000000000000000001::numeric / 3)::text
+----
+0.00000000000000000000000000000000000000333333333333333333
+
+# Zone displacements past 15 hours; a year of two digits.
+statement error
+select timestamptz '2024-01-01 00:00+16'
+
+statement error
+select timestamptz '2024-01-01 00:00+05:99'
+
+query T nosort
+select (timestamptz '2024-01-01 00:00+15')::text
+----
+2023-12-31 09:00:00+00
+
+statement error
+select '24-01-01'::date
+
+# float4 rounded once from the text.
+query TTT nosort
+select '1.0000000596046448'::float4::text, '16777217.000000001'::float4::text, 16777217.000000001::float4::text
+----
+1.0000001
+1.6777218e+07
+1.6777218e+07
+
+# The date range's ends.
+statement error
+select '5874898-01-01'::date
+
+statement error
+select date '5874897-12-31' + 1
+
+statement error
+select make_date(-4714, 11, 23)
+
+statement error
+select to_timestamp(-210866803201)
+
+query III nosort
+select extract(quarter from interval '-24 years'), 3::int2 << -7, 3::int2 >> 33
+----
+-1
+0
+1
+

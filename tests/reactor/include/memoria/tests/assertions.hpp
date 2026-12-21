@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,13 +21,25 @@
 
 #include <memoria/tests/tests.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/span.hpp>
 
 
 
 namespace memoria {
 namespace tests {
+
+// The value of `result`; the test fails with the error's chain if it is an error.
+template <typename T>
+T assert_ok(std::expected<T, Error>&& result)
+{
+    if (!result) {
+        MMA_THROW(TestExecutionException()) << format_ex("Unexpected error: {}", describe(result.error()));
+    }
+    if constexpr (!std::is_void_v<T>) {
+        return std::move(*result);
+    }
+}
 
 template <typename T1, typename T2>
 void assert_equals(T1&& expected, T2&& actual) {
@@ -172,11 +185,15 @@ void assert_throws(Fn&& fn, Args&&... args) {
 template <typename Fn, typename... Args>
 void assert_fails(Fn&& fn, Args&&... args)
 {
-    auto res = wrap_throwing([&](){
-        return fn(std::forward<Args>(args)...);
-    });
+    bool failed = false;
+    try {
+        fn(std::forward<Args>(args)...);
+    }
+    catch (...) {
+        failed = true;
+    }
 
-    if (res.is_ok()) {
+    if (!failed) {
         MMA_THROW(TestExecutionException()) << format_ex("No expected falure has happened");
     }
 }

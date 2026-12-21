@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,109 +21,13 @@
 
 #include <memoria/core/types/typelist.hpp>
 #include <memoria/core/tools/bitmap.hpp>
-#include <memoria/core/types/static_md5.hpp>
+#include <memoria/core/meta/type_hash.hpp>
 
 #include <fmt/format.h>
 
 #include <tuple>
 
 namespace memoria {
-
-template <typename T>
-struct TypeDescriptor: HasU64Value<0> {};
-
-class ShortTypeCode final {
-    uint64_t value_;
-
-    constexpr ShortTypeCode(uint64_t v):
-        value_(v)
-    {}
-
-
-public:
-    ShortTypeCode() = default;
-
-    constexpr uint64_t u64() const {
-        return value_;
-    }
-
-    constexpr bool operator==(ShortTypeCode other) const noexcept {
-        return value_ == other.value_;
-    }
-
-    constexpr bool operator!=(ShortTypeCode other) const noexcept {
-        return value_ != other.value_;
-    }
-
-    constexpr bool operator<(ShortTypeCode other) const noexcept {
-        return value_ < other.value_;
-    }
-
-    // Only 56 bit of code matters
-    // 0 = 'null' code (0-sized)
-    static constexpr uint64_t code_len(uint64_t value)
-    {
-        size_t len = 7;
-        uint64_t mask = 0xFF000000000000;
-        for (; len > 0; len--, mask >>= 8) {
-            if (value & mask) {
-                return len;
-            }
-        }
-
-        return len;
-    }
-
-    constexpr size_t code_len() const {
-        return value_ & 0x7ull;
-    }
-
-    constexpr size_t full_code_len() const {
-        return code_len() + 1;
-    }
-
-
-    constexpr uint64_t descriptor() const {
-        return (value_ >> 3) & 0x1Full;
-    }
-
-    constexpr uint64_t code() const {
-        return value_ >> 8;
-    }
-
-    template <typename T>
-    static constexpr ShortTypeCode of() {
-        return ShortTypeCode::with_descriptor(TypeHash<T>::Value, TypeDescriptor<T>::Value);
-    }
-
-    constexpr bool is_null() const {
-        return !(value_ & 0x7);
-    }
-
-    constexpr bool is_not_null() const {
-        return (value_ & 0x7);
-    }
-
-    static  constexpr ShortTypeCode nullv() {
-        return ShortTypeCode(0);
-    }
-
-    static constexpr ShortTypeCode of_raw(uint64_t code) {
-        return ShortTypeCode(code);
-    }
-
-    static constexpr ShortTypeCode of_object(uint64_t type_hash) {
-        return ShortTypeCode((type_hash << 8) | code_len(type_hash));
-    }
-
-    static constexpr ShortTypeCode with_descriptor(uint64_t type_hash, uint64_t descriptor) {
-        return ShortTypeCode((type_hash << 8) | code_len(type_hash) | ((descriptor & 0x1Full) << 3));
-    }
-};
-
-// FIXME: remove after removing LDDocument
-static constexpr uint8_t SHORT_TYPEHASH_LENGTH_BASE = 250;
-
 
 struct TypeHashes {
     enum {SCALAR = 1, ARRAY, CONST_VALUE};
@@ -142,61 +47,25 @@ template <> struct TypeHash<float>:     UInt64Value<9> {};
 template <> struct TypeHash<double>:    UInt64Value<10> {};
 template <> struct TypeHash<void>:      UInt64Value<11> {};
 
-// Core datatypes: 20 - 39
-// LinkedData: 40 - 44
-// Reserved for Linked Data : 249 - 255
+// Core datatypes: 20 - 44 (the datatype catalog, memoria/core/datatypes/catalog.hpp)
 
 
+// The hash of a sequence of values (meta::type_hash), for TypeHash
+// specializations of templates: the template's own number first, then the
+// hashes or values of its arguments.
 template <uint64_t Base, uint64_t ... Values>
-static constexpr uint64_t HashHelper = md5::Md5Sum<UInt64List<Base, Values...>>::Type::Value64;
+constexpr uint64_t HashHelper = meta::type_hash({Base, Values...});
 
 
 template <typename T, T V>
 struct TypeHash<ConstValue<T, V>> {
-    static const uint64_t Value = HashHelper<TypeHashV<T>, TypeHashes::CONST_VALUE, V>;
+    static constexpr uint64_t Value = HashHelper<TypeHashV<T>, TypeHashes::CONST_VALUE, V>;
 };
-
 
 
 template <typename T, size_t Size>
 struct TypeHash<T[Size]> {
-    static const uint64_t Value = HashHelper<TypeHashV<T>, TypeHashes::ARRAY, Size>;
-};
-
-
-template <typename... List>
-struct TypeHash<TypeList<List...>> {
-private:
-    using ValueList       = typename TypeToValueList<TypeList<List...>>::Type;
-    using TaggedValueList = MergeValueLists<UInt64Value<2000>, ValueList>;
-public:
-
-    static const uint64_t Value = md5::Md5Sum<TaggedValueList>::Result::Value64;
-};
-
-template <typename... List>
-struct TypeHash<std::tuple<List...>> {
-private:
-    using ValueList       = typename TypeToValueList<TypeList<List...>>::Type;
-    using TaggedValueList = MergeValueLists<UInt64Value<2001>, ValueList>;
-public:
-
-    static const uint64_t Value = md5::Md5Sum<TaggedValueList>::Result::Value64;
-};
-
-
-}
-
-namespace fmt {
-
-template <>
-struct formatter<memoria::ShortTypeCode> {
-    constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
-
-    template <typename FormatContext>
-    auto format(const memoria::ShortTypeCode& d, FormatContext& ctx) const {
-        return fmt::format_to(ctx.out(), "<{},{},{},{}>", d.u64(), d.code(), d.descriptor(), d.code_len());
-    }
+    static constexpr uint64_t Value = HashHelper<TypeHashV<T>, TypeHashes::ARRAY, Size>;
 };
 
 

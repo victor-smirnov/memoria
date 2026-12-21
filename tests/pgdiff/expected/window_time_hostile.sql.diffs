@@ -1,0 +1,21 @@
+# window_time_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R6).
+48     # ROWS over peers of a NULL order key: the peers' order is the sort's (unspecified), the frames differ by it
+63     # ordered-set and hypothetical-set aggregates (WITHIN GROUP) are not implemented: rank(x) is no function
+68     # a window function's argument outside GROUP BY: the error has no position (bound expressions keep none)
+76     # ordered-set aggregates: WITHIN GROUP is not in the grammar
+78     # session TimeZone: values are shown and read in UTC whatever TimeZone says (open TZ stage)
+79     # session TimeZone (UTC only)
+81     # session TimeZone (UTC only): timestamptz + interval's days in UTC
+82     # session TimeZone (UTC only)
+83     # session TimeZone (UTC only)
+84     # session TimeZone (UTC only)
+85     # session TimeZone (UTC only): a local time a transition skips
+86     # session TimeZone (UTC only)
+87     # session TimeZone (UTC only)
+99     # no timetz: AT TIME ZONE of a time is refused
+113    # a precision past 6 is 6 without PostgreSQL's WARNING (no notices at bind time)
+131    # numeric has no Infinity: extract of an infinite interval is refused
+142    # interval_hash and the other hash support functions are not callable
+149    # "char" || unknown is text's concatenation, PostgreSQL's is ambiguous
+165    # a typed literal's position is its type name's, PostgreSQL's the string's
+190    # a year's leading '-' is no zone's displacement: the input's syntax error

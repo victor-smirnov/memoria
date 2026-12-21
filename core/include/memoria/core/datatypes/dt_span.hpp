@@ -1,5 +1,6 @@
 
-// Copyright 2022 Victor Smirnov
+// Copyright 2022-2026 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,276 +16,185 @@
 
 #pragma once
 
-#include <memoria/core/memory/shared_ptr.hpp>
-#include <memoria/core/memory/object_pool.hpp>
+// DTSpan<DT>: values of a datatype in memory a holder keeps alive (a
+// container's leaf), as views, with the holder (docs/ctr-api-design.md,
+// section 3).
+//
+// It is a std::ranges::view (O(1) copies: a reference count) and a
+// random_access_range and sized_range. Of a fixed-size DT it is a
+// contiguous_range of the values (its iterator is a pointer); of a
+// variable-size DT its reference is DTRef<DT> (a HeldView: an element taken
+// out of the span keeps the memory alive) and its value type DTValue<DT>.
+// It is not a borrowed range: its elements are valid while it lives.
 
+#include <memoria/core/datatypes/dt_values.hpp>
+#include <memoria/core/tools/span.hpp>
 
-#include <memoria/core/tools/result.hpp>
-
-
-#include <boost/iterator/iterator_facade.hpp>
+#include <compare>
+#include <cstddef>
+#include <iterator>
+#include <ranges>
 
 namespace memoria {
 
-namespace detail {
+template <typename DT>
+class DTSpanIterator {
+    using ViewT = DTViewT<DT>;
 
-template <typename ArrayT>
-struct SpanIteratorAccessor {
-    using element_type = typename ArrayT::element_type;
+    LWMemHolder* holder_{};
+    const ViewT* ptr_{};
 
-    mutable ArrayT array;
+public:
+    using iterator_concept = std::random_access_iterator_tag;
+    using value_type       = DTValue<DT>;
+    using difference_type  = std::ptrdiff_t;
+    using reference        = DTRef<DT>;
 
-    SpanIteratorAccessor(ArrayT array):
-        array(array)
-    {}
+    constexpr DTSpanIterator() noexcept = default;
+    constexpr DTSpanIterator(LWMemHolder* holder, const ViewT* ptr) noexcept: holder_(holder), ptr_(ptr) {}
 
-
-    auto get(uint64_t idx) const {
-        return array.get(idx);
+    reference operator*() const noexcept {
+        return make_dt_ref<DT>(holder_, *ptr_);
     }
 
-    bool operator==(const SpanIteratorAccessor& other) const {
-        return true;//array.equals(other.array);
+    reference operator[](difference_type n) const noexcept {
+        return make_dt_ref<DT>(holder_, ptr_[n]);
+    }
+
+    constexpr DTSpanIterator& operator++() noexcept { ++ptr_; return *this; }
+    constexpr DTSpanIterator operator++(int) noexcept { auto tmp = *this; ++ptr_; return tmp; }
+    constexpr DTSpanIterator& operator--() noexcept { --ptr_; return *this; }
+    constexpr DTSpanIterator operator--(int) noexcept { auto tmp = *this; --ptr_; return tmp; }
+
+    constexpr DTSpanIterator& operator+=(difference_type n) noexcept { ptr_ += n; return *this; }
+    constexpr DTSpanIterator& operator-=(difference_type n) noexcept { ptr_ -= n; return *this; }
+
+    friend constexpr DTSpanIterator operator+(DTSpanIterator i, difference_type n) noexcept { return i += n; }
+    friend constexpr DTSpanIterator operator+(difference_type n, DTSpanIterator i) noexcept { return i += n; }
+    friend constexpr DTSpanIterator operator-(DTSpanIterator i, difference_type n) noexcept { return i -= n; }
+    friend constexpr difference_type operator-(const DTSpanIterator& a, const DTSpanIterator& b) noexcept {
+        return a.ptr_ - b.ptr_;
+    }
+
+    friend constexpr bool operator==(const DTSpanIterator& a, const DTSpanIterator& b) noexcept {
+        return a.ptr_ == b.ptr_;
+    }
+
+    friend constexpr std::strong_ordering operator<=>(const DTSpanIterator& a, const DTSpanIterator& b) noexcept {
+        return a.ptr_ <=> b.ptr_;
     }
 };
 
-}
+template <typename DT>
+class DTSpan: public std::ranges::view_interface<DTSpan<DT>> {
+    using ViewT = DTViewT<DT>;
 
-
-
-template <typename AccessorType>
-class RandomAccessSpanIterator: public boost::iterator_facade<
-        RandomAccessSpanIterator<AccessorType>,
-        const typename AccessorType::element_type,
-        std::random_access_iterator_tag,
-        const typename AccessorType::element_type
-> {
-    using ViewType = typename AccessorType::element_type;
-
-    size_t pos_;
-    size_t size_;
-    AccessorType accessor_;
-
-    using Iterator = RandomAccessSpanIterator;
+    LWMemHolder* holder_{};
+    Span<const ViewT> span_{};
 
 public:
-    RandomAccessSpanIterator() : pos_(), size_(), accessor_() {}
+    using datatype = DT;
+    using iterator = std::conditional_t<FixedSizeDataType<DT>, const ViewT*, DTSpanIterator<DT>>;
 
-    RandomAccessSpanIterator(AccessorType accessor, size_t pos, size_t size) :
-        pos_(pos), size_(size), accessor_(accessor)
+    DTSpan() noexcept = default;
+
+    // Views of memory `holder` keeps alive; with no holder, the caller keeps
+    // it alive.
+    DTSpan(LWMemHolder* holder, Span<const ViewT> span) noexcept:
+        holder_(holder), span_(span)
+    {
+        if (holder_) {
+            holder_->ref_copy();
+        }
+    }
+
+    DTSpan(const DTSpan& other) noexcept:
+        holder_(other.holder_), span_(other.span_)
+    {
+        if (holder_) {
+            holder_->ref_copy();
+        }
+    }
+
+    DTSpan(DTSpan&& other) noexcept:
+        holder_(std::exchange(other.holder_, nullptr)), span_(std::exchange(other.span_, {}))
     {}
 
-    AccessorType& accessor() {return accessor_;}
-    const AccessorType& accessor() const {return accessor_;}
-
-    size_t size() const noexcept {return size_;}
-    size_t pos() const noexcept {return pos_;}
-
-    bool is_end() const noexcept {return pos_ >= size_;}
-    operator bool() const noexcept {return !is_end();}
-
-private:
-    friend class boost::iterator_core_access;
-
-    ViewType dereference() const  {
-        return accessor_.get(pos_);
-    }
-
-    bool equal(const RandomAccessSpanIterator& other) const  {
-        return accessor_ == other.accessor_ && pos_ == other.pos_;
-    }
-
-    void increment() {
-        pos_ += 1;
-    }
-
-    void decrement() {
-        pos_ -= 1;
-    }
-
-    void advance(int64_t n)  {
-        pos_ += n;
-    }
-
-    ptrdiff_t distance_to(const RandomAccessSpanIterator& other) const
-    {
-        ptrdiff_t res = static_cast<ptrdiff_t>(other.pos_) - static_cast<ptrdiff_t>(pos_);
-        return res;
-    }
-};
-
-
-template <typename T, typename StorageT>
-class OSpan {
-    using StorageSpan = Span<const StorageT>;
-
-    mutable LWMemHolder* mem_holder_;
-    Span<const StorageT> span_;
-
-    using Accessor = detail::SpanIteratorAccessor<OSpan>;
-
-public:
-    using element_type = T;
-    using iterator = RandomAccessSpanIterator<Accessor>;
-    using const_iterator = iterator;
-
-
-    OSpan():
-        mem_holder_(), span_()
-    {}
-
-    OSpan(LWMemHolder* mem_holder, StorageSpan span):
-        mem_holder_(mem_holder),
-        span_(span)
-    {
-        if (mem_holder_) {
-            mem_holder_->ref_copy();
+    ~DTSpan() noexcept {
+        if (holder_) {
+            holder_->unref();
         }
     }
 
-    OSpan(const OSpan& other):
-        mem_holder_(other.mem_holder_),
-        span_(other.span_)
-    {
-        if (mem_holder_) {
-            mem_holder_->ref_copy();
-        }
-    }
-
-    OSpan(OSpan&& other):
-        mem_holder_(other.mem_holder_),
-        span_(other.span_)
-    {
-        other.mem_holder_ = nullptr;
-    }
-
-    ~OSpan() noexcept {
-        if (mem_holder_) {
-            mem_holder_->unref();
-        }
-    }
-
-    OSpan& operator=(const OSpan& other)
-    {
-        if (&other != this)
-        {
-            if (mem_holder_) {
-                mem_holder_->unref();
-            }
-
-            span_ = other.span_;
-            mem_holder_ = other.mem_holder_;
-
-            if (mem_holder_) {
-                mem_holder_->ref_copy();
-            }
-        }
-
+    DTSpan& operator=(const DTSpan& other) noexcept {
+        DTSpan tmp(other);
+        swap(*this, tmp);
         return *this;
     }
 
-    OSpan& operator=(OSpan&& other)
-    {
-        if (&other != this)
-        {
-            if (mem_holder_) {
-                mem_holder_->unref();
-            }
-
-            span_ = other.span_;
-            mem_holder_ = other.mem_holder_;
-
-            other.mem_holder_ = nullptr;
-        }
-
+    DTSpan& operator=(DTSpan&& other) noexcept {
+        DTSpan tmp(std::move(other));
+        swap(*this, tmp);
         return *this;
     }
 
-    iterator begin() const {
-        return iterator(*this, 0, span_.length());
+    friend void swap(DTSpan& a, DTSpan& b) noexcept {
+        std::swap(a.holder_, b.holder_);
+        std::swap(a.span_, b.span_);
     }
 
-    iterator end() const {
-        return iterator(*this, span_.length(), span_.length());
-    }
-
-    const_iterator cbegin() const {
-        return const_iterator(*this, 0, span_.length());
-    }
-
-    const_iterator cend() const {
-        return const_iterator(*this, span_.length(), span_.length());
-    }
-
-    bool operator==(const OSpan& other) const noexcept {
-        return span_.data() == other.span_.data() && span_.lenght() == other.span_.length();
-    }
-
-    T operator[](size_t idx) const {
-        return get(idx);
-    }
-
-    T get(size_t idx) const
-    {
-        if (idx < span_.length()) {
-            return T(mem_holder_, span_[idx]);
+    iterator begin() const noexcept MEMORIA_LIFETIMEBOUND {
+        if constexpr (FixedSizeDataType<DT>) {
+            return span_.data();
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Range check in OSpan {}::{}", idx, span_.length()).do_throw();
+            return iterator(holder_, span_.data());
+        }
+    }
+
+    iterator end() const noexcept MEMORIA_LIFETIMEBOUND {
+        if constexpr (FixedSizeDataType<DT>) {
+            return span_.data() + span_.size();
+        }
+        else {
+            return iterator(holder_, span_.data() + span_.size());
         }
     }
 
     size_t size() const noexcept {
-        return span_.length();
+        return span_.size();
     }
 
-    bool is_null() const {
-        return mem_holder_ == nullptr;
+    // Its own: view_interface's two (of a forward and of a sized range)
+    // are both viable.
+    bool empty() const noexcept {
+        return span_.empty();
     }
 
-    bool is_not_null() const {
-        return mem_holder_ != nullptr;
+    // The views as they are stored, valid while the span lives.
+    Span<const ViewT> storage() const noexcept MEMORIA_LIFETIMEBOUND {
+        return span_;
     }
 
-    OSpan subspan(size_t start) const
+    LWMemHolder* holder() const noexcept {
+        return holder_;
+    }
+
+    // The elements [start, start + count), clamped to the span.
+    DTSpan subspan(size_t start, size_t count = std::dynamic_extent) const noexcept
     {
-        if (start < span_.length()) {
-            return OSpan(mem_holder_, span_.subspan(start));
-        }
-        else {
-            return OSpan(mem_holder_, span_.subspan(span_.length()));
-        }
+        const size_t from = start < span_.size() ? start : span_.size();
+        const size_t n = count < span_.size() - from ? count : span_.size() - from;
+        return DTSpan(holder_, span_.subspan(from, n));
     }
 
-    OSpan subspan(size_t start, size_t size) const
-    {
-        if (start < span_.length())
-        {
-            size_t sz = (start + size) <= size ? size : (span_.length() - start);
-            return OSpan(mem_holder_, span_.subspan(start, sz));
-        }
-        else {
-            return OSpan(mem_holder_, span_.subspan(span_.length(), 0));
-        }
+    DTSpan first(size_t count) const noexcept {
+        return subspan(0, count);
     }
 
-    OSpan first(size_t size) const
-    {
-        if (size < span_.length())
-        {
-            return OSpan(mem_holder_, span_.subspan(0, size));
-        }
-        else {
-            return OSpan(mem_holder_, span_);
-        }
-    }
-
-    // FIXME. This is needed for SWMRStore, should be
-    // removed after refactoring
-    Span<const StorageT> raw_span() const {
-        return Span<const StorageT>(span_.data(), span_.length());
+    DTSpan last(size_t count) const noexcept {
+        return subspan(count < span_.size() ? span_.size() - count : 0);
     }
 };
-
 
 }

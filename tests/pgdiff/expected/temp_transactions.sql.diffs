@@ -1,0 +1,2 @@
+# temp_transactions.sql: the units known to differ from PostgreSQL.
+101   # a serial's values after a rollback given again (a sequence's state is the snapshot's, docs/sql-sequences-design.md, S2)

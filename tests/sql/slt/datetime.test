@@ -1,0 +1,432 @@
+# Memoria's own records of R5 (docs/sql-engine-design.md, 6.5): date, time,
+# timestamp, timestamptz (UTC, the only zone), interval and bytea, with
+# PostgreSQL's input and output, comparisons, arithmetic and functions. The
+# results are PostgreSQL's (TimeZone UTC, DateStyle ISO), written by
+# tests/sql/pg-oracle.sh.
+hash-threshold 100
+
+statement ok
+CREATE TABLE ev(id integer PRIMARY KEY, d date, t time, ts timestamp, tz timestamptz, iv interval, b bytea)
+
+statement ok
+INSERT INTO ev VALUES (1, '2020-02-28', '10:20:30', '2020-01-31 23:59:59.5', '2020-01-01 10:00+03', '1 day 02:00', '\x0001ff'), (2, '2024-12-31', '00:00', '1999-12-31 00:00', '2000-06-15T12:30:00Z', '-1 mon', 'abc'), (3, NULL, NULL, NULL, NULL, NULL, NULL), (4, '1970-01-01', '23:59:59.999999', '2020-03-01 00:00:00', '2020-03-01 00:00:00-08:30', '1 year 2 mons 3 days 04:05:06.789', '\x')
+
+# ---- input and output
+query ITTTTTT nosort
+SELECT id, d, t, ts, tz, iv, b FROM ev ORDER BY id
+----
+1
+2020-02-28
+10:20:30
+2020-01-31 23:59:59.5
+2020-01-01 07:00:00+00
+1 day 02:00:00
+\x0001ff
+2
+2024-12-31
+00:00:00
+1999-12-31 00:00:00
+2000-06-15 12:30:00+00
+-1 mons
+\x616263
+3
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+4
+1970-01-01
+23:59:59.999999
+2020-03-01 00:00:00
+2020-03-01 08:30:00+00
+1 year 2 mons 3 days 04:05:06.789
+\x
+
+query TTTT nosort
+SELECT date '2020-01-02', time '1:02:03.5', timestamp '2020-01-02 03:04:05.123456', timestamptz '2020-01-02 03:04:05+0530'
+----
+2020-01-02
+01:02:03.5
+2020-01-02 03:04:05.123456
+2020-01-01 21:34:05+00
+
+query TTTT nosort
+SELECT DATE '0001-01-01 BC', '2000-01-01T10:00'::timestamp, '10:00:00.0000005'::time, CAST('2020-12-31 23:59:59.9999996' AS timestamp)
+----
+0001-01-01 BC
+2000-01-01 10:00:00
+10:00:00
+2021-01-01 00:00:00
+
+query TTTTTT nosort
+SELECT interval '1 day', interval '2 days', interval '-1 day', interval '1 day -02:00', interval '-1 year 2 mons', interval '0'
+----
+1 day
+2 days
+-1 days
+1 day -02:00:00
+-10 mons
+00:00:00
+
+query TTTTTT nosort
+SELECT interval '1.5 years', interval '1.5 months', interval '1.25 days', interval '90 minutes', interval '1 week 2 days ago', interval '@ 3 hours 4 min'
+----
+1 year 6 mons
+1 mon 15 days
+1 day 06:00:00
+01:30:00
+-9 days
+03:04:00
+
+query TTTTT nosort
+SELECT interval 'P1Y2M3DT4H5M6S', interval 'PT1.5S', interval '100:00:00', interval '-00:00:01.25', interval '10'
+----
+1 year 2 mons 3 days 04:05:06
+00:00:01.5
+100:00:00
+-00:00:01.25
+00:00:10
+
+query TTTT nosort
+SELECT 'epoch'::date, 'epoch'::timestamp, timestamp(2) '2020-01-01 10:00:00.126', interval(1) '1.26 seconds'
+----
+1970-01-01
+1970-01-01 00:00:00
+2020-01-01 10:00:00.13
+00:00:01.3
+
+statement error
+SELECT date '2020-02-30'
+
+statement error
+SELECT date 'not a date'
+
+statement error
+SELECT time '25:00'
+
+statement error
+SELECT interval 'one day'
+
+statement error
+SELECT timestamp '2020-13-01 00:00'
+
+# ---- comparisons and order
+query I nosort
+SELECT id FROM ev WHERE d < date '2021-01-01' ORDER BY d
+----
+4
+1
+
+query I nosort
+SELECT id FROM ev WHERE ts >= '2020-01-01' ORDER BY ts DESC
+----
+4
+1
+
+query BBBBBB nosort
+SELECT date '2020-01-01' = timestamp '2020-01-01 00:00', date '2020-01-02' > timestamp '2020-01-01 23:00', timestamp '2020-01-01 10:00' = timestamptz '2020-01-01 10:00+00', interval '1 mon' = interval '30 days', interval '1 day' < interval '25 hours', time '10:00' > time '09:59:59'
+----
+t
+t
+t
+t
+t
+t
+
+query TTT nosort
+SELECT min(d), max(ts), max(iv) FROM ev
+----
+1970-01-01
+2020-03-01 00:00:00
+1 year 2 mons 3 days 04:05:06.789
+
+query IT nosort
+SELECT count(DISTINCT iv), string_agg(CAST(d AS text), ',' ORDER BY d) FROM ev
+----
+3
+1970-01-01,2020-02-28,2024-12-31
+
+# ---- arithmetic
+query TTITT nosort
+SELECT date '2020-02-28' + 1, 7 + date '2020-12-30', date '2020-03-01' - date '2020-02-01', date '2020-03-01' - 1, date '2020-01-31' + interval '1 month'
+----
+2020-02-29
+2021-01-06
+29
+2020-02-29
+2020-02-29 00:00:00
+
+query TTTT nosort
+SELECT timestamp '2020-01-31 10:00' + interval '1 month', timestamp '2020-03-31 10:00' - interval '1 month 1 day', timestamp '2021-02-28' + '1 year', interval '2 hours' + timestamp '2020-01-01 23:00'
+----
+2020-02-29 10:00:00
+2020-02-28 10:00:00
+2022-02-28 00:00:00
+2020-01-02 01:00:00
+
+query TTTT nosort
+SELECT timestamp '2020-03-01 12:00' - timestamp '2020-02-28 06:30', timestamp '2020-01-01' - timestamp '2020-01-03 01:00', date '2020-01-02' - timestamp '2020-01-01 12:00', timestamptz '2020-01-01 00:00+00' - timestamptz '2019-12-31 22:00-02'
+----
+2 days 05:30:00
+-2 days -01:00:00
+12:00:00
+00:00:00
+
+query TTTTT nosort
+SELECT date '2020-01-01' + time '10:30', time '22:00' + interval '3 hours', time '01:00' - interval '2 hours', time '10:00' - time '12:30', interval '1 day 2 hours' - interval '3 hours'
+----
+2020-01-01 10:30:00
+01:00:00
+23:00:00
+-02:30:00
+1 day -01:00:00
+
+query TTTTT nosort
+SELECT interval '1 hour' * 2.5, 3 * interval '1 mon 1 day', interval '1 mon' * 1.5, interval '1 day' / 3, - interval '1 year 1 day 01:00'
+----
+02:30:00
+3 mons 3 days
+1 mon 15 days
+08:00:00
+-1 years -1 days -01:00:00
+
+query TT nosort
+SELECT ts + iv, tz - iv FROM ev ORDER BY id
+----
+2020-02-02 01:59:59.5
+2019-12-31 05:00:00+00
+1999-11-30 00:00:00
+2000-07-15 12:30:00+00
+NULL
+NULL
+2021-05-04 04:05:06.789
+2018-12-29 04:24:53.211+00
+
+statement error
+SELECT date '2020-01-01' + '1 day'
+
+statement error
+SELECT interval '1 day' / 0
+
+statement error
+SELECT date '2020-01-01' * 2
+
+# ---- extract, date_part, date_trunc
+query RRRRRR nosort
+SELECT extract(year FROM d), extract(month FROM d), extract(day FROM d), extract(dow FROM d), extract(doy FROM d), extract(epoch FROM d) FROM ev WHERE id = 1
+----
+2020.000
+2.000
+28.000
+5.000
+59.000
+1582848000.000
+
+query RRRRRR nosort
+SELECT extract(hour FROM ts), extract(minute FROM ts), extract(second FROM ts), extract(milliseconds FROM ts), extract(microseconds FROM ts), extract(epoch FROM ts) FROM ev WHERE id = 1
+----
+23.000
+59.000
+59.500
+59500.000
+59500000.000
+1580515199.500
+
+query RRRRR nosort
+SELECT extract(week FROM date '2021-01-03'), extract(isoyear FROM date '2021-01-03'), extract(isodow FROM date '2021-01-03'), extract(quarter FROM date '2021-08-01'), extract(century FROM date '2001-01-01')
+----
+53.000
+2020.000
+7.000
+3.000
+21.000
+
+query RRRRRR nosort
+SELECT extract(year FROM iv), extract(month FROM iv), extract(day FROM iv), extract(hour FROM iv), extract(second FROM iv), extract(epoch FROM iv) FROM ev WHERE id = 4
+----
+1.000
+2.000
+3.000
+4.000
+6.789
+37015506.789
+
+query RRR nosort
+SELECT extract(hour FROM time '10:20:30.5'), extract(second FROM t), extract(epoch FROM t) FROM ev WHERE id = 1
+----
+10.000
+30.000
+37230.000
+
+query RRRR nosort
+SELECT date_part('year', ts), date_part('epoch', tz), date_part('hour', d), date_part('day', iv) FROM ev WHERE id = 1
+----
+2020.000
+1577862000.000
+0.000
+1.000
+
+query TTTTT nosort
+SELECT date_trunc('month', ts), date_trunc('week', ts), date_trunc('hour', tz), date_trunc('year', d), date_trunc('day', iv) FROM ev WHERE id = 1
+----
+2020-01-01 00:00:00
+2020-01-27 00:00:00
+2020-01-01 07:00:00+00
+2020-01-01 00:00:00+00
+1 day
+
+query TTTT nosort
+SELECT date_trunc('quarter', timestamp '2020-08-17 10:00'), date_trunc('decade', timestamp '2027-01-01'), date_trunc('century', timestamp '2020-01-01'), date_trunc('second', timestamp '2020-01-01 10:00:00.75')
+----
+2020-07-01 00:00:00
+2020-01-01 00:00:00
+2001-01-01 00:00:00
+2020-01-01 10:00:00
+
+statement error
+SELECT extract(hour FROM date '2020-01-01')
+
+statement error
+SELECT extract(foo FROM timestamp '2020-01-01')
+
+statement error
+SELECT date_trunc('dow', timestamp '2020-01-01')
+
+# ---- constructors, age, justify, now
+query TTTT nosort
+SELECT make_date(2020, 2, 29), make_time(10, 20, 30.5), make_timestamp(2020, 1, 2, 3, 4, 5.25), to_timestamp(1600000000.5)
+----
+2020-02-29
+10:20:30.5
+2020-01-02 03:04:05.25
+2020-09-13 12:26:40.5+00
+
+query TTTT nosort
+SELECT age(timestamp '2020-05-17', timestamp '1990-08-01 12:00'), age(timestamp '2020-01-01', timestamp '2020-03-15'), age(date '2020-03-01', date '2020-01-31'), justify_days(interval '65 days')
+----
+29 years 9 mons 15 days 12:00:00
+-2 mons -14 days
+1 mon 1 day
+2 mons 5 days
+
+query TTT nosort
+SELECT justify_hours(interval '50 hours'), justify_interval(interval '1 mon -1 hour'), justify_interval(interval '35 days 30 hours')
+----
+2 days 02:00:00
+29 days 23:00:00
+1 mon 6 days 06:00:00
+
+query BBBB nosort
+SELECT now() = now(), current_date = CAST(now() AS date), current_timestamp >= timestamptz '2026-01-01', localtimestamp < timestamp '3000-01-01'
+----
+t
+t
+t
+t
+
+statement error
+SELECT make_date(2021, 2, 29)
+
+# ---- casts
+query TTTTTT nosort
+SELECT CAST(timestamp '2020-01-02 10:00' AS date), CAST(date '2020-01-02' AS timestamp), CAST(timestamptz '2020-01-02 23:00-02' AS date), CAST(timestamp '2020-01-02 10:20:30' AS time), CAST(time '01:30' AS interval), CAST(d AS text) FROM ev WHERE id = 1
+----
+2020-01-02
+2020-01-02 00:00:00
+2020-01-03
+10:20:30
+01:30:00
+2020-02-28
+
+query TTT nosort
+SELECT CAST(iv AS text), CAST(ts AS varchar(10)), d::timestamptz FROM ev WHERE id = 2
+----
+-1 mons
+1999-12-31
+2024-12-31 00:00:00+00
+
+statement error
+SELECT CAST(date '2020-01-01' AS integer)
+
+# ---- bytea
+query TTTTT nosort
+SELECT '\x0102ff'::bytea, 'abc'::bytea, 'a\000b'::bytea, '\x'::bytea, 'a\\b'::bytea
+----
+\x0102ff
+\x616263
+\x610062
+\x
+\x615c62
+
+query ITIT nosort
+SELECT length(b), md5(b), octet_length(b), b || '\xee'::bytea FROM ev WHERE id = 1
+----
+3
+ffbb8cd5a232b7d906904533e9609f48
+3
+\x0001ffee
+
+query TTTT nosort
+SELECT encode('abc'::bytea, 'hex'), encode('hello world, this is a long enough text to wrap the base64 output past seventy-six'::bytea, 'base64'), encode('\x00ff5c41'::bytea, 'escape'), decode('YWJj', 'base64')
+----
+616263
+aGVsbG8gd29ybGQsIHRoaXMgaXMgYSBsb25nIGVub3VnaCB0ZXh0IHRvIHdyYXAgdGhlIGJhc2U2@NCBvdXRwdXQgcGFzdCBzZXZlbnR5LXNpeA==
+\000\377\\A
+\x616263
+
+query TTI nosort
+SELECT decode('616263', 'hex'), decode('a\\000b', 'escape'), get_byte('\x0102ff'::bytea, 2)
+----
+\x616263
+\x615c30303062
+255
+
+statement error
+SELECT '\x01'::bytea < '\x02'::bytea, 'ab'::bytea > 'a'::bytea, b = '\x0001ff' FROM ev WHERE id = 1 UNION ALL SELECT true, true, false, 1
+
+query T nosort
+SELECT b FROM ev WHERE b IS NOT NULL ORDER BY b
+----
+\x
+\x0001ff
+\x616263
+
+statement error
+SELECT '\xzz'::bytea
+
+statement error
+SELECT decode('abc', 'hex')
+
+statement error
+SELECT get_byte('\x01'::bytea, 5)
+
+# ---- in tables: keys, indexes, updates
+statement ok
+CREATE TABLE days(d date PRIMARY KEY, ts timestamp, iv interval, b bytea)
+
+statement ok
+CREATE INDEX days_ts ON days(ts)
+
+statement error
+INSERT INTO days SELECT date '2020-01-01' + g, timestamp '2020-01-01' + g * interval '6 hours', g * interval '1 day', decode(to_hex(g * 17), 'hex') FROM (VALUES (0), (1), (2), (3), (4), (5)) v(g)
+
+query TTTT nosort
+SELECT d, ts, iv, b FROM days WHERE d = date '2020-01-03'
+----
+
+query T nosort
+SELECT d FROM days WHERE ts BETWEEN timestamp '2020-01-01 06:00' AND '2020-01-02' ORDER BY d
+----
+
+statement ok
+UPDATE days SET iv = iv + interval '1 hour', ts = ts + interval '1 mon' WHERE d >= '2020-01-05'
+
+query TTT nosort
+SELECT d, ts, iv FROM days WHERE d >= '2020-01-04' ORDER BY d
+----
+
+statement ok
+INSERT INTO days(d) VALUES ('2020-01-01')
+

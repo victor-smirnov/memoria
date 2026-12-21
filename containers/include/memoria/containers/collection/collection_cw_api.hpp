@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,73 +21,87 @@
 #include <memoria/containers/collection/collection_entry_impl.hpp>
 #include <memoria/containers/collection/collection_names.hpp>
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
-#include <memoria/containers/collection/collection_shuttles.hpp>
 
 #include <vector>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(collection::CtrApiWName)
+namespace collection {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrApiWPart {
+    using MyType = bt::WriteCtr<Ctx>;
+
+
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
 
 public:
-    using Types = typename Base::Types;
+    // Types: the context Ctx
 
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreeNodePtr;
-    using typename Base::Position;
-    using typename Base::BranchNodeEntry;
-    using typename Base::ShuttleTypes;
-    using typename Base::TreePathT;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using Position = typename Ctx::layout::Position;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
 
-protected:
-    using Key = typename Types::Key;
+public:
+    using Key = bt::ctr_param<Ctx, "key">;
 
-    using CtrSizeT = typename Types::CtrSizeT;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
 
     using KeyView   = typename DataTypeTraits<Key>::ViewType;
 
-    using Profile   = typename Types::Profile;
+    using Profile = typename Ctx::profile;
 
-    using CtrApiTypes = ICtrApiTypes<typename Types::ContainerTypeName, Profile>;
+    using CtrApiTypes = ICtrApiTypes<typename Ctx::name, Profile>;
 
-    using typename Base::CollectionChunkTypes;
+    using CollectionChunkTypes = typename collection::CtrApiRPart<Ctx>::CollectionChunkTypes;
 
 
 public:
 
-    using typename Base::CollectionChunkT;
-    using typename Base::ChunkSharedPtr;
+    using CollectionChunkT = typename collection::CtrApiRPart<Ctx>::CollectionChunkT;
+    using ChunkSharedPtr = typename collection::CtrApiRPart<Ctx>::ChunkSharedPtr;
 
-    using typename Base::CollectionChunkImplT;
+    using CollectionChunkImplT = typename collection::CtrApiRPart<Ctx>::CollectionChunkImplT;
 
     template <typename LeafPath>
-    using TargetType = typename Types::template TargetType<LeafPath>;
+    using TargetType = typename Ctx::layout::template TargetType<LeafPath>;
 
 
-    void remove(CtrSizeT from, CtrSizeT to)
+    void remove(this MyType& self, CtrSizeT from, CtrSizeT to)
     {
-        self().ctr_remove(from, to);
+        self.check_remove_range(from, to);
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self.ctr_remove(from, to));
+
+            return {};
+        }, 2);
     }
 
-    void remove_from(CtrSizeT from) {
-        self().ctr_remove_from(from);
+    void remove_from(this MyType& self, CtrSizeT from) {
+        self.check_remove_range(from, self.size());
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self.ctr_remove_from(from));
+
+            return {};
+        }, 2);
     }
 
-    void remove_up_to(CtrSizeT pos) {
-        self().ctr_remove_up_to(pos);
+    void remove_up_to(this MyType& self, CtrSizeT pos) {
+        self.check_remove_range(0, pos);
+        return self.ctr_mutate_freeing([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self.ctr_remove_up_to(pos));
+
+            return {};
+        }, 2);
     }
+};
 
+} // namespace collection
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(set::CtrApiWName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_PARAMS
-#undef M_TYPE
 
 }

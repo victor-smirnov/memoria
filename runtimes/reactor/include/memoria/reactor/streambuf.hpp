@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,6 +45,7 @@ class BinaryOStreamBuf<char>: public std::basic_streambuf<char> {
     UniquePtr<CharT> buffer_;
 
     IBinaryOutputStream* output_stream_{};
+    Error status_;
 
 public:
     BinaryOStreamBuf(IBinaryOutputStream* output_stream, size_t size = 1024):
@@ -54,10 +56,18 @@ public:
         Base::setp(buffer_.get(), buffer_.get() + size_);
     }
 
+    // The first write error; the stream that owns this buffer sees badbit.
+    // Writes after an error are dropped.
+    Error take_status() noexcept {
+        return std::move(status_);
+    }
+
 protected:
     int_type overflow(int_type ch)
     {
-        sync();
+        if (sync() < 0) {
+            return Traits::eof();
+        }
 
         if (ch != Traits::eof())
         {
@@ -73,8 +83,18 @@ protected:
         auto size = std::distance(Base::pbase(), Base::pptr());
         if (size > 0)
         {
-            size_t written = output_stream_->write(ptr_cast<uint8_t>(buffer_.get()), size);
-            Base::pbump(-(int32_t)written);
+            if (!status_.empty()) {
+                Base::setp(buffer_.get(), buffer_.get() + size_);
+                return -1;
+            }
+
+            auto written = output_stream_->write(ptr_cast<uint8_t>(buffer_.get()), size);
+            if (!written) {
+                status_ = std::move(written.error());
+                Base::setp(buffer_.get(), buffer_.get() + size_);
+                return -1;
+            }
+            Base::pbump(-(int32_t)*written);
         }
 
         return 0;
@@ -98,6 +118,7 @@ class BinaryIStreamBuf<char>: public std::basic_streambuf<char> {
     size_t size_;
     UniquePtr<CharT> buffer_;
     IBinaryInputStream* input_stream_{};
+    Error status_;
 
 public:
     BinaryIStreamBuf(IBinaryInputStream* input_stream, size_t size = 1024):
@@ -108,11 +129,26 @@ public:
         Base::setg(buffer_.get(), buffer_.get() + size_, buffer_.get() + size_);
     }
 
+    // The read error that ended the stream, if one did; the stream that owns
+    // this buffer sees the end of the input.
+    Error take_status() noexcept {
+        return std::move(status_);
+    }
+
 protected:
     int_type underflow()
     {
-        size_t read = input_stream_->read(ptr_cast<uint8_t>(buffer_.get()), size_);
+        if (!status_.empty()) {
+            return Traits::eof();
+        }
 
+        auto result = input_stream_->read(ptr_cast<uint8_t>(buffer_.get()), size_);
+        if (!result) {
+            status_ = std::move(result.error());
+            return Traits::eof();
+        }
+
+        size_t read = *result;
         if (read != 0)
         {
             setg(buffer_.get(), buffer_.get(), buffer_.get() + read);

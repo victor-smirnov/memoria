@@ -1,0 +1,105 @@
+-- Foreign keys' actions, FK2 (docs/sql-foreign-keys-design.md): CASCADE,
+-- SET NULL, SET DEFAULT (with column lists), chains, self-references,
+-- cycles, the children's constraints.
+CREATE TABLE p (id int PRIMARY KEY, n text);
+CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE g (id int PRIMARY KEY, cid int REFERENCES c ON DELETE SET NULL ON UPDATE CASCADE);
+CREATE TABLE h (id int, gid int DEFAULT 0 REFERENCES g ON DELETE SET DEFAULT);
+INSERT INTO p VALUES (1, 'a'), (2, 'b');
+INSERT INTO c VALUES (10, 1), (11, 1), (12, 2);
+INSERT INTO g VALUES (100, 10), (101, 11), (102, 12), (0, NULL);
+INSERT INTO h VALUES (1, 100), (2, 101), (3, 0);
+UPDATE p SET id = 5 WHERE id = 1;
+SELECT * FROM c ORDER BY id;
+UPDATE c SET id = id + 100;
+SELECT * FROM g ORDER BY id;
+DELETE FROM c WHERE id = 110;
+SELECT * FROM g ORDER BY id;
+DELETE FROM g WHERE id = 101;
+SELECT * FROM h ORDER BY id;
+DELETE FROM g WHERE id = 0;
+DELETE FROM p;
+SELECT (SELECT count(*) FROM c) AS c, (SELECT count(*) FROM g) AS g, (SELECT count(*) FROM h) AS h;
+SELECT * FROM g ORDER BY id;
+-- a self-reference, deep
+CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t ON DELETE CASCADE);
+INSERT INTO t SELECT g, CASE WHEN g = 1 THEN NULL ELSE g - 1 END FROM generate_series(1, 2000) g;
+DELETE FROM t WHERE id = 1000;
+SELECT count(*), max(id) FROM t;
+-- SET NULL (cols), NOT NULL, CHECK
+CREATE TABLE q (a int, b int, k int PRIMARY KEY, UNIQUE (a, b));
+CREATE TABLE qc (x int, y int NOT NULL, FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE SET NULL (x));
+CREATE TABLE qd (x int, y int NOT NULL, FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE SET NULL);
+CREATE TABLE qe (x int CHECK (x IS NOT NULL OR y > 5), y int, FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE SET NULL (x));
+INSERT INTO q VALUES (1, 2, 1), (3, 9, 2);
+INSERT INTO qc VALUES (1, 2);
+INSERT INTO qd VALUES (1, 2);
+INSERT INTO qe VALUES (1, 2), (3, 9);
+DELETE FROM q WHERE k = 1;
+DELETE FROM qd;
+DELETE FROM q WHERE k = 1;
+DELETE FROM qe WHERE x = 1;
+DELETE FROM q;
+SELECT * FROM qc;
+SELECT * FROM qe;
+CREATE TABLE qf (x int, y int, FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE SET NULL (z));
+CREATE TABLE qf (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE SET NULL (z));
+-- ON UPDATE CASCADE onto a child's unique key
+CREATE TABLE u (id int PRIMARY KEY);
+CREATE TABLE uc (pid int UNIQUE REFERENCES u ON UPDATE CASCADE, other int UNIQUE);
+INSERT INTO u VALUES (1), (2);
+INSERT INTO uc VALUES (1, 1), (2, 2);
+UPDATE u SET id = id + 10;
+SELECT * FROM uc ORDER BY pid;
+-- cycles
+CREATE TABLE ca (id int PRIMARY KEY, b int);
+CREATE TABLE cb (id int PRIMARY KEY, a int REFERENCES ca ON DELETE CASCADE);
+ALTER TABLE ca ADD FOREIGN KEY (b) REFERENCES cb ON DELETE CASCADE;
+INSERT INTO ca VALUES (1, NULL);
+INSERT INTO cb VALUES (1, 1);
+UPDATE ca SET b = 1;
+DELETE FROM ca;
+SELECT (SELECT count(*) FROM ca) AS a, (SELECT count(*) FROM cb) AS b;
+-- RESTRICT beside CASCADE
+CREATE TABLE r (id int PRIMARY KEY);
+CREATE TABLE rc (id int REFERENCES r ON DELETE CASCADE);
+CREATE TABLE rr (id int REFERENCES r ON DELETE RESTRICT);
+INSERT INTO r VALUES (1), (2);
+INSERT INTO rc VALUES (1), (2);
+INSERT INTO rr VALUES (2);
+DELETE FROM r;
+DELETE FROM r WHERE id = 1;
+SELECT * FROM rc;
+-- a cascade's grandchild with NO ACTION
+CREATE TABLE n1 (id int PRIMARY KEY);
+CREATE TABLE n2 (id int PRIMARY KEY, p int REFERENCES n1 ON DELETE CASCADE);
+CREATE TABLE n3 (id int, p int REFERENCES n2);
+INSERT INTO n1 VALUES (1);
+INSERT INTO n2 VALUES (1, 1);
+INSERT INTO n3 VALUES (1, 1);
+DELETE FROM n1;
+DELETE FROM n3;
+DELETE FROM n1;
+SELECT conname, confdeltype, confupdtype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY 1;
+SELECT constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints ORDER BY 1;
+-- an error two cascades deep: both statements in CONTEXT
+CREATE TABLE d1 (id int PRIMARY KEY);
+CREATE TABLE d2 (id int PRIMARY KEY, p int REFERENCES d1 ON DELETE CASCADE);
+CREATE TABLE d3 (id int, p int NOT NULL REFERENCES d2 ON DELETE SET NULL);
+INSERT INTO d1 VALUES (1);
+INSERT INTO d2 VALUES (7, 1);
+INSERT INTO d3 VALUES (1, 7);
+DELETE FROM d1;
+-- ON UPDATE CASCADE within a table, and into a column of another type
+CREATE TABLE s (id int PRIMARY KEY, up int REFERENCES s ON UPDATE CASCADE);
+INSERT INTO s VALUES (1, NULL), (2, 1), (3, 1);
+UPDATE s SET id = 10 WHERE id = 1;
+SELECT * FROM s ORDER BY id;
+CREATE TABLE sb (v bigint REFERENCES s ON UPDATE CASCADE ON DELETE CASCADE);
+INSERT INTO sb VALUES (10), (2);
+UPDATE s SET id = id * 100 WHERE id IN (10, 2);
+SELECT * FROM sb ORDER BY v;
+SELECT * FROM s ORDER BY id;
+DELETE FROM s WHERE id = 1000;
+SELECT * FROM s ORDER BY id;
+SELECT * FROM sb ORDER BY v;

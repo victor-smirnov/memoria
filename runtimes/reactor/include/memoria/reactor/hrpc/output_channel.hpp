@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +18,8 @@
 
 #include <memoria/hrpc/hrpc_impl_output_channel.hpp>
 
-#include <boost/fiber/condition_variable.hpp>
-#include <boost/fiber/fiber.hpp>
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 
 namespace memoria::reactor::hrpc {
@@ -29,26 +30,28 @@ class ReactorHRPCOutputChannel final: public st::HRPCOutputChannelImpl {
 
     using Base = st::HRPCOutputChannelImpl;
 
-    boost::fibers::mutex mutex_;
-    boost::fibers::condition_variable flow_control_;
+    fibers::mutex mutex_;
+    fibers::condition_variable flow_control_;
 
 public:
     ReactorHRPCOutputChannel(
         const st::SessionImplPtr& session,
         CallID call_id, ChannelCode code,
-        uint64_t batch_size_limit, bool call_side
+        bool call_side
     ):
-        Base(session, call_id, code, batch_size_limit, call_side)
+        Base(session, call_id, code, call_side)
     {}
 
-    void wait_for_lease() {
-        std::unique_lock<boost::fibers::mutex> lock(mutex_);
+    // Waits while the window is used up and the channel is open. A credit
+    // or a close wakes it.
+    void wait_for_lease() override {
+        std::unique_lock<fibers::mutex> lock(mutex_);
         flow_control_.wait(lock, [&](){
-            return batch_size_ >= batch_size_limit_;
+            return !window_closed() || closed_;
         });
     }
 
-    void notify_lease_ready() {
+    void notify_lease_ready() override {
         flow_control_.notify_all();
     }
 };

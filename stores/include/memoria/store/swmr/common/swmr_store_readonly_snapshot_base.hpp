@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,11 +43,17 @@ public:
             ReferenceCounterDelegate<Profile>* refcounter_delegate
     )  :
         Base(store, snapshot_descriptor, refcounter_delegate)
-    {}
+    {
+        snapshot_descriptor_->ref();
+    }
+
+    virtual ~SWMRStoreReadOnlySnapshotBase() noexcept {
+        snapshot_descriptor_->unref();
+    }
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl,
+            const TypeSignature& decl,
             const CtrID& ctr_id
     ){
         return this->create_ctr_instance(decl, ctr_id);
@@ -58,6 +65,14 @@ public:
 
     bool is_system_snapshot()  {
         return snapshot_descriptor_->is_system_snapshot();
+    }
+
+    uint64_t sequence_id() {
+        return uint64_t(snapshot_descriptor_->sequence_id());
+    }
+
+    uint64_t superblock_position() {
+        return snapshot_descriptor_->superblock_ptr();
     }
 
     void start_no_reentry(const CtrID& ctr_id) {}

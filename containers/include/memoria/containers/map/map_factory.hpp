@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
 #include <memoria/containers/map/container/map_cr_api.hpp>
@@ -21,12 +21,9 @@
 #include <memoria/containers/map/map_names.hpp>
 #include <memoria/containers/map/map_tools.hpp>
 
-
-#include <memoria/prototypes/bt_ss/btss_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 
 #include <memoria/core/packed/packed.hpp>
-
-
 
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/string_codec.hpp>
@@ -40,52 +37,19 @@
 
 #include <tuple>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-template <
-    typename Profile,
-    typename Key_,
-    typename Value_
->
-struct BTTypes<Profile, Map<Key_, Value_>>:
-        public BTTypes<Profile, BTSingleStream>,
-        public ICtrApiTypes<Map<Key_, Value_>, Profile>
-{
-    using Base = BTTypes<Profile, BTSingleStream>;
-
-    using Key = Key_;
-    using Value = Value_;
-
-    using CommonContainerPartsList = MergeLists<
-                typename Base::CommonContainerPartsList,
-                map::CtrRApiName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-                typename Base::RWCommonContainerPartsList,
-                map::CtrWApiName
-    >;
-
-    using LeafKeyStruct = typename map::MapKeyStructTF<Key_>::Type;
-
-    using LeafValueStruct = typename map::MapValueStructTF<Value_>::Type;
-
-    using StreamDescriptors = TL<
-            bt::StreamTF<
-                TL<
-                    TL<StreamSize>,
-                    TL<LeafKeyStruct>,
-                    TL<LeafValueStruct>
-                >,
-                map::MapBranchStructTF
-            >
-    >;
-
-};
-
-
-template <typename Profile, typename Key, typename Value, typename T>
-class CtrTF<Profile, Map<Key, Value>, T>: public CtrTF<Profile, BTSingleStream, T> {
-};
+template <typename Key, typename Value>
+constexpr ContainerSpec ctr_spec<Map<Key, Value>> = SpecBuilder(^^Map<Key, Value>)
+    .param("key", ^^Key)
+    .param("value", ^^Value)
+    .stream(^^map::MapBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^typename map::MapKeyStructTF<Key>::Type})
+        .group({^^typename map::MapValueStructTF<Value>::Type})
+    .parts({^^map::CtrRApiPart, ^^map::CtrWApiPart})
+    .api(^^map::ReadApi, ^^map::WriteApi)
+    .build();
 
 }
+

@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +17,12 @@
 
 #pragma once
 
+#include <concepts>
+
 #include <memoria/core/types.hpp>
 #include <memoria/core/linked/common/linked_hash.hpp>
 
 #include <memoria/core/memory/shared_ptr.hpp>
-
-#include <boost/utility/string_view.hpp>
 
 #include <unicode/ustring.h>
 #include "u_string_capi.hpp"
@@ -51,8 +52,8 @@ inline bool is_unicode_space_u8(char codeunit)
 
 class U8String;
 
-class U8StringView: public boost::string_view {
-    using Base = boost::string_view;
+class U8StringView: public std::string_view {
+    using Base = std::string_view;
 
 public:
     constexpr U8StringView() noexcept: Base() {}
@@ -65,6 +66,7 @@ public:
     {}
 
     constexpr U8StringView(const U8StringView& other) noexcept = default;
+    constexpr U8StringView& operator=(const U8StringView& other) noexcept = default;
 
     template< class It, class End >
     constexpr U8StringView( It first, End last ) noexcept:
@@ -75,23 +77,19 @@ public:
         Base(str.data(), str.size())
     {}
 
-    constexpr U8StringView(boost::string_view view) noexcept:
-        Base(view.data(), view.size())
+    // Of a std::string_view itself, not of what converts to one: a class
+    // derived from U8StringView (HeldView<Varchar>) converts to both, and
+    // its copy would be ambiguous.
+    template <std::same_as<std::string_view> SV>
+    constexpr U8StringView(SV view) noexcept:
+        Base(view)
     {}
 
-    constexpr U8StringView(std::string_view view) noexcept:
-        Base(view.data(), view.size())
-    {}
-
-    operator std::string_view() const noexcept {
-        return std::string_view(data(), size());
+    // boost::string_view had to_string(); callers still use it.
+    std::string to_string() const {
+        return std::string(data(), size());
     }
 };
-
-
-
-
-
 
 class U8String {
 public:
@@ -309,11 +307,11 @@ public:
         return content_.find_last_of(str, pos, count);
     }
 
-    size_t find_last_of(const char* str, size_t pos = 0) const {
+    size_t find_last_of(const char* str, size_t pos = NPOS) const {
         return content_.find_last_of(str, pos);
     }
 
-    size_t find_last_of(char codeunit, size_t pos = 0) const {
+    size_t find_last_of(char codeunit, size_t pos = NPOS) const {
         return content_.find_last_of(codeunit, pos);
     }
 
@@ -326,11 +324,11 @@ public:
         return content_.find_last_not_of(str, pos, count);
     }
 
-    size_t find_last_not_of(const char* str, size_t pos = 0) const {
+    size_t find_last_not_of(const char* str, size_t pos = NPOS) const {
         return content_.find_last_not_of(str, pos);
     }
 
-    size_t find_last_not_of(char codeunit, size_t pos = 0) const {
+    size_t find_last_not_of(char codeunit, size_t pos = NPOS) const {
         return content_.find_last_not_of(codeunit, pos);
     }
 
@@ -386,7 +384,9 @@ public:
             --end_idx;
         }
 
-        if (end_idx < length - 1){
+        // Signed (M-R15: -1 compared as SIZE_MAX, and an all-whitespace
+        // string stayed).
+        if (end_idx + 1 < static_cast<int64_t>(length)) {
             content_.erase(end_idx + 1);
         }
 
@@ -415,7 +415,7 @@ public:
     }
 
 
-    size_t rfind(const U8String& other, size_t pos = 0) const
+    size_t rfind(const U8String& other, size_t pos = NPOS) const
     {
         return content_.rfind(other.content_, pos);
     }
@@ -425,12 +425,12 @@ public:
         return content_.rfind(other, pos, count);
     }
 
-    size_t rfind(const CharT* other, size_t pos = 0) const
+    size_t rfind(const CharT* other, size_t pos = NPOS) const
     {
         return content_.rfind(other, pos);
     }
 
-    size_t rfind(CharT codeunit, size_t pos = 0) const
+    size_t rfind(CharT codeunit, size_t pos = NPOS) const
     {
         return content_.rfind(codeunit, pos);
     }
@@ -454,7 +454,7 @@ public:
     bool starts_with(const char* str) const
     {
         size_t str_length = std::char_traits<char>::length(str);
-        if (size() <= str_length)
+        if (size() >= str_length)
         {
             for (size_t c = 0; c < str_length; c++) {
                 if (content_[c] != str[c]) {
@@ -471,7 +471,7 @@ public:
 
     bool starts_with(const U8String& str) const
     {
-        if (size() <= str.size())
+        if (size() >= str.size())
         {
             for (size_t c = 0; c < str.size(); c++) {
                 if (content_[c] != str.content_[c]) {
@@ -488,7 +488,7 @@ public:
 
     bool ends_with(const U8String& str) const
     {
-        if (size() <= str.size())
+        if (size() >= str.size())
         {
             size_t offset = size() - str.size();
             for (size_t c = 0; c < str.size(); c++) {
@@ -507,7 +507,7 @@ public:
     bool ends_with(const char* str) const
     {
         size_t str_length = std::char_traits<char>::length(str);
-        if (size() <= str_length)
+        if (size() >= str_length)
         {
             size_t offset = size() - str_length;
             for (size_t c = 0; c < str_length; c++) {
@@ -586,10 +586,19 @@ inline void swap(memoria::U8String& one, memoria::U8String& two) noexcept {
 
 namespace std {
 
+// As std::string and std::string_view: equal strings of any of the four
+// types hash alike.
 template <>
 struct hash<memoria::U8String> {
     size_t operator()(const memoria::U8String& str) const noexcept {
-        return hash<std::string>()(str.to_std_string());
+        return hash<std::string_view>()(std::string_view(str.data(), str.size()));
+    }
+};
+
+template <>
+struct hash<memoria::U8StringView> {
+    size_t operator()(const memoria::U8StringView& str) const noexcept {
+        return hash<std::string_view>()(str);
     }
 };
 

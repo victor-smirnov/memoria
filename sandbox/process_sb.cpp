@@ -1,4 +1,5 @@
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,31 +13,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <memoria/asio/reactor.hpp>
-#include <memoria/asio/round_robin.hpp>
+#include <memoria/reactor/application.hpp>
 #include <memoria/tests/runner/process.hpp>
 #include <memoria/core/strings/format.hpp>
 
-#include <memoria/core/strings/u8_string_view.hpp>
-
-#include <boost/fiber/all.hpp>
+#include <memoria/core/strings/u8_string.hpp>
 
 #include <memory>
 
 using namespace memoria;
-using namespace memoria::asio;
 
-int main(int argc, const char** argv)
+int main(int argc, char** argv)
 {
-    IOContextPtr io_ctx = std::make_shared<IOContext>();
-    set_io_context(io_ctx);
+    return reactor::Application::run(argc, argv, []() -> int {
+        reactor::ShutdownOnScopeExit shutdown;
 
-    boost::fibers::use_scheduling_algorithm< memoria::asio::round_robin>(io_ctx);
-    int result = 0;
-
-    boost::fibers::fiber([&]{
         std::vector<U8String> args;
-        //args.push_back("1");
 
         auto proc = std::make_shared<memoria::tests::Process>("/usr/bin/ls", args);
 
@@ -46,10 +38,6 @@ int main(int argc, const char** argv)
 
         proc->run();
 
-        io_context().stop();
-    }).detach();
-
-    io_ctx->run();
-
-    return result;
+        return 0;
+    });
 }

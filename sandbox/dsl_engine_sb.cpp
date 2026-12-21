@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,6 @@
 #include <memoria/memoria_core.hpp>
 
 #include <memoria/dsl/code/method.hpp>
-#include <memoria/core/hermes/hermes.hpp>
 
 using namespace memoria;
 

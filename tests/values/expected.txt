@@ -1,0 +1,32 @@
+# V4: the differences known (docs/sql-testing-plan.md, findings F46-F56): "CLIENT KEY  -- finding".
+# tests/values/run.py fails on a difference not listed here, and on a line listed that is now the same.
+python-package #131 json back  -- F85 Python package: a dict is passed as json (psycopg needs Json())
+python-package #132 jsonb back  -- F85 Python package: a dict is passed as json (psycopg needs Json())
+java-package #100 interval out  -- F56 Java package: interval as String
+java-package #101 interval out  -- F56 Java package: interval as String
+java-package #102 interval out  -- F56 Java package: interval as String
+java-package #103 interval out  -- F56 Java package: interval as String
+java-package #104 interval out  -- F56 Java package: interval as String
+java-package #105 interval out  -- F56 Java package: interval as String
+java-package #106 interval out  -- F56 Java package: interval as String
+java-package #107 interval out  -- F56 Java package: interval as String
+java-package #108 interval out  -- F56 Java package: interval as String
+java-package #109 interval out  -- F56 Java package: interval as String
+java-package #109 interval back  -- F56 Java package: interval as String
+java-package #129 interval[] out  -- F56 Java package: interval as String
+java-package #130 uuid out  -- F56 Java package: uuid, json, jsonb as String
+java-package #131 json out  -- F56 Java package: uuid, json, jsonb as String
+java-package #132 jsonb out  -- F56 Java package: uuid, json, jsonb as String
+java-package jsonb jdbc  -- F56 Java package: uuid, json, jsonb as String
+java-package #133 tsvector out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #134 tsvector out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #135 tsquery out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #136 tsquery out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #137 tsvector[] out  -- F56 Java package: tsvector, tsquery as String (pgjdbc's PGobject)
+java-package #138 bit(4) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #139 bit varying(10) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #140 bit varying(10) out  -- PB3 Java package: bit, bit varying as String (pgjdbc's PGobject)
+java-package #141 bit(3)[] out  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package #141 bit(3)[] str  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package bit(3)[] jdbc  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)
+java-package #141 bit(3)[] back  -- PB3 Java package: bit[] read (pgjdbc's getArray of bit fails, 42846)

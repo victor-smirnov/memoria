@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,6 +33,17 @@ void ICtrApi<Multimap<Key, Value>, Profile>::init_profile_metadata()
 {
     SharedCtr<
             Multimap<Key, Value>,
+            ProfileStoreType<ImplProfile>,
+            ImplProfile
+    >::init_profile_metadata();
+}
+
+template <typename Value, typename Profile>
+template <typename ImplProfile>
+void ICtrApi<Multimap<RowId, Value>, Profile>::init_profile_metadata()
+{
+    SharedCtr<
+            Multimap<RowId, Value>,
             ProfileStoreType<ImplProfile>,
             ImplProfile
     >::init_profile_metadata();

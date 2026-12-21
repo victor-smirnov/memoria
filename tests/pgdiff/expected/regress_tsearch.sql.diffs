@@ -1,0 +1,12 @@
+# regress_tsearch.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, FTS2).
+37    # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+64    # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+97    # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+125   # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+155   # ALTER COLUMN SET STORAGE: not supported (no TOAST)
+156   # CREATE INDEX ... INCLUDE: not supported
+166   # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+191   # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+193   # EXPLAIN: the engine's plan's form (FTS4's GIN read)
+374   # EXPLAIN: the engine's plan's form
+375   # EXPLAIN: the engine's plan's form

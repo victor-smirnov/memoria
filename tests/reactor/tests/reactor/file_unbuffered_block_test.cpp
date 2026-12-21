@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -57,7 +58,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
     auto wd = state.working_directory_;
     wd.append("file.bin");
 
-    DMAFile file = open_dma_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE);
+    DMAFile file = assert_ok(open_dma_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE));
 
     auto buffer = allocate_dma_buffer(state.buffer_size);
 
@@ -74,7 +75,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
             buffer.get()[c] = stream_state++;
         }
 
-        size_t written = file.write(buffer.get(), pos, write_size);
+        size_t written = assert_ok(file.write(buffer.get(), pos, write_size));
         total_written += written;
     }
 
@@ -91,7 +92,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
 
         uint8_t read_stream_state = chunk_pos % 256;
 
-        size_t read = file.read(buffer.get(), chunk_pos, chunk_size);
+        size_t read = assert_ok(file.read(buffer.get(), chunk_pos, chunk_size));
         assert_equals(read, chunk_size);
 
         for (size_t c = 0; c < read; c++)
@@ -116,7 +117,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
             buffer.get()[c] = write_stream_state++;
         }
 
-        size_t written = file.write(buffer.get(), chunk_pos, chunk_size);
+        size_t written = assert_ok(file.write(buffer.get(), chunk_pos, chunk_size));
         assert_equals(written, chunk_size);
     }
 
@@ -131,7 +132,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
 
         uint8_t read_stream_state = (chunk_pos - total_written + 1) % 256;
 
-        size_t read = file.read(buffer.get(), chunk_pos, chunk_size);
+        size_t read = assert_ok(file.read(buffer.get(), chunk_pos, chunk_size));
         assert_equals(read, chunk_size);
 
         for (size_t c = 0; c < read; c++)
@@ -141,7 +142,7 @@ auto file_unbuffered_block_test = register_test_in_suite<FnTest<FileUnbufferedBl
         }
     }
 
-    file.close();
+    assert_ok(file.close());
 });
 
 

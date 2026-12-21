@@ -1,0 +1,2 @@
+# regress_export_snapshot.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md 8, X2).
+49    # pg_proc: the built-in functions are not its rows (none of them, pg_backend_pid's neither) - D

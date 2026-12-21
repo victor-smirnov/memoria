@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,6 +24,8 @@ namespace memoria {
 
 namespace detail {
 
+// The shared part of a SharedSBPtr: a reference count, then release() (a
+// cache-backed one unpins its block, swmr/common/block_swmr_store_base.hpp).
 class SBPtrSharedBase {
     int32_t references_{};
 public:
@@ -87,7 +90,9 @@ public:
     SharedSBPtr(const SharedSBPtr& other) :
         block_ptr_(other.block_ptr_), shared_(other.shared_)
     {
-        shared_->ref();
+        if (shared_) {
+            shared_->ref();
+        }
     }
 
     SharedSBPtr(SharedSBPtr&& other) :
@@ -109,7 +114,9 @@ public:
         block_ptr_ = other.block_ptr_;
         shared_ = other.shared_;
 
-        shared_->ref();
+        if (shared_) {
+            shared_->ref();
+        }
 
         if (old_shared) {
             old_shared->unref();
@@ -127,8 +134,6 @@ public:
             block_ptr_ = other.block_ptr_;
             shared_ = other.shared_;
             other.shared_ = nullptr;
-
-            shared_->ref();
 
             if (old_shared) {
                 old_shared->unref();
@@ -150,6 +155,8 @@ public:
         if (shared_)
         {
             shared_->unref();
+            shared_ = nullptr;
+            block_ptr_ = nullptr;
         }
     }
 

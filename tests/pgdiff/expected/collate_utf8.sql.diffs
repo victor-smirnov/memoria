@@ -1,0 +1,1 @@
+# collate_utf8.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G15): none.

@@ -1,0 +1,165 @@
+-- Series 13 H-R10 (docs/pg-gaps-cluster-review.md): G15 collations as an attacker:
+-- derivation through every expression form, nondeterministic collations in every
+-- operator that compares, case mappings, DDL and the catalog.
+
+-- derivation
+SELECT 'a' COLLATE "C" < 'B' COLLATE "C", 'a' COLLATE "en-x-icu" < 'B';
+SELECT 'a' COLLATE "C" < 'B' COLLATE "en-x-icu";
+SELECT ('a' COLLATE "C" || 'x') < 'B' COLLATE "en-x-icu";
+SELECT COALESCE('a' COLLATE "C", 'b') < 'B';
+SELECT GREATEST('a' COLLATE "C", 'B'), LEAST('a' COLLATE "en-x-icu", 'B');
+SELECT GREATEST('a' COLLATE "C", 'B' COLLATE "POSIX");
+SELECT CASE WHEN true THEN 'a' COLLATE "C" ELSE 'B' COLLATE "POSIX" END;
+SELECT CASE 'a' COLLATE "C" WHEN 'A' COLLATE "POSIX" THEN 1 END;
+SELECT ARRAY['a' COLLATE "C", 'B'] < ARRAY['B'];
+SELECT ARRAY['a' COLLATE "C", 'B' COLLATE "POSIX"];
+SELECT collation for ('a' COLLATE "C"), collation for ('a'), collation for (1), collation for ('a'::name);
+SELECT collation for (substr('abc' COLLATE "C", 1, 2)), collation for (upper('x' COLLATE "POSIX")), collation for ('a' COLLATE "C" || 'b');
+SELECT collation for (ROW('a' COLLATE "C")::text);
+SELECT 'a' COLLATE nosuch;
+SELECT 1 COLLATE "C";
+SELECT 'a'::name COLLATE "C", 'a'::varchar COLLATE "en-x-icu" < 'B';
+SELECT ('a' COLLATE "C") COLLATE "POSIX";
+SELECT 'a' COLLATE "C" IN ('B' COLLATE "POSIX");
+SELECT 'a' COLLATE "C" = ANY (ARRAY['B' COLLATE "POSIX"]);
+SELECT 'a' COLLATE "C" LIKE 'A' COLLATE "POSIX";
+SELECT 'b' COLLATE "C" BETWEEN 'A' AND 'c' COLLATE "C";
+SELECT 'b' BETWEEN 'A' COLLATE "C" AND 'c' COLLATE "POSIX";
+SELECT max(x COLLATE "C"), max(x COLLATE "en-x-icu") FROM (VALUES ('a'), ('B'), ('_'), ('Z')) s(x);
+SELECT string_agg(x, ',' ORDER BY x COLLATE "C"), string_agg(x, ',' ORDER BY x COLLATE "en-x-icu") FROM (VALUES ('a'), ('B'), ('_'), ('Z'), ('ä')) s(x);
+SELECT x FROM (VALUES ('a'), ('B'), ('ä'), ('A'), ('b')) s(x) ORDER BY x COLLATE "C";
+SELECT x FROM (VALUES ('a'), ('B'), ('ä'), ('A'), ('b')) s(x) ORDER BY x COLLATE "en-x-icu";
+SELECT x FROM (VALUES ('a'), ('B'), ('ä'), ('A'), ('b')) s(x) ORDER BY x COLLATE "C" DESC, x COLLATE "en-x-icu";
+SELECT x FROM (VALUES ('10'), ('9'), ('1')) s(x) ORDER BY x COLLATE "en-u-kn-true-x-icu";
+
+-- set operations and subqueries
+SELECT 'a' COLLATE "C" UNION SELECT 'B' COLLATE "POSIX";
+SELECT 'a' COLLATE "C" UNION ALL SELECT 'B' COLLATE "POSIX";
+SELECT x FROM (SELECT 'a' COLLATE "C" UNION ALL SELECT 'B' COLLATE "POSIX") s(x) ORDER BY x;
+SELECT x FROM (SELECT 'a' COLLATE "C" AS x UNION SELECT 'B') s ORDER BY x;
+SELECT * FROM (VALUES ('a' COLLATE "C"), ('B' COLLATE "POSIX")) v(x);
+SELECT x < 'B' FROM (SELECT 'a' COLLATE "C") s(x);
+SELECT (SELECT 'a' COLLATE "C") < 'B' COLLATE "POSIX";
+WITH c AS (SELECT 'a' COLLATE "C" AS x) SELECT x < 'B' COLLATE "en-x-icu" FROM c;
+
+-- nondeterministic collations
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE COLLATION ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false);
+SELECT 'abc' = 'ABC' COLLATE ci, 'abc' = 'ÄBC' COLLATE ci, 'abc' = 'ÄBC' COLLATE ai, 'abc' < 'ABD' COLLATE ci;
+SELECT 'a' COLLATE ci = 'A' COLLATE ai;
+CREATE TABLE nd (id int, x text COLLATE ci, y text COLLATE ai);
+INSERT INTO nd VALUES (1, 'apple', 'éte'), (2, 'Apple', 'ete'), (3, 'APPLE', 'ÉTÉ'), (4, 'banana', 'été'), (5, NULL, NULL), (6, 'BANANA', 'Ete');
+SELECT x, count(*) FROM nd GROUP BY x ORDER BY x;
+SELECT y, count(*) FROM nd GROUP BY y ORDER BY y;
+SELECT count(DISTINCT x), count(DISTINCT y), count(DISTINCT x COLLATE "C") FROM nd;
+SELECT DISTINCT ON (x) x, id FROM nd ORDER BY x, id;
+SELECT id FROM nd WHERE x = 'APPLE' ORDER BY id;
+SELECT id FROM nd WHERE x IN ('apple', 'banana') ORDER BY id;
+SELECT id FROM nd WHERE x IN (SELECT 'BANANA') ORDER BY id;
+SELECT id FROM nd WHERE x NOT IN ('apple') ORDER BY id;
+SELECT id FROM nd WHERE x = ANY (ARRAY['APPLE']) ORDER BY id;
+SELECT id FROM nd WHERE x <> 'apple' ORDER BY id;
+SELECT a.id, b.id FROM nd a JOIN nd b ON a.x = b.x AND a.id < b.id ORDER BY 1, 2;
+SELECT a.id, b.id FROM nd a JOIN nd b USING (x) WHERE a.id < b.id ORDER BY 1, 2;
+SELECT x FROM nd UNION SELECT 'Banana' ORDER BY 1;
+SELECT x FROM nd INTERSECT SELECT 'aPPLE';
+SELECT x FROM nd EXCEPT SELECT 'APPLE' ORDER BY 1;
+SELECT id, x, rank() OVER (PARTITION BY x ORDER BY id), dense_rank() OVER (ORDER BY x) FROM nd ORDER BY id;
+SELECT id FROM nd WHERE x LIKE 'app%' ORDER BY id;
+SELECT id FROM nd WHERE x LIKE 'A_PLE' ORDER BY id;
+SELECT id FROM nd WHERE x LIKE '%PL%' ORDER BY id;
+SELECT id FROM nd WHERE y LIKE 'e%' ORDER BY id;
+SELECT id FROM nd WHERE x ILIKE 'app%';
+SELECT id FROM nd WHERE x ~ 'app';
+SELECT id FROM nd WHERE x SIMILAR TO 'app%';
+SELECT strpos(x, 'PL'), replace(x, 'P', '-'), split_part(x, 'P', 2) FROM nd WHERE id = 1;
+SELECT starts_with(x, 'A') FROM nd WHERE id = 1;
+SELECT x = 'apple' COLLATE "C" FROM nd WHERE id = 2;
+SELECT min(x), max(x), min(y), max(y) FROM nd;
+SELECT array_agg(DISTINCT x ORDER BY x) FROM nd;
+SELECT ARRAY['a', 'B'] COLLATE ci = ARRAY['A', 'b'];
+SELECT ROW('a' COLLATE ci) = ROW('A');
+SELECT x, y FROM nd WHERE (x, y) = ('APPLE', 'ETE') ORDER BY id;
+SELECT id FROM nd WHERE x = 'apple' OR x = 'APPLE' ORDER BY id;
+SELECT 'ß' = 'ss' COLLATE ci, 'ß' = 'SS' COLLATE ai, 'ǆ' = 'DŽ' COLLATE ci;
+SELECT '' = ' ' COLLATE ci, 'a b' = 'ab' COLLATE ai;
+CREATE TABLE ndk (x text COLLATE ci PRIMARY KEY);
+CREATE TABLE ndk (x text COLLATE ci);
+CREATE UNIQUE INDEX ON ndk (x);
+CREATE INDEX ndk_x ON ndk (x);
+INSERT INTO ndk VALUES ('a'), ('A');
+SELECT count(*) FROM ndk WHERE x = 'a';
+CREATE TABLE ndref (x text COLLATE "C" REFERENCES ndk (x));
+DROP TABLE ndk;
+
+-- case mappings and classes
+SELECT upper('ǆ' COLLATE "C"), upper('ǆ' COLLATE "en-x-icu"), initcap('ǆa' COLLATE "en-x-icu"), lower('İ' COLLATE "en-x-icu");
+SELECT upper('i' COLLATE "tr-x-icu"), lower('I' COLLATE "tr-x-icu"), upper('i' COLLATE "en-x-icu");
+SELECT upper('ß' COLLATE "en-x-icu"), upper('ß' COLLATE "C"), lower('Σ' COLLATE "C"), lower('ΑΣ' COLLATE "en-x-icu");
+SELECT 'ä' ~ '[[:alpha:]]' COLLATE "C", 'ä' ~ '[[:alpha:]]' COLLATE "en-x-icu", 'Ä' ~* 'ä' COLLATE "en-x-icu", 'Ä' ~* 'ä' COLLATE "C";
+SELECT 'ä' ILIKE 'Ä' COLLATE "C", 'ä' ILIKE 'Ä' COLLATE "en-x-icu";
+SELECT upper('ä' COLLATE "pg_c_utf8"), lower('Ä' COLLATE "pg_c_utf8"), 'ä' < 'b' COLLATE "pg_c_utf8";
+SELECT 'a' < 'B' COLLATE "ucs_basic", 'a' < 'B' COLLATE "unicode";
+
+-- DDL and catalog
+CREATE TABLE cc (a text COLLATE "C", b varchar(5) COLLATE "en-x-icu", c text);
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'cc'::regclass AND attnum > 0 ORDER BY attnum;
+INSERT INTO cc VALUES ('a', 'a', 'a'), ('B', 'B', 'B'), ('_', '_', '_');
+SELECT a FROM cc ORDER BY a;
+SELECT b FROM cc ORDER BY b;
+SELECT a < b FROM cc;
+SELECT a < b COLLATE "C" FROM cc ORDER BY 1;
+CREATE TABLE cc2 AS SELECT a, b, a || b AS ab FROM cc;
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'cc2'::regclass AND attnum > 0 ORDER BY attnum;
+CREATE VIEW ccv AS SELECT a, b FROM cc;
+SELECT a FROM ccv ORDER BY a;
+ALTER TABLE cc ALTER COLUMN c TYPE text COLLATE "C";
+SELECT c FROM cc ORDER BY c;
+ALTER TABLE cc ALTER COLUMN a TYPE int COLLATE "C";
+ALTER TABLE cc ADD COLUMN d int COLLATE "C";
+CREATE DOMAIN cdom AS text COLLATE "C";
+CREATE TABLE cd (x cdom, y cdom COLLATE "en-x-icu");
+INSERT INTO cd VALUES ('a', 'a'), ('B', 'B');
+SELECT x FROM cd ORDER BY x;
+SELECT y FROM cd ORDER BY y;
+SELECT x < y FROM cd;
+CREATE COLLATION mycoll FROM "C";
+CREATE COLLATION mycoll FROM "C";
+CREATE COLLATION IF NOT EXISTS mycoll FROM "C";
+CREATE COLLATION bad1 (provider = icu);
+CREATE COLLATION bad2 (provider = nosuch, locale = 'en');
+CREATE COLLATION bad3 (locale = 'en', lc_collate = 'en');
+CREATE COLLATION bad4 (provider = libc, locale = 'C', deterministic = false);
+CREATE COLLATION bad5 (provider = icu, locale = 'en', nosuch = 1);
+CREATE COLLATION bad6 FROM nosuch;
+CREATE COLLATION "default" FROM "C";
+SELECT collname, collprovider, collisdeterministic FROM pg_collation WHERE collname IN ('mycoll', 'ci', 'ai', 'C', 'POSIX', 'ucs_basic', 'unicode', 'pg_c_utf8', 'default') ORDER BY collname;
+ALTER COLLATION mycoll RENAME TO mycoll2;
+ALTER COLLATION nosuch RENAME TO x;
+SELECT 'a' COLLATE mycoll2 < 'B';
+DROP COLLATION mycoll2;
+DROP COLLATION mycoll2;
+DROP COLLATION IF EXISTS mycoll2;
+DROP COLLATION ci;
+DROP TABLE nd;
+DROP COLLATION ci;
+DROP COLLATION "C";
+DROP TABLE cc, cc2, cd CASCADE;
+DROP DOMAIN cdom;
+DROP COLLATION ai;
+SELECT 'a' COLLATE ci;
+
+-- in functions and PL/pgSQL
+CREATE FUNCTION lt(a text, b text) RETURNS bool LANGUAGE sql AS 'SELECT a < b';
+SELECT lt('a' COLLATE "C", 'B'), lt('a', 'B' COLLATE "en-x-icu"), lt('a' COLLATE "C", 'B' COLLATE "POSIX");
+CREATE FUNCTION plt(a text, b text) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RETURN a < b; END $$;
+SELECT plt('a' COLLATE "C", 'B'), plt('a', 'B');
+CREATE FUNCTION plc(a text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v text COLLATE "C" := a; BEGIN RETURN v < 'B'; END $$;
+SELECT plc('a');
+DROP FUNCTION lt, plt, plc;
+SELECT x FROM unnest(ARRAY['b', 'A', 'a'] COLLATE "C") x ORDER BY x;
+SELECT array_sort(ARRAY['b', 'A', 'a'] COLLATE "C"), array_sort(ARRAY['b', 'A', 'a'] COLLATE "en-x-icu");
+SELECT 'a' COLLATE "C" = 'a' COLLATE "en-x-icu";
+SELECT 'a' COLLATE "C" || 'b' COLLATE "en-x-icu";
+SELECT length('a' COLLATE "C" || 'b' COLLATE "en-x-icu");
+SELECT ('a' COLLATE "C" || 'b' COLLATE "en-x-icu") < 'c';

@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +17,14 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
+
 #include <memoria/core/tools/id.hpp>
 #include <memoria/core/tools/dump.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/tools/uid_64.hpp>
 #include <memoria/core/tools/uid_256.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 
 #include <memoria/core/integer/integer.hpp>
@@ -32,6 +35,7 @@
 #include <memoria/core/memory/memory.hpp>
 
 #include <memoria/profiles/common/common.hpp>
+#include <memoria/profiles/common/child_ref.hpp>
 
 #include <tuple>
 #include <functional>
@@ -102,6 +106,12 @@ struct IBlockDataEventHandler {
 
     virtual void startStruct()                                                                  = 0;
     virtual void endStruct()                                                                    = 0;
+
+    // A B-tree node brackets the events of each packed structure in its allocator
+    // with these: `slot` is the structure's allocator slot (PackedAllocator element
+    // index). They carry no data of their own; the text dump ignores them.
+    virtual void startSlot(size_t slot) {}
+    virtual void endSlot() {}
 };
 
 struct DataEventsParams {};
@@ -127,21 +137,48 @@ struct IBlockOperationsBase {
             const IDValueResolver* resolver = nullptr
     ) const = 0;
 
-    virtual void deserialize(const void* buf, size_t buf_size, BlockType* block) const = 0;
+    // `buf_size` bytes into `block`, a buffer of `block_size` bytes: no read
+    // past the bytes, no write past the block (CORRUPT_DATA, M-R20).
+    virtual Expected<void> deserialize(const void* buf, size_t buf_size, BlockType* block, size_t block_size) const = 0;
 
     virtual void resize(const BlockType* block, void* buffer, size_t new_size) const = 0;
 
     virtual uint64_t block_type_hash() const = 0;
 
+    // Load-time validation of a block of this type that a store has just
+    // read into memory: its packed structures and the B-tree node invariants
+    // that the readers rely on. The header (sizes, hashes) is checked before,
+    // by validate_loaded_block(). CORRUPT_DATA with the first problem.
+    virtual Expected<void> validate(const BlockType* block) const = 0;
+
     virtual void for_each_child(
             const BlockType* block,
             std::function<void (const BlockID&)> callback
+    ) const = 0;
+
+    // The block's references with their hashes (docs/merkle-design.md 2.5,
+    // M1): a branch's children, a leaf's ChildRef values (the directory's
+    // roots). `fn` may change a reference's hash, not its ID.
+    virtual void for_each_child_ref(
+            BlockType* block,
+            std::function<void (ChildRef<BlockID>&)> fn
     ) const = 0;
 };
 
 template <typename Profile>
 struct IBlockOperations: IBlockOperationsBase<Profile> {
+};
 
+// A CoW profile's blocks also resolve the IDs they store (CoW serialization).
+// Chosen by the profile's `cow` slot, so every CoW profile has it.
+template <typename Profile>
+    requires (ProfileIsCoW<Profile>)
+struct IBlockOperations<Profile>: IBlockOperationsBase<Profile> {
+    using Base = IBlockOperationsBase<Profile>;
+    using typename Base::IDValueResolver;
+    using typename Base::BlockType;
+
+    virtual void cow_resolve_ids(BlockType* block, const IDValueResolver* id_resolver) const = 0;
 };
 
 
@@ -439,7 +476,7 @@ public:
     {
         if (kind == BYTE_ARRAY)
         {
-            dumpArray<size_t>(out_, count, [=](size_t idx){return value[idx];});
+            dumpArray<int32_t>(out_, count, [=](size_t idx){return value[idx];});
         }
         else {
             OutNumber(name, value, count, kind);

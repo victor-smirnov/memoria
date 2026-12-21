@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +16,11 @@
 
 
 #pragma once
+
+#include <cstring>
+#include <type_traits>
+#include <memoria/profiles/common/child_ref.hpp>
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 #include <memoria/core/packed/datatype_buffer/packed_datatype_buffer_common_tools.hpp>
 
@@ -43,15 +49,30 @@ public:
         return DimensionsStart + Blocks * column_ + DataBlock;
     }
 
-    T* data() {
-        return pkd_buf_->template get<T>(data_block_num());
+    PkdPtr<T> data() {
+        return pkd_ptr(pkd_buf_->template get<T>(data_block_num()), pkd_buf_);
     }
 
-    const T* data() const {
-        return pkd_buf_->template get<const T>(data_block_num());
+    PkdPtr<const T> data() const {
+        return pkd_ptr(pkd_buf_->template get<const T>(data_block_num()), pkd_buf_);
     }
 
     static void allocate_empty(PkdStruct* alloc, size_t column)  {}
+
+    // Load-time validation: the data block holds `size` values.
+    template <typename Metadata>
+    Expected<void> validate(const Metadata& meta) const
+    {
+        LOGOS_TRY_VOID(pkd_buf_->validate_raw_slot(data_block_num(), "PackedDataTypeBuffer", "a data block"));
+        size_t bytes = pkd_buf_->element_size(data_block_num());
+        if (bytes / sizeof(T) < meta.size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeBuffer: column {} holds {} values in {} bytes, the size is {}",
+                column_, bytes / sizeof(T), bytes, meta.size()
+            );
+        }
+        return {};
+    }
 
     static constexpr size_t empty_size_aligned() {
         return 0;
@@ -68,8 +89,8 @@ public:
 
     void set(TPtr& value, size_t row) const
     {
-        const T* dd = data();
-        value = dd + row;
+        // A view of the value: valid until zones of the block shift.
+        value = data().raw() + row;
     }
 
     void lengths(size_t& value, size_t row, size_t size) const {
@@ -110,7 +131,7 @@ public:
         size_t data_start  = start;
         size_t data_end    = data_start + size;
 
-        MemMoveBuffer(data + data_start, data + data_end, meta.size() - start);
+        MemMoveBuffer(data.raw() + data_start, data.raw() + data_end, meta.size() - start);
     }
 
     void remove_space(size_t start, size_t size)
@@ -119,7 +140,7 @@ public:
 
         auto data = this->data();
 
-        MemMoveBuffer(data + start + size, data + start, meta.size() - start - size);
+        MemMoveBuffer(data.raw() + start + size, data.raw() + start, meta.size() - start - size);
 
         size_t column_data_length = (meta.size() - size) * sizeof(T);
 
@@ -143,8 +164,8 @@ public:
         auto other_dim = other->template dimension<Dimension>(column_);
 
         MemCpyBuffer(
-            this->data() + copy_from,
-            other_dim.data() + copy_to,
+            this->data().raw() + copy_from,
+            other_dim.data().raw() + copy_to,
             count
         );
     }
@@ -156,14 +177,21 @@ public:
 
 
     template <typename DT>
-    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const HermesDTBuffer<DT>& buffer)
+    void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const BatchDTBuffer<DT>& buffer)
     {
-        // data_src = buffer.template data<Dimension>(start);
-        //MemCpyBuffer(data_src, this->data() + idx, size);
-
-        for (size_t c = 0; c < size; c++) {
-            auto vv = buffer.get(c + start);
-            *(this->data() + idx + c) = vv.value_t();
+        // The buffer's values are contiguous: at once when they are the
+        // leaf's (SS6, docs/session-store-design.md: a value at a time, the
+        // destination reloaded after each byte's store, was about 10
+        // instructions a byte of a Vector<UTinyInt>).
+        const auto src = buffer.span();
+        using V = std::remove_cvref_t<decltype(src[0])>;
+        if constexpr (std::is_same_v<V, T> && std::is_trivially_copyable_v<T>) {
+            if (size) std::memcpy(this->data().raw() + idx, src.data() + start, size * sizeof(T));
+        }
+        else {
+            for (size_t c = 0; c < size; c++) {
+                *(this->data() + idx + c) = src[c + start];
+            }
         }
     }
 
@@ -172,7 +200,7 @@ public:
     void copy_from_databuffer(size_t idx, size_t start, size_t size, size_t data_length, const Buffer& buffer)
     {
         const auto* data_src = buffer.template data<Dimension>(start);
-        MemCpyBuffer(data_src, this->data() + idx, size);
+        MemCpyBuffer(data_src, this->data().raw() + idx, size);
     }
 
     template <typename Metadata>
@@ -205,7 +233,7 @@ public:
     template <typename SerializationData, typename Metadata>
     void serialize(const Metadata& meta, SerializationData& buf) const
     {
-        FieldFactory<T>::serialize(buf, data(), meta.size());
+        FieldFactory<T>::serialize(buf, data().raw(), meta.size());
     }
 
     template <typename SerializationData, typename Metadata, typename IDResolver>
@@ -215,15 +243,16 @@ public:
         auto data = this->data();
         for (size_t c = 0; c < size; c++)
         {
-            auto new_id = id_resolver->resolve_id(data[c]);
-            FieldFactory<T>::serialize(buf, new_id);
+            // A reference keeps its hash (docs/merkle-design.md 2.3).
+            const T new_ref = with_block_id(data[c], id_resolver->resolve_id(block_id_of(data[c])));
+            FieldFactory<T>::serialize(buf, new_ref);
         }
     }
 
     template <typename DeserializationData, typename Metadata>
     void deserialize(Metadata& meta, DeserializationData& buf)
     {
-        FieldFactory<T>::deserialize(buf, data(), meta.size());
+        FieldFactory<T>::deserialize(buf, data().raw(), meta.size());
     }
 
 

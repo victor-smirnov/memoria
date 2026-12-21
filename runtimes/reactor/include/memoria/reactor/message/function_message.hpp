@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,12 +41,7 @@ public:
     
     virtual void process() noexcept 
     {
-        try {
-            fn_();
-        }
-        catch(...) {
-            exception_ = std::current_exception();
-        }
+        run_capturing(exception_, fn_);
     }
     
     virtual void finish() 
@@ -61,6 +57,10 @@ public:
         }
     }
     
+    virtual void dispose() noexcept {
+        delete this;
+    }
+
     virtual std::string describe() {return "OneWayFunctionMessage";}
 };
 

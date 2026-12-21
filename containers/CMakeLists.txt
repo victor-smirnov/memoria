@@ -1,5 +1,6 @@
 
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set_target_properties(Containers PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(Containers PROPERTIES OUTPUT_NAME memoria_containers)
 
 target_link_libraries(Containers PUBLIC ContainersApi)
@@ -28,7 +28,7 @@ file(GLOB_RECURSE PUBLIC_CTR_HEADERS include/*.*)
 
 target_sources(Containers
     PRIVATE ${PUBLIC_CTR_HEADERS}
-    PRIVATE ${GENERATED_MAIN_SOURCES} ${CTR_SOURCES}
+    PRIVATE ${CTR_SOURCES}
 )
 
 install(

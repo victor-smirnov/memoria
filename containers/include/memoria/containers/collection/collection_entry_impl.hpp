@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,156 +17,21 @@
 #pragma once
 
 #include <memoria/api/collection/collection_api.hpp>
-#include <memoria/containers/collection/collection_shuttles.hpp>
 
 
-#include <memoria/prototypes/bt/shuttles/bt_skip_shuttle.hpp>
 
 #include <memoria/core/tools/arena_buffer.hpp>
+#include <memoria/prototypes/bt/bt_frame_export.hpp>
 
-#include <memoria/core/hermes/hermes.hpp>
 
 namespace memoria {
 
-namespace detail {
-
-template <typename KeyDT, bool FixedSizeKey = DTTIsNDFixedSize<KeyDT>>
-struct SpanHolder;
-
-template <typename KeyDT>
-struct SpanHolder<KeyDT, false> {
-    using StorageT = typename DataTypeTraits<KeyDT>::SpanStorageT;
-
-    std::vector<StorageT> arena;
-
-    bool set_up{};
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++) {
-            arena.push_back(*ii);
-        }
-
-        set_up = true;
-    }
-
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, size_t start, size_t size, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++) {
-            arena.push_back(*ii);
-        }
-
-        set_up = true;
-    }
-
-    DTSpan<KeyDT> span(LWMemHolder* owner) const {
-        return DTSpan<KeyDT>(owner, Span<const StorageT>{arena.data(), arena.size()});
-    }
-
-    void reset_state() {
-        set_up = false;
-        arena.erase(arena.begin(), arena.end());
-    }
-};
-
-
-
-template <typename KeyDT>
-struct SpanHolder<KeyDT, true> {
-    using StorageT = typename DataTypeTraits<KeyDT>::SpanStorageT;
-
-    Span<const StorageT> span_;
-    bool set_up{};
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, LWMemHolder* owner)
-    {
-        span_ = ss.span(column);
-        set_up = true;
-    }
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, size_t start, size_t size, LWMemHolder* owner)
-    {
-        span_ = ss.span(column).subspan(start, size);
-        set_up = true;
-    }
-
-    DTSpan<KeyDT> span(LWMemHolder* owner) const {
-        return DTSpan<KeyDT>(owner, span_);
-    }
-
-    void reset_state() {
-        set_up = false;
-        span_ = Span<const StorageT>{};
-    }
-};
-
-
-template <>
-struct SpanHolder<Hermes, false> {
-    using StorageT = typename DataTypeTraits<Hermes>::SpanStorageT;
-
-    std::vector<StorageT> arena;
-
-    bool set_up{};
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++) {
-            arena.emplace_back(owner->owner());
-        }
-
-        set_up = true;
-    }
-
-
-    template <typename PkdStruct>
-    void populate(const PkdStruct& ss, size_t column, size_t start, size_t size, LWMemHolder* owner)
-    {
-        auto ee = ss.end(column);
-
-        for (auto ii = ss.begin(column); ii != ee; ii++)
-        {
-            arena.emplace_back(owner->owner());
-        }
-
-        set_up = true;
-    }
-
-    DTSpan<Hermes> span(LWMemHolder* owner) const {
-        return DTSpan<Hermes>(owner, Span<const StorageT>{arena.data(), arena.size()});
-    }
-
-    void reset_state() {
-        set_up = false;
-        arena.erase(arena.begin(), arena.end());
-    }
-};
-
-
-
-}
-
-
-
-
 template<typename Types>
 class CollectionChunkImpl:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public CollectionChunk<typename Types::CollectionKeyType, ApiProfile<typename Types::Profile>>
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
 
 protected:
     using Profile = typename Types::Profile;
@@ -185,27 +51,51 @@ protected:
 
     using LeafPath = IntList<Stream, 1>;
 
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
     size_t size_;
     bool before_start_ {};
 
-    mutable detail::SpanHolder<Key> span_holder_;
 
     KeyView view_;
 
     mutable LWMemHolder view_holder_;
+    mutable PkdStamp views_stamp_;
 
 protected:
     virtual void configure_refholder(SharedPtrHolder* owner) {
         view_holder_.set_owner(owner);
     }
 
+    // The holder of the views handed out: they point into the leaf, which
+    // they borrow while any of them is alive (packed_checks.hpp).
+    LWMemHolder* views_holder() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            view_holder_.set_view_block(keys_struct().top_level(), pkd_checks::borrow_view_block);
+        }
+        return &view_holder_;
+    }
+
+    // The cached views of the leaf were taken now; a use of them after zones
+    // of the leaf shift panics (packed_checks.hpp).
+    void stamp_views() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            views_stamp_ = PkdStamp(keys_struct().top_level());
+        }
+    }
+
+    void check_views() const {
+        views_stamp_.check("an iterator's cached view of its leaf");
+    }
+
 public:
 
-    virtual DTView<Key> current_key() const {
-        if (leaf_position_ < size_ && !before_start_) {
-            return DTView<Key>(&view_holder_, view_);
+    virtual DTRef<Key> current_key() const {
+        if (leaf_pos() < size_ && !before_start_) {
+            check_views();
+            return make_dt_ref<Key>(views_holder(), view_);
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
@@ -224,9 +114,8 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.prefix();
+        // The iterator's prefix in its stream: a read, not a ride.
+        return Base::iter_leaf_prefix(Stream);
     }
 
     virtual size_t chunk_size() const {
@@ -234,69 +123,68 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_;
+        return leaf_pos();
     }
 
-    virtual DTSpan<Key> keys() const {
-        if (!span_holder_.set_up) {
-            span_holder_.populate(keys_struct(), Column, &view_holder_);
-        }
-
-        return span_holder_.span(&view_holder_);
+    // The leaf's keys in their packed layout, nothing copied (nothing kept:
+    // read from the leaf as it is).
+    virtual DTColumnT<Key> keys() const {
+        return bt::frame_detail::leaf_column(keys_struct(), Column, views_holder());
     }
 
     virtual bool is_before_start() const {
         return before_start_;
     }
 
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const
+    {
+        bt::export_frame<typename Types::ContainerTypeName, Types::DataStreams, Types::StructureStreamIdx>(
+            static_cast<const Base&>(*this), request, abi);
+        abi.holder = views_holder();
+    }
+
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_;
+        return leaf_pos() >= size_;
     }
 
     virtual EntryIterSharedPtr next(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, CollectionChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, num));
     }
 
     virtual EntryIterSharedPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual EntryIterSharedPtr prev(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, CollectionChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
     }
 
     virtual EntryIterSharedPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
-    }
-
-    virtual EntryIterSharedPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const {
-        return EntryIterSharedPtr{};
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept
     {
         Base::reset_state();
-        span_holder_.reset_state();
     }
 
     void finish_ride(size_t pos, size_t size, bool before_start)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
 
-        if (leaf_position_ < size_ && !before_start_) {
-            view_ = keys_struct().access(0, leaf_position_);
+        if (leaf_pos() < size_ && !before_start_) {
+            view_ = keys_struct().access(0, leaf_pos());
+            stamp_views();
         }
     }
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -323,19 +211,23 @@ public:
 
     virtual void iter_reset_caches()
     {
-        if (leaf_position_ < size_ && !before_start_) {
-            view_ = keys_struct().access(0, leaf_position_);
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = keys_struct().size();
+        if (leaf_pos() < size_ && !before_start_) {
+            view_ = keys_struct().access(0, leaf_pos());
+            stamp_views();
         }
         else {
             view_ = KeyView{};
         }
 
-        span_holder_.reset_state();
     }
 
     virtual bool is_found(const KeyView& key) const
     {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
+            check_views();
             return view_ == key;
         }
 

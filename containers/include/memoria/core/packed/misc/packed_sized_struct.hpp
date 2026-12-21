@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -70,6 +71,18 @@ private:
 public:
     PackedSizedStruct() = default;
 
+    // Load-time validation: the slot holds the structure. Fails with
+    // ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        if (available < sizeof(MyType)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedSizedStruct: {} bytes, the structure needs {}", available, sizeof(MyType)
+            );
+        }
+        return {};
+    }
+
     psize_t& size() noexcept {return size_;}
     const psize_t& size() const noexcept {return size_;}
 
@@ -122,9 +135,8 @@ public:
 
     void reindex() noexcept {}
 
-    void check() const
-    {
-        MEMORIA_ASSERT(size_, >=, 0);
+    Expected<void> check() const {
+        return {};
     }
 
     void remove(size_t start, size_t end) noexcept

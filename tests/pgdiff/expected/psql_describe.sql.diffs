@@ -1,0 +1,13 @@
+# psql_describe.sql: the units known to differ from PostgreSQL (docs/sql-testing-plan.md).
+12   # \dt+: sizes (the engine's pages are not PostgreSQL's) - D
+21   # \d shop.orders: an index's DESC is not kept (F11); CHECK's text not deparsed as PostgreSQL's (F12)
+22   # \d+ shop.orders: as 21
+25   # \d+ paris: a view's definition as written, not deparsed (F12)
+31   # \d+: sizes - D
+32   # \dS pg_class: the catalog's relations are views of the engine - D
+33   # \l: one database (msqld serves one) - D
+39   # \df upper: pg_proc holds the types' input functions only - D
+40   # \dx: no extensions (PostgreSQL has plpgsql) - D
+45   # \dC: pg_cast is empty - D
+49   # \dconfig: the server's own settings - D
+50   # \conninfo: host, port, database - D

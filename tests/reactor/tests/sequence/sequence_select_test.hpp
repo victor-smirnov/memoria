@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/core/tools/time.hpp>
 
 #include <memory>
@@ -183,7 +185,7 @@ public:
                 }
             }
 
-            snp->commit();
+            ::memoria::store::internal::commit(snp);
         }
     }
 
@@ -309,7 +311,7 @@ public:
                 }
             }
 
-            snp->commit();
+            ::memoria::store::internal::commit(snp);
         }
     }
 };

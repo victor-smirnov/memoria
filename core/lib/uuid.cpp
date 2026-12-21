@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,18 +23,16 @@
 
 #include <string.h>
 #include <chrono>
+#include <boost/random/mersenne_twister.hpp>
+
 #include <memory>
+#include <random>
 #include <sstream>
 
 namespace memoria {
 
 namespace {
 
-uint64_t current_time()
-{
-    auto time = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
-}
 
 using BasicRNG = boost::uuids::basic_random_generator<boost::mt19937_64>;
 
@@ -43,7 +42,15 @@ class RNG {
 public:
     RNG(): rng_(&mt64_)
     {
-        mt64_.seed(current_time());
+        // From random_device (M-R15: the clock's nanoseconds; two threads
+        // starting together made the same UUIDs).
+        std::random_device rd;
+        uint32_t words[16];
+        for (auto& w: words) {
+            w = rd();
+        }
+        std::seed_seq seq(std::begin(words), std::end(words));
+        mt64_.seed(seq);
     }
 
     auto gen() {
@@ -90,14 +97,16 @@ UUID UUID::make_time()
 }
 
 
-UUID UUID::parse(const char* in)
+Expected<UUID> UUID::parse(const char* in)
 {
-
-    boost::uuids::string_generator gen;
-
-    boost::uuids::uuid v = gen(in);
-
-    return make_uuid(v.data);
+    try {
+        boost::uuids::string_generator gen;
+        boost::uuids::uuid v = gen(in);
+        return make_uuid(v.data);
+    }
+    catch (const std::exception&) {
+        return make_error(ErrorCode::INVALID_ARGUMENT, "not a UUID: '{}'", in);
+    }
 }
 
 
@@ -133,7 +142,13 @@ std::istream& operator>>(std::istream& in, UUID& uuid)
     if (s)
     {
         in.read(in_buffer, sizeof(in_buffer)-1);
-        uuid = memoria::UUID::parse(in_buffer);
+        auto parsed = memoria::UUID::parse(in_buffer);
+        if (parsed) {
+            uuid = *parsed;
+        }
+        else {
+            in.setstate(std::ios::failbit);
+        }
     }
 
     return in;

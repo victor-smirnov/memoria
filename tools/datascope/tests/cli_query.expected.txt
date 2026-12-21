@@ -1,0 +1,11 @@
+id  depth  label
+--  -----  ---------
+ 0      0  juniper-0
+ 1      1  delta-1
+ 3      2  harbor-3
+ 6      3  juniper-6
+ 9      4  onyx-9
+11      5  lumen-11
+20      6  indigo-20
+37      7  fjord-37
+(8 rows)

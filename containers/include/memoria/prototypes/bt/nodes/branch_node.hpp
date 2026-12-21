@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,8 +17,9 @@
 
 #pragma once
 
+#include <memoria/profiles/common/child_ref.hpp>
 #include <memoria/core/reflection/typehash.hpp>
-#include <memoria/core/types/algo/select.hpp>
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/tools/reflection.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 
@@ -28,9 +30,11 @@
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
-#include <memoria/prototypes/bt/tools/bt_tools_packed_struct_list_builder.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_core.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_index_range.hpp>
+#include <memoria/prototypes/bt/tools/bt_tools_streamdescr_factory.hpp>
 
-#include <memoria/prototypes/bt/tools/bt_tools_size_list_builder.hpp>
+#include <memoria/prototypes/bt/factory/paths.hpp>
 #include <memoria/prototypes/bt/tools/bt_tools_substreamgroup_dispatcher.hpp>
 #include <memoria/core/tools/uuid.hpp>
 
@@ -42,7 +46,7 @@
 #include <memoria/core/packed/misc/packed_map.hpp>
 
 #include <memoria/core/memory/ptr_cast.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
 #include <memoria/profiles/impl/cow_profile.hpp>
@@ -100,7 +104,7 @@ private:
 
     static_assert(
         std::is_standard_layout_v<PackedAllocator> &&
-        std::is_trivial_v<PackedAllocator>,
+        std::is_trivially_default_constructible_v<PackedAllocator> && std::is_trivially_copyable_v<PackedAllocator>,
         "PackedAllocator must be a POD tpye");
 
 public:
@@ -114,7 +118,6 @@ public:
     Header& header()  {return header_;}
     const Header& header() const  {return header_;}
 
-    Header* as_header()  {return &header_;}
     const Header* as_header() const  {return &header_;}
 
     BlockID& id()  {return header_.id();}
@@ -123,10 +126,6 @@ public:
     BlockGUID& uid()  {return header_.uid();}
     const BlockGUID& uid() const  {return header_.uid();}
 
-
-    uint64_t ctr_type_hash() const  {
-        return header_.ctr_type_hash();
-    }
 
     uint64_t block_type_hash() const  {
         return header_.block_type_hash();
@@ -201,21 +200,6 @@ public:
         return *allocator()->template get<Metadata>(METADATA);
     }
 
-    Metadata& root_metadata()
-    {
-        return *allocator()->template get<Metadata>(METADATA);
-    }
-
-    void setMetadata(const Metadata& meta)
-    {
-        if (!has_root_metadata())
-        {
-            allocator_.template allocate<Metadata>(METADATA);
-        }
-
-        root_metadata() = meta;
-    }
-
     void clear_metadata()
     {
         for (size_t c = 0; c < StreamsStart; c++)
@@ -253,6 +237,85 @@ public:
         return used < (client_area / 2);
     }
 
+    // Load-time validation of the node's packed allocator: a top-level
+    // allocator that fits between its place in the node and the end of the
+    // block (header().memory_block_size()), see PackedAllocator::validate().
+    Expected<void> validate_allocator() const
+    {
+        int64_t block_size = header_.memory_block_size();
+        size_t offset = static_cast<size_t>(ptr_cast<const uint8_t>(&allocator_) - ptr_cast<const uint8_t>(this));
+
+        if (block_size < 0 || static_cast<size_t>(block_size) < offset + PackedAllocator::my_size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: block size {} cannot hold the node header ({} bytes) and the allocator", block_size, offset
+            );
+        }
+
+        if (allocator_.allocatable().allocator_offset() != 0) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: the top-level allocator has a parent {} bytes back", allocator_.allocatable().allocator_offset()
+            );
+        }
+
+        return allocator_.validate(static_cast<size_t>(block_size) - offset);
+    }
+
+    // No tree is this tall: 2^64 entries need far fewer levels.
+    static constexpr int32_t MAX_LEVEL = 64;
+
+    // Load-time validation of the node's header fields that the tree code
+    // relies on: a leaf is at level 0 and a branch above it, and only the root
+    // carries root metadata (the metadata slots of other nodes are empty).
+    Expected<void> validate_header(bool leaf_type) const
+    {
+        if (is_leaf() != leaf_type) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: the header says {}, the block type is a {}", is_leaf() ? "leaf" : "branch", leaf_type ? "leaf" : "branch"
+            );
+        }
+
+        // A tree's path is sized by its root's level: a damaged level (a
+        // negative one) failed an assertion in the descent.
+        if (level() < 0 || level() > MAX_LEVEL) {
+            return make_error(ErrorCode::CORRUPT_DATA, "node: level {} is out of [0, {}]", level(), MAX_LEVEL);
+        }
+
+        if (is_leaf() != (level() == 0)) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: a {} at level {}", is_leaf() ? "leaf" : "branch", level()
+            );
+        }
+
+        if (is_root()) {
+            if (allocator_.element_size(METADATA) == 0) {
+                return make_error(ErrorCode::CORRUPT_DATA, "node: a root node without root metadata");
+            }
+        }
+        else if (has_root_metadata()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "node: a non-root node with {} bytes of root metadata", root_metadata_size()
+            );
+        }
+
+        return {};
+    }
+
+    // Load-time validation of the root metadata slots (0 to StreamsStart - 1),
+    // after validate_allocator().
+    template <typename MetadataTypesList>
+    Expected<void> validate_metadata_slots() const
+    {
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
+        // A root's metadata slots are all read without a check (properties,
+        // references, the root metadata): all required (M-R3: an empty one
+        // aliased the next slot).
+        const bool root = is_root();
+        return ForEach<0, StreamsStart>::process_expected_fn([&](auto idx) {
+            using T = meta::at<idx, MetadataTypesList>;
+            return validate_packed_slot<T>(&allocator_, idx, root);
+        });
+    }
+
 public:
 
     void initAllocator(size_t entries)
@@ -270,14 +333,14 @@ public:
         int32_t space_delta = new_size - header_.memory_block_size();
         int32_t free_space  = allocator_.free_space();
 
-        if (space_delta < 0 && free_space < -space_delta)
-        {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Resizing block {} has insufficient space for downsizing: available {}, requied {}",
+        // The caller computes the new size from what the node uses.
+        if (MMA_UNLIKELY(space_delta < 0 && free_space < -space_delta)) {
+            panic(
+                "Resizing block {} has insufficient space for downsizing: available {}, required {}",
                 uid(),
                 free_space,
                 -space_delta
-            ).do_throw();
+            );
         }
 
         header_.set_memory_block_size(new_size);
@@ -291,7 +354,7 @@ public:
         template <size_t Idx>
         static bool process(IBlockDataEventHandler* handler, const PackedAllocator* allocator)
         {
-            using T = Select<Idx, List>;
+            using T = meta::at<Idx, List>;
             if (!allocator->is_empty(Idx))
             {
                 const T* value = get<T>(allocator, Idx);
@@ -300,18 +363,49 @@ public:
 
                 SparseObject so(const_cast<T*>(value));
 
+                handler->startSlot(Idx);
                 so.generateDataEvents(handler);
+                handler->endSlot();
             }
 
             return true;
         }
     };
 
+    template <typename List>
+    struct DescribeMetadataFn {
+        template <size_t Idx>
+        static bool process(const void* block, const PackedAllocator* allocator, std::vector<PackedStructInfo>* out)
+        {
+            using T = meta::at<Idx, List>;
+            if (!allocator->is_empty(Idx))
+            {
+                const T* value = get<T>(allocator, Idx);
+                using SparseObject = typename T::SparseObject;
+                SparseObject so(const_cast<T*>(value));
+                std::string validation = packed_slot_validation<T>(allocator, Idx);
+                out->push_back(packed_struct_info(block, allocator, Idx, packed_struct_type_name<T>(),
+                                                  validation.empty() ? packed_struct_elements(so) : Optional<size_t>{}));
+                out->back().validation = std::move(validation);
+            }
+
+            return true;
+        }
+    };
+
+    // The root metadata slots (0 to StreamsStart - 1) that are not empty.
+    template <typename MetadataTypesList>
+    void describe_metadata_slots(std::vector<PackedStructInfo>& out) const
+    {
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
+        ForEach<0, StreamsStart>::process(DescribeMetadataFn<MetadataTypesList>(), this, allocator(), &out);
+    }
+
 
     template <typename MetadataTypesList>
     void generateDataEvents(IBlockDataEventHandler* handler) const
     {
-        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
 
         header_.generateDataEvents(handler);
 
@@ -332,7 +426,7 @@ public:
         template <size_t Idx, typename SerializationData>
         static bool process(SerializationData& buf, const PackedAllocator* allocator)
         {
-            using T = Select<Idx, List>;
+            using T = meta::at<Idx, List>;
             if (!allocator->is_empty(Idx))
             {
                 const T* value = get<T>(allocator, Idx);
@@ -347,7 +441,7 @@ public:
     template <typename MetadataTypesList, typename SerializationData>
     void serialize(SerializationData& buf) const
     {
-        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
 
         header_.template serialize<FieldFactory>(buf);
 
@@ -364,7 +458,7 @@ public:
     template <typename MetadataTypesList, typename SerializationData, typename IDResolver>
     void cow_serialize(SerializationData& buf, const IDResolver* id_resolver) const
     {
-        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
 
         header_.template cow_serialize<FieldFactory>(buf, id_resolver);
 
@@ -388,7 +482,16 @@ public:
         template <size_t Idx, typename DeserializationData>
         static bool process(DeserializationData& buf, PackedAllocator* allocator)
         {
-            using T = Select<Idx, List>;
+            using T = meta::at<Idx, List>;
+            // Bounded (M-R20): nothing after an overrun; a segment the
+            // layout does not have is one.
+            if (buf.overrun) {
+                return true;
+            }
+            if (Idx >= allocator->elements()) {
+                buf.refuse("a node's metadata segment the layout does not have");
+                return true;
+            }
             if (!allocator->is_empty(Idx))
             {
                 T* value = get<T>(allocator, Idx);
@@ -402,7 +505,7 @@ public:
     template <typename MetadataTypesList, typename DeserializationData>
     void deserialize(DeserializationData& buf)
     {
-        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
         header_.template deserialize<FieldFactory>(buf);
 
         FieldFactory<int32_t>::deserialize(buf, root_);
@@ -412,6 +515,9 @@ public:
         next_leaf_id_ = BlockID{};
 
         allocator()->deserialize(buf);
+        if (buf.overrun) {
+            return;
+        }
 
         return ForEach<0, StreamsStart>::process(DeserializeFn<MetadataTypesList>(), buf, allocator());
     }
@@ -423,7 +529,7 @@ public:
         template <size_t Idx>
         static bool process(PackedAllocator* allocator)
         {
-            using T = Select<Idx, List>;
+            using T = meta::at<Idx, List>;
             if (allocator->is_empty(Idx))
             {
                 allocator->allocate_empty<T>(Idx);
@@ -436,7 +542,7 @@ public:
     template <typename MetadataTypesList>
     void init_root_metadata()
     {
-        static_assert(ListSize<MetadataTypesList> == StreamsStart, "");
+        static_assert(meta::size<MetadataTypesList> == StreamsStart, "");
         return ForEach<0, StreamsStart>::process(InitMetadataFn<MetadataTypesList>(), allocator());
     }
 
@@ -496,7 +602,9 @@ public:
     using BranchNodeEntry = typename Types::BranchNodeEntry;
     using Position = typename Types::Position;
 
-    using Value = typename Types::ID;
+    // A child's ID and hash (docs/merkle-design.md 2.3).
+    using ChildID = typename Types::ID;
+    using Value = ChildRef<ChildID>;
 
     template <template <typename> class, typename>
     friend class NodePageAdaptor;
@@ -505,7 +613,7 @@ public:
     using LeafSubstreamsStructList      = typename Types::LeafStreamsStructList;
 
     using StreamDispatcherStructList = typename PackedDispatchersListBuilder<
-            FlattenBranchTree<BranchSubstreamsStructList>, Base::StreamsStart
+            typename Types::BranchStructList, Base::StreamsStart
     >::Type;
 
     using Dispatcher = PackedDispatcher<StreamDispatcherStructList>;
@@ -513,16 +621,16 @@ public:
     template <typename PkdT>
     using PkdExtDataT = typename PkdT::ExtData;
 
-    using BranchSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<BranchSubstreamsStructList>>;
-    using BranchExtData = MakeTuple<BranchSubstreamExtensionsList>;
+    using BranchSubstreamExtensionsList = meta::transform<PkdExtDataT, typename Types::BranchStructList>;
+    using BranchExtData = meta::to_tuple<BranchSubstreamExtensionsList>;
 
-    using LeafSubstreamExtensionsList = boost::mp11::mp_transform<PkdExtDataT, Linearize<LeafSubstreamsStructList>>;
-    using LeafExtData = MakeTuple<LeafSubstreamExtensionsList>;
+    using LeafSubstreamExtensionsList = meta::transform<PkdExtDataT, typename Types::LeafStructList>;
+    using LeafExtData = meta::to_tuple<LeafSubstreamExtensionsList>;
 
     using CtrPropertiesMap = PackedMap<Varchar, Varchar>;
     using CtrReferencesMap = PackedMap<Varchar, ProfileCtrID<typename Types::Profile>>;
 
-    using RootMetadataList = MergeLists<
+    using RootMetadataList = meta::concat<
         typename Types::Metadata,
         PackedTuple<BranchExtData>,
         PackedTuple<LeafExtData>,
@@ -530,7 +638,7 @@ public:
         CtrReferencesMap
     >;
 
-    static constexpr size_t Streams            = ListSize<BranchSubstreamsStructList>;
+    static constexpr size_t Streams            = meta::size<BranchSubstreamsStructList>;
 
     static constexpr size_t Substreams         = Dispatcher::Size;
 
@@ -570,11 +678,6 @@ public:
         return Base::allocator();
     }
 
-    bool is_stream_empty(size_t idx) const
-    {
-        return allocator()->is_empty(idx + SubstreamsStart);
-    }
-
     Value* values() {
         return allocator()->template get<Value>(ValuesBlockIdx);
     }
@@ -585,18 +688,6 @@ public:
 
 
 
-
-    bool is_empty() const
-    {
-        for (size_t c = SubstreamsStart; c < SubstreamsEnd; c++) // StreamsEnd+1 because of values block?
-        {
-            if (!allocator()->is_empty(c)) {
-                return false;
-            }
-        }
-
-        return true;
-    }
 
 private:
     struct TreeSizeFn {
@@ -614,19 +705,6 @@ private:
     };
 
 
-    struct TreeSize2Fn {
-        size_t size_ = 0;
-
-        template <size_t StreamIndex, size_t AllocatorIdx, size_t Idx, typename Node>
-        void stream(Node*, const Position* sizes)
-        {
-            size_t size = sizes->value(StreamIndex);
-            if (size > 0)
-            {
-                size_ += Node::packed_block_size(size);
-            }
-        }
-    };
 
 public:
     static size_t block_size(size_t tree_size, uint64_t active_streams = -1)
@@ -643,19 +721,6 @@ public:
     }
 
 
-    static size_t block_size(const Position& sizes, size_t values_size)
-    {
-        TreeSize2Fn fn;
-
-        processSubstreamGroupsStatic(fn, &sizes);
-
-        size_t tree_block_size     = fn.size_;
-        size_t array_block_size    = PackedAllocatable::round_up_bytes(values_size * sizeof(Value));
-        size_t client_area         = tree_block_size + array_block_size;
-
-        return PackedAllocator::block_size(client_area, Streams + 1);
-    }
-
 public:
     static size_t max_tree_size1(size_t block_size, uint64_t active_streams = -1)
     {
@@ -668,45 +733,10 @@ public:
         return Base::initAllocator(SubstreamsStart + Substreams + 1);
     }
 
-    uint64_t active_streams() const
-    {
-        uint64_t streams = 0;
-        for (size_t c = 0; c < Streams; c++)
-        {
-            uint64_t bit = !allocator()->is_empty(c + SubstreamsStart);
-            streams += (bit << c);
-        }
-
-        return streams;
-    }
-
 private:
 
-    struct InitStructFn {
-        template <size_t AllocatorIdx, size_t Idx, typename Tree>
-        void stream(Tree*, size_t tree_size, PackedAllocator* allocator, uint64_t active_streams)
-        {
-            if (active_streams && (1 << Idx))
-            {
-                size_t tree_block_size = Tree::block_size(tree_size);
-                allocator->template allocate<Tree>(AllocatorIdx, tree_block_size);
-            }
-        }
-
-        template <size_t AllocatorIdx, size_t Idx>
-        void stream(Value*, size_t tree_size, PackedAllocator* allocator)
-        {
-            allocator->template allocate_array_by_size<Value>(AllocatorIdx, tree_size);
-        }
-    };
 
 public:
-
-    static size_t client_area(size_t block_size)
-    {
-        size_t allocator_block_size = block_size - sizeof(MyType) + PackedAllocator::my_size();
-        return PackedAllocator::client_area(allocator_block_size, Streams);
-    }
 
 
 
@@ -747,6 +777,7 @@ public:
 
         auto size = this->size();
 
+        // Each child's ID, then its hash (docs/merkle-design.md 2.3).
         FieldFactory<Value>::serialize(buf, values(), size);
     }
 
@@ -764,8 +795,10 @@ public:
 
         for (size_t c = 0; c < size; c++)
         {
-            auto actual_id = id_resolver->resolve_id(child_ids[c]);
-            FieldFactory<Value>::serialize(buf, actual_id);
+            ChildID actual_id = id_resolver->resolve_id(child_ids[c].id());
+            FieldFactory<ChildID>::serialize(buf, actual_id);
+            FieldFactory<uint64_t>::serialize(buf, child_ids[c].hash().lo);
+            FieldFactory<uint64_t>::serialize(buf, child_ids[c].hash().hi);
         }
     }
 
@@ -780,8 +813,8 @@ public:
 
         for (size_t c = 0; c < size; c++)
         {
-            auto memref_id = id_resolver->resolve_id(child_ids[c]);
-            child_ids[c] = memref_id;
+            auto memref_id = id_resolver->resolve_id(child_ids[c].id());
+            child_ids[c].set_id_keep_hash(memref_id);
         }
     }
 
@@ -797,6 +830,16 @@ public:
         }
     }
 
+    template <typename Fn>
+    void for_each_child_ref(Fn&& fn)
+    {
+        auto size = this->size();
+        Value* refs = values();
+        for (size_t c = 0; c < size; c++) {
+            fn(refs[c]);
+        }
+    }
+
     struct DeserializeFn {
         template <typename StreamObj, typename DeserializationData>
         void stream(StreamObj* obj, DeserializationData* buf)
@@ -809,14 +852,19 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::template deserialize<RootMetadataList>(buf);
+        if (buf.overrun || allocator()->elements() < ValuesBlockIdx + 1) {
+            buf.refuse("a branch's streams the layout does not have");
+            return;
+        }
 
         Dispatcher::dispatchNotEmpty(allocator(), DeserializeFn(), &buf);
+        if (buf.overrun) {
+            return;
+        }
 
         auto size = this->size();
 
         FieldFactory<Value>::deserialize(buf, values(), size);
-
-        ProfileSpecificBlockTools<typename Types::Profile>::after_deserialization(this);
     }
 
 
@@ -828,7 +876,7 @@ public:
     template <typename Fn, typename... Args>
     static auto processSubstreamGroupsStatic(Fn&& fn, Args&&... args)
     {
-        using GroupsList = BuildTopLevelLeafSubsets<BranchSubstreamsStructList>;
+        using GroupsList = typename factory::Paths<typename Types::LayoutT>::BranchStreamRanges;
 
         return GroupDispatcher<Dispatcher, GroupsList>::dispatchGroupsStatic(
                 std::forward<Fn>(fn),
@@ -836,59 +884,6 @@ public:
         );
     }
 };
-
-
-namespace detail_ {
-
-    template <typename Profile>
-    struct BTNodeNodeMethodsSelector {
-        using BlockType = ProfileBlockType<Profile>;
-
-        template <typename BTNode, typename IDResolver>
-        static void serialize(const BTNode* node, SerializationData& data, const IDResolver*)
-        {
-            return node->serialize(data);
-        }
-
-        template <typename BTNode, typename IDResolver>
-        static void resolve_ids(BTNode* node, const IDResolver*)
-        {}
-    };
-
-    template <>
-    struct BTNodeNodeMethodsSelector<CowLiteProfile> {
-
-        template <typename BTNode, typename IDResolver>
-        static void serialize(const BTNode* node, SerializationData& data, const IDResolver* id_resolver)
-        {
-            return node->cow_serialize(data, id_resolver);
-        }
-
-        template <typename BTNode, typename IDResolver>
-        static void resolve_ids(BTNode* node, const IDResolver* id_resolver)
-        {
-            return node->cow_resolve_ids(id_resolver);
-        }
-    };
-
-    template <>
-    struct BTNodeNodeMethodsSelector<CowProfile> {
-
-        template <typename BTNode, typename IDResolver>
-        static void serialize(const BTNode* node, SerializationData& data, const IDResolver* id_resolver)
-        {
-            return node->cow_serialize(data, id_resolver);
-        }
-
-        template <typename BTNode, typename IDResolver>
-        static void resolve_ids(BTNode* node, const IDResolver* id_resolver)
-        {
-            return node->cow_resolve_ids(id_resolver);
-        }
-    };
-
-}
-
 
 
 template <
@@ -941,24 +936,42 @@ public:
             SerializationData data;
             data.buf = ptr_cast<char>(buf);
 
-            detail_::BTNodeNodeMethodsSelector<Profile>::serialize(node, data, resolver);
+            // A CoW profile (the `cow` slot of its description) serializes
+            // with the stored IDs resolved.
+            if constexpr (ProfileIsCoW<Profile>) {
+                node->cow_serialize(data, resolver);
+            }
+            else {
+                node->serialize(data);
+            }
             return data.total;
         }
 
-        virtual void deserialize(const void* buf, size_t buf_size, BlockType* block) const
+        virtual Expected<void> deserialize(const void* buf, size_t buf_size, BlockType* block, size_t block_size) const
         {
             MyType* node = ptr_cast<MyType>(block);
 
             DeserializationData data;
             data.buf = ptr_cast<const char>(buf);
+            data.end = data.buf + buf_size;
+            data.dst_begin = ptr_cast<const char>(block);
+            data.dst_end = data.dst_begin + block_size;
 
             node->deserialize(data);
+            if (MMA_UNLIKELY(data.overrun)) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "a serialized block of {} bytes, its block of {} bytes: {}",
+                    buf_size, block_size, data.why ? data.why : "overrun");
+            }
+            return {};
         }
 
         virtual void cow_resolve_ids(BlockType* block, const IDValueResolver* id_resolver) const
         {
-            MyType* node = ptr_cast<MyType>(block);
-            detail_::BTNodeNodeMethodsSelector<Profile>::resolve_ids(node, id_resolver);
+            if constexpr (ProfileIsCoW<Profile>) {
+                MyType* node = ptr_cast<MyType>(block);
+                node->cow_resolve_ids(id_resolver);
+            }
         }
 
 
@@ -972,12 +985,30 @@ public:
             return MyType::BLOCK_HASH;
         }
 
+        virtual Expected<void> validate(const BlockType* block) const
+        {
+            using Probe = SparseObject<bt::DetachedNodeCtrProbe>;
+            using CtrT  = bt::DetachedNodeCtr<typename Probe::BranchExtData, typename Probe::LeafExtData>;
+
+            CtrT ctr;
+            SparseObject<CtrT> so(&ctr, const_cast<MyType*>(ptr_cast<const MyType>(block)));
+            return so.validate();
+        }
+
         virtual void for_each_child(
                 const BlockType* block,
                 std::function<void (const BlockID&)> callback
         ) const {
             MyType* node = ptr_cast<MyType>(block);
             node->for_each_child_node(callback);
+        }
+
+        virtual void for_each_child_ref(
+                BlockType* block,
+                std::function<void (ChildRef<BlockID>&)> fn
+        ) const {
+            MyType* node = ptr_cast<MyType>(block);
+            node->for_each_child_ref(fn);
         }
     };
 

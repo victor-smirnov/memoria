@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,7 @@
 #pragma once
 
 #include <memoria/core/types.hpp>
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/tools/random.hpp>
@@ -88,7 +89,7 @@ public:
         if (node[name_])
         {
             auto file_name = node[name_].template as<std::string>();
-            boost::filesystem::path file_path = file_name;
+            std::filesystem::path file_path = file_name;
 
             if (file_path.is_relative())
             {
@@ -111,7 +112,7 @@ class TestState {
     bool replay_;
     int64_t seed_;
 public:
-    boost::filesystem::path working_directory_;
+    std::filesystem::path working_directory_;
 
     TestState() = default;
     TestState(TestState&&) = default;
@@ -212,16 +213,16 @@ public:
 
 class CommonConfigurationContext: public ConfigurationContext {
 
-    boost::filesystem::path config_base_path_;
+    std::filesystem::path config_base_path_;
 
 public:
-    CommonConfigurationContext(boost::filesystem::path config_base_path):
+    CommonConfigurationContext(std::filesystem::path config_base_path):
         config_base_path_(config_base_path)
     {}
 
-    virtual boost::filesystem::path resource_path(const std::string& name)
+    virtual std::filesystem::path resource_path(const std::string& name)
     {
-        boost::filesystem::path pp = config_base_path_;
+        std::filesystem::path pp = config_base_path_;
         return pp.append(name.data());
     }
 };

@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -160,8 +161,7 @@ struct FieldFactory<FixedArray<Size> > {
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field)
     {
-        memmove(field.data(), data.buf, Size);
-        data.buf += Size;
+        data.copy(field.data(), Size);
     }
 
     template <typename SerializationData>
@@ -181,8 +181,7 @@ struct FieldFactory<FixedArray<Size> > {
     {
         for (int32_t c = 0; c < size; c++)
         {
-            memmove(field[c].data(), data.buf, Size);
-            data.buf += Size;
+            data.copy(field[c].data(), Size);
         }
     }
 };
@@ -203,7 +202,6 @@ struct DataTypeTraits<FixedArray<Size>>:  FixedSizeDataTypeTraits<FixedArray<Siz
 {
     using ViewType   = FixedArray<Size>;
 
-    static constexpr bool HasTypeConstructors = false;
 
     using DatumSelector = FixedSizeDataTypeTag;
 };

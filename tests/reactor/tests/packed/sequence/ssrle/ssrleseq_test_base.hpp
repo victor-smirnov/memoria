@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -747,8 +748,8 @@ public:
     {
         SeqSizeT rank = get_rank_neq(index, runs, idx, symbol);
         if (rank) {
-            SeqSizeT next_idx = select_fw_neq(index, runs, rank - SeqSizeT{1}, symbol).global_pos();
-            return idx + SeqSizeT{1} - next_idx;
+            SeqSizeT prev_idx = select_fw_neq(index, runs, rank - SeqSizeT{1}, symbol).global_pos();
+            return idx - prev_idx;
         }
         else {
             return idx + SeqSizeT{1};
@@ -774,13 +775,28 @@ public:
     {
         LocateResult res = do_locate(runs, pos);
 
+        // `pos` is at the end of the buffer: everything goes to the left part.
+        if (res.run_idx == runs.size()) {
+            return SplitBufResult{std::vector<SymbolsRunT>(runs.begin(), runs.end()), {}};
+        }
+
         auto s_res = runs[res.run_idx].split(res.local_offset);
 
+        // A split at a run's edge leaves an empty part; it is no run of the
+        // sequence (split_to writes none), and the reference kept it.
+        auto append_nonempty = [](std::vector<SymbolsRunT>& vv, auto span) {
+            for (const auto& run: span) {
+                if (run.full_run_length() > 0) {
+                    vv.push_back(run);
+                }
+            }
+        };
+
         std::vector<SymbolsRunT> left(runs.begin(), runs.begin() + res.run_idx);
-        append_all(left, s_res.left.span());
+        append_nonempty(left, s_res.left.span());
 
         std::vector<SymbolsRunT> right;
-        append_all(right, s_res.right.span());
+        append_nonempty(right, s_res.right.span());
 
         if (res.run_idx + 1 < runs.size()) {
             append_all(right, runs.subspan(res.run_idx + 1));
@@ -865,9 +881,12 @@ public:
 
 
 
+    // `syms_block_size` is in code units, with room for as many again:
+    // removing or splitting inside a run adds units. It was passed on as
+    // bytes, so a block had no room past its data's alignment slack.
     SeqPtr make_empty_sequence(size_t syms_block_size = 1024*1024) const
     {
-        size_t block_size = Seq::compute_block_size(syms_block_size * 2);
+        size_t block_size = Seq::compute_block_size(syms_block_size * sizeof(CodeUnitT) * 2);
         return PkdStructHolder<Seq>::make_empty(block_size);
     }
 
@@ -884,7 +903,7 @@ public:
         assert_success(seq.prepare_insert(0, update_state.first, span));
         seq.commit_insert(0, update_state.first, span);
 
-        seq.check();
+        assert_ok(seq.check());
 
         return ptr;
     }
@@ -893,7 +912,7 @@ public:
     void assertIndexCorrect(const char* src, const T& seq)
     {
         try {
-            seq->check();
+            assert_ok(seq->check());
         }
         catch (Exception& e) {
             out()<<"Sequence structure check failed"<<std::endl;

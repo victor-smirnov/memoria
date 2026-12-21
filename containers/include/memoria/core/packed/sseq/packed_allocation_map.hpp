@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -237,23 +238,14 @@ public:
 
 public:
 
-    void enlarge(size_t size) noexcept
+    void enlarge(size_t size)
     {
-        if (size % ValuesPerBranch)
-        {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Size argument {} must me multiple of {}", size, ValuesPerBranch
-            ).do_throw();
-        }
+        MEMORIA_ASSERT(size % ValuesPerBranch, ==, 0);
 
         auto meta = this->metadata();
 
         size_t capacity = meta->capacity();
-        if (size + meta->size() > capacity) {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Requested size {} is too large, maximum is {}", size, capacity - meta->size()
-            ).do_throw();
-        }
+        MEMORIA_ASSERT(size + meta->size(), <=, capacity);
 
         BitmapType* bitmap = this->symbols(0);
         FillZero(bitmap, meta->size(), meta->size() + size);
@@ -263,7 +255,45 @@ public:
         return reindex(true);
     }
 
-    void check() const
+    // Load-time validation, for a map with `available` bytes (its slot): the
+    // allocator and its slot count, the metadata slot, size <= capacity, and
+    // for each level the index and the bitmap slots hold what the capacity
+    // needs (readers index them by the size). Fails with
+    // ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PkdAllocationMap";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(1 + Indexes * 2, NAME));
+        LOGOS_TRY_VOID(Base::validate_slot_size(METADATA, sizeof(Metadata), NAME, "metadata"));
+
+        const Metadata* meta = metadata();
+        if (meta->size() > meta->capacity()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: size {} exceeds the capacity {}", NAME, meta->size(), meta->capacity()
+            );
+        }
+
+        size_t single_bitmap_size = meta->capacity();
+        for (size_t c = 0; c < Indexes; c++, single_bitmap_size /= 2)
+        {
+            size_t index_bytes = index_level_size(single_bitmap_size) * sizeof(IndexType);
+            LOGOS_TRY_VOID(Base::validate_slot_size(INDEX + c, index_bytes, NAME, "level index"));
+            LOGOS_TRY_VOID(Base::validate_raw_slot(INDEX + c, NAME, "level index"));
+            LOGOS_TRY_VOID(Base::validate_raw_slot(SYMBOLS + c, NAME, "level bitmap"));
+
+            size_t bitmap_bytes = div_up(single_bitmap_size, static_cast<size_t>(sizeof(BitmapType) * 8)) * sizeof(BitmapType);
+            LOGOS_TRY_VOID(Base::validate_slot_size(SYMBOLS + c, bitmap_bytes, NAME, "level bitmap"));
+        }
+
+        // The levels against each other and their indexes: select_fw() at a
+        // level reads that level only (M-R3: an upper bit 0 over allocated
+        // blocks handed them out again).
+        return check();
+    }
+
+    Expected<void> check() const
     {
         for (size_t ll = 0; ll < Indexes - 1; ll++)
         {
@@ -277,45 +307,32 @@ public:
                 size_t b_up_actual = get_bit(ll + 1, ii / 2);
 
                 if (b_up_expect != b_up_actual) {
-                    MEMORIA_MAKE_GENERIC_ERROR("Bitmap leyering mismatch: level: {}, idx: {}, bits: {} {} {}", ll, ii, b0, b1, b_up_actual).do_throw();
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "PkdAllocationMap: bitmap levels mismatch: level {}, idx {}, bits {} {}, upper bit {}",
+                        ll, ii, b0, b1, b_up_actual
+                    );
                 }
             }
         }
 
         for (size_t ll = 0; ll < Indexes; ll++)
         {
-            check_level_index(ll);
+            LOGOS_TRY_VOID(check_level_index(ll));
         }
+
+        return {};
     }
 
     void reindex(bool recompute_bitmaps = false) noexcept
     {
-        size_t bitmap_size = this->size();
-
-        size_t local_bitmap_size = bitmap_size;
-
-        if (recompute_bitmaps)
-        {
-            local_bitmap_size = bitmap_size;
-            for (size_t c = 0; c < Indexes - 1; c++, local_bitmap_size /= 2)
-            {
-                const BitmapType* src_bitmap = this->symbols(c);
-                BitmapType* tgt_bitmap = this->symbols(c + 1);
-
-                size_t atom_bits_size = sizeof(BitmapType) * 8;
-                size_t bitmap_atoms_size = local_bitmap_size / atom_bits_size;
-
-                for (size_t bms = 0; bms < bitmap_atoms_size; bms += 2)
-                {
-                    BitmapType a1 = src_bitmap[bms];
-                    BitmapType a2 = src_bitmap[bms + 1];
-                    BitmapType rs = a1 | (a2 << atom_bits_size / 2);
-                    tgt_bitmap[bms / 2] = rs;
-                }
-            }
+        // Upper levels from level 0. It OR-ed whole atoms shifted together
+        // instead of adjacent bit pairs, and skipped levels shorter than two
+        // atoms.
+        if (recompute_bitmaps) {
+            rebuild_bitmaps(0);
         }
 
-        for (size_t c = 0; c < Indexes; c++) //, local_bitmap_size /= 2
+        for (size_t c = 0; c < Indexes; c++)
         {
             reindex_level(c);
         }
@@ -341,7 +358,7 @@ public:
         }
     }
 
-    void check_level_index(size_t level) const
+    Expected<void> check_level_index(size_t level) const
     {
         size_t local_bitmap_size = this->size() >> level;
 
@@ -360,13 +377,18 @@ public:
                 size_t actual = index[icnt];
 
                 if (expected != actual) {
-                    MEMORIA_MAKE_GENERIC_ERROR("Invalid bitmap index: level: {}, expected: {}, actual: {}, [{}, {})", level, expected, actual, bi, limit).do_throw();
+                    return make_error(ErrorCode::CORRUPT_DATA,
+                        "PkdAllocationMap: bitmap index of level {}, bits [{}, {}): expected {}, actual {}",
+                        level, bi, limit, expected, actual
+                    );
                 }
             }
         }
+
+        return {};
     }
 
-    void set_bits(size_t level, size_t idx, size_t size) noexcept
+    void set_bits(size_t level, size_t idx, size_t size)
     {
         set_bits_down(level, idx, size);
 
@@ -383,16 +405,14 @@ public:
         }
     }
 
-    void set_bits_down(size_t level, size_t idx, size_t size) noexcept
+    void set_bits_down(size_t level, size_t idx, size_t size)
     {
         size_t start = idx;
         size_t stop  = idx + size;
 
         size_t local_bitmap_size = this->size() >> level;
 
-        if (!(idx >= 0 && idx <= local_bitmap_size && (idx + size <= local_bitmap_size))) {
-            MEMORIA_MAKE_GENERIC_ERROR("PackedAllocationMap range ckeck error: level: {}, idx: {}, size: {}, limit: {}", level, idx, size, local_bitmap_size).do_throw();
-        }
+        MEMORIA_ASSERT(idx + size, <=, local_bitmap_size);
 
         for (size_t ll = level + 1; ll > 0; ll--)
         {
@@ -411,16 +431,14 @@ public:
     }
 
 
-    void clear_bits(size_t level, size_t idx, size_t size) noexcept
+    void clear_bits(size_t level, size_t idx, size_t size)
     {
         size_t start = idx;
         size_t stop  = idx + size;
 
         size_t local_bitmap_size = this->size() >> level;
 
-        if (!(idx >= 0 && idx <= local_bitmap_size && (idx + size <= local_bitmap_size))) {
-            MEMORIA_MAKE_GENERIC_ERROR("PackedAllocationMap range ckeck error: level: {}, idx: {}, size: {}, limit: {}", level, idx, size, local_bitmap_size).do_throw();
-        }
+        MEMORIA_ASSERT(idx + size, <=, local_bitmap_size);
 
         for (size_t ll = level + 1; ll > 0; ll--)
         {
@@ -435,16 +453,14 @@ public:
         return reindex(false);
     }
 
-    void clear_bits_opt(size_t level, size_t idx, size_t size) noexcept
+    void clear_bits_opt(size_t level, size_t idx, size_t size)
     {
         size_t start = idx;
         size_t stop  = idx + size;
 
         size_t local_bitmap_size = this->size() >> level;
 
-        if (!(idx >= 0 && idx <= local_bitmap_size && (idx + size <= local_bitmap_size))) {
-            MEMORIA_MAKE_GENERIC_ERROR("PackedAllocationMap range ckeck error: level: {}, idx: {}, size: {}, limit: {}", level, idx, size, local_bitmap_size).do_throw();
-        }
+        MEMORIA_ASSERT(idx + size, <=, local_bitmap_size);
 
         for (size_t ll = level + 1; ll > 0; ll--)
         {
@@ -529,7 +545,10 @@ public:
 
     size_t rank(size_t pos, size_t level) const noexcept
     {
-        size_t block_start = (pos / ValuesPerBranch) * ValuesPerBranch;
+        // The block that holds the bit before `pos`: at the end of the
+        // bitmap that is its last block, whose zeroes the index does not
+        // hold (a rank at the end of a leaf of one block was 0).
+        size_t block_start = pos ? ((pos - 1) / ValuesPerBranch) * ValuesPerBranch : 0;
 
         const BitmapType* bitmap = symbols(level);
 
@@ -539,7 +558,7 @@ public:
         if (MMA_LIKELY(block_start > 0))
         {
             const IndexType* idxs = index(level);
-            for (size_t c  = 0; c < pos / ValuesPerBranch; c++)
+            for (size_t c  = 0; c < block_start / ValuesPerBranch; c++)
             {
                 zeroes += idxs[c];
             }
@@ -676,6 +695,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         Metadata* meta = this->metadata();
 
@@ -698,7 +722,7 @@ public:
     }
 
 
-    void scan_unallocated(size_t level, const std::function<bool (size_t, size_t)>& fn) const noexcept
+    void scan_unallocated(size_t level, const std::function<bool (size_t, size_t)>& fn) const
     {
         size_t idx = 0;
         while (true)
@@ -711,8 +735,9 @@ public:
 
                 auto cont = fn(l_pos, cnt_res.count());
 
+                // The next run starts after this one (a position, not a count).
                 if (cont) {
-                    idx += cnt_res.count();
+                    idx = l_pos + cnt_res.count();
                 }
                 else {
                     break;
@@ -726,18 +751,24 @@ public:
 
 
     template <typename AllocationPool>
-    bool populate_allocation_pool(size_t base, AllocationPool& pool, size_t level) noexcept
+    bool populate_allocation_pool(size_t base, AllocationPool& pool, size_t level)
     {
         bool updated = false;
         for (size_t ll = Indexes; ll > level; ll--)
         {
             size_t level = ll - 1;
 
+            // Marking a run leaves this level's index stale only for blocks
+            // the scan has passed; rank() and select_fw() read the same stale
+            // prefix, so the scan stays exact.
+            // A pool with a refill target takes a part of the run
+            // (AllocationPool::refill_units()), and the scan stops there.
             scan_unallocated(level, [&](size_t pos, size_t size) {
-                if (pool.add(base + (pos << level), size << level, level)) {
+                size_t units = pool.refill_units(level, size);
+                if (units > 0 && pool.add(base + (pos << level), units << level, level)) {
                     updated = true;
-                    set_bits(level, pos, size);
-                    return true;
+                    set_bits(level, pos, units);
+                    return units == size;
                 }
                 else {
                     return false;
@@ -758,7 +789,7 @@ public:
     }
 
     template <typename Fn>
-    bool compare_with(const PkdAllocationMap* other, size_t my_start, size_t other_start, size_t size, Fn&& fn) const noexcept
+    bool compare_with(const PkdAllocationMap* other, size_t my_start, size_t other_start, size_t size, Fn&& fn) const
     {
         for (size_t ll = 0; ll < Indexes; ll++)
         {
@@ -825,7 +856,10 @@ public:
             BitmapType* tgt_bitmap = this->symbols(c + 1);
 
             size_t atom_bits_size = sizeof(BitmapType) * 8;
-            size_t bitmap_atoms_size = local_bitmap_size / atom_bits_size;
+            // Whole pairs of source atoms make whole target atoms; the
+            // rest of the level (all of it when it is shorter than two
+            // atoms) is gathered bit by bit below.
+            size_t bitmap_atoms_size = (local_bitmap_size / (2 * atom_bits_size)) * 2;
 
             for (size_t bms = 0; bms < bitmap_atoms_size; bms += 2)
             {
@@ -837,6 +871,13 @@ public:
 
                 //BitmapType rs = b1 | (b2 << atom_bits_size / 2);
                 tgt_bitmap[bms / 2] = gather_bits(a1) | (gather_bits(a2) << atom_bits_size / 2);
+            }
+
+            size_t upper_size = local_bitmap_size / 2;
+            for (size_t ii = bitmap_atoms_size * atom_bits_size / 2; ii < upper_size; ii++)
+            {
+                size_t bit = GetBit(src_bitmap, 2 * ii) | GetBit(src_bitmap, 2 * ii + 1);
+                SetBit(tgt_bitmap, ii, bit);
             }
         }
     }

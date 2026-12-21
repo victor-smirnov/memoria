@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,10 +22,28 @@
 #include <memoria/reactor/hrpc/context.hpp>
 
 
-#include <boost/fiber/condition_variable.hpp>
-#include <boost/fiber/fiber.hpp>
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/fiber.hpp>
+
+#include <chrono>
+#include <vector>
 
 namespace memoria::reactor::hrpc {
+
+// An object from the calling thread's pool of T: the sessions, providers and
+// servers of the transports are made this way.
+template <typename T, typename... Args>
+PoolSharedPtr<T> make_pooled(Args&&... args)
+{
+    static thread_local auto pool = boost::make_local_shared<pool::SimpleObjectPool<T>>();
+    return pool->allocate_shared(std::forward<Args>(args)...);
+}
+
+// A server's stop() (st::Server::stop()): drains each session (drain(), each
+// in a fiber of its own), waits until all have closed themselves or `drain`
+// has passed, then terminates those still open (terminate(): no message that
+// could wait for a peer that stopped reading). Runs on the sessions' thread.
+void drain_sessions(const std::vector<PoolSharedPtr<st::Session>>& sessions, std::chrono::milliseconds drain);
 
 class ReactorHRPCSession:
     public st::HRPCSessionImpl,
@@ -32,8 +51,9 @@ class ReactorHRPCSession:
 
     using Base = HRPCSessionImpl;
 
-    boost::fibers::mutex mutex_;
-    boost::fibers::condition_variable ngt_cvar_;
+    fibers::mutex mutex_;
+    fibers::condition_variable ngt_cvar_;
+    fibers::condition_variable event_cvar_;
 
 public:
     ReactorHRPCSession(
@@ -48,9 +68,9 @@ public:
     }
 
     void wait_for_negotiation() override {
-        std::unique_lock<boost::fibers::mutex> lock(mutex_);
+        std::unique_lock<fibers::mutex> lock(mutex_);
         ngt_cvar_.wait(lock, [this](){
-            return negotiated_;
+            return negotiated_ || is_closed();
         });
     }
 
@@ -58,8 +78,19 @@ public:
         ngt_cvar_.notify_all();
     }
 
+    void wait_for_event(const std::function<bool()>& ready) override {
+        std::unique_lock<fibers::mutex> lock(mutex_);
+        event_cvar_.wait(lock, [&](){
+            return ready() || is_closed();
+        });
+    }
+
+    void notify_event() override {
+        event_cvar_.notify_all();
+    }
+
     void run_async(std::function<void()> fn) override {
-        boost::fibers::fiber(fn).detach();
+        fibers::fiber(fn).detach();
     }
 
     st::SessionImplPtr self() override {

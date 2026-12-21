@@ -1,4 +1,5 @@
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,31 +29,33 @@
 
 #include <memoria/core/reflection/reflection.hpp>
 
-#include <boost/variant.hpp>
-#include <boost/optional.hpp>
-#include <boost/fusion/include/adapt_struct.hpp>
 
 
 #include <unordered_map>
 
 namespace memoria {
 
-namespace hermes {
-class HermesCtrView;
-}
-
+// A container's type declaration in its canonical text: the declaration's
+// to_cxx_string (ADR 0062 R11g). A container factory is found by this text and
+// its instance by the text's hash, so make_normalized is the only way to make one.
+// The declaration itself, with constructor arguments (the runtime parameters of
+// a type, TypeDeclText), is kept too.
 class TypeSignature {
     U8String name_;
+    U8String declaration_;
 
-    TypeSignature(U8StringView name, int):
-        name_(name)
+    TypeSignature(U8String name, U8String declaration):
+        name_(std::move(name)), declaration_(std::move(declaration))
     {}
 
 public:
-    TypeSignature(U8StringView name);
-
     const U8String& name() const {
         return name_;
+    }
+
+    // The declaration's to_string: constructor arguments kept.
+    const U8String& declaration() const {
+        return declaration_;
     }
 
     bool equals(const TypeSignature& other) const {
@@ -63,32 +66,35 @@ public:
         return name_ == other.name_;
     }
 
-    static TypeSignature make_normalized(U8StringView str);
-
-    hermes::HermesCtr parse() const;
-    static hermes::HermesCtr parse(U8StringView str);
+    // ErrorCode::PARSE_ERROR when `str` is not a datatype declaration.
+    static Expected<TypeSignature> make_normalized(U8StringView str) {
+        LOGOS_TRY(auto forms, type_declaration_forms(str));
+        return TypeSignature(std::move(forms.normalized), std::move(forms.text));
+    }
 };
 
 
+// The signature of a C++ type. The name comes from the compiler, so a name
+// that Writ can't parse is a programming error and terminates.
 template<typename T>
 TypeSignature make_datatype_signature(T obj)
 {
-    auto name = TypeNameFactory<T>::name();
-    return TypeSignature::make_normalized(name);
+    auto name = TypeDeclText<T>::text(obj);
+    return value_or_terminate(TypeSignature::make_normalized(name));
 }
 
+// Made once a type (the name is demangled, C19).
 template<typename T>
 TypeSignature make_datatype_signature()
 {
-    auto name = TypeNameFactory<T>::name();
-    return TypeSignature::make_normalized(name);
+    static const TypeSignature signature = value_or_terminate(TypeSignature::make_normalized(TypeNameFactory<T>::name()));
+    return signature;
 }
 
 template<typename T>
 U8String make_datatype_signature_string()
 {
-    auto name = TypeNameFactory<T>::name();
-    return normalize_type_declaration(name);
+    return make_datatype_signature<T>().name();
 }
 
 }

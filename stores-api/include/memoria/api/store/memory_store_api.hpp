@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,21 +21,26 @@
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/core/datatypes/traits.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/checks.hpp>
 
 #include <memoria/api/store/memory_store_common.hpp>
 
 #include <memoria/api/common/ctr_api.hpp>
 #include <memoria/api/store/store_api_common.hpp>
+#include <memoria/api/store/store_inspect_api.hpp>
+#include <memoria/api/store/txn_ctx.hpp>
 
-#include <boost/filesystem.hpp>
+#include <filesystem>
 
 namespace memoria {
 
 
 template <typename Profile>
 class IMemorySnapshot;
+
+template <typename Profile>
+class IMemoryWritableSnapshot;
 
 template <typename Profile>
 class IMemoryStore {
@@ -45,7 +51,7 @@ public:
     using StorePtr      = AllocSharedPtr<IMemoryStore>;
     using SnapshotPtr   = SnpSharedPtr<IMemorySnapshot<Profile>>;
     using ReadOnlySnapshotPtr = SnapshotPtr;
-    using WritableSnapshotPtr = SnapshotPtr;
+    using WritableSnapshotPtr = SnpSharedPtr<IMemoryWritableSnapshot<Profile>>;
     using ProfileT = Profile;
 
     template <typename CtrName>
@@ -60,6 +66,7 @@ public:
 
     virtual SnapshotPtr master() = 0;
     virtual SnapshotPtr find(const SnapshotID& snapshot_id) = 0;
+    // kb-anchor: store.memory.find_branch
     virtual SnapshotPtr find_branch(U8StringRef name) = 0;
 
     virtual void set_master(const SnapshotID& txn_id) = 0;
@@ -106,6 +113,17 @@ public:
     virtual const PairPtr& pair() const = 0;
 
     virtual SharedPtr<StoreMemoryStat<Profile>> memory_stat() = 0;
+
+    // kb-anchor: store.memory.write
+    // A write transaction on a child of the master (docs/write-transactions.md):
+    // = master()->write(fn).
+    template <typename Fn>
+    auto write(Fn&& fn) {
+        return detail::run_write<Profile>([&] {
+            auto master = this->master();
+            return WriterAccess::branch(*master);
+        }, std::forward<Fn>(fn));
+    }
 };
 
 template <typename Profile = CoreApiProfile>
@@ -114,10 +132,12 @@ using IMemoryStorePtr = typename IMemoryStore<Profile>::StorePtr;
 
 
 
+// A memory store's snapshot: a committed one is read; a writer is a child of
+// a committed snapshot, made by write() (docs/write-transactions.md).
 template <typename Profile>
-class IMemorySnapshot: public IROStoreWritableSnapshotCtrOps<Profile> {
+class IMemorySnapshot: public virtual IROStoreSnapshotCtrOps<Profile> {
 
-    using Base = IROStoreWritableSnapshotCtrOps<Profile>;
+    using Base = IROStoreSnapshotCtrOps<Profile>;
 
     using SnapshotPtr   = SnpSharedPtr<IMemorySnapshot>;
     using SnapshotID    = ApiProfileSnapshotID<Profile>;
@@ -126,7 +146,8 @@ class IMemorySnapshot: public IROStoreWritableSnapshotCtrOps<Profile> {
     using StoreT    = IStoreApiBase<Profile>;
 
 public:
-    using typename Base::ROStoreSnapshotPtr;
+    using ROStoreSnapshotPtr = SnpSharedPtr<IROStoreSnapshotCtrOps<Profile>>;
+    using WritableSnapshotPtr = SnpSharedPtr<IMemoryWritableSnapshot<Profile>>;
 
     template <typename CtrName>
     using CtrT = ICtrApi<CtrName, Profile>;
@@ -136,15 +157,10 @@ public:
     virtual void set_as_master() = 0;
     virtual void set_as_branch(U8StringRef name) = 0;
     virtual U8String snapshot_metadata() const = 0;
-    virtual void set_snapshot_metadata(U8StringRef metadata) = 0;
-    virtual void lock_data_for_import() = 0;
-    virtual SnapshotPtr branch() = 0;
+    // A child is a write transaction: write().
+    WritableSnapshotPtr branch() = delete(MEMORIA_WRITE_TXN_BEGIN_MSG);
     virtual bool has_parent() const = 0;
     virtual SnapshotPtr parent() = 0;
-    //virtual void import_new_ctr_from(SnapshotPtr txn, const CtrID& name) = 0;
-    virtual void copy_new_ctr_from(ROStoreSnapshotPtr txn, const CtrID& name) = 0;
-    //virtual void import_ctr_from(SnapshotPtr txn, const CtrID& name) = 0;
-    virtual void copy_ctr_from(ROStoreSnapshotPtr txn, const CtrID& name) = 0;
 
     virtual std::vector<U8String> container_names_str() const = 0;
 
@@ -155,71 +171,108 @@ public:
     virtual PairPtr& pair() = 0;
 
     virtual SharedPtr<SnapshotMemoryStat<Profile>> memory_stat() = 0;
+
+    // Inspection: every block reachable in the snapshot, each once, in preorder
+    // per container: the root map (system_kind directory, no ctr_id), then the
+    // containers in root map order; with ctr_id, that container's blocks only.
+    // No file positions; refcount is the block's reference count. A block that
+    // can't be read is a record with the error, and its children are not walked.
+    virtual InspectCursorPtr<InspectBlockInfo<Profile>> inspect_blocks(const Optional<CtrID>& ctr_id) {
+        MEMORIA_MAKE_GENERIC_ERROR("Block inspection is not supported by this store").do_throw();
+    }
+
+    // kb-anchor: store.memory.snapshot_write
+    // A write transaction on a child of this committed snapshot
+    // (docs/write-transactions.md).
+    template <typename Fn>
+    auto write(Fn&& fn) {
+        return detail::run_write<Profile>([&] { return WriterAccess::branch(*this); }, std::forward<Fn>(fn));
+    }
+
+protected:
+    friend struct WriterAccess;
+    virtual WritableSnapshotPtr branch_writer() = 0;
+};
+
+// A memory store's writer: an active child snapshot.
+template <typename Profile>
+class IMemoryWritableSnapshot:
+        public virtual IMemorySnapshot<Profile>,
+        public virtual IROStoreWritableSnapshotCtrOps<Profile>
+{
+    using CtrID         = ApiProfileCtrID<Profile>;
+public:
+    using ROStoreSnapshotPtr = SnpSharedPtr<IROStoreSnapshotCtrOps<Profile>>;
+
+    virtual void set_snapshot_metadata(U8StringRef metadata) = 0;
+    virtual void lock_data_for_import() = 0;
+    virtual void copy_new_ctr_from(ROStoreSnapshotPtr txn, const CtrID& name) = 0;
+    virtual void copy_ctr_from(ROStoreSnapshotPtr txn, const CtrID& name) = 0;
+
+    void rollback() = delete(MEMORIA_WRITE_TXN_END_MSG);
+
+protected:
+    friend struct WriterAccess;
+    // Discards an active snapshot (its drop()); refused for a committed one.
+    virtual void rollback_writer() = 0;
 };
 
 
+namespace detail {
+
+template <typename CtrName, typename Profile>
+CtrSharedPtr<ICtrApi<CtrName, Profile>> memory_find(IROStoreSnapshotCtrOps<Profile>& snp, const ApiProfileCtrID<Profile>& ctr_id) {
+    return find_or_null<CtrName, Profile>(snp, ctr_id);
+}
+
+}
+
 template <typename CtrName, typename Profile>
 CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
-        SnpSharedPtr<IMemorySnapshot<Profile>>& alloc,
+        const SnpSharedPtr<IMemoryWritableSnapshot<Profile>>& alloc,
         const CtrName& ctr_type_name,
         const ApiProfileCtrID<Profile>& ctr_id
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
-
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
     auto ctr_ref = alloc->create(decl, ctr_id);
-    (void)ctr_ref;
     return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));
 }
 
 template <typename CtrName, typename Profile>
 CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
-        SnpSharedPtr<IMemorySnapshot<Profile>>& alloc,
+        const SnpSharedPtr<IMemoryWritableSnapshot<Profile>>& alloc,
         const CtrName& ctr_type_name
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
     auto ctr_ref = alloc->create(decl);
-    (void)ctr_ref;
     return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));
 }
 
 template <typename CtrName, typename Profile>
 CtrSharedPtr<ICtrApi<CtrName, Profile>> find(
-        SnpSharedPtr<IMemorySnapshot<Profile>>& alloc,
+        const SnpSharedPtr<IMemoryWritableSnapshot<Profile>>& alloc,
         const ApiProfileCtrID<Profile>& ctr_id
 )
 {
-    auto ctr_ref = alloc->find(ctr_id);
-
-    if (ctr_ref)
-    {
-        U8String signature = make_datatype_signature<CtrName>().name();
-
-        if (ctr_ref->describe_datatype() == signature) {
-            return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                        "Container type mismatch. Expected: {}, actual: {}",
-                        signature,
-                        ctr_ref->describe_datatype()
-                        ).do_throw();
-        }
-    }
-    else {
-        return CtrSharedPtr<ICtrApi<CtrName, Profile>>{};
-    }
+    return detail::memory_find<CtrName, Profile>(*alloc, ctr_id);
 }
 
+// A container of a committed snapshot is const, as an SWMR reader's
+// (docs/ctr-api-design.md, section 9): a mutation does not compile.
+template <typename CtrName, typename Profile>
+CtrSharedPtr<const ICtrApi<CtrName, Profile>> find(
+        const SnpSharedPtr<IMemorySnapshot<Profile>>& alloc,
+        const ApiProfileCtrID<Profile>& ctr_id
+)
+{
+    return detail::memory_find<CtrName, Profile>(*alloc, ctr_id);
+}
 
 template <typename CtrName, typename Profile>
 CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
-        SnpSharedPtr<IMemorySnapshot<Profile>>& alloc,
+        const SnpSharedPtr<IMemoryWritableSnapshot<Profile>>& alloc,
         const CtrName& ctr_type_name,
         const ApiProfileCtrID<Profile>& ctr_id
 )
@@ -233,7 +286,9 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
     }
 }
 
+// kb-anchor: store.memory.create
 SharedPtr<IMemoryStore<CoreApiProfile>> create_memory_store();
+// kb-anchor: store.memory.load
 SharedPtr<IMemoryStore<CoreApiProfile>> load_memory_store(U8String path);
 SharedPtr<IMemoryStore<CoreApiProfile>> load_memory_store(InputStreamHandler* input_stream);
 bool is_memory_store(U8String path);

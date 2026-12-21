@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,7 +35,9 @@ using bt::IdxSearchType;
 using bt::StreamTag;
 
 template <typename DataType>
-struct MMapKeyStructTF: HasType<PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>> {};
+struct MMapKeyStructTF {
+    using Type = PackedDataTypeBufferT<DataType, true, 1, DTOrdering::MAX>;
+};
 
 template <typename KeyType, bool Selector = DTTIsNDFixedSize<KeyType>> struct MMapSumKeyStructTF;
 
@@ -42,12 +45,14 @@ template <typename T> struct MMapBranchStructTF;
 
 
 template <typename KeyType>
-struct MMapSumKeyStructTF<KeyType, true>: HasType<
-        PackedDataTypeBufferT<KeyType, true, 1, DTOrdering::SUM>
-> {};
+struct MMapSumKeyStructTF<KeyType, true> {
+    using Type = PackedDataTypeBufferT<KeyType, true, 1, DTOrdering::SUM>;
+};
 
 template <typename DataType>
-struct MMapValueStructTF: HasType<PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>> {};
+struct MMapValueStructTF {
+    using Type = PackedDataTypeBufferT<DataType, false, 1, DTOrdering::UNORDERED>;
+};
 
 
 template <typename KeyType>
@@ -65,7 +70,7 @@ template <typename KeyType, int32_t Indexes>
 struct MMapBranchStructTF<IdxSearchType<PkdSearchType::SUM, KeyType, Indexes>>
 {
     static_assert(
-            IsExternalizable<KeyType>::Value,
+            IsExternalizable<KeyType>::value,
             "Type must either has ValueCodec or FieldFactory defined"
     );
 

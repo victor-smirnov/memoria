@@ -1,0 +1,241 @@
+# rowsecurity.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G16;
+# src/test/regress/sql/rowsecurity.sql as it is).
+43    # COPY TO: a notice of a row's policy function comes after the row (the rows streamed before the notices) - D
+72    # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+73    # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+76    # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+77    # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+79    # MERGE: the policies' notices in another order (the source's first; the target's SELECT USING twice; H-R11) - D
+84    # MERGE: the policies' notices in another order (the source's first; the target's SELECT USING twice; H-R11) - D
+85    # MERGE: the policies' notices in another order (the source's first; the target's SELECT USING twice; H-R11) - D
+87    # MERGE: the policies' notices in another order (the source's first; the target's SELECT USING twice; H-R11) - D
+89    # MERGE: the policies' notices in another order (the source's first; the target's SELECT USING twice; H-R11) - D
+109   # policy expressions shown as written, not deparsed - D
+110   # policy expressions shown as written, not deparsed - D
+111   # policy expressions shown as written, not deparsed - D
+116   # TABLESAMPLE: out of scope - D
+117   # EXPLAIN's plan text is the engine's own - D
+121   # TABLESAMPLE: out of scope - D
+122   # EXPLAIN's plan text is the engine's own - D
+123   # EXPLAIN's plan text is the engine's own - D
+127   # EXPLAIN's plan text is the engine's own - D
+128   # EXPLAIN's plan text is the engine's own - D
+141   # EXPLAIN's plan text is the engine's own - D
+142   # EXPLAIN's plan text is the engine's own - D
+183   # partitions and inheritance: not in the engine (out of scope) - D
+184   # partitions and inheritance: not in the engine (out of scope) - D
+185   # partitions and inheritance: not in the engine (out of scope) - D
+187   # partitions and inheritance: not in the engine (out of scope) - D
+191   # partitions and inheritance: not in the engine (out of scope) - D
+193   # partitions and inheritance: not in the engine (out of scope) - D
+195   # inheritance (t1's children t2, t3): not in the engine - D
+196   # EXPLAIN's plan text is the engine's own - D
+197   # inheritance (t1's children t2, t3): not in the engine - D
+198   # EXPLAIN's plan text is the engine's own - D
+199   # system columns (tableoid): not in the engine - D
+200   # EXPLAIN's plan text is the engine's own - D
+201   # inheritance (t1's children t2, t3): not in the engine - D
+202   # EXPLAIN's plan text is the engine's own - D
+203   # inheritance (t1's children t2, t3): not in the engine - D
+204   # EXPLAIN's plan text is the engine's own - D
+205   # inheritance (t1's children t2, t3): not in the engine - D
+206   # EXPLAIN's plan text is the engine's own - D
+207   # partitions and inheritance: not in the engine (out of scope) - D
+208   # EXPLAIN's plan text is the engine's own - D
+211   # inheritance (t1's children t2, t3): not in the engine - D
+212   # EXPLAIN's plan text is the engine's own - D
+215   # inheritance (t1's children t2, t3): not in the engine - D
+216   # EXPLAIN's plan text is the engine's own - D
+230   # partitions and inheritance: not in the engine (out of scope) - D
+231   # partitions and inheritance: not in the engine (out of scope) - D
+236   # EXPLAIN's plan text is the engine's own - D
+240   # EXPLAIN's plan text is the engine's own - D
+244   # EXPLAIN's plan text is the engine's own - D
+252   # partitions and inheritance: not in the engine (out of scope) - D
+255   # partitions and inheritance: not in the engine (out of scope) - D
+256   # partitions and inheritance: not in the engine (out of scope) - D
+258   # EXPLAIN's plan text is the engine's own - D
+260   # partitions and inheritance: not in the engine (out of scope) - D
+261   # EXPLAIN's plan text is the engine's own - D
+270   # EXPLAIN's plan text is the engine's own - D
+273   # partitions and inheritance: not in the engine (out of scope) - D
+274   # partitions and inheritance: not in the engine (out of scope) - D
+277   # partitions and inheritance: not in the engine (out of scope) - D
+278   # partitions and inheritance: not in the engine (out of scope) - D
+281   # partitions and inheritance: not in the engine (out of scope) - D
+282   # partitions and inheritance: not in the engine (out of scope) - D
+286   # partitions and inheritance: not in the engine (out of scope) - D
+299   # EXPLAIN's plan text is the engine's own - D
+350   # EXPLAIN's plan text is the engine's own - D
+355   # EXPLAIN's plan text is the engine's own - D
+357   # EXPLAIN's plan text is the engine's own - D
+363   # inheritance (t1's children t2, t3): not in the engine - D
+364   # EXPLAIN's plan text is the engine's own - D
+367   # inheritance (t1's children t2, t3): not in the engine - D
+368   # EXPLAIN's plan text is the engine's own - D
+369   # inheritance (t1's children t2, t3): not in the engine - D
+370   # EXPLAIN's plan text is the engine's own - D
+372   # inheritance (t1's children t2, t3): not in the engine - D
+373   # EXPLAIN's plan text is the engine's own - D
+376   # inheritance (t1's children t2, t3): not in the engine - D
+377   # EXPLAIN's plan text is the engine's own - D
+379   # EXPLAIN's plan text is the engine's own - D
+380   # inheritance (t1's children t2, t3): not in the engine - D
+381   # EXPLAIN's plan text is the engine's own - D
+384   # inheritance (t1's children t2, t3): not in the engine - D
+385   # system columns (tableoid): not in the engine - D
+386   # EXPLAIN's plan text is the engine's own - D
+387   # partitions and inheritance: not in the engine (out of scope) - D
+388   # EXPLAIN's plan text is the engine's own - D
+389   # partitions and inheritance: not in the engine (out of scope) - D
+390   # EXPLAIN's plan text is the engine's own - D
+391   # partitions and inheritance: not in the engine (out of scope) - D
+392   # EXPLAIN's plan text is the engine's own - D
+393   # partitions and inheritance: not in the engine (out of scope) - D
+394   # EXPLAIN's plan text is the engine's own - D
+395   # inheritance (t1's children t2, t3): not in the engine - D
+398   # inheritance (t1's children t2, t3): not in the engine - D
+401   # EXPLAIN's plan text is the engine's own - D
+402   # EXPLAIN's plan text is the engine's own - D
+404   # system columns (tableoid): not in the engine - D
+415   # EXPLAIN's plan text is the engine's own - D
+420   # EXPLAIN's plan text is the engine's own - D
+422   # EXPLAIN's plan text is the engine's own - D
+464   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+465   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+466   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+467   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+468   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+469   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+471   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+472   # ON CONFLICT DO SELECT (PostgreSQL 19): not in the engine - D
+530   # EXPLAIN's plan text is the engine's own - D
+532   # EXPLAIN's plan text is the engine's own - D
+534   # EXPLAIN's plan text is the engine's own - D
+536   # EXPLAIN's plan text is the engine's own - D
+539   # EXPLAIN's plan text is the engine's own - D
+540   # EXPLAIN's plan text is the engine's own - D
+541   # EXPLAIN's plan text is the engine's own - D
+542   # EXPLAIN's plan text is the engine's own - D
+545   # EXPLAIN's plan text is the engine's own - D
+546   # EXPLAIN's plan text is the engine's own - D
+547   # EXPLAIN's plan text is the engine's own - D
+548   # EXPLAIN's plan text is the engine's own - D
+551   # EXPLAIN's plan text is the engine's own - D
+552   # EXPLAIN's plan text is the engine's own - D
+553   # EXPLAIN's plan text is the engine's own - D
+554   # EXPLAIN's plan text is the engine's own - D
+560   # EXPLAIN's plan text is the engine's own - D
+563   # EXPLAIN's plan text is the engine's own - D
+570   # EXPLAIN's plan text is the engine's own - D
+573   # EXPLAIN's plan text is the engine's own - D
+581   # EXPLAIN's plan text is the engine's own - D
+596   # EXPLAIN's plan text is the engine's own - D
+599   # EXPLAIN's plan text is the engine's own - D
+610   # EXPLAIN's plan text is the engine's own - D
+613   # EXPLAIN's plan text is the engine's own - D
+616   # EXPLAIN's plan text is the engine's own - D
+625   # EXPLAIN's plan text is the engine's own - D
+628   # EXPLAIN's plan text is the engine's own - D
+631   # EXPLAIN's plan text is the engine's own - D
+644   # EXPLAIN's plan text is the engine's own - D
+652   # EXPLAIN's plan text is the engine's own - D
+669   # the rows in RID order: PostgreSQL's an UPDATE's new versions at the heap's end - D
+670   # the rows in RID order: PostgreSQL's an UPDATE's new versions at the heap's end - D
+671   # the rows in RID order: PostgreSQL's an UPDATE's new versions at the heap's end - D
+684   # EXPLAIN's plan text is the engine's own - D
+688   # EXPLAIN's plan text is the engine's own - D
+696   # EXPLAIN's plan text is the engine's own - D
+698   # EXPLAIN's plan text is the engine's own - D
+701   # the plan's order: the leaky function not called on a join with no rows - D
+702   # EXPLAIN's plan text is the engine's own - D
+704   # EXPLAIN's plan text is the engine's own - D
+707   # objects not made (out-of-scope units): another count - D
+715   # EXPLAIN's plan text is the engine's own - D
+717   # EXPLAIN's plan text is the engine's own - D
+719   # EXPLAIN's plan text is the engine's own - D
+729   # EXPLAIN's plan text is the engine's own - D
+742   # EXPLAIN's plan text is the engine's own - D
+744   # EXPLAIN's plan text is the engine's own - D
+745   # SELECT INTO: not in the engine - D
+746   # SELECT INTO: not in the engine - D
+747   # SELECT INTO: not in the engine - D
+748   # SELECT INTO: not in the engine - D
+773   # EXPLAIN's plan text is the engine's own - D
+776   # EXPLAIN's plan text is the engine's own - D
+780   # EXPLAIN's plan text is the engine's own - D
+783   # EXPLAIN's plan text is the engine's own - D
+840   # partitions and inheritance: not in the engine (out of scope) - D
+841   # partitions and inheritance: not in the engine (out of scope) - D
+882   # objects not made (out-of-scope units): another count - D
+897   # WHERE CURRENT OF and ctid: not in the engine - D
+898   # WHERE CURRENT OF and ctid: not in the engine - D
+899   # WHERE CURRENT OF and ctid: not in the engine - D
+900   # WHERE CURRENT OF: not in the engine; the transaction is aborted - D
+901   # EXPLAIN's plan text is the engine's own - D
+902   # WHERE CURRENT OF and ctid: not in the engine - D
+903   # WHERE CURRENT OF and ctid: not in the engine - D
+904   # WHERE CURRENT OF and ctid: not in the engine - D
+905   # WHERE CURRENT OF and ctid: not in the engine - D
+906   # WHERE CURRENT OF: not in the engine; the transaction is aborted - D
+907   # WHERE CURRENT OF: not in the engine; the transaction is aborted - D
+913   # WHERE CURRENT OF and ctid: not in the engine - D
+914   # WHERE CURRENT OF and ctid: not in the engine - D
+915   # WHERE CURRENT OF and ctid: not in the engine - D
+916   # WHERE CURRENT OF and ctid: not in the engine - D
+917   # EXPLAIN's plan text is the engine's own - D
+918   # WHERE CURRENT OF and ctid: not in the engine - D
+919   # WHERE CURRENT OF and ctid: not in the engine - D
+925   # catalogs of dependencies and statistics: not kept - D
+934   # catalogs of dependencies and statistics: not kept - D
+945   # catalogs of dependencies and statistics: not kept - D
+946   # catalogs of dependencies and statistics: not kept - D
+947   # savepoints after an earlier unit's error - D
+948   # pg_shdepend is not in the engine: its query aborted the transaction - D
+949   # savepoints after an earlier unit's error - D
+950   # pg_shdepend is not in the engine: its query aborted the transaction - D
+951   # savepoints after an earlier unit's error - D
+952   # pg_shdepend is not in the engine: its query aborted the transaction - D
+953   # savepoints after an earlier unit's error - D
+954   # pg_shdepend is not in the engine: its query aborted the transaction - D
+955   # savepoints after an earlier unit's error - D
+956   # pg_shdepend is not in the engine: its query aborted the transaction - D
+957   # savepoints after an earlier unit's error - D
+958   # savepoints after an earlier unit's error - D
+959   # pg_shdepend is not in the engine: its query aborted the transaction - D
+960   # savepoints after an earlier unit's error - D
+961   # pg_shdepend is not in the engine: its query aborted the transaction - D
+962   # savepoints after an earlier unit's error - D
+963   # pg_shdepend is not in the engine: its query aborted the transaction - D
+964   # savepoints after an earlier unit's error - D
+1114  # catalogs of dependencies and statistics: not kept - D
+1116  # catalogs of dependencies and statistics: not kept - D
+1117  # catalogs of dependencies and statistics: not kept - D
+1161  # EXPLAIN's plan text is the engine's own - D
+1163  # EXPLAIN's plan text is the engine's own - D
+1165  # EXPLAIN's plan text is the engine's own - D
+1178  # CREATE OPERATOR: not in the engine - D
+1179  # CREATE OPERATOR: not in the engine - D
+1180  # EXPLAIN's plan text is the engine's own - D
+1182  # partitions and inheritance: not in the engine (out of scope) - D
+1183  # partitions and inheritance: not in the engine (out of scope) - D
+1184  # partitions and inheritance: not in the engine (out of scope) - D
+1190  # partitions and inheritance: not in the engine (out of scope) - D
+1197  # CREATE OPERATOR: not in the engine - D
+1198  # partitions and inheritance: not in the engine (out of scope) - D
+1199  # partitions and inheritance: not in the engine (out of scope) - D
+1200  # partitions and inheritance: not in the engine (out of scope) - D
+1201  # CREATE OPERATOR: not in the engine - D
+1202  # partitions and inheritance: not in the engine (out of scope) - D
+1206  # partitions and inheritance: not in the engine (out of scope) - D
+1207  # partitions and inheritance: not in the engine (out of scope) - D
+1208  # partitions and inheritance: not in the engine (out of scope) - D
+1210  # CREATE OPERATOR: not in the engine - D
+1211  # CREATE OPERATOR: not in the engine - D
+1212  # partitions and inheritance: not in the engine (out of scope) - D
+1213  # CREATE OPERATOR: not in the engine - D
+1214  # partitions and inheritance: not in the engine (out of scope) - D
+1215  # CREATE OPERATOR: not in the engine - D
+1220  # partitions and inheritance: not in the engine (out of scope) - D
+1229  # EXPLAIN's plan text is the engine's own - D
+1312  # objects not made (out-of-scope units): another count - D

@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +18,10 @@
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/reflection/typehash.hpp>
+#include <memoria/core/reflection/type_signature.hpp>
 #include <memoria/api/common/ctr_api_btss.hpp>
 #include <memoria/api/common/ctr_input_btss.hpp>
+#include <memoria/api/common/writ_key_input.hpp>
 
 namespace memoria {
 
@@ -39,29 +42,29 @@ public:
 
 template <typename Key, typename Value>
 class MapInputBuffer: public CtrBatchInputBase<TL<TL<
-        HermesDTBuffer<Key>,
-        HermesDTBuffer<Value>
+        BatchDTBuffer<Key>,
+        BatchDTBuffer<Value>
 >>>{
     using Base = CtrBatchInputBase<TL<TL<
-        HermesDTBuffer<Key>,
-        HermesDTBuffer<Value>
+        BatchDTBuffer<Key>,
+        BatchDTBuffer<Value>
     >>>;
 public:
     MapInputBuffer(): Base() {}
 
-    HermesDTBuffer<Key>& keys() {
+    BatchDTBuffer<Key>& keys() {
         return Base::template get<0, 1>();
     }
 
-    const HermesDTBuffer<Key>& keys() const {
+    const BatchDTBuffer<Key>& keys() const {
         return Base::template get<0, 1>();
     }
 
-    HermesDTBuffer<Value>& values() {
+    BatchDTBuffer<Value>& values() {
         return Base::template get<0, 2>();
     }
 
-    const HermesDTBuffer<Value>& values() const {
+    const BatchDTBuffer<Value>& values() const {
         return Base::template get<0, 2>();
     }
 };
@@ -72,6 +75,19 @@ struct ICtrApiTypes<Map<Key, Value>, Profile> {
     using CtrInputBuffer = MapInputBuffer<Key, Value>;
 };
 
+
+// A Map of Writ keys is declared with its key type:
+// memoria::Map<memoria::WritKey(20ull), V>.
+template <typename Value>
+struct TypeDeclText<Map<WritKey, Value>> {
+    static U8String text(const Map<WritKey, Value>& map) {
+        return format_u8("memoria::Map<{}, {}>", writ_key_declaration(map.key()), TypeNameFactory<Value>::name());
+    }
+
+    static Map<WritKey, Value> make(const TypeSignature& signature) {
+        return Map<WritKey, Value>(value_or_throw(writ_key_of_declaration(signature.declaration(), 0)), Value());
+    }
+};
 
 template <typename Key, typename Value>
 struct TypeHash<Map<Key, Value>>: UInt64Value<
@@ -84,9 +100,7 @@ struct DataTypeTraits<Map<Key, Value>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<Key, Value>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

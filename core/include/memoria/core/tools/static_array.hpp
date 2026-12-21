@@ -1,5 +1,6 @@
 
 // Copyright 2012 Victor Smirnov, Ivan Yurchenko
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +20,7 @@
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/tools/optional.hpp>
+#include <memoria/core/tools/assert.hpp>
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/strings/strings.hpp>
 
@@ -160,6 +162,7 @@ public:
 
     void insert(int32_t idx, const Value& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         for (int32_t c = size_; c > idx; c--)
         {
             values_[c] = std::move(values_[c - 1]);
@@ -171,6 +174,7 @@ public:
 
     void insert(int32_t idx, Value&& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         for (int32_t c = size_; c > idx; c--)
         {
             values_[c] = std::move(values_[c - 1]);
@@ -182,17 +186,20 @@ public:
 
     void append(const Value& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         values_[size_++] = value;
     }
 
     void append(Value&& value) noexcept
     {
+        MEMORIA_ASSERT(size_, <, Size);
         values_[size_++] = std::move(value);
     }
 
     void remove(int32_t idx) noexcept
     {
-        for (int32_t c = idx; c < size_; c++)
+        // To size_ - 1 (M-R15: a full array read values_[Size]).
+        for (int32_t c = idx; c < size_ - 1; c++)
         {
             values_[c] = values_[c + 1];
         }
@@ -231,11 +238,6 @@ public:
 };
 
 
-
-
-
-
-
 template <typename ElementType_, int32_t Indexes_>
 class StaticVector
 {
@@ -267,9 +269,6 @@ public:
             values_[c] = value;
         }
     }
-
-
-
 
 
     ElementType get() const noexcept
@@ -703,8 +702,6 @@ public:
     }
 
 
-
-
     template <typename Value>
     MyType& operator=(const std::initializer_list<Value>& list) noexcept
     {
@@ -725,7 +722,6 @@ public:
 
         return *this;
     }
-
 
 
 //    MyType& operator=(const ElementType* keys)
@@ -951,62 +947,7 @@ std::ostream& operator<<(std::ostream& out, const core::StaticVector<Key, Indexe
 }
 
 
-
-
 }
-
-
-template <typename T> struct FromString;
-
-
-template <typename T, int32_t Size>
-struct FromString<core::StaticVector<T, Size>> {
-
-    static void convert(core::StaticVector<T, Size>& values, U16String str) {
-        convert(values, str.to_u8());
-    }
-
-    static void convert(core::StaticVector<T, Size>& values, U8String str)
-    {
-        int32_t start = 0;
-
-        for (size_t c = 0; c < Size; c++)
-        {
-            values[c] = 0;
-        }
-
-        for (int32_t c = str.size() - 1; c >= 0; c--)
-        {
-            if (str[c] == '[' || str[c] == ']') {
-                str.to_std_string().erase(c, 1);
-            }
-        }
-
-        for (int32_t c = 0; c < Size; c++)
-        {
-            size_t pos = str.to_std_string().find_first_of(",", start);
-
-            U8String value = trimString(str.to_std_string().substr(start, pos != StdString::npos ? pos - start : pos));
-
-            if (!isEmpty(value))
-            {
-                values[c] = FromString<T>::convert(value);
-            }
-            else {
-                values[c] = 0;
-            }
-
-            if (pos != StdString::npos && pos < str.length())
-            {
-                start = pos + 1;
-            }
-            else {
-                break;
-            }
-        }
-    }
-};
-
 
 
 }

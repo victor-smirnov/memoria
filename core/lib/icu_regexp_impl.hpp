@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -75,19 +76,20 @@ public:
         *ptr = UTEXT_INITIALIZER;
         int64_t group_len{};
 
+        // Closed in every case: ICU clones the input into it for an empty
+        // group too (M-R15: the clone leaked, and with it the input).
+        UTextUniquePtr closeable_ptr(ptr.release(), [](UText* ut){
+            utext_close(ut);
+            delete ut;
+        });
+
         with_icu_error([&](UErrorCode* status){
-            matcher_->group(ptr.get(), group_len, *status);
+            matcher_->group(closeable_ptr.get(), group_len, *status);
         });
 
         if (group_len > 0)
         {
-            int64_t start = get_native_index_for(ptr.get());
-
-            UTextUniquePtr closeable_ptr(ptr.release(), [](UText* ut){
-                utext_close(ut);
-                delete ut;
-            });
-
+            int64_t start = get_native_index_for(closeable_ptr.get());
             return to_u16string(closeable_ptr.get(), start, start + group_len);
         }
         else {
@@ -101,19 +103,20 @@ public:
         *ptr = UTEXT_INITIALIZER;
         int64_t group_len{};
 
+        // Closed in every case: ICU clones the input into it for an empty
+        // group too (M-R15: the clone leaked, and with it the input).
+        UTextUniquePtr closeable_ptr(ptr.release(), [](UText* ut){
+            utext_close(ut);
+            delete ut;
+        });
+
         with_icu_error([&](UErrorCode* status){
-            matcher_->group(group_num, ptr.get(), group_len, *status);
+            matcher_->group(group_num, closeable_ptr.get(), group_len, *status);
         });
 
         if (group_len > 0)
         {
-            int64_t start = get_native_index_for(ptr.get());
-
-            UTextUniquePtr closeable_ptr(ptr.release(), [](UText* ut){
-                utext_close(ut);
-                delete ut;
-            });
-
+            int64_t start = get_native_index_for(closeable_ptr.get());
             return to_u16string(closeable_ptr.get(), start, start + group_len);
         }
         else {
@@ -303,7 +306,16 @@ public:
         return U16String(pattern_->pattern());
     }
 
-    static LocalSharedPtr<ICURegexPatternImpl> compile(U16String pattern, uint32_t flags)
+    static Unexpected parse_error(const U16String& pattern, UErrorCode code, const UParseError& pe)
+    {
+        return make_error(ErrorCode::PARSE_ERROR, "regular expression {}: {} at line {} offset {}: {} | {}",
+            pattern.to_u8().to_std_string(), u_errorName(code), pe.line, pe.offset,
+            U16String(ptr_cast<const char16_t>(pe.preContext)).to_u8().to_std_string(),
+            U16String(ptr_cast<const char16_t>(pe.postContext)).to_u8().to_std_string()
+        );
+    }
+
+    static Expected<LocalSharedPtr<ICURegexPatternImpl>> compile(U16String pattern, uint32_t flags)
     {
         UErrorCode status = U_ZERO_ERROR;
         UParseError pe{};
@@ -312,17 +324,20 @@ public:
              icu::RegexPattern::compile(pattern.to_icu_string(), flags, pe, status)
         );
 
-        ICUParseException::assertOk(pattern, status, pe);
+        if (U_FAILURE(status)) {
+            return parse_error(pattern, status, pe);
+        }
 
         return MakeLocalShared<detail::ICURegexPatternImpl>(std::move(pattern_ptr));
     }
 
-    static LocalSharedPtr<ICURegexPatternImpl> compile(const CU16ProviderPtr& pattern, uint32_t flags, int32_t buffer_size)
+    static Expected<LocalSharedPtr<ICURegexPatternImpl>> compile(const CU16ProviderPtr& pattern, uint32_t flags, int32_t buffer_size)
     {
         UText ut = UTEXT_INITIALIZER;
         with_icu_error([&](UErrorCode* status0){
             utext_open_codepoint_accessor(&ut, pattern, buffer_size, status0);
         });
+        UTextScope scope(&ut);   // M-R15: never closed
 
         UErrorCode status = U_ZERO_ERROR;
         UParseError pe{};
@@ -331,7 +346,7 @@ public:
         );
 
         if (U_FAILURE(status)) {
-            ICUParseException::assertOk(to_u16string(&ut), status, pe);
+            return parse_error(to_u16string(&ut), status, pe);
         }
 
         return MakeLocalShared<detail::ICURegexPatternImpl>(std::move(pattern_ptr));
@@ -444,6 +459,7 @@ private:
         with_icu_error([&](UErrorCode* status){
             return fn(&ut, status);
         });
+        UTextScope scope(&ut);   // the matcher keeps a clone (M-R15: never closed)
 
         auto matcher_ptr = with_icu_error([&](UErrorCode* status){
             return std::unique_ptr<RegexMatcher>(pattern_->matcher(*status));

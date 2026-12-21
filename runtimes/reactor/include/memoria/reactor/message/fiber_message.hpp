@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,7 +50,7 @@ public:
     virtual void finish() 
     {
         BOOST_ASSERT_MSG(fiber_context_ != nullptr, "FiberContext is not set for a Message object");
-        reactor_->scheduler()->resume(fiber_context_);
+        reactor_->resume_fiber(fiber_context_);
     }
     
     Reactor* reactor() {return reactor_;}

@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +17,12 @@
 
 #pragma once
 
+#include <compare>
+
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/stream.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/bitmap.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
@@ -32,7 +36,6 @@
 
 #include <iostream>
 #include <type_traits>
-
 
 
 namespace memoria {
@@ -155,85 +158,25 @@ public:
         return ctz() != NUM_ATOMS;
     }
 
+    // From the first atom, which tells blocks apart (a random id's, the
+    // value of a typed one: a counter, an address): a search among a
+    // node's children rejects one in a compare. It counted all four
+    // (cte), 12 instructions a child (docs/packed-performance.md, 5.22).
     bool operator==(const UID256& uuid) const noexcept {
-        return cte(uuid) == NUM_ATOMS;
+        return atoms_[0] == uuid.atoms_[0] && atoms_[1] == uuid.atoms_[1] &&
+               atoms_[2] == uuid.atoms_[2] && atoms_[3] == uuid.atoms_[3];
     }
 
-    bool operator!=(const UID256& uuid) const noexcept {
-        return cte(uuid) < NUM_ATOMS;
-    }
-
-
-    bool operator<(const UID256& other) const noexcept
+    // The most significant atom is the last.
+    std::strong_ordering operator<=>(const UID256& other) const noexcept
     {
         for (size_t c = 1; c <= NUM_ATOMS; c++)
         {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom < other_atom) {
-                return true;
-            }
-            else if (my_atom > other_atom) {
-                return false;
+            if (auto order = atoms_[NUM_ATOMS - c] <=> other.atoms_[NUM_ATOMS - c]; order != 0) {
+                return order;
             }
         }
-
-        return false;
-    }
-
-    bool operator<=(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom < other_atom) {
-                return true;
-            }
-            else if (my_atom > other_atom) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    bool operator>(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom > other_atom) {
-                return true;
-            }
-            else if (my_atom < other_atom) {
-                return false;
-            }
-        }
-
-        return false;
-    }
-
-    bool operator>=(const UID256& other) const noexcept
-    {
-        for (size_t c = 1; c <= NUM_ATOMS; c++)
-        {
-            AtomT my_atom = atoms_[NUM_ATOMS - c];
-            AtomT other_atom = other.atoms_[NUM_ATOMS - c];
-
-            if (my_atom > other_atom) {
-                return true;
-            }
-            else if (my_atom < other_atom) {
-                return false;
-            }
-        }
-
-        return true;
+        return std::strong_ordering::equal;
     }
 
     constexpr operator bool() const noexcept {
@@ -250,7 +193,8 @@ public:
         }
     }
 
-    static UID256 parse(U8StringView view);
+    // A malformed text is ErrorCode::PARSE_ERROR.
+    static Expected<UID256> parse(U8StringView view);
     static UID256 make_random();
 
     static UID256 make_type2(const UID256& parent, AtomT meta, AtomT value)
@@ -338,7 +282,7 @@ public:
             start = 64 + 16;
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid UID256 type: {}", static_cast<uint64_t>(tt)).do_throw();
+            panic("UID256 of type {} has no payload", static_cast<uint64_t>(tt));
         }
 
         limit -= start;
@@ -347,7 +291,7 @@ public:
             SetBits(atoms_, start + idx * 4, code, 4);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid UID256 payload quartet address: {}, limit: {}", idx, (limit - 4) >> 2).do_throw();
+            panic("UID256 payload quartet address {} is past the last one, {}", idx, (limit - 4) >> 2);
         }
     }
 
@@ -367,7 +311,7 @@ public:
             start = 64 + 16;
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid UID256 type: {}", static_cast<uint64_t>(tt)).do_throw();
+            panic("UID256 of type {} has no payload", static_cast<uint64_t>(tt));
         }
 
         limit -= start;
@@ -376,7 +320,7 @@ public:
             return GetBits(atoms_, start + idx * 4, 4);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Invalid UID256 payload quartet address: {}, limit: {}", idx, (limit - 4) >> 2).do_throw();
+            panic("UID256 payload quartet address {} is past the last one, {}", idx, (limit - 4) >> 2);
         }
     }
 
@@ -421,19 +365,6 @@ inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const UID256& v
     return out;
 }
 
-template <typename T> struct FromString;
-
-template <>
-struct FromString<UID256> {
-    static UID256 convert(U16StringRef str) {
-        return convert(str.to_u8().to_std_string());
-    }
-
-    static UID256 convert(U8StringRef str)
-    {
-        return UID256::parse(str.data());
-    }
-};
 
 template <>
 struct DataTypeTraits<UID256>: FixedSizeDataTypeTraits<UID256, UID256> {};
@@ -452,11 +383,6 @@ static inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const Co
 }
 
 
-template <>
-struct ViewToDTMapping<UID256>: HasType<Uid256> {};
-
-template <>
-struct ViewToDTMapping<FxdSizeView<UID256, ViewKind::BY_VALUE>>: HasType<Uid256> {};
 
 
 UID256& get_debug_uid256_0();

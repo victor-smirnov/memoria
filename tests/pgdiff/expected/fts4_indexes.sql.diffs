@@ -1,0 +1,2 @@
+# fts4_indexes.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, FTS4).
+31    # an index expression's text: PostgreSQL's deparse adds the casts ('english'::regconfig)

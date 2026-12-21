@@ -1,4 +1,5 @@
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,41 +17,26 @@
 
 #include <memoria/core/strings/format.hpp>
 
-#include <boost/process.hpp>
-#include <boost/process/extend.hpp>
-
-#include <boost/fiber/fiber.hpp>
-#include <boost/fiber/condition_variable.hpp>
-#include <boost/fiber/mutex.hpp>
+#include <memoria/core/tools/child_process.hpp>
 
 #include <vector>
 #include <functional>
 
 namespace memoria::tests {
 
-namespace bf = boost::fibers;
-namespace ba = boost::asio;
-namespace bp = boost::process;
-
 enum class ProcessStatus {
     NORMAL, CRASHED, TERMINATED, OTHER
 };
 
 class Process: public std::enable_shared_from_this<Process> {
-    bp::child child_;
+    ChildProcess child_;
     U8String path_;
     std::vector<std::string> args_;
-    bp::pipe p_in_;
-    bp::pipe p_out_;
-    bp::pipe p_err_;
 
     std::function<void(std::error_code)> on_start_error_;
     std::function<void()> on_start_success_;
 
     std::function<void (U8StringView span, bool)> process_output_handler_;
-
-    bf::mutex exit_mtx_;
-    bf::condition_variable exit_var_;
 
 public:
 
@@ -60,6 +46,8 @@ public:
         process_output_handler_ = fn;
     }
 
+    // Runs the process to completion. The calling fiber blocks; the process
+    // is watched by a separate thread.
     void run();
     void kill();
 };

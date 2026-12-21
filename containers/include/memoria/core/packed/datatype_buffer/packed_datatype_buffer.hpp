@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +48,7 @@ public:
     using DataDimenstionsList = typename DataTypeTraits<DataType>::DataDimensionsList;
 
     static constexpr uint32_t VERSION   = 1;
-    static constexpr size_t Dimensions  = ListSize<DataDimenstionsList>;
+    static constexpr size_t Dimensions  = meta::size<DataDimenstionsList>;
     static constexpr bool Indexed       = Indexed_;
     static constexpr size_t Columns     = Columns_;
     static constexpr size_t Indexes     = Indexed ? Columns : 0;
@@ -79,7 +80,7 @@ public:
     >::Type;
 
     template <size_t Idx>
-    using Dimension = Select<Idx, DataDimensionsStructs>;
+    using Dimension = meta::at<Idx, DataDimensionsStructs>;
 
     using ExtData       = DTTTypeDimensionsTuple<DataType>;
     using SparseObject  = PackedDataTypeBufferSO<ExtData, MyType>;
@@ -131,8 +132,8 @@ public:
     }
 
     template <typename Fn>
-    static VoidResult for_each_dimension_res(Fn&& fn)  {
-        return ForEach<0, Dimensions>::process_res_fn(fn);
+    static Expected<void> for_each_dimension_expected(Fn&& fn) {
+        return ForEach<0, Dimensions>::process_expected_fn(fn);
     }
 
     static constexpr size_t default_size(size_t available_space) {
@@ -282,6 +283,43 @@ public:
         return metadata().size();
     }
 
+    // Load-time validation, for a buffer with `available` bytes (its slot):
+    // the allocator's layout and slot count, the metadata slot, each column's
+    // data (fixed size: `size` values; variable size: size + 1 offsets that do
+    // not decrease and end inside the data); the index, when there is one, is
+    // a valid buffer of the same type with a row per IndexSpan values.
+    // Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PackedDataTypeBuffer";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(DimensionsBlocksTotal * Columns + LAST_HEADER_BLOCK_, NAME));
+        LOGOS_TRY_VOID(Base::validate_slot_size(METADATA, sizeof(Metadata), NAME, "metadata"));
+
+        const Metadata& meta = metadata();
+        for (size_t column = 0; column < Columns; column++) {
+            LOGOS_TRY_VOID(for_each_dimension_expected([&](auto idx) {
+                return this->dimension<idx>(column).validate(meta);
+            }));
+        }
+
+        if (has_index())
+        {
+            size_t size = meta.size();
+            MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<IndexType>(this, INDEX), "{}: the index", NAME);
+
+            size_t rows = ::memoria::div_up(size, IndexSpan);
+            if (size <= IndexSpan || index()->size() != rows) {
+                return make_error(ErrorCode::CORRUPT_DATA,
+                    "{}: the index has {} rows, {} values need {}", NAME, index()->size(), size, size > IndexSpan ? rows : 0
+                );
+            }
+        }
+
+        return {};
+    }
+
     template <typename SerializationData>
     void serialize(SerializationData& buf) const
     {
@@ -296,7 +334,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).serialize(meta, buf);
             });
         }
@@ -317,7 +355,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).cow_serialize(meta, buf, resolver);
             });
         }
@@ -327,6 +365,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         auto& meta = this->metadata();
         FieldFactory<psize_t>::deserialize(buf, meta.size0());
@@ -337,7 +380,7 @@ public:
         }
 
         for (size_t column = 0; column < Columns; column++) {
-            return for_each_dimension([&, this](auto idx){
+            for_each_dimension([&, this](auto idx){
                 return this->dimension<idx>(column).deserialize(meta, buf);
             });
         }

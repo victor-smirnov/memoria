@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,19 +18,22 @@
 #pragma once
 
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/bitmap.hpp>
+#include <memoria/core/tools/type_name.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
 #include <boost/pool/object_pool.hpp>
+#include <boost/enable_shared_from_this.hpp>
 #include <boost/smart_ptr/local_shared_ptr.hpp>
 #include <boost/smart_ptr/make_local_shared.hpp>
 #include <boost/smart_ptr/make_shared.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/memory/shared_ptr.hpp>
 
@@ -37,6 +41,7 @@
 #include <type_traits>
 #include <cstddef>
 #include <unordered_map>
+#include <vector>
 #include <typeinfo>
 #include <typeindex>
 
@@ -107,6 +112,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
 
@@ -122,13 +128,16 @@ public:
     UniquePtr& operator=(UniquePtr&& other) noexcept
     {
         if (&other != this) {
-            if (ref_holder_) {
-                ref_holder_->unref();
-            }
-
+            // Taken before the old object is released: `other` may live in
+            // it (M-R1).
+            RefHolder* old = ref_holder_;
             ptr_ = other.ptr_;
             ref_holder_ = other.ref_holder_;
             other.ref_holder_ = nullptr;
+            other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
+            if (old) {
+                old->unref();
+            }
         }
 
         return *this;
@@ -144,6 +153,7 @@ public:
         if (ref_holder_) {
             ref_holder_->unref();
             ref_holder_ = nullptr;
+            ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         }
     }
 
@@ -173,13 +183,22 @@ public:
     UniquePtr<U> static_cast_to() && {
         UniquePtr<U> pp(static_cast<U*>(ptr_), ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 
+    // A failed cast gives a null pointer and leaves the object here, as a
+    // failed cast of a std::unique_ptr's pointer would (M-R1: it was a
+    // static_cast).
     template<typename U>
     UniquePtr<U> dynamic_cast_to() && {
-        UniquePtr<U> pp(static_cast<U*>(ptr_), ref_holder_);
+        U* p = dynamic_cast<U*>(ptr_);
+        if (!p) {
+            return UniquePtr<U>();
+        }
+        UniquePtr<U> pp(p, ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 
@@ -187,6 +206,7 @@ public:
     UniquePtr<U> const_cast_to() && {
         UniquePtr<U> pp(const_cast<U*>(ptr_), ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 };
@@ -251,6 +271,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
     template<typename U>
@@ -258,6 +279,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
     template<typename U>
@@ -265,6 +287,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
     ~SharedPtr() noexcept {
@@ -276,15 +299,17 @@ public:
     SharedPtr& operator=(const SharedPtr& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (ref_holder_) {
-                ref_holder_->unref();
-            }
-
+            // The new reference before the old one is dropped: `other` may
+            // live in the old object (M-R1).
+            RefHolder* old = ref_holder_;
             ptr_ = other.ptr_;
             ref_holder_ = other.ref_holder_;
 
             if (ref_holder_){
                 ref_holder_->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -294,26 +319,28 @@ public:
     SharedPtr& operator=(SharedPtr&& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (MMA_UNLIKELY(ref_holder_ != nullptr)) {
-                ref_holder_->unref();
-            }
-
+            RefHolder* old = ref_holder_;
             ptr_ = other.ptr_;
             ref_holder_ = other.ref_holder_;
             other.ref_holder_ = nullptr;
+            other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;
     }
 
     SharedPtr& operator=(UniquePtr<T>&& other) noexcept {
-        if (MMA_UNLIKELY(ref_holder_ != nullptr)) {
-            ref_holder_->unref();
-        }
-
+        RefHolder* old = ref_holder_;
         ptr_ = other.ptr_;
         ref_holder_ = other.ref_holder_;
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
+        if (MMA_UNLIKELY(old != nullptr)) {
+            old->unref();
+        }
 
         return *this;
     }
@@ -331,6 +358,7 @@ public:
         if (ref_holder_) {
             ref_holder_->unref();
             ref_holder_ = nullptr;
+            ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         }
     }
 
@@ -377,13 +405,21 @@ public:
     SharedPtr<U> static_cast_to() && {
         SharedPtr<U> pp (static_cast<U*>(ptr_), ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 
+    // A failed cast gives a null pointer (M-R1: one that tested true and
+    // held null) and keeps the reference here.
     template<typename U>
     SharedPtr<U> dynamic_cast_to() && {
-        SharedPtr<U> pp(dynamic_cast<U*>(ptr_), ref_holder_);
+        U* p = dynamic_cast<U*>(ptr_);
+        if (!p) {
+            return SharedPtr<U>();
+        }
+        SharedPtr<U> pp(p, ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 
@@ -391,6 +427,7 @@ public:
     SharedPtr<U> const_cast_to() && {
         SharedPtr<U> pp(const_cast<U*>(ptr_), ref_holder_);
         ref_holder_ = nullptr;
+        ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         return pp;
     }
 };
@@ -441,6 +478,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
     template<typename U>
@@ -448,6 +486,7 @@ public:
         ptr_(other.ptr_), ref_holder_(other.ref_holder_)
     {
         other.ref_holder_ = nullptr;
+        other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
     }
 
 
@@ -458,33 +497,17 @@ public:
     }
 
 
+    // Copy, then swap: a null source and a self-assignment are not special
+    // cases (M-R1: a null source was dereferenced).
     WeakPtr& operator=(const SharedPtr<T>& other) noexcept {
-        if (MMA_LIKELY(&other != this))
-        {
-            if (ref_holder_) {
-                ref_holder_->unref_weak();
-            }
-
-            ptr_ = other.ptr_;
-            ref_holder_ = other.ref_holder_;
-            ref_holder_->ref_weak();
-        }
-
+        WeakPtr tmp(other);
+        swap(*this, tmp);
         return *this;
     }
 
     WeakPtr& operator=(const WeakPtr& other) noexcept {
-        if (MMA_LIKELY(&other != this))
-        {
-            if (ref_holder_) {
-                ref_holder_->unref_weak();
-            }
-
-            ptr_ = other.ptr_;
-            ref_holder_ = other.ref_holder_;
-            ref_holder_->ref_weak();
-        }
-
+        WeakPtr tmp(other);
+        swap(*this, tmp);
         return *this;
     }
 
@@ -499,6 +522,7 @@ public:
             ptr_ = other.ptr_;
             ref_holder_ = other.ref_holder_;
             other.ref_holder_ = nullptr;
+            other.ptr_ = nullptr;   // M-R17: a moved-from handle reached the object
         }
 
         return *this;
@@ -517,6 +541,7 @@ public:
         if (ref_holder_) {
             ref_holder_->unref_weak();
             ref_holder_ = nullptr;
+            ptr_ = nullptr;   // M-R17: get() and -> after reset() reached the object
         }
     }
 
@@ -610,11 +635,13 @@ protected:
 public:
     SharedPtr<T> shared_from_this() const {
         if (holder_) {
-            holder_->ref_lock();
+            if (!holder_->ref_lock()) {
+                panic("shared_from_this() of an object being destroyed");
+            }
             return detail::make_shared_ptr_from(ptr_, holder_);
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("enable_shared_from_this is not initialized").do_throw();
+            panic("enable_shared_from_this is not initialized");
         }
     }
 
@@ -751,7 +778,10 @@ public:
 
     class RefHolder final: public SharedPtrHolder {
         alignas (T) std::byte object_storage_[sizeof(T)];
-        boost::local_shared_ptr<SimpleObjectPool> pool_;
+        // The pool, alive while its objects are: a shared_ptr, as
+        // shared_from_this() gives it (a local_shared_ptr made of one
+        // allocates its count every time).
+        boost::shared_ptr<SimpleObjectPool> pool_;
 
         template <typename> friend class SharedPtr;
         template <typename> friend class UniquePtr;
@@ -759,7 +789,7 @@ public:
 
     public:
         template <typename... Args>
-        RefHolder(boost::local_shared_ptr<SimpleObjectPool> pool, Args&&... args):
+        RefHolder(boost::shared_ptr<SimpleObjectPool> pool, Args&&... args):
             pool_(std::move(pool))
         {
             new (object_storage_) T(std::forward<Args>(args)...);
@@ -772,21 +802,17 @@ public:
         virtual ~RefHolder() noexcept  = default;
 
     protected:
+        // The pool may die with this holder's reference to it: it is moved
+        // out first, so that the pool outlives the release of the chunk into
+        // it (M-R1: the pool was destroyed inside object_pool::destroy(), the
+        // holder destroyed twice and its chunk freed into the freed pool).
         virtual void dispose() noexcept {
-            if (MMA_UNLIKELY(is_put_to_list())) {
-                put_to_list();
-            }
-            else {
-                finalize_memory_object();
-            }
+            boost::shared_ptr<SimpleObjectPool> pool = std::move(pool_);
+            pool->release(this);
         }
 
         virtual void destroy() noexcept {
             ptr()->~T();
-        }
-
-        void finalize_memory_object() {
-            pool_->release(this);
         }
     };
 
@@ -833,13 +859,14 @@ class HeavyObjectPool: public PoolBase, public boost::enable_shared_from_this<He
     class Descriptor final: public SharedPtrHolder {
         T object_;
         Descriptor* next_;
-        boost::local_shared_ptr<HeavyObjectPool> pool_;
+        // As SimpleObjectPool's: a shared_ptr, no allocation a take.
+        boost::shared_ptr<HeavyObjectPool> pool_;
 
         template <typename>
         friend class HeavyObjectPool;
 
     public:
-        Descriptor(boost::local_shared_ptr<HeavyObjectPool> pool):
+        Descriptor(boost::shared_ptr<HeavyObjectPool> pool):
             object_(),
             next_(), pool_(std::move(pool))
         {}
@@ -851,21 +878,12 @@ class HeavyObjectPool: public PoolBase, public boost::enable_shared_from_this<He
     protected:
         virtual void dispose() noexcept
         {
-            if (MMA_UNLIKELY(is_put_to_list())) {
-                put_to_list();
-            }
-            else {
-                finalize_memory_object();
-            }
+            pool_->release(this);
+            pool_.reset();
         }
 
         virtual void destroy() noexcept {
             detail::HeavyObjectResetHelper<T>::process(this->ptr());
-        }
-
-        void finalize_memory_object() {
-            pool_->release(this);
-            pool_.reset();
         }
     };
 
@@ -954,25 +972,49 @@ private:
 template <typename T>
 struct PoolT {};
 
+namespace detail {
+
+// A dense number of a pool type, given on its first use: the slot of its
+// pool in an ObjectPools.
+size_t next_pool_type_id() noexcept;
+
+template <typename PoolType>
+size_t pool_type_id() noexcept {
+    static const size_t id = next_pool_type_id();
+    return id;
+}
+
+}
+
+// The pools of one owner (a snapshot, a thread), a pool per type, by the
+// type's dense number: a pool is found by an index, not by a hash of the
+// type's name (an iterator state is taken from its pool on every chunk).
 class ObjectPools {
-    using PoolMap = std::unordered_map<std::type_index, boost::local_shared_ptr<pool::PoolBase>>;
-    PoolMap pools_;
+    std::vector<boost::local_shared_ptr<pool::PoolBase>> pools_;
+
+    template <typename PoolType>
+    [[gnu::noinline]] PoolType& create(size_t id)
+    {
+        if (id >= pools_.size()) {
+            pools_.resize(id + 1);
+        }
+        auto ptr = boost::make_shared<PoolType>();
+        pools_[id] = ptr;
+        return *ptr;
+    }
+
 public:
     ObjectPools() noexcept {}
     ~ObjectPools() noexcept {}
 
     template <typename PoolType>
-    PoolType& get_instance(const PoolT<PoolType>&) noexcept
+    PoolType& get_instance(const PoolT<PoolType>&)
     {
-        auto i = pools_.find(typeid(PoolType));
-        if (i != pools_.end()) {
-            return *reinterpret_cast<PoolType*>((i->second.get()));
+        const size_t id = detail::pool_type_id<PoolType>();
+        if (id < pools_.size() && pools_[id]) [[likely]] {
+            return *static_cast<PoolType*>(pools_[id].get());
         }
-        else {
-            auto ptr = boost::make_shared<PoolType>();
-            pools_[typeid(PoolType)] = ptr;
-            return *ptr;
-        }
+        return create<PoolType>(id);
     }
 };
 

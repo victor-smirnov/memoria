@@ -1,4 +1,5 @@
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,11 +15,7 @@
 
 #include <memoria/core/types.hpp>
 
-#ifdef MMA_POSIX
 #include "posix/posix_process_impl.hpp"
-#elif defined (MMA_WINDOWS)
-#include "msvc/msvc_process_impl.hpp"
-#endif
 
 
 namespace memoria {
@@ -39,6 +36,10 @@ void Process::kill() {
 
 int32_t Process::exit_code() const {
     return ptr_->exit_code();
+}
+
+int32_t Process::term_signal() const {
+    return ptr_->term_signal();
 }
 
 Process::Status Process::status() const {
@@ -73,7 +74,7 @@ std::ostream& operator<<(std::ostream& out, Process::Status status)
 }
 
 
-ProcessBuilder ProcessBuilder::create(boost::filesystem::path exe_path) {
+ProcessBuilder ProcessBuilder::create(std::filesystem::path exe_path) {
 	return ProcessBuilder(MakeLocalShared<ProcessBuilderImpl>(std::move(exe_path)));
 }
 
@@ -106,8 +107,10 @@ ProcessBuilder& ProcessBuilder::with_vfork(bool use_vfork) {
     return *this;
 }
 
-Process ProcessBuilder::run() {
-	return Process(MakeLocalShared<ProcessImpl>(ptr_.get()));
+Expected<Process> ProcessBuilder::run()
+{
+    LOGOS_TRY(auto impl, make_local_shared_init<ProcessImpl>(ptr_.get()));
+    return Process(std::move(impl));
 }
 
 

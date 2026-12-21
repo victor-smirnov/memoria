@@ -1,5 +1,6 @@
 
 // Copyright 2020-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +19,7 @@
 #pragma once
 
 
+#include <memoria/prototypes/bt/bt_leaf_scan.hpp>
 #include <memoria/containers/allocation_map/allocation_map_names.hpp>
 #include <memoria/containers/allocation_map/allocation_map_tools.hpp>
 #include <memoria/containers/allocation_map/allocation_map_api_impl.hpp>
@@ -32,7 +34,8 @@
 #include <memoria/prototypes/bt/nodes/leaf_node_so.hpp>
 
 #include <memoria/core/container/container.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/prototypes/bt/container/bt_api.hpp>
 #include <memoria/core/memory/memory.hpp>
 
 #include <memoria/core/tools/optional.hpp>
@@ -44,38 +47,39 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
+namespace alcmap {
 
-    using typename Base::ContainerTypeName;
-    using typename Base::BranchNodeExtData;
-    using typename Base::LeafNodeExtData;
-    using typename Base::Profile;
-    using typename Base::ApiProfileT;
-    using typename Base::CtrSizeT;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreePathT;
-    using typename Base::Position;
-    using typename Base::OnLeafListener;
-    using typename Base::ShuttleTypes;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write) CtrWApiPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
-    using Base::LEVELS;
+
+    using ContainerTypeName = typename Ctx::name;
+    using BranchNodeExtData = typename Ctx::nodes::BranchNodeExtData;
+    using LeafNodeExtData = typename Ctx::nodes::LeafNodeExtData;
+    using Profile = typename Ctx::profile;
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using Position = typename Ctx::layout::Position;
+    using OnLeafListener = typename ICtrApi<AllocationMap, ApiProfile<typename Ctx::profile>>::OnLeafListener;
+    using ShuttleTypes = bt::ShuttleTypes<Ctx>;
+
+    static constexpr int32_t LEVELS = ICtrApi<AllocationMap, ApiProfile<typename Ctx::profile>>::LEVELS;
 
     using ALCMeta           = AllocationMetadata<ApiProfileT>;
     using AllocationPoolT   = AllocationPool<ApiProfileT, LEVELS>;
 
-    using typename Base::ChunkT;
-    using typename Base::ChunkPtr;
-    using typename Base::LeafPath;
+    using ChunkT = typename alcmap::CtrRApiPart<Ctx>::ChunkT;
+    using ChunkPtr = typename alcmap::CtrRApiPart<Ctx>::ChunkPtr;
+    using LeafPath = typename alcmap::CtrRApiPart<Ctx>::LeafPath;
 
-    using typename Base::AlcMapChunkTypes;
+    using AlcMapChunkTypes = typename alcmap::CtrRApiPart<Ctx>::AlcMapChunkTypes;
 
-    using typename Base::ChunkImplT;
-    using typename Base::ChunkImplPtr;
+    using ChunkImplT = typename alcmap::CtrRApiPart<Ctx>::ChunkImplT;
+    using ChunkImplPtr = typename alcmap::CtrRApiPart<Ctx>::ChunkImplPtr;
 
-
-    bool ctr_can_merge_nodes(const TreeNodePtr& tgt, const TreeNodePtr& src)  {
-        return false;
-    }
 
 
     struct ExpandBitmapFn {
@@ -104,59 +108,59 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
         }
     };
 
-    CtrSizeT ctr_enlarge_leaf(const TreeNodePtr& node, CtrSizeT l0_size, bool update_path = true)
+    CtrSizeT ctr_enlarge_leaf(this MyType& self, const TreeNodePtr& node, CtrSizeT l0_size, bool update_path = true)
     {
-        return self().leaf_dispatcher().dispatch(node, ExpandBitmapFn(), l0_size);
+        return self.leaf_dispatcher().dispatch(node, ExpandBitmapFn(), l0_size);
     }
 
-    virtual CtrSizeT expand(CtrSizeT l0_size)
+    CtrSizeT expand(this MyType& self, CtrSizeT l0_size)
     {
-        auto& self = this->self();
-        CtrSizeT accum{};
+        return self.ctr_mutate([&]() -> Expected<CtrSizeT> {
+            CtrSizeT accum{};
 
-        if (MMA_LIKELY(l0_size > 0))
-        {
-            auto ii = self.ctr_alcmap_seek_end();
-
-            TreePathT& path = ii->path();
-
-            self.ctr_cow_clone_path(path, 0);
-            auto inserted = self.ctr_enlarge_leaf(path.leaf().as_mutable(), l0_size);
-
-            if (inserted > 0) {
-                self.ctr_update_path(path, 0);
-            }
-
-            accum += inserted;
-
-            while (accum < l0_size)
+            if (MMA_LIKELY(l0_size > 0))
             {
-                auto leaf_inserted = self.ctr_append_leaf(path, l0_size - accum);
-                accum += leaf_inserted;
+                LOGOS_TRY(auto ii, self.ctr_alcmap_seek_end());
+
+                TreePathT& path = ii->path();
+
+                LOGOS_TRY_VOID(self.ctr_cow_clone_path(path, 0));
+                auto inserted = self.ctr_enlarge_leaf(path.leaf().as_mutable(), l0_size);
+
+                if (inserted > 0) {
+                    LOGOS_TRY_VOID(self.ctr_update_path(path, 0));
+                }
+
+                accum += inserted;
+
+                while (accum < l0_size)
+                {
+                    LOGOS_TRY(auto leaf_inserted, self.ctr_append_leaf(path, l0_size - accum));
+                    accum += leaf_inserted;
+                }
             }
-        }
 
-        return accum;
+            return accum;
+        }, 2);
     }
 
-    virtual void shrink(CtrSizeT up_to) {
-        auto& self = this->self();
+    void shrink(this MyType& self, CtrSizeT up_to) {
+        return self.ctr_mutate([&]() -> Expected<void> {
 
-        auto ii_start = self.ctr_alcmap_seek(up_to);
-        return self.ctr_trim_tree(ii_start->path());
+            LOGOS_TRY(auto ii_start, self.ctr_alcmap_seek(up_to));
+            return self.ctr_trim_tree(ii_start->path());
+        }, 2);
     }
 
 
-    virtual CtrSizeT allocate(
-            int32_t level,
+    CtrSizeT allocate(this MyType& self, int32_t level,
             CtrSizeT required,
-            ArenaBuffer<ALCMeta>& buffer
-    ) {
+            ArenaBuffer<ALCMeta>& buffer) {
         auto size0 = buffer.size();
-        auto total = self().find_unallocated(level, required, buffer);
+        auto total = self.find_unallocated(level, required, buffer);
 
         if (total >= required) {
-            setup_bits(buffer.span(size0), true, [](){}); // mark all regions as allocated
+            self.setup_bits(buffer.span(size0), true, [](){}); // mark all regions as allocated
         }
 
         return total;
@@ -164,37 +168,18 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
 
 
 
-    struct LayoutLeafNodeFn {
-        template <typename T>
-        void treeNode(T&& node_so) const
-        {
-            node_so.layout();
-
-            auto sizes_stream  = node_so.template substream_by_idx<0>();
-            auto bitmap_stream = node_so.template substream_by_idx<1>();
-
-            sizes_stream.data()->size() = bitmap_stream.data()->size();
-        }
-    };
 
 
-    void ctr_layout_leaf_node(TreeNodePtr& node) const
+    Expected<CtrSizeT> ctr_append_leaf(this MyType& self, TreePathT& path, CtrSizeT size)
     {
-        return self().leaf_dispatcher().dispatch(node, LayoutLeafNodeFn());
-    }
-
-
-    CtrSizeT ctr_append_leaf(TreePathT& path, CtrSizeT size)
-    {
-        auto& self = this->self();
 
         if (MMA_LIKELY(size > 0))
         {
             if (path.size() == 1) {
-                self.ctr_create_new_root_block(path);
+                LOGOS_TRY_VOID(self.ctr_create_new_root_block(path));
             }
 
-            auto new_leaf = self.ctr_create_node(0, false, true);
+            LOGOS_TRY(auto new_leaf, self.ctr_create_node(0, false, true));
 
             auto leaf_inserted   = self.ctr_enlarge_leaf(new_leaf, size);
             auto leaf_max        = self.ctr_get_node_max_keys(new_leaf.as_immutable());
@@ -204,8 +189,8 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
             auto branch_size = self.ctr_get_branch_node_size(path[1]);
             if (MMA_UNLIKELY(branch_capacity == 0))
             {
-                self.ctr_split_path(path, 1, branch_size);
-                self.ctr_expect_next_node(path, 1);
+                LOGOS_TRY_VOID(self.ctr_split_path(path, 1, branch_size));
+                LOGOS_TRY_VOID(self.ctr_expect_next_node(path, 1));
 
                 parent_idx = 0;
             }
@@ -213,10 +198,11 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
                 parent_idx = branch_size;
             }
 
-            assert_success(self.ctr_insert_to_branch_node(path, 1, parent_idx, leaf_max, new_leaf->id()));
+            LOGOS_TRY(auto status, self.ctr_insert_to_branch_node(path, 1, parent_idx, leaf_max, new_leaf->id()));
+            assert_success(status);
 
             path[0] = new_leaf.as_immutable();
-            self.ctr_ref_block(new_leaf);
+            LOGOS_TRY_VOID(self.ctr_ref_block(new_leaf));
             return leaf_inserted;
         }
         else {
@@ -225,227 +211,208 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
     }
 
 
-    void ctr_trim_tree(TreePathT& start_path)
+    Expected<void> ctr_trim_tree(this MyType& self, TreePathT& start_path)
     {
-        auto& self = this->self();
 
         if (start_path.size() > 1)
         {
-            self.ctr_cow_clone_path(start_path, 0);
+            LOGOS_TRY_VOID(self.ctr_cow_clone_path(start_path, 0));
             auto parent_idx = self.ctr_get_parent_idx(start_path, 0);
-            self.ctr_remove_branch_nodes_at_end(start_path, 1, parent_idx + 1);
+            LOGOS_TRY_VOID(self.ctr_remove_branch_nodes_at_end(start_path, 1, parent_idx + 1));
             return self.ctr_remove_redundant_root(start_path, 0);
         }
+
+        return {};
     }
 
-    void ctr_for_allocations(
-            Span<ALCMeta> allocations,
-            const std::function<void (ChunkImplPtr, Span<const ALCMeta>, CtrSizeT)>& leaf_updater
-    )
+    // Calls `leaf_updater` once per leaf with the (sorted) allocations that
+    // fall into it; an allocation crossing a leaf boundary is cut there.
+    // Each leaf is found anew by position, so the updater (and anything run
+    // between leaves) may change the tree.
+    Expected<void> ctr_for_allocations(this MyType& self, Span<ALCMeta> allocations,
+            const std::function<Expected<void> (ChunkImplPtr, Span<const ALCMeta>, CtrSizeT)>& leaf_updater)
     {
-        auto& self = the_self();
 
-        // FIXME: sort the allocations span here!
+        ArenaBuffer<ALCMeta> buf;
+        Optional<ALCMeta> rest;
+
         size_t start = 0;
-
-        if (allocations.size() > 0)
+        while (start < allocations.size() || rest)
         {
-            auto ii = self.ctr_alcmap_seek(allocations[start].position());
+            ALCMeta first = rest ? rest.value() : allocations[start];
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(first.position()));
+            if (!is_valid_chunk(ii)) {
+                return make_error(ErrorCode::INVALID_ARGUMENT, "Allocation {} is outside of the allocation map", first);
+            }
 
-            ArenaBuffer<ALCMeta> buf;
+            CtrSizeT leaf_base  = ii->iter_leaf_prefix(0);
+            CtrSizeT leaf_limit = leaf_base + ii->chunk_size();
 
-            while (is_valid_chunk(ii))
-            {                
-                CtrSizeT local_pos = ii->iter_leaf_position();
-                CtrSizeT leaf_base = ii->level0_pos() - local_pos;
+            buf.clear();
 
-                CtrSizeT leaf_size = ii->chunk_size();
-                CtrSizeT leaf_limit = leaf_base + leaf_size;
-
-                size_t end;
-                for (end = start; end < allocations.size(); end++)
-                {
-                    ALCMeta& alc = allocations[end];
-
-                    if (alc.position() >= leaf_limit) {
-                        break;
-                    }
-                    else if (alc.position() + alc.size1() <= leaf_limit) {
-                        buf.push_back(alc);
-                    }
-                    else {
-                        auto alc_limit = alc.position() + alc.size1();
-                        buf.push_back(alc.take(leaf_limit - alc_limit));
-                        break;
-                    }
-                }
-
-                if (end > start) {
-                    leaf_updater(ii, allocations.subspan(start, end - start), leaf_base);
-                }
-
-                if (end < allocations.size())
-                {
-                    CtrSizeT skip_size = allocations[end].position() - allocations[start].position();
-                    ii = ii->iter_next(skip_size);
-                    start = end;
-                    buf.clear();
+            auto add = [&](ALCMeta alc) -> bool {
+                if (alc.position() + alc.size1() <= leaf_limit) {
+                    buf.push_back(alc);
+                    return true;
                 }
                 else {
-                    break;
+                    // Units of the allocation's level that fit in this leaf.
+                    CtrSizeT head_units = (leaf_limit - alc.position()) >> alc.level();
+                    buf.push_back(alc.take(head_units));
+                    rest = alc;
+                    return false;
                 }
+            };
+
+            bool whole = true;
+            if (rest) {
+                ALCMeta alc = rest.value();
+                rest = Optional<ALCMeta>{};
+                whole = add(alc);
             }
+
+            while (whole && start < allocations.size() && allocations[start].position() < leaf_limit) {
+                whole = add(allocations[start]);
+                start++;
+            }
+
+            LOGOS_TRY_VOID(leaf_updater(ii, buf.span(), leaf_base));
         }
+
+        return {};
     }
 
-    virtual void setup_bits(
-            Span<ALCMeta> allocations,
+    void setup_bits(this MyType& self, Span<ALCMeta> allocations,
             bool set_bits,
-            const OnLeafListener& on_leaf
-    )
+            const OnLeafListener& on_leaf)
     {
-        auto& self = the_self();
+        return self.ctr_mutate([&]() -> Expected<void> {
 
-        std::sort(allocations.begin(), allocations.end());
+            std::sort(allocations.begin(), allocations.end());
 
-        if (allocations.size() > 0)
-        {
-            ctr_for_allocations(allocations, [&](ChunkImplPtr ii, Span<const ALCMeta> leaf_alc, CtrSizeT leaf_base){
-                self.store().with_no_reentry(self.name(), [&](){
-                    ii->iter_clone_path();
-                    ii->iter_populate_leaf(leaf_alc, set_bits, leaf_base);
-                });
+            if (allocations.size() > 0)
+            {
+                LOGOS_TRY_VOID(self.ctr_for_allocations(allocations, [&](ChunkImplPtr ii, Span<const ALCMeta> leaf_alc, CtrSizeT leaf_base) -> Expected<void> {
+                    LOGOS_TRY_VOID(self.store().with_no_reentry_expected(self.name(), [&]() -> Expected<void> {
+                        LOGOS_TRY_VOID(ii->iter_clone_path());
+                        return ii->iter_populate_leaf(leaf_alc, set_bits, leaf_base);
+                    }));
 
-                on_leaf();
-            });
-        }
-    }
+                    self.ctr_reentry_point(on_leaf);
+                    return {};
+                }));
+            }
 
-
-
-
-    virtual void touch_bits(Span<ALCMeta> allocations, const OnLeafListener& on_leaf)
-    {
-        auto& self = the_self();
-        ctr_for_allocations(allocations, [&](ChunkImplPtr ii, Span<const ALCMeta>, CtrSizeT){
-            self.store().with_no_reentry(self.name(), [&](){
-                ii->iter_clone_path();
-            });
-            on_leaf();
+            return {};
         });
     }
 
-    virtual CtrSizeT mark_allocated(const ALCMeta& alc) {
-        return mark_allocated(alc.position(), alc.level(), alc.size_at_level());
+
+
+
+    void touch_bits(this MyType& self, Span<ALCMeta> allocations, const OnLeafListener& on_leaf)
+    {
+        return self.ctr_mutate([&]() -> Expected<void> {
+            LOGOS_TRY_VOID(self.ctr_for_allocations(allocations, [&](ChunkImplPtr ii, Span<const ALCMeta>, CtrSizeT) -> Expected<void> {
+                LOGOS_TRY_VOID(self.store().with_no_reentry_expected(self.name(), [&]() -> Expected<void> {
+                    return ii->iter_clone_path();
+                }));
+                self.ctr_reentry_point(on_leaf);
+                return {};
+            }));
+
+            return {};
+        });
+    }
+
+    CtrSizeT mark_allocated(this MyType& self, const ALCMeta& alc) {
+        return self.mark_allocated(alc.position(), alc.level(), alc.size_at_level());
     }
 
 
-    virtual CtrSizeT mark_allocated(CtrSizeT pos, int32_t level, CtrSizeT size)
+    CtrSizeT mark_allocated(this MyType& self, CtrSizeT pos, int32_t level, CtrSizeT size)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_alcmap_seek(pos);
-        return self.ctr_setup_bits(std::move(ii), level, size, true);
+        return self.ctr_mutate([&]() -> Expected<CtrSizeT> {
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(pos));
+            return self.ctr_setup_bits(std::move(ii), level, size, true);
+        });
     }
 
-    virtual CtrSizeT mark_unallocated(CtrSizeT pos, int32_t level, CtrSizeT size)
+    CtrSizeT mark_unallocated(this MyType& self, CtrSizeT pos, int32_t level, CtrSizeT size)
     {
-        auto& self = this->self();
-        auto ii = self.ctr_alcmap_seek(pos);
-        return self.ctr_setup_bits(std::move(ii), level, size, false);
+        return self.ctr_mutate([&]() -> Expected<CtrSizeT> {
+            LOGOS_TRY(auto ii, self.ctr_alcmap_seek(pos));
+            return self.ctr_setup_bits(std::move(ii), level, size, false);
+        });
     }
 
     struct PopulateAllocationPoolFn {
 
         template <typename CtrT, typename NodeT>
-        BoolResult treeNode(LeafNodeSO<CtrT, NodeT>& node_so, CtrSizeT base, AllocationPoolT& pool, size_t level)
+        bool treeNode(LeafNodeSO<CtrT, NodeT>& node_so, CtrSizeT base, AllocationPoolT& pool, size_t level)
         {
             auto ss = node_so.template substream<IntList<0, 1>>();
-            BoolResult res = ss.populate_allocation_pool(base, pool, level);
-            return res;
+            return ss.populate_allocation_pool(base, pool, level);
         }
     };
 
 
-    // Note that population algorithm implies that majority of blocks are
-    // of the same size. Best case is: using 4K blocks for everything.
-    // If majority of blocks are of 8K and some code rarely does 4K
-    // allocations, pool will be contaminated with blocks that are rarely
-    // allocated. The reason why is that AllocationPool is not a cache as
-    // it should be, so rarely allocated blocks are not evicted from it.
+    // Moves free blocks of the level, and of the levels above it, from the
+    // allocation map into the pool, one leaf at a time, until the pool has
+    // no room for another extent of the level.
     //
-    // This allocation pool population method, given specific allocation level,
-    // first frees some space in it (by draining blocks back os small size to
-    // the bitmap) and then populate itself with blocks of requested size.
-    //
-    // But draining _all_ blocks at smaller levels is not necessary what
-    // we need. We may end up in a situation when there are no blocks
-    // at the requested level and all smaller blocks have been drained
-    // to the bitmap. Ideally, draining should be on-demand.
-
-    bool populate_allocation_pool(AllocationPoolT& pool, int32_t level)
+    // Updating a leaf copies its path (copy-on-write), and those copies are
+    // allocated from the pool. So a leaf is updated only while the pool
+    // holds at least 'leaf_update_cost' L0 blocks. Smaller extents are not
+    // returned to the map here: that is an update with its own cost, which
+    // the caller budgets (see AllocationPool::drain()). A pool with a refill
+    // target stops the refill when it is reached.
+    bool populate_allocation_pool(this MyType& self, AllocationPoolT& pool, int32_t level, CtrSizeT leaf_update_cost)
     {
-        drain_allocation_pool(pool, level);
-        return do_populate_allocation_pool(pool, level);
-    }
+        return self.ctr_mutate([&]() -> Expected<bool> {
+            const bt::rides::Level lvl{static_cast<uint32_t>(level)};
+            LOGOS_TRY(auto ii, self.ctr_alcmap_select0(lvl, bt::rides::Rank{0}));
 
-    bool do_populate_allocation_pool(AllocationPoolT& pool, int32_t level)
-    {
-        auto& self = this->self();
-        auto ii = self.ctr_alcmap_select0(level, 0);
-
-        uint64_t cnt = 0;
-        while (is_valid_chunk(ii))
-        {
-            CtrSizeT base = ii->level0_pos() - ii->iter_leaf_position();
-            self.ctr_cow_clone_path(ii->path(), 0);
-
-            bool updated = self.leaf_dispatcher().dispatch(
-                        ii->path().leaf().as_mutable(),
-                        PopulateAllocationPoolFn(),
-                        base,
-                        pool,
-                        level
-            ).get_or_throw();
-
-            if (updated)
+            uint64_t cnt = 0;
+            while (
+                is_valid_chunk(ii) &&
+                pool.has_room(level) &&
+                !pool.refill_done() &&
+                pool.level0_total() >= static_cast<uint64_t>(leaf_update_cost)
+            )
             {
-                cnt++;
-                self.ctr_update_path(ii->path(), 0);
+                CtrSizeT base = ii->iter_leaf_prefix(0);
+                LOGOS_TRY_VOID(self.ctr_cow_clone_path(ii->path(), 0));
 
-                if (pool.has_room(level))
-                {
-                    ii = ii->iter_next_chunk();
-                    if (is_valid_chunk(ii)) {
-                        ii = ii->iter_select_fw(level, 0);
-                    }
-                    else {
-                        break;
-                    }
-                }
-                else {
+                bool updated = self.leaf_dispatcher().dispatch(
+                            ii->path().leaf().as_mutable(),
+                            PopulateAllocationPoolFn(),
+                            base,
+                            pool,
+                            level
+                );
+
+                if (!updated) {
                     break;
                 }
-            }
-            else {
-                break;
-            }
-        }
 
-        return cnt > 0;
-    }
+                cnt++;
+                LOGOS_TRY_VOID(self.ctr_update_path(ii->path(), 0));
 
-    void drain_allocation_pool(AllocationPoolT& pool, size_t level)
-    {
-        ArenaBuffer<ALCMeta> buffer = pool.drain(level);
-        if (buffer.size()) {
-            setup_bits(buffer.span(), 0, OnLeafListener{});
-        }
+                LOGOS_TRY(ii, ii->iter_next_chunk());
+                if (is_valid_chunk(ii)) {
+                    LOGOS_TRY(ii, ii->iter_select_fw(lvl, bt::rides::Rank{0}));
+                }
+            }
+
+            return cnt > 0;
+        });
     }
 
 
     struct SetClearBitsFn {
         template <typename T>
-        CtrSizeT treeNode(T&& node_so, size_t start, size_t level, CtrSizeT size, bool set_bits) const noexcept
+        CtrSizeT treeNode(T&& node_so, size_t start, size_t level, CtrSizeT size, bool set_bits) const
         {
             auto bitmap = node_so.template substream_by_idx<1>();
             size_t bm_size = bitmap.data()->size(level);
@@ -464,107 +431,119 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(alcmap::CtrWApiName)
         }
     };
 
-    CtrSizeT ctr_setup_bits(ChunkImplPtr&& iter, size_t level, CtrSizeT size, bool set_bits)
+    // Sets or clears `size` units of `level` from the iterator's position,
+    // leaf by leaf in one leaf scan; each leaf's path is cloned and updated.
+    Expected<CtrSizeT> ctr_setup_bits(this MyType& self, ChunkImplPtr&& iter, size_t level, CtrSizeT size, bool set_bits)
     {
-        auto& self = this->self();
-
         size_t local_pos = iter->iter_leaf_position() >> level;
-
         CtrSizeT accum{};
+        if (size <= 0) {
+            return accum;
+        }
 
-        while (accum < size)
-        {
-            self.ctr_cow_clone_path(iter->path(), 0);
-
-            CtrSizeT remainder = size - accum;
-            auto processed = self.leaf_dispatcher().dispatch(iter->path().leaf(), SetClearBitsFn(), local_pos, level, remainder, set_bits);
-
+        LOGOS_TRY_VOID(self.template ctr_scan_leaves<0>(iter.get(), [&](auto& chunk) -> Expected<bt::LeafScanStep> {
+            LOGOS_TRY_VOID(self.ctr_cow_clone_path(chunk.path(), 0));
+            auto processed = self.leaf_dispatcher().dispatch(chunk.path().leaf(), SetClearBitsFn(), local_pos, level, size - accum, set_bits);
             accum += processed;
+            LOGOS_TRY_VOID(self.ctr_update_path(chunk.path(), 0));
 
-            self.ctr_update_path(iter->path(), 0);
-
-            if (accum < size)
-            {
-                iter = iter->iter_next_chunk();
-                if (!is_valid_chunk(iter)) {
-                    break;
-                }
-
-                iter->leaf_position_ = local_pos = 0;
-            }
-            else {
-                iter->leaf_position_ += processed << level;
-            }
-        }
-
-        auto leaf_size = iter->chunk_size();
-
-        if (leaf_size == iter->iter_leaf_position()) {
-            iter = iter->iter_next_chunk();
-        }
+            local_pos = 0;
+            return accum < size ? bt::LeafScanStep::go_on() : bt::LeafScanStep::stop();
+        }));
 
         return accum;
     }
 
 
-    struct TouchBitsFn {
+
+};
+
+// A new leaf's size stream holds the size of its bitmap.
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::always, true) LeafLayoutPart: bt::LeafLayoutPart<Ctx> {
+    using MyType = bt::WriteCtr<Ctx>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+
+    // A leaf's bitmap grows by whole branches of bits (ValuesPerBranch): a
+    // leaf holds one at least, or expand() would append empty leaves for
+    // ever (ctr_leaf_entry_space()).
+    static size_t ctr_leaf_min_streams_space()
+    {
+        using Bitmap = PkdAllocationMap<PkdAllocationMapTypes>;
+        return PackedAllocatable::round_up_bytes(::memoria::StreamSize::compute_block_size(0))
+            + PackedAllocatable::round_up_bytes(Bitmap::block_size(Bitmap::ValuesPerBranch));
+    }
+
+    struct LayoutLeafNodeFn {
         template <typename T>
-        CtrSizeT treeNode(T&& node_so, int32_t start, int32_t level, CtrSizeT size) const noexcept
+        void treeNode(T&& node_so) const
         {
-            auto bitmap = node_so.template substream_by_idx<1>();
-            size_t bm_size = bitmap.data()->size(level);
-            size_t limit = (start + size) < bm_size ? (start + size) : bm_size;
-            return limit - start;
+            node_so.layout();
+
+            auto sizes_stream  = node_so.template substream_by_idx<0>();
+            auto bitmap_stream = node_so.template substream_by_idx<1>();
+
+            sizes_stream.data()->size() = bitmap_stream.data()->size();
         }
     };
 
-
-    CtrSizeT ctr_touch_bits(ChunkImplPtr&& iter, size_t level, CtrSizeT size)
+    void ctr_layout_leaf_node(this const MyType& self, const TreeNodePtr& node)
     {
-        auto& self = this->self();
+        return self.leaf_dispatcher().dispatch(node, LayoutLeafNodeFn());
+    }
+};
 
-        size_t local_pos = iter->iter_leaf_position() >> level;
+} // namespace alcmap
 
-        CtrSizeT accum{};
-        CtrSizeT remainder = size;
-        while (accum < size)
-        {
-            self.ctr_cow_clone_path(iter->path(), 0);
 
-            auto processed = self.leaf_dispatcher().dispatch(this->path().leaf(), TouchBitsFn(), local_pos, level, remainder);
+}
 
-            accum += processed;
+namespace memoria::alcmap {
 
-            if (accum < size)
-            {
-                iter = iter->next_chunk();
-                if (!is_valid_chunk(iter)) {
-                    break;
-                }
+// The write functions of ICtrApi<AllocationMap>, forwarded to the parts that implement them.
+template <typename Ctx, typename Base>
+struct WriteApi: Base {
+    using Api       = ICtrApi<typename Ctx::name, ApiProfile<typename Ctx::profile>>;
+    using CtrSizeT  = typename Api::CtrSizeT;
+    using ChunkPtr  = typename Api::ChunkPtr;
+    using ALCMeta   = typename Api::ALCMeta;
+    using OnLeafListener = typename Api::OnLeafListener;
 
-                iter->leaf_position_ = local_pos = 0;
-            }
-            else {
-                iter->leaf_position_ += processed << level;
-            }
-        }
-
-        auto leaf_size = iter->chunk_size();
-        if (leaf_size == iter->iter_leaf_position()) {
-            iter = iter->iter_next_leaf();
-        }
-
-        return accum;
+    CtrSizeT expand(CtrSizeT blocks) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::expand(blocks);
     }
 
+    void shrink(CtrSizeT size) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::shrink(size);
+    }
 
+    CtrSizeT allocate(int32_t level, CtrSizeT required, ArenaBuffer<ALCMeta>& buffer) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::allocate(level, required, buffer);
+    }
 
-MEMORIA_V1_CONTAINER_PART_END
+    void setup_bits(Span<ALCMeta> allocations, bool set_bits, const OnLeafListener& listener) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::setup_bits(allocations, set_bits, listener);
+    }
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(alcmap::CtrWApiName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+    void touch_bits(Span<ALCMeta> allocations, const OnLeafListener& listener) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::touch_bits(allocations, listener);
+    }
 
-#undef M_PARAMS
-#undef M_TYPE
+    CtrSizeT mark_allocated(CtrSizeT pos, int32_t level, CtrSizeT size) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::mark_allocated(pos, level, size);
+    }
+
+    CtrSizeT mark_allocated(const ALCMeta& allocation) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::mark_allocated(allocation);
+    }
+
+    CtrSizeT mark_unallocated(CtrSizeT pos, int32_t level, CtrSizeT size) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::mark_unallocated(pos, level, size);
+    }
+
+    bool populate_allocation_pool(AllocationPool<ApiProfile<typename Ctx::profile>, Api::LEVELS>& pool, int32_t level, CtrSizeT leaf_update_cost) override {
+        return this->adapted().alcmap::CtrWApiPart<Ctx>::populate_allocation_pool(pool, level, leaf_update_cost);
+    }
+};
 
 }

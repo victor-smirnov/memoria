@@ -1,5 +1,6 @@
 
 // Copyright 2014 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,11 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <memoria/core/types/list/sublist.hpp>
-
-#include <memoria/core/types/fn_traits.hpp>
-#include <memoria/core/types/list/tuple.hpp>
-
+#include <memoria/core/meta/list.hpp>
 #include <memoria/core/packed/tools/packed_dispatcher_detail.hpp>
 
 #include <utility>
@@ -44,7 +41,7 @@ class MakeRtnTypeList<TypeList<SubstreamDescr<Head, Index>, Tail...>, GroupIdx, 
     using RtnType = details::pd::FnRtnType<Fn, GroupIdx, Index, StreamIdx, Head*, Args...>;
 
 public:
-    using Type = MergeLists<
+    using Type = meta::concat<
             RtnType,
             typename MakeRtnTypeList<TypeList<Tail...>, GroupIdx, StreamIdx + 1, Fn, Args...>::Type
     >;
@@ -103,7 +100,7 @@ class MakeRtnTypeListConst<TypeList<SubstreamDescr<Head, Index>, Tail...>, Group
 
 public:
 
-    using Type = MergeLists<
+    using Type = meta::concat<
             RtnType,
             typename MakeRtnTypeListConst<TypeList<Tail...>, GroupIdx, StreamIdx + 1, Fn, Args...>::Type
     >;

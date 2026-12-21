@@ -1,0 +1,55 @@
+// The CEP benchmark's rule set in Drools (docs/sql-engine-design.md, 8.2, I6): the
+// rules of ../../../../alerts.dl; insertLogical keeps a consequence while one of its
+// justifications holds, as the Datalog side's counting does.
+package memoria.cep;
+
+declare Tx
+    id: long @key
+    acct: long @key
+    amount: long @key
+    ts: long @key
+end
+
+declare Trusted
+    acct: long @key
+end
+
+declare Big
+    id: long @key
+    acct: long @key
+end
+
+declare Rapid
+    acct: long @key
+    id1: long @key
+    id2: long @key
+end
+
+declare Alert
+    acct: long @key
+    id: long @key
+end
+
+rule "big"
+when
+    Tx($id: id, $a: acct, amount >= 900)
+then
+    insertLogical(new Big($id, $a));
+end
+
+rule "rapid"
+when
+    Tx($i1: id, $a: acct, $t1: ts)
+    Tx(acct == $a, id > $i1, $i2: id, ts - $t1 <= 5)
+then
+    insertLogical(new Rapid($a, $i1, $i2));
+end
+
+rule "alert"
+when
+    Big($id: id, $a: acct)
+    Rapid(acct == $a, id2 == $id)
+    not Trusted(acct == $a)
+then
+    insertLogical(new Alert($a, $id));
+end

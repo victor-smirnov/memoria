@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +18,8 @@
 
 #include <memoria/hrpc/hrpc_impl_call.hpp>
 
-#include <boost/fiber/condition_variable.hpp>
-#include <boost/fiber/fiber.hpp>
+#include <memoria/fibers/condition_variable.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 namespace memoria::reactor::hrpc {
 
@@ -28,8 +29,8 @@ class ReactorHRPCCall final: public st::HRPCCallImpl {
 
     using Base = st::HRPCCallImpl;
 
-    boost::fibers::mutex mutex_;
-    boost::fibers::condition_variable waiter_;
+    fibers::mutex mutex_;
+    fibers::condition_variable waiter_;
 
 public:
     ReactorHRPCCall(
@@ -42,9 +43,9 @@ public:
 
 
     void wait_for_response() override {
-        std::unique_lock<boost::fibers::mutex> lock(mutex_);
+        std::unique_lock<fibers::mutex> lock(mutex_);
         waiter_.wait(lock, [&]{
-            return response_.is_not_null();
+            return completed_;
         });
     }
 
@@ -53,7 +54,7 @@ public:
     }
 
     void run_async(std::function<void()> fn) override {
-        boost::fibers::fiber(fn).detach();
+        fibers::fiber(fn).detach();
     }
 
     st::InputChannelImplPtr make_input_channel(ChannelCode code) override;

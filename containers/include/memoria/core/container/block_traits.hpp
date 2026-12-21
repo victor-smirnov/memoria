@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,14 +50,12 @@ public:
 
     static void deserialize(DeserializationData& data, Type& field, int32_t count = 1)
     {
-        memmove(&field, data.buf, sizeof(Type) * count);
-        data.buf += sizeof(Type) * count;
+        data.copy(&field, data.bytes(count, sizeof(Type)));
     }
 
     static void deserialize(DeserializationData& data, Type* field, int32_t count = 1)
     {
-        memmove(field, data.buf, sizeof(Type) * count);
-        data.buf += sizeof(Type) * count;
+        data.copy(field, data.bytes(count, sizeof(Type)));
     }
 };
 
@@ -74,8 +73,7 @@ struct FieldFactory<BitBuffer<Size> > {
 
     static void deserialize(DeserializationData& data, Type& field)
     {
-        memmove(&field, data.buf, sizeof(Type));
-        data.buf += sizeof(Type);
+        data.copy(&field, sizeof(Type));
     }
 };
 

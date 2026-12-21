@@ -1,5 +1,5 @@
-
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +16,10 @@
 
 #include <memoria/reactor/linux/linux_socket_impl.hpp>
 #include <memoria/reactor/reactor.hpp>
-#include <memoria/core/tools/perror.hpp>
 #include <memoria/core/strings/format.hpp>
 
 #include "linux_socket.hpp"
-
-#include <boost/assert.hpp>
+#include "linux_fd.hpp"
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -42,121 +40,153 @@
 namespace memoria {
 namespace reactor {
 
-ServerSocketImpl::ServerSocketImpl(const IPAddress& ip_address, uint16_t ip_port):
-    SocketImpl(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK , 0)),
+ServerSocketImpl::ServerSocketImpl(Error& err, const IPAddress& ip_address, uint16_t ip_port, const ServerSocketOptions& options):
     ip_address_(ip_address),
     ip_port_(ip_port),
     sock_address_{tools::make_zeroed<sockaddr_in>()},
+    options_(options),
     fiber_io_message_(engine().cpu(), "::server_socket")
 {
-    BOOST_ASSERT_MSG(ip_address_.is_v4(), "Only IPv4 sockets are supported at the moment");
+    MEMORIA_CTOR_TRY_VOID(err, open());
+}
 
-    if (fd_ < 0)
-    {
-        MMA_THROW(SystemException()) << format_ex("Can't create socket {}", ip_address_);
+Expected<void> ServerSocketImpl::open()
+{
+    if (!ip_address_.is_v4()) {
+        return make_error(ErrorCode::UNSUPPORTED, "server socket {}: only IPv4 sockets are supported", ip_address_);
+    }
+
+    fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd_ < 0) {
+        int err = errno;
+        return make_io_error(err, "can't create a server socket for {}:{}", ip_address_, ip_port_);
     }
 
     sock_address_.sin_family        = AF_INET;
     sock_address_.sin_addr.s_addr   = ip_address_.to_in_addr().s_addr;
     sock_address_.sin_port          = htons(ip_port_);
 
-    int bres = ::bind(fd_, ptr_cast<sockaddr>(&sock_address_), sizeof(sock_address_));
-
-    if (bres < 0)
-    {
-        int32_t err_code = errno;
-        ::close(fd_);
-        MMA_THROW(SystemException(err_code)) << format_ex("Can't bind socket to {}:{}", ip_address_, ip_port_);
+    // Lets a restarted server bind the port while connections of the
+    // previous one are still in TIME_WAIT.
+    const int reuse_address = 1;
+    if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)) < 0) {
+        int err = errno;
+        return make_io_error(err, "can't set SO_REUSEADDR on the socket for {}:{}", ip_address_, ip_port_);
     }
 
-    if (!ip_port || !ip_address)  {
+    if (options_.reuse_port)
+    {
+        const int reuse_port = 1;
+        if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &reuse_port, sizeof(reuse_port)) < 0) {
+            int err = errno;
+            return make_io_error(err, "can't set SO_REUSEPORT on the socket for {}:{}", ip_address_, ip_port_);
+        }
+    }
+
+    if (::bind(fd_, ptr_cast<sockaddr>(&sock_address_), sizeof(sock_address_)) < 0) {
+        int err = errno;
+        return make_io_error(err, "can't bind a socket to {}:{}", ip_address_, ip_port_);
+    }
+
+    if (!ip_port_ || !ip_address_)
+    {
         ::socklen_t addrlen = sizeof(sock_address_);
-        int gres = ::getsockname(fd_, ptr_cast<sockaddr>(&sock_address_), &addrlen);
-        if (gres < 0) {
-            int32_t err_code = errno;
-            ::close(fd_);
-            MMA_THROW(SystemException(err_code)) << format_ex("Can't obtain actual socket address and port to {}:{}", ip_address_, ip_port_);
+        if (::getsockname(fd_, ptr_cast<sockaddr>(&sock_address_), &addrlen) < 0) {
+            int err = errno;
+            return make_io_error(err, "can't get the address and port of the socket bound to {}:{}", ip_address_, ip_port_);
         }
 
         ip_port_ = ntohs(sock_address_.sin_port);
         ip_address_ = IPAddress(sock_address_.sin_addr);
     }
 
-    epoll_event event = tools::make_zeroed<epoll_event>();
+    MEMORIA_TRY_VOID_CONTEXT(
+        // Edge-triggered: accept() calls until EAGAIN before it waits. A
+        // level-triggered listener with connections queued and no fiber in
+        // accept() made every epoll_wait return at once (M-R5).
+        epoll_add(fd_, EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET, &fiber_io_message_),
+        "server socket {}:{}", ip_address_, ip_port_
+    );
+    registered_ = true;
 
-    event.data.ptr = &fiber_io_message_;
-
-    event.events = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
-
-    int sres = ::epoll_ctl(engine().io_poller().epoll_fd(), EPOLL_CTL_ADD, fd_, &event);
-    if (sres < 0) {
-        MMA_THROW(SystemException()) << format_ex("Can't configure poller for {}:{}", ip_address_, ip_port_);
-    }
+    return {};
 }
-
 
 
 ServerSocketImpl::~ServerSocketImpl() noexcept {
-    close();
+    // A destructor can't return the error; close() first to see it.
+    (void)close();
 }
 
-void ServerSocketImpl::close()
+Expected<void> ServerSocketImpl::close()
 {
-    if (!closed_)
-    {
-        closed_ = true;
-        int res = ::epoll_ctl(engine().io_poller().epoll_fd(), EPOLL_CTL_DEL, fd_, nullptr);
-        if (res < 0)
-        {
-            int32_t err_code = errno;
-            ::close(fd_);
-            MMA_THROW(SystemException(err_code)) << format_ex("Can't remove epoller for socket {}:{}", ip_address_, ip_port_);
-        }
+    if (closed_) {
+        return {};
+    }
+    closed_ = true;
 
+    Expected<void> result;
+    if (registered_)
+    {
+        registered_ = false;
+        result = epoll_remove(fd_);
         engine().drain_pending_io_events(&fiber_io_message_);
+    }
 
-        if (::close(fd_) < 0)
-        {
-            MMA_THROW(SystemException()) << format_ex("Can't close socket {}:{}", ip_address_, ip_port_);
+    if (fd_ >= 0)
+    {
+        auto closed = close_fd(std::exchange(fd_, -1));
+        if (result && !closed) {
+            result = std::move(closed);
         }
     }
-}
 
-void ServerSocketImpl::listen()
-{
-    int res = ::listen(fd_, 5);
-    if (res < 0)
-    {
-        MMA_THROW(SystemException()) << format_ex("Can't start listening on socket for {}:{}", ip_address_, ip_port_);
+    // A fiber blocked in accept() wakes, sees closed_ and returns CLOSED.
+    fiber_io_message_.wake_all();
+
+    if (!result) {
+        return with_context(std::move(result.error()), "while closing server socket {}:{}", ip_address_, ip_port_);
     }
+    return {};
+}
+
+Expected<void> ServerSocketImpl::listen()
+{
+    // The kernel caps the backlog at net.core.somaxconn.
+    if (::listen(fd_, SOMAXCONN) < 0) {
+        int err = errno;
+        return make_io_error(err, "can't listen on the socket for {}:{}", ip_address_, ip_port_);
+    }
+    return {};
 }
 
 
-
-
-SocketConnectionData ServerSocketImpl::accept()
+Expected<SocketConnectionData> ServerSocketImpl::accept()
 {
     sockaddr_in client_addr;
     socklen_t cli_len = sizeof(client_addr);
 
     while(true)
     {
-        int fd = ::accept(fd_, ptr_cast<sockaddr>(&client_addr), &cli_len);
-
-        if (fd >= 0)
-        {
-            return SocketConnectionData(fd, ip_address_, ip_port_);
+        if (closed_) {
+            return make_error(ErrorCode::CLOSED, "server socket {}:{} is closed", ip_address_, ip_port_);
         }
-        else if (errno == EAGAIN || errno == EWOULDBLOCK)
-        {
+
+        cli_len = sizeof(client_addr);
+        int fd = ::accept4(fd_, ptr_cast<sockaddr>(&client_addr), &cli_len, SOCK_CLOEXEC);
+        if (fd >= 0) {
+            // The peer's address (M-R5: the server's own was reported).
+            return SocketConnectionData(fd, IPAddress(client_addr.sin_addr), ntohs(client_addr.sin_port));
+        }
+
+        int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
             fiber_io_message_.wait_for();
         }
-        else {
-            MMA_THROW(SystemException(errno)) << format_ex("Can't start accepting connections for {}:{}", ip_address_, ip_port_);
+        else if (err != EINTR) {
+            return make_io_error(err, "can't accept a connection on {}:{}", ip_address_, ip_port_);
         }
     }
 }
-
-
 
 }}

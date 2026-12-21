@@ -1,0 +1,135 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "description": "GCC 16.2 from $HOME/opt/gcc-16.2 (MEMORIA_GCC_ROOT), -std=c++26 -freflection; binaries find its libstdc++ by rpath.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "MEMORIA_GCC_ROOT": "$env{HOME}/opt/gcc-16.2",
+        "MEMORIA_CXX_STANDARD": "26",
+        "MEMORIA_REFLECTION": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "optimized-checked",
+      "hidden": true,
+      "inherits": "base",
+      "description": "-O2 with debug info and without NDEBUG: assertions and debug checks stay on. Memoria's tests are too slow at -O0.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Development: -O2, debug info, assertions on (GCC 16.2, C++26, reflection)",
+      "inherits": "optimized-checked"
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug -O0, for stepping in a debugger; too slow for the tests (GCC 16.2)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (GCC 16.2)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "-O2 with AddressSanitizer and UBSan (GCC 16.2)",
+      "inherits": "optimized-checked",
+      "cacheVariables": {
+        "USE_ASAN": "ON",
+        "USE_USAN": "ON",
+        "MEMORIA_REPLACE_MALLOC": "OFF"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "-O2 with ThreadSanitizer (GCC 16.2)",
+      "inherits": "optimized-checked",
+      "cacheVariables": {
+        "USE_TSAN": "ON",
+        "MEMORIA_REPLACE_MALLOC": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "test-base",
+      "hidden": true,
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "test-base",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "release",
+      "inherits": "test-base",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan",
+      "inherits": "test-base",
+      "configurePreset": "asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_stack_use_after_return=0"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "test-base",
+      "configurePreset": "tsan"
+    }
+  ]
+}

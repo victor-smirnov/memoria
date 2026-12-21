@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,8 +19,10 @@
 #include <memoria/core/datatypes/traits.hpp>
 
 #include <memoria/core/reflection/typehash.hpp>
+#include <memoria/core/reflection/type_signature.hpp>
 #include <memoria/api/common/ctr_api_btss.hpp>
 #include <memoria/api/common/ctr_input_btss.hpp>
+#include <memoria/api/common/writ_key_input.hpp>
 
 namespace memoria {
 
@@ -37,7 +40,20 @@ public:
 
 template <typename Key, typename Profile>
 struct ICtrApiTypes<Set<Key>, Profile> {
-    using CtrInputBuffer = HermesDTBuffer<Key>;
+    using CtrInputBuffer = BatchDTBuffer<Key>;
+};
+
+// A Set of Writ keys is declared with its key type:
+// memoria::Set<memoria::WritKey(20ull)>.
+template <>
+struct TypeDeclText<Set<WritKey>> {
+    static U8String text(const Set<WritKey>& set) {
+        return format_u8("memoria::Set<{}>", writ_key_declaration(set.key()));
+    }
+
+    static Set<WritKey> make(const TypeSignature& signature) {
+        return Set<WritKey>(value_or_throw(writ_key_of_declaration(signature.declaration(), 0)));
+    }
 };
 
 
@@ -52,9 +68,7 @@ struct DataTypeTraits<Set<Key>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<Key>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

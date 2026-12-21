@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,10 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <memoria/core/types.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/tools/reflection.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
@@ -237,6 +241,20 @@ public:
     void deserialize(DeserializationData& buf)
     {
         FieldFactory<psize_t>::deserialize(buf, allocator_offset_);
+        // Its allocator is one read before in the block (M-R20: the offset is
+        // the bytes', and leads anywhere).
+        if constexpr (requires { buf.overrun; buf.allocators; }) {
+            if (!buf.overrun && buf.dst_end) {
+                const char* self = reinterpret_cast<const char*>(this);
+                const size_t offset = allocator_offset_;
+                if (offset > static_cast<size_t>(self - buf.dst_begin) ||
+                    (offset > 0 && std::find(buf.allocators.begin(), buf.allocators.end(),
+                                             static_cast<const void*>(self - offset)) == buf.allocators.end()))
+                {
+                    buf.refuse("a packed structure's allocator offset leads to no allocator of the block");
+                }
+            }
+        }
     }
 };
 
@@ -298,6 +316,12 @@ struct AllocationBlockConst {
 };
 
 
+// The out-of-space signal of packed structures. A mutation is two steps:
+// prepare_*() computes the space the result needs and charges it to a
+// PackedAllocatorUpdateState; FAILURE means it does not fit into the block
+// (the B-tree layer then splits or merges differently), and nothing has been
+// changed. commit_*() after SUCCESS cannot run out of space: if it does, the
+// prepare step was wrong, and the allocator terminates (a programming error).
 enum class MMA_NODISCARD PkdUpdateStatus: bool {
     FAILURE, SUCCESS
 };
@@ -441,15 +465,16 @@ static inline bool is_success(PkdUpdateStatus status) {
     return status == PkdUpdateStatus::SUCCESS;
 }
 
-static inline void assert_success(PkdUpdateStatus status) {
-    if (!is_success(status)) {
-        MEMORIA_MAKE_GENERIC_ERROR("Packed update failed for the operation").do_throw();
+// For an update the caller has made sure fits: FAILURE is a programming error.
+static inline void assert_success(PkdUpdateStatus status, std::source_location location = std::source_location::current()) {
+    if (!is_success(status)) [[unlikely]] {
+        detail::panic("packed update failed: there is no space for an update that must fit", location);
     }
 }
 
-static inline void assert_success(bool status) {
-    if (!status) {
-        MEMORIA_MAKE_GENERIC_ERROR("Packed update failed for the operation").do_throw();
+static inline void assert_success(bool status, std::source_location location = std::source_location::current()) {
+    if (!status) [[unlikely]] {
+        detail::panic("packed update failed: there is no space for an update that must fit", location);
     }
 }
 

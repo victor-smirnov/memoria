@@ -1,0 +1,49 @@
+# Review Q-R16 (docs/sql-ctr-review.md): a prepared statement re-planned
+# after DDL that changes its result's columns fails with 0A000 (PostgreSQL's
+# "cached plan must not change result type"); one whose columns stay runs on.
+hash-threshold 1000
+
+statement ok
+create table t3(id int primary key, v int, w text)
+
+statement ok
+insert into t3 values (1, 1, 'a')
+
+statement ok
+prepare p3 as select * from t3 where id = $1
+
+statement ok
+prepare c3 as select w from t3 where id = $1
+
+query IIT
+execute p3(1)
+----
+1
+1
+a
+
+statement ok
+alter table t3 drop column v
+
+statement error
+execute p3(1)
+
+statement error
+execute p3(1)
+
+query T
+execute c3(1)
+----
+a
+
+statement ok
+deallocate p3
+
+statement ok
+prepare p3 as select * from t3 where id = $1
+
+query IT
+execute p3(1)
+----
+1
+a

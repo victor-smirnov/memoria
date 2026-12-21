@@ -1,0 +1,103 @@
+in memory
+You are connected to an in-memory database (embedded; gone at exit).
+Did not find any relations.
+CREATE SCHEMA
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE VIEW
+    List of relations
+ Schema |  Name  | Type  
+--------+--------+-------
+ app    | orders | table
+ public | big    | view
+ public | notes  | table
+(3 rows)
+
+    List of relations
+ Schema |  Name  | Type  
+--------+--------+-------
+ app    | orders | table
+ public | notes  | table
+(2 rows)
+
+  List of relations
+ Schema | Name | Type 
+--------+------+------
+ public | big  | view
+(1 row)
+
+             List of relations
+ Schema |      Name       | Type  | Table  
+--------+-----------------+-------+--------
+ app    | orders_customer | index | orders
+ app    | orders_pkey     | index | orders
+(2 rows)
+
+List of schemas
+  Name  
+--------
+ app
+ public
+(2 rows)
+
+      Table "app.orders"
+  Column  |  Type   | Nullable 
+----------+---------+----------
+ id       | integer | not null
+ customer | text    | not null
+ total    | numeric | 
+Indexes:
+    "orders_customer" btree (customer)
+    "orders_pkey" UNIQUE, btree (id)
+
+    Table "public.notes"
+ Column |  Type   | Nullable 
+--------+---------+----------
+ n      | integer | 
+ body   | text    | 
+
+      View "public.big"
+ Column |  Type   | Nullable 
+--------+---------+----------
+ id     | integer | 
+ total  | numeric | 
+View definition:
+ SELECT id, total FROM "app"."orders" WHERE total > 100;
+
+You are connected to the database file "db.mdb" (embedded; written at \checkpoint and at exit).
+You are connected to the database file "db.mdb" (embedded; written at \checkpoint and at exit).
+CREATE TABLE
+INSERT 0 2
+CHECKPOINT
+You are connected to an in-memory database (embedded; gone at exit).
+Did not find any relations.
+You are connected to the database file "db.mdb" (embedded; written at \checkpoint and at exit).
+ sum 
+-----
+   3
+(1 row)
+
+      x      
+-------------
+ to the file
+(1 row)
+
+one
+1
+(1 row)
+expanded     off
+fieldsep     '|'
+footer       on
+format       unaligned
+null         ''
+tuples_only  off
+Query buffer reset (cleared).
+Query buffer is empty.
+x
+run by \g
+(1 row)
+what
+included
+(1 row)
+the end

@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memoria/store/memory_cow/common/image_file.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/profiles/impl/cow_profile.hpp>
 #include <memoria/store/memory_cow/threads/threads_memory_store_cow_impl.hpp>
 
@@ -26,20 +29,12 @@ template class IMemoryStore<ApiProfileT>;
 SharedPtr<IMemoryStore<ApiProfileT>> create_memory_store()
 {
 
-    MaybeError maybe_error;
-
-    auto snp = MakeShared<store::memory_cow::ThreadsMemoryStoreImpl<Profile>>(maybe_error);
-
-    if (!maybe_error) {
-        return std::move(snp);
-    }
-    else {
-        std::move(*maybe_error).do_throw();
-    }
+    return MakeShared<store::memory_cow::ThreadsMemoryStoreImpl<Profile>>();
 }
 
 SharedPtr<IMemoryStore<ApiProfileT>> load_memory_store(U8String path) {
-    auto fileh = FileInputStreamHandler::create(path.data());
+    value_or_throw(store::memory_cow::verify_image_file(path.data()));
+    auto fileh = value_or_throw(FileInputStreamHandler::create(path.data()));
     return store::memory_cow::ThreadsMemoryStoreImpl<Profile>::load(fileh.get());
 }
 
@@ -50,7 +45,7 @@ AllocSharedPtr<IMemoryStore<ApiProfileT>> load_memory_store(InputStreamHandler* 
 
 
 bool is_memory_store(U8String path) {
-    auto fileh = FileInputStreamHandler::create(path.data());
+    auto fileh = value_or_throw(FileInputStreamHandler::create(path.data()));
     return store::memory_cow::ThreadsMemoryStoreImpl<Profile>::is_my_data(fileh.get());
 }
 

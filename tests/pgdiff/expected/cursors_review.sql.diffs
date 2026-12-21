@@ -1,0 +1,11 @@
+# cursors_review.sql: the units known to differ from PostgreSQL (docs/session-store-review.md, T-R4).
+# DDL on an open cursor's relation is allowed: the cursor's rows are drained before (SS-L8) and
+# read from its snapshot; PostgreSQL refuses it (55006).
+30
+35
+40
+60
+# is_scrollable of a cursor declared without SCROLL over a plan PostgreSQL cannot scan backward (a Result)
+86
+# a cursor's query runs ahead of its FETCH (SS6c): a volatile function's calls past the rows read
+96

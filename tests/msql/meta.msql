@@ -1,0 +1,46 @@
+-- msql's meta-commands (docs/msql-design.md, M5), in a work directory of its own
+-- (tests/msql/run.cmake): \d and its kinds, \conninfo, \c to a file, \checkpoint,
+-- \i, \o, \echo, \set, \pset, the query buffer. Its expected output is msql's.
+\echo in memory
+\conninfo
+\checkpoint
+\dt
+CREATE SCHEMA app;
+CREATE TABLE app.orders(id integer PRIMARY KEY, customer text NOT NULL, total numeric(10,2));
+CREATE INDEX orders_customer ON app.orders(customer);
+CREATE TABLE notes(n integer, body text);
+CREATE VIEW big AS SELECT id, total FROM app.orders WHERE total > 100;
+\d
+\dt
+\dv
+\di
+\dn
+\d app.orders
+\d notes
+\d big
+\d nope
+\c db.mdb
+\conninfo
+CREATE TABLE kept(k integer);
+INSERT INTO kept VALUES (1), (2);
+\checkpoint
+\c ''
+\dt
+\c db.mdb
+SELECT sum(k) FROM kept;
+\o out.txt
+SELECT 'to the file' AS x;
+\o
+\! cat out.txt
+\set QUIET on
+\pset format unaligned
+SELECT 1 AS one;
+\set QUIET off
+\pset
+SELECT 'not run'
+\r
+\p
+SELECT 'run by \g' AS x
+\g
+\ir meta-include.sql.txt
+\echo the end

@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 #include <memoria/core/strings/format.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 
-#include <boost/any.hpp>
+#include <any>
 
 namespace memoria {
 
@@ -40,20 +41,31 @@ struct Real      {};
 struct Double    {};
 
 struct Varchar   {};
-struct Varbinary {};
 struct Timestamp {};
 struct TimestampWithTZ {};
 struct Date      {};
 struct Time      {};
 struct TimeWithTZ {};
 struct Boolean   {};
-struct Hermes    {};
 
 struct Uid256    {};
-struct Uid128    {};
 struct Uid64     {};
 
-// TODO: May be Hermes Datatypes, but
+// Bytes (SQL's bytea): ordered bytewise, then by length. Its Writ form is an
+// ArrayU8; its dense form (DatatypeOps) the varint of its length and its bytes.
+struct Binary    {};
+
+// A span of time as SQL's interval: months, days and microseconds, ordered and
+// equal by the span (a month as 30 days), as PostgreSQL's: '1 mon' = '30 days'.
+// A Writ user datatype of 16 bytes: {int64 us; int32 days; int32 months}.
+struct Interval  {};
+
+// A row id: the key of a Multimap<RowId, Value>, a heap of rows whose ids the
+// container gives (docs/sql-tables-design.md, T2, C20). As a value: uint64_t,
+// 0 for no row.
+struct RowId     {};
+
+// TODO: May be datatypes, but
 // should not have unprefixed aliases
 struct UID64CowBlockID {};
 struct UID256CowBlockID {};
@@ -64,16 +76,16 @@ template <typename Profile> struct DataTypeFromProfileTF;
 struct CoreApiProfileDT {};
 
 template <>
-struct ProfileFromDataTypeTF<CoreApiProfileDT>: HasType<CoreApiProfile> {};
+struct ProfileFromDataTypeTF<CoreApiProfileDT>: std::type_identity<CoreApiProfile> {};
 
 template <>
-struct DataTypeFromProfileTF<CoreApiProfile>: HasType<CoreApiProfileDT> {};
+struct DataTypeFromProfileTF<CoreApiProfile>: std::type_identity<CoreApiProfileDT> {};
 
 template <typename DT>
-using ProfileFromDataType = typename ProfileFromDataTypeTF<DT>::Type;
+using ProfileFromDataType = typename ProfileFromDataTypeTF<DT>::type;
 
 template <typename DT>
-using DataTypeFromProfile = typename DataTypeFromProfileTF<DT>::Type;
+using DataTypeFromProfile = typename DataTypeFromProfileTF<DT>::type;
 
 enum class ViewKind {
     BY_VALUE, BY_REF
@@ -81,51 +93,9 @@ enum class ViewKind {
 
 
 
-class Decimal {
-    bool default_;
-    short precision_;
-    short scale_;
-public:
-    constexpr Decimal(short precision, short scale):
-        default_(false), precision_(precision), scale_(scale)
-    {}
-
-    constexpr Decimal():
-        default_(true), precision_(38), scale_(0)
-    {}
-
-    constexpr Decimal(short precision):
-        default_(false), precision_(precision), scale_(0)
-    {}
-
-    short precision() const {return precision_;}
-    short scale() const {return scale_;}
-
-    bool is_default() const {return default_;}
-};
-
-class BigDecimal {
-    bool default_;
-    int32_t precision_;
-    int32_t scale_;
-
-public:
-    constexpr BigDecimal(int32_t precision, int32_t scale):
-        default_(false), precision_(precision), scale_(scale)
-    {}
-
-    constexpr BigDecimal():
-        default_(true), precision_(38), scale_(0)
-    {}
-
-    constexpr BigDecimal(int32_t precision):
-        default_(false), precision_(precision), scale_(0)
-    {}
-
-    int32_t precision() const {return precision_;}
-    int32_t scale() const {return scale_;}
-    bool is_default() const {return default_;}
-};
+// A Writ decimal (its value carries its scale): a key type of WritKey,
+// no container stores it natively.
+struct Decimal {};
 
 enum class DTOrdering {
     SUM, MAX, UNORDERED
@@ -162,9 +132,6 @@ template <>
 struct TypeHash<Varchar>:  UInt64Value<28>  {};
 
 template <>
-struct TypeHash<Varbinary>: UInt64Value<29> {};
-
-template <>
 struct TypeHash<Real>:     UInt64Value<30>  {};
 
 template <>
@@ -189,9 +156,6 @@ template <>
 struct TypeHash<Boolean>: UInt64Value<37>   {};
 
 template <>
-struct TypeHash<BigDecimal>: UInt64Value<38> {};
-
-template <>
 struct TypeHash<Decimal>: UInt64Value<39> {};
 
 
@@ -199,18 +163,20 @@ template <>
 struct TypeHash<Uid256>: UInt64Value<40> {};
 
 template <>
-struct TypeHash<Uid128>: UInt64Value<41> {};
+struct TypeHash<Uid64>: UInt64Value<42> {};
 
 template <>
-struct TypeHash<Uid64>: UInt64Value<42> {};
+struct TypeHash<Binary>: UInt64Value<46> {};
+
+template <>
+struct TypeHash<Interval>: UInt64Value<47> {};
+
+template <>
+struct TypeHash<RowId>: UInt64Value<48> {};
 
 
 template <>
 struct TypeHash<CoreApiProfileDT>: UInt64Value<75796829474235345ull> {};
-
-using AllHermesDatatypes = TL<
-    Varchar, BigInt, UBigInt, Boolean, Double, Real, TinyInt, UTinyInt, SmallInt, USmallInt, Integer, UInteger, Hermes, Uid256, Uid64
->;
 
 using IntegerNumericDatatypes = TL<
     TinyInt, SmallInt, Integer, BigInt,
@@ -221,12 +187,9 @@ using RealNumericDatatypes = TL<
     Real, Double
 >;
 
-using AllNumericDatatypes = MergeLists<
+using AllNumericDatatypes = meta::concat<
     IntegerNumericDatatypes, RealNumericDatatypes
 >;
-
-template <typename ViewT>
-struct ViewToDTMapping;
 
 
 }

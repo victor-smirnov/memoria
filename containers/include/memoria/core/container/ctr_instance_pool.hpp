@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/core/container/ctr_referenceable.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <unordered_map>
 
@@ -36,6 +37,9 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
         CtrID ctr_id_;
         std::unique_ptr<CtrT> instance_;
         PoolPtr pool_;
+        // Removed from the pool while in use (a dropped container): the
+        // last reference does not put it back (release_ctr_instance()).
+        bool removed_{};
 
     public:
         CtrRefHolder(CtrID ctr_id, std::unique_ptr<CtrT>&& instance) noexcept :
@@ -76,6 +80,14 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
             return ctr_id_;
         }
 
+        void mark_removed() noexcept {
+            removed_ = true;
+        }
+
+        bool is_removed() const noexcept {
+            return removed_;
+        }
+
         void rename(CtrID& new_id) noexcept {
             ctr_id_ = new_id;
         }
@@ -88,8 +100,6 @@ class CtrInstancePool: public std::enable_shared_from_this<CtrInstancePool<Profi
         virtual void destroy() noexcept {
             pool_->release_ctr_instance(this);
         }
-
-        virtual void finalize_memory_object() {}
     };
 
     std::unordered_map<CtrID, CtrRefHolder*> instances_;
@@ -153,20 +163,11 @@ public:
             if (!ii->second->is_in_use()) {
                 delete ii->second;
             }
+            else {
+                ii->second->mark_removed();
+            }
 
             instances_.erase(ii);
-        }
-    }
-
-    void rename(const CtrID& old_id, const CtrID& new_id)
-    {
-        auto ii = instances_.find(old_id);
-        if (ii != instances_.end())
-        {
-            CtrRefHolder* holder = ii.second;
-            holder->rename(new_id);
-            instances_.erase(ii);
-            instances_[new_id] = holder;
         }
     }
 
@@ -226,6 +227,15 @@ protected:
     void release_ctr_instance(CtrRefHolder* holder)
     {
         //println("Releasing CtrRefHolder: {}", (void*)holder);
+
+        // A removed instance is not the pool's any more: it goes with its
+        // holder (dispose()). Back in the pool, a container created with
+        // the dropped one's id would find its id registered.
+        if (holder->is_removed()) {
+            holder->get_instance()->internal_detouch_from_store();
+            holder->detouch_from_pool();
+            return;
+        }
 
         CtrRefHolder* new_holder = new CtrRefHolder(std::move(*holder));
 

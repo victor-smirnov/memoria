@@ -1,0 +1,6 @@
+# snapshot_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R10).
+32    # the default isolation is SERIALIZABLE (PostgreSQL's READ COMMITTED): the isolation check passes, the ID is looked up (X2) - D
+34    # the default isolation is SERIALIZABLE: the isolation check passes, the ID is looked up (X2) - D
+40    # an empty ID: PostgreSQL reads the directory pg_snapshots/ ("Is a directory"); here it does not exist - D
+89    # EXPLAIN's plan shape (Project over Result) - D
+96    # built-in functions are not rows of pg_proc - D

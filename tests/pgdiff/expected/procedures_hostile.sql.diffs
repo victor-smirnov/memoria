@@ -1,0 +1,2 @@
+# procedures_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R8).
+35    # unnamed portals numbered by the engine's count; PostgreSQL counts its CALL's portal too

@@ -1,0 +1,103 @@
+# plpgsql_regress.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# test/regress/sql/plpgsql.sql as it is).
+270   # differs: select * from PField_v1 where pfname = 'PF0_1' order by slotname;
+271   # differs: select * from PField_v1 where pfname = 'PF0_2' order by slotname;
+302   # geometric types: not in the engine
+309   # statistics: not in the engine
+313   # statistics: not in the engine
+332   # geometric types: not in the engine
+333   # geometric types: not in the engine
+339   # differs: select * from f1(42);
+342   # differs: select * from f1(42);
+345   # differs: select * from f1(42);
+514   # extra_warnings for cursor arguments (F6 open)
+574   # WHERE CURRENT OF: not in the engine (F6 open)
+575   # follows 574
+576   # follows 574
+577   # WHERE CURRENT OF: not in the engine (F6 open)
+578   # follows 577
+579   # follows 577
+591   # differs: select * from returnqueryf();
+593   # differs: select * from returnqueryf();
+595   # differs: select * from returnqueryf();
+606   # differs: select compos();
+619   # differs: select compos();
+621   # differs: select * from compos();
+624   # composite types and domains: not in the engine
+626   # composite types and domains: not in the engine
+663   # differs: set debug_parallel_query to on;
+664   # differs: explain (verbose, costs off) select error_trap_test();
+666   # differs: reset debug_parallel_query;
+696   # differs: create or replace function rttest()
+697   # differs: select * from rttest();
+699   # differs: select * from rttest();
+722   # differs: select error2('nonexistent.stuffs');
+729   # not in the engine
+731   # differs: select cast_invoker(20150717);
+732   # differs: select cast_invoker(20150718);
+734   # differs: select cast_invoker(20150717);
+735   # differs: select cast_invoker(20150718);
+736   # differs: savepoint s1;
+737   # differs: select cast_invoker(20150718);
+738   # differs: select cast_invoker(-1);
+739   # differs: rollback to savepoint s1;
+740   # differs: select cast_invoker(20150719);
+741   # differs: select cast_invoker(20150720);
+742   # differs: commit;
+744   # differs: drop function sql_to_date(integer) cascade;
+756   # differs: select strtest();
+767   # composite types and domains: not in the engine
+769   # composite types and domains: not in the engine
+771   # composite types and domains: not in the engine
+776   # differs: create or replace function unreserved_test() returns int as $$
+777   # differs: select unreserved_test();
+809   # composite types and domains: not in the engine
+810   # composite types and domains: not in the engine
+824   # differs: explain (verbose, costs off)
+826   # differs: explain (verbose, costs off)
+828   # differs: explain (verbose, costs off)
+848   # differs: select current_function('foo');
+870   # transition tables (F5 open)
+871   # differs: INSERT INTO transition_table_base VALUES (1, 'One'), (2, 'Two');
+872   # differs: INSERT INTO transition_table_base VALUES (3, 'Three'), (4, 'Four');
+874   # transition tables (F5 open)
+875   # differs: UPDATE transition_table_base
+876   # not in the engine
+877   # not in the engine
+878   # not in the engine
+880   # transition tables (F5 open)
+882   # transition tables (F5 open)
+884   # transition tables (F5 open)
+885   # transition tables (F5 open)
+886   # differs: INSERT INTO transition_table_level1 (level1_no)
+887   # differs: ANALYZE transition_table_level1;
+888   # differs: INSERT INTO transition_table_level2 (level2_no, parent_no)
+889   # differs: ANALYZE transition_table_level2;
+890   # differs: INSERT INTO transition_table_status (level, node_no, status)
+891   # differs: INSERT INTO transition_table_status (level, node_no, status)
+892   # differs: ANALYZE transition_table_status;
+893   # differs: INSERT INTO transition_table_level1(level1_no)
+894   # differs: ANALYZE transition_table_level1;
+896   # transition tables (F5 open)
+897   # differs: DELETE FROM transition_table_level2
+898   # differs: DROP TRIGGER transition_table_level2_bad_usage_trigger
+899   # differs: DELETE FROM transition_table_level1
+900   # differs: UPDATE transition_table_level1 SET level1_no = -1
+901   # differs: INSERT INTO transition_table_level2 (level2_no, parent_no)
+902   # differs: UPDATE transition_table_level2 SET parent_no = 2000
+903   # differs: DELETE FROM transition_table_level1
+904   # differs: DELETE FROM transition_table_level1
+905   # differs: SELECT count(*) FROM transition_table_level1;
+906   # differs: DELETE FROM transition_table_level2
+907   # differs: SELECT count(*) FROM transition_table_level2;
+911   # transition tables (F5 open)
+913   # transition tables (F5 open)
+915   # transition tables (F5 open)
+917   # differs: UPDATE alter_table_under_transition_tables
+921   # transition tables (F5 open)
+922   # differs: UPDATE multi_test SET i = i;
+930   # partitions and inheritance: not in the engine
+931   # partitions and inheritance: not in the engine
+932   # partitions and inheritance: not in the engine
+933   # partitions and inheritance: not in the engine
+934   # differs: CREATE FUNCTION fx(x WSlot) RETURNS void AS $$

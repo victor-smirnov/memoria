@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +18,7 @@
 
 #include <memoria/core/memory/smart_ptrs.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/memory/object_pool.hpp>
 
 #include <memory>
@@ -69,23 +70,6 @@ auto snp_make_shared(Args&&... args)
 
 
 
-template <typename T, typename... Args>
-SnpSharedPtr<T> snp_make_shared_init(Args&&... args)
-{
-    MaybeError maybe_error;
-    auto snp = MakeLocalShared<T>(maybe_error, std::forward<Args>(args)...);
-
-    if (!maybe_error)
-    {
-        snp->post_init();
-        return std::move(snp);
-    }
-    else {
-        std::move(maybe_error.value()).do_throw();
-    }
-}
-
-
 
 template <typename T>
 using AllocSharedPtr = SharedPtr<T>;
@@ -97,7 +81,6 @@ template <typename T, typename... Args>
 auto alloc_make_shared(Args&&... args) {
     return MakeLocalShared<T>(std::forward<Args>(args)...);
 }
-
 
 
 template <typename T, typename TT>
@@ -139,64 +122,24 @@ auto memoria_dynamic_pointer_cast(const SharedPtr<TT>& ptr)
 }
 
 
-template <typename T, typename TT>
-Result<SharedPtr<T>> memoria_static_pointer_cast(Result<SharedPtr<TT>>&& ptr) noexcept
-{
-    if (MMA_LIKELY(ptr.is_ok()))
-    {
-        return Result<SharedPtr<T>>::of(StaticPointerCast<T>(std::move(ptr).get()));
-    }
-    else {
-        return std::move(ptr).transfer_error();
-    }
-}
-
-
-template <typename T, typename TT>
-Result<LocalSharedPtr<T>> memoria_static_pointer_cast(Result<LocalSharedPtr<TT>>&& ptr) noexcept
-{
-    if (MMA_LIKELY(ptr.is_ok()))
-    {
-        return Result<LocalSharedPtr<T>>::of(StaticPointerCast<T>(std::move(ptr).get()));
-    }
-    else {
-        return std::move(ptr).transfer_error();
-    }
-}
-
-
-template <typename T, typename TT>
-Result<std::shared_ptr<T>> memoria_static_pointer_cast(Result<std::shared_ptr<TT>>&& ptr) noexcept
-{
-    if (MMA_LIKELY(ptr.is_ok()))
-    {
-        return Result<std::shared_ptr<T>>::of(std::static_pointer_cast<T>(std::move(ptr).get()));
-    }
-    else {
-        return std::move(ptr).transfer_error();
-    }
-}
-
-
 namespace detail_ {
 
 template <typename T>
-struct UnPtrH: HasType<T> {};
+struct UnPtrH: std::type_identity<T> {};
 
 template <typename T>
-struct UnPtrH<std::shared_ptr<T>>: HasType<T> {};
+struct UnPtrH<std::shared_ptr<T>>: std::type_identity<T> {};
 
 template <typename T, typename Delete>
-struct UnPtrH<std::unique_ptr<T, Delete>>: HasType<T> {};
+struct UnPtrH<std::unique_ptr<T, Delete>>: std::type_identity<T> {};
 
 template <typename T>
-struct UnPtrH<boost::shared_ptr<T>>: HasType<T> {};
+struct UnPtrH<boost::shared_ptr<T>>: std::type_identity<T> {};
 
 }
 
 template <typename T>
-using UnPtr = typename detail_::UnPtrH<T>::Type;
-
+using UnPtr = typename detail_::UnPtrH<T>::type;
 
 
 }

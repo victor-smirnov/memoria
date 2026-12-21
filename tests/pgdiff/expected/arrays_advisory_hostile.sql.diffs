@@ -1,0 +1,8 @@
+# arrays_advisory_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R8).
+33     # a bigint subscript out of int4's range: the error has the subscript expression's position (PostgreSQL's none)
+206    # EXPLAIN ANALYZE EXECUTE of an INSERT: the engine explains queries only (EXPLAIN ANALYZE of DML is not implemented)
+207    # the same: the INSERT that PostgreSQL ran
+208    # EXPLAIN (FORMAT json) is refused before the prepared statement is looked up
+141    # CC4: a transaction's pg_advisory_xact_lock takes the branch's writer and no advisory lock: pg_locks has none of it
+143    # the same, after ROLLBACK TO
+165    # the same, in a function

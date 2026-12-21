@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,8 +16,11 @@
 
 #pragma once
 
-#include <memoria/core/hermes/hermes.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/strings/string.hpp>
+#include <memoria/core/strings/format.hpp>
+#include <memoria/core/tools/generic_error.hpp>
+
+#include <functional>
 
 namespace memoria {
 
@@ -24,28 +28,13 @@ enum class CheckSeverity {
     ERROR
 };
 
-using CheckResultConsumerFn = std::function<void (CheckSeverity, const hermes::HermesCtr&)>;
+// A structure check reports a message; it was a Hermes document holding
+// that one string (ADR 0062 R11e).
+using CheckResultConsumerFn = std::function<void (CheckSeverity, const U8String&)>;
 
 struct NullCheckResultConsumer {
-    void operator()(CheckSeverity, const hermes::HermesCtr&) {}
+    void operator()(CheckSeverity, const U8String&) {}
 };
 
-struct ThrowingCheckResultConsumer {
-    void operator()(CheckSeverity svr, const hermes::HermesCtr& doc) {
-        if (svr == CheckSeverity::ERROR) {
-            MEMORIA_MAKE_GENERIC_ERROR("{}", doc.to_pretty_string()).do_throw();
-        }
-    }
-};
-
-template <typename... Args>
-hermes::HermesCtr make_string_document(const char* fmt, Args&&... args)
-{
-    auto str = format_u8(fmt, std::forward<Args>(args)...);
-    auto doc = hermes::HermesCtrView::make_pooled();
-    auto vv = doc.make_t<Varchar>(str);
-    doc.set_root(vv);
-    return doc;
-}
 
 }

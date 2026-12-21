@@ -1,0 +1,2 @@
+# alter_constraints_g2.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G2).
+37    # a row two keys refuse: the primary key's is named (it is checked first; PostgreSQL's, the index made first)

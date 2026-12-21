@@ -1,0 +1,149 @@
+# CHECK constraints of columns and tables, named and not
+# (docs/sql-engine-design.md 6.6). The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE acct(id integer CONSTRAINT acct_id PRIMARY KEY, bal numeric(10,2) CHECK (bal >= 0), lo integer, hi integer, kind text CONSTRAINT kind_ok CHECK (kind IN ('a', 'b')) NOT NULL, CHECK (lo <= hi), CONSTRAINT span CHECK (hi - lo < 100))
+
+statement ok
+INSERT INTO acct VALUES (1, 10, 1, 5, 'a'), (2, NULL, NULL, 3, 'b')
+
+statement error
+INSERT INTO acct VALUES (3, -1, 1, 5, 'a')
+
+statement error
+INSERT INTO acct VALUES (3, 1, 6, 5, 'a')
+
+statement error
+INSERT INTO acct VALUES (3, 1, 1, 500, 'a')
+
+statement error
+INSERT INTO acct VALUES (3, 1, 1, 5, 'c')
+
+statement error
+INSERT INTO acct VALUES (3, 1, 1, 5, NULL)
+
+statement error
+UPDATE acct SET bal = bal - 20 WHERE id = 1
+
+statement ok
+UPDATE acct SET bal = bal - 5 WHERE id = 1
+
+statement error
+INSERT INTO acct VALUES (1, 1, 1, 2, 'a') ON CONFLICT (id) DO UPDATE SET lo = 9
+
+statement ok
+INSERT INTO acct VALUES (1, 1, 1, 2, 'a') ON CONFLICT ON CONSTRAINT acct_id DO UPDATE SET lo = 0
+
+query IRIIT rowsort
+SELECT * FROM acct
+----
+1
+5.000
+0
+5
+a
+2
+NULL
+NULL
+3
+b
+
+statement error
+CREATE TABLE bad1(a integer CHECK (a))
+
+statement error
+CREATE TABLE bad2(a integer CHECK (a > (SELECT 1)))
+
+statement error
+CREATE TABLE bad3(a integer CHECK (sum(a) > 0))
+
+statement error
+CREATE TABLE bad4(a integer CHECK (nosuch > 0))
+
+statement error
+CREATE TABLE bad5(a integer, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))
+
+statement ok
+CREATE TABLE two(a integer CHECK (a > 0) CHECK (a < 10), b integer, CHECK (b > 0), CHECK (a + b < 15))
+
+statement ok
+INSERT INTO two VALUES (5, 5)
+
+statement error
+INSERT INTO two VALUES (0, 5)
+
+statement error
+INSERT INTO two VALUES (10, 1)
+
+statement error
+INSERT INTO two VALUES (5, -1)
+
+statement error
+INSERT INTO two VALUES (9, 9)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO two VALUES (1, 1)
+
+statement error
+INSERT INTO two VALUES (1, 100)
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT * FROM two
+----
+5
+5
+
+# The catalog read again (ROLLBACK TO): the constraints and their names kept.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+TRUNCATE two
+
+statement ok
+ROLLBACK TO s
+
+statement error
+INSERT INTO two VALUES (9, 9)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+ROLLBACK TO s
+
+query IT rowsort
+INSERT INTO acct VALUES (1, 1, 1, 2, 'a') ON CONFLICT ON CONSTRAINT acct_id DO UPDATE SET lo = 2 RETURNING id, kind
+----
+1
+a
+
+statement error
+INSERT INTO acct VALUES (7, 1, 1, 2, 'z')
+
+statement ok
+COMMIT
+
+query II nosort
+SELECT count(*), sum(a) FROM two
+----
+1
+5
+

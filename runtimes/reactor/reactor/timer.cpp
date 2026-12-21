@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,15 +15,7 @@
 // limitations under the License.
 
 
-#ifdef __linux__
 #include "linux/linux_timer.hpp"
-#elif __APPLE__
-#include "macosx/macosx_timer.hpp"
-#elif _WIN32
-#include "msvc/msvc_timer.hpp"
-#else
-#error "Unsupported platform"
-#endif
 
 
 #include <memoria/reactor/reactor.hpp>
@@ -31,8 +24,23 @@
 namespace memoria {
 namespace reactor {
 
-Timer Timer::schedule(TimeUnit start_after, TimeUnit repeat_after, uint64_t count, TimerFn fn) {
-    return MakeLocalShared<TimerImpl>(start_after, repeat_after, count, fn);
+Expected<Timer> Timer::schedule(TimeUnit start_after, TimeUnit repeat_after, uint64_t count, TimerFn fn)
+{
+    // M-R4: a negative time made timerfd_settime() fail as an I/O error, and
+    // a repeat of 0 disarmed the timer after its first firing.
+    if (start_after < TimeUnit::zero() || repeat_after < TimeUnit::zero()) {
+        return make_error(ErrorCode::INVALID_ARGUMENT,
+            "a timer starts after {} ms and repeats after {} ms: neither may be negative",
+            start_after.count(), repeat_after.count()
+        );
+    }
+    if (repeat_after == TimeUnit::zero() && count > 1) {
+        return make_error(ErrorCode::INVALID_ARGUMENT,
+            "a timer that fires {} times repeats after 0 ms: a repeating timer needs a period", count
+        );
+    }
+    LOGOS_TRY(auto impl, make_local_shared_init<TimerImpl>(start_after, repeat_after, count, fn));
+    return Timer(std::move(impl));
 }
 
 

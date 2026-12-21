@@ -1,0 +1,108 @@
+# Dates and times assigned across their types (PostgreSQL's assignment casts)
+# and stored as the catalog's datatypes (docs/sql-engine-design.md, 12.1, C18).
+# The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id integer PRIMARY KEY, d date, tm time, ts timestamp, tz timestamptz)
+
+statement ok
+INSERT INTO t VALUES (1, '1969-12-31', '23:59:59.999999', '1969-12-31 23:59:59.5', '1900-01-01 00:00:00+00')
+
+statement ok
+INSERT INTO t VALUES (2, '2000-01-01', '00:00:00', '2000-01-01 00:00:00', '2000-01-01 12:00:00+00')
+
+statement ok
+INSERT INTO t VALUES (3, '4713-01-01 BC', '12:34:56', '0001-01-01 00:00:00', '294276-12-31 23:59:59+00')
+
+query ITTTT rowsort
+SELECT id, d, tm, ts, tz FROM t
+----
+1
+1969-12-31
+23:59:59.999999
+1969-12-31 23:59:59.5
+1900-01-01 00:00:00+00
+2
+2000-01-01
+00:00:00
+2000-01-01 00:00:00
+2000-01-01 12:00:00+00
+3
+4713-01-01 BC
+12:34:56
+0001-01-01 00:00:00
+294276-12-31 23:59:59+00
+
+statement ok
+CREATE TABLE u(id integer, d date, tm time, ts timestamp, tz timestamptz)
+
+statement ok
+INSERT INTO u SELECT id, ts, ts, d, ts FROM t
+
+statement ok
+INSERT INTO u SELECT id + 10, tz, tz, tz, d FROM t
+
+query ITTTT rowsort
+SELECT id, d, tm, ts, tz FROM u
+----
+1
+1969-12-31
+23:59:59.5
+1969-12-31 00:00:00
+1969-12-31 23:59:59.5+00
+11
+1900-01-01
+00:00:00
+1900-01-01 00:00:00
+1969-12-31 00:00:00+00
+12
+2000-01-01
+12:00:00
+2000-01-01 12:00:00
+2000-01-01 00:00:00+00
+13
+294276-12-31
+23:59:59
+294276-12-31 23:59:59
+4713-01-01 00:00:00+00 BC
+2
+2000-01-01
+00:00:00
+2000-01-01 00:00:00
+2000-01-01 00:00:00+00
+3
+0001-01-01
+00:00:00
+4713-01-01 00:00:00 BC
+0001-01-01 00:00:00+00
+
+statement ok
+UPDATE u SET d = ts, tz = ts WHERE id = 1
+
+query ITT nosort
+SELECT id, d, tz FROM u WHERE id = 1
+----
+1
+1969-12-31
+1969-12-31 00:00:00+00
+
+statement error
+INSERT INTO u(d) SELECT tm FROM t
+
+statement error
+INSERT INTO u(tm) SELECT d FROM t
+
+query IT rowsort
+SELECT id, d FROM t WHERE d < DATE '1970-01-01'
+----
+1
+1969-12-31
+3
+4713-01-01 BC
+
+query I nosort
+SELECT count(*) FROM u WHERE ts BETWEEN TIMESTAMP '1969-12-31 00:00:00' AND TIMESTAMP '2000-01-01 00:00:00'
+----
+2
+

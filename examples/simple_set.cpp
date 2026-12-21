@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,29 +31,29 @@ int main(void) {
     // In-memory store is a confluently-persistent CoW-enabled store,
     // so it suppoerts Git-like branching for containers.
     // We are opening new snapshot from the master branch.
-    auto snapshot = store->master()->branch();
+    value_or_throw(store->write([&](auto& snapshot) {
 
-    // Now let's create a container, it will be a set of short strings.
-    // First, we need to define a datatype for container:
-    using DataType = Set<Varchar>;
-    // See Hermes docs for more information about datatypes.
+        // Now let's create a container, it will be a set of short strings.
+        // First, we need to define a datatype for container:
+        using DataType = Set<Varchar>;
+        // The datatypes are in memoria/core/datatypes/catalog.hpp.
 
-    // Now lets create a new set container in our snapshot
-    auto set_ctr = create<DataType>(snapshot, DataType{});
+        // Now lets create a new set container in our snapshot
+        auto set_ctr = create<DataType>(snapshot, DataType{});
 
-    // .. and insert a few strings into it
-    for (size_t c = 0; c < 10; c++) {
-        set_ctr->upsert(std::string("Entry for ") + std::to_string(c));
-    }
+        // .. and insert a few strings into it
+        for (size_t c = 0; c < 10; c++) {
+            set_ctr->upsert(std::string("Entry for ") + std::to_string(c));
+        }
 
-    // Now we are ready to iterate over inserted entries.
-    set_ctr->for_each([](auto entry){
-        println("{}", entry);
-    });
+        // Now we are ready to iterate over inserted entries.
+        set_ctr->for_each([](auto entry){
+            println("{}", entry);
+        });
 
-    // After we are done with inserting data, we can commit the snapshot
-    // so it will be avaliable for other threads to branch from.
-    snapshot->commit();
+        // After we are done with inserting data, we can commit the snapshot
+        // so it will be avaliable for other threads to branch from.
+    }));
 
     // And we can store the data into a file
     store->store("set-data.mma");

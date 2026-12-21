@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -36,7 +38,7 @@ namespace memoria {
 template <typename PkdStruct>
 class PackedDefaultSO {
 
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     using MyType = PackedDefaultSO;
 
@@ -46,7 +48,7 @@ public:
         data_()
     {}
 
-    PackedDefaultSO(PkdStruct* data):
+    PackedDefaultSO(PkdRef<PkdStruct> data):
         data_(data)
     {}
 
@@ -54,7 +56,7 @@ public:
         data_ = nullptr;
     }
 
-    void setup(PkdStruct* data)
+    void setup(PkdRef<PkdStruct> data)
     {
         data_ = data;
     }
@@ -71,7 +73,7 @@ public:
         return data_->generateDataEvents(handler);
     }
 
-    void check() const {
+    Expected<void> check() const {
         return data_->check();
     }
 };

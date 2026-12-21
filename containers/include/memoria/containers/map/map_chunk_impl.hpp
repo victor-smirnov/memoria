@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +18,7 @@
 
 #include <memoria/api/collection/collection_api.hpp>
 #include <memoria/containers/collection/collection_entry_impl.hpp>
-#include <memoria/containers/map/map_shuttles.hpp>
 
-#include <memoria/prototypes/bt/shuttles/bt_skip_shuttle.hpp>
 
 #include <memoria/core/tools/arena_buffer.hpp>
 
@@ -29,14 +28,14 @@ namespace memoria {
 
 template<typename Types>
 class MapChunkImpl:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public MapChunk<
             typename Types::KeyType,
             typename Types::ValueType,
             ApiProfile<typename Types::Profile>
         >
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
     using ChunkImpl = MapChunkImpl;
 
 protected:
@@ -60,38 +59,62 @@ protected:
     using KeysLeafPath   = IntList<Stream, 1>;
     using ValuesLeafPath = IntList<Stream, 2>;
 
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
     size_t size_;
     bool before_start_ {};
 
-    mutable detail::SpanHolder<Key> keys_holder_;
-    mutable detail::SpanHolder<Value> values_holder_;
 
     KeyView key_view_;
     ValueView value_view_;
 
     mutable LWMemHolder view_holder_;
+    mutable PkdStamp views_stamp_;
 
 protected:
     virtual void configure_refholder(SharedPtrHolder* owner) {
         view_holder_.set_owner(owner);
     }
 
+    // The holder of the views handed out: they point into the leaf, which
+    // they borrow while any of them is alive (packed_checks.hpp).
+    LWMemHolder* views_holder() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            view_holder_.set_view_block(keys_struct().top_level(), pkd_checks::borrow_view_block);
+        }
+        return &view_holder_;
+    }
+
+    // The cached views of the leaf were taken now; a use of them after zones
+    // of the leaf shift panics (packed_checks.hpp).
+    void stamp_views() const
+    {
+        if constexpr (pkd_checks::Checks) {
+            views_stamp_ = PkdStamp(keys_struct().top_level());
+        }
+    }
+
+    void check_views() const {
+        views_stamp_.check("an iterator's cached view of its leaf");
+    }
+
 public:
 
-    virtual DTView<Key> current_key() const {
-        if (leaf_position_ < size_ && !before_start_) {
-            return DTView<Key>(&view_holder_, key_view_);
+    virtual DTRef<Key> current_key() const {
+        if (leaf_pos() < size_ && !before_start_) {
+            check_views();
+            return make_dt_ref<Key>(views_holder(), key_view_);
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
         }
     }
 
-    virtual DTView<Value> current_value() const {
-        if (leaf_position_ < size_ && !before_start_) {
-            return DTView<Value>(&view_holder_, value_view_);
+    virtual DTRef<Value> current_value() const {
+        if (leaf_pos() < size_ && !before_start_) {
+            check_views();
+            return make_dt_ref<Value>(views_holder(), value_view_);
         }
         else {
             MEMORIA_MAKE_GENERIC_ERROR("EOF/BOF Exception: {} {}", size_, before_start_).do_throw();
@@ -110,9 +133,8 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.prefix();
+        // The iterator's prefix in its stream: a read, not a ride.
+        return Base::iter_leaf_prefix(Stream);
     }
 
     virtual size_t chunk_size() const {
@@ -120,80 +142,74 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_;
+        return leaf_pos();
     }
 
-    virtual DTSpan<Key> keys() const {
-        if (!keys_holder_.set_up) {
-            keys_holder_.populate(keys_struct(), Column, &view_holder_);
-        }
-
-        return keys_holder_.span(&view_holder_);
+    // The leaf's keys and values in their packed layout, nothing copied
+    // (nothing kept: read from the leaf as it is).
+    virtual DTColumnT<Key> keys() const {
+        return bt::frame_detail::leaf_column(keys_struct(), Column, views_holder());
     }
 
-    virtual DTSpan<Value> values() const {
-        if (!values_holder_.set_up) {
-            values_holder_.populate(values_struct(), Column, &view_holder_);
-        }
-
-        return values_holder_.span(&view_holder_);
+    virtual DTColumnT<Value> values() const {
+        return bt::frame_detail::leaf_column(values_struct(), Column, views_holder());
     }
 
     virtual bool is_before_start() const {
         return before_start_;
     }
 
+    virtual void export_frame(FrameRequest request, FrameABI& abi) const
+    {
+        bt::export_frame<typename Types::ContainerTypeName, Types::DataStreams, Types::StructureStreamIdx>(
+            static_cast<const Base&>(*this), request, abi);
+        abi.holder = views_holder();
+    }
+
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_;
+        return leaf_pos() >= size_;
     }
 
     virtual EntryIterSharedPtr next(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_fw<Stream>(this, num));
     }
 
     virtual EntryIterSharedPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     virtual EntryIterSharedPtr prev(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
     }
 
     virtual EntryIterSharedPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
-    }
-
-    virtual EntryIterSharedPtr read_to(HermesDTBuffer<Key>& buffer, CtrSizeT num) const {
-        return EntryIterSharedPtr{};
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept
     {
         Base::reset_state();
-        keys_holder_.reset_state();
-        values_holder_.reset_state();
     }
 
     void finish_ride(size_t pos, size_t size, bool before_start = false)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
 
-        if (leaf_position_ < size_ && !before_start_) {
-            key_view_ = keys_struct().access(0, leaf_position_);
+        if (leaf_pos() < size_ && !before_start_) {
+            key_view_ = keys_struct().access(0, leaf_pos());
 
-            value_view_ = values_struct().access(0, leaf_position_);
+            value_view_ = values_struct().access(0, leaf_pos());
+            stamp_views();
         }
     }
 
-    virtual void dump(ChunkDumpMode mode, std::ostream& out) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -221,22 +237,25 @@ public:
 
     virtual void iter_reset_caches()
     {
-        if (leaf_position_ < size_ && !before_start_) {
-            key_view_ = keys_struct().access(0, leaf_position_);
-            value_view_ = values_struct().access(0, leaf_position_);
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = keys_struct().size();
+        if (leaf_pos() < size_ && !before_start_) {
+            key_view_ = keys_struct().access(0, leaf_pos());
+            value_view_ = values_struct().access(0, leaf_pos());
+            stamp_views();
         }
         else {
             key_view_ = KeyView{};
             value_view_ = ValueView{};
         }
 
-        keys_holder_.reset_state();
-        values_holder_.reset_state();
     }
 
     virtual bool is_found(const KeyView& key) const
     {
-        if (leaf_position_ < size_ && !before_start_) {
+        if (leaf_pos() < size_ && !before_start_) {
+            check_views();
             return key_view_ == key;
         }
 

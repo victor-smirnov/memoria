@@ -1,0 +1,67 @@
+-- G7c (docs/sql-pg-gaps-design.md, R5): SECURITY DEFINER, a function's SET.
+CREATE ROLE d_owner;
+CREATE ROLE d_caller;
+CREATE TABLE d_secret (k int, v text);
+INSERT INTO d_secret VALUES (1, 'one'), (2, 'two');
+ALTER TABLE d_secret OWNER TO d_owner;
+CREATE FUNCTION d_get(int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM d_secret WHERE k = $1';
+CREATE FUNCTION d_get_invoker(int) RETURNS text LANGUAGE sql AS 'SELECT v FROM d_secret WHERE k = $1';
+CREATE FUNCTION d_who() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT current_user || '' '' || session_user';
+CREATE FUNCTION d_who_pl() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN current_user; END $$;
+CREATE FUNCTION d_rows() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM d_secret ORDER BY k';
+CREATE PROCEDURE d_put(int, text) LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO d_secret VALUES ($1, $2)';
+CREATE FUNCTION d_setrole() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN SET ROLE d_caller; END $$;
+ALTER FUNCTION d_get(int) OWNER TO d_owner;
+ALTER FUNCTION d_who() OWNER TO d_owner;
+ALTER FUNCTION d_who_pl() OWNER TO d_owner;
+ALTER FUNCTION d_rows() OWNER TO d_owner;
+ALTER PROCEDURE d_put(int, text) OWNER TO d_owner;
+SELECT p.proname, p.prosecdef FROM pg_proc p WHERE p.proname LIKE 'd\_%' ORDER BY 1;
+SET ROLE d_caller;
+SELECT current_user;
+SELECT d_get(1);
+SELECT d_get_invoker(1);
+SELECT d_who();
+SELECT d_who_pl();
+SELECT current_user;
+SELECT * FROM d_rows();
+CALL d_put(3, 'three');
+SELECT * FROM d_secret;
+SELECT d_setrole();
+SELECT current_user;
+RESET ROLE;
+SELECT * FROM d_secret ORDER BY k;
+-- a function's SET
+CREATE FUNCTION d_cfg() RETURNS text LANGUAGE sql SET work_mem = '128kB' AS $$ SELECT current_setting('work_mem') $$;
+CREATE FUNCTION d_path() RETURNS text LANGUAGE sql SET search_path = pg_catalog AS $$ SELECT current_setting('search_path') $$;
+CREATE FUNCTION d_cfg_pl() RETURNS text LANGUAGE plpgsql SET work_mem = '256kB' AS $$
+BEGIN
+  SET work_mem = '512kB';
+  RETURN current_setting('work_mem');
+END $$;
+SET work_mem = '4MB';
+SELECT d_cfg(), current_setting('work_mem');
+SELECT d_path(), current_setting('search_path');
+SELECT d_cfg_pl(), current_setting('work_mem');
+ALTER FUNCTION d_cfg() SET work_mem = '64kB';
+SELECT d_cfg();
+ALTER FUNCTION d_cfg() RESET work_mem;
+SELECT d_cfg();
+RESET work_mem;
+-- a trigger's function as its owner
+CREATE TABLE d_log (who text, k int);
+ALTER TABLE d_log OWNER TO d_owner;
+CREATE TABLE d_t (k int);
+GRANT INSERT ON d_t TO d_caller;
+CREATE FUNCTION d_trg() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO d_log VALUES (current_user, NEW.k); RETURN NEW; END $$;
+ALTER FUNCTION d_trg() OWNER TO d_owner;
+CREATE TRIGGER d_t_log BEFORE INSERT ON d_t FOR EACH ROW EXECUTE FUNCTION d_trg();
+SET ROLE d_caller;
+INSERT INTO d_t VALUES (7);
+SELECT current_user;
+RESET ROLE;
+SELECT * FROM d_log;
+DROP TABLE d_t, d_log, d_secret;
+DROP FUNCTION d_get(int), d_get_invoker(int), d_who(), d_who_pl(), d_rows(), d_setrole(), d_cfg(), d_path(), d_cfg_pl(), d_trg();
+DROP PROCEDURE d_put(int, text);
+DROP ROLE d_owner, d_caller;

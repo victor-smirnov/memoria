@@ -1,0 +1,10 @@
+# distinct_aggregates.sql: the units known to differ from PostgreSQL (docs/session-store-review.md, T-R6).
+# Of equal numerics (1.0, 1.00) the first in the input stays; PostgreSQL's is its sort's pick.
+4
+10
+32
+38
+# WITHIN GROUP, bit_or: not supported
+23
+51
+# array_agg of arrays: refused with Memoria's message

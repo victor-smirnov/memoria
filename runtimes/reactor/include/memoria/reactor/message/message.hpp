@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,10 +19,8 @@
 #include <memoria/core/memory/shared_ptr.hpp>
 #include <memoria/core/tools/type_name.hpp>
 
-#include <boost/fiber/context.hpp>
+#include <memoria/fibers/context.hpp>
 
-#include <boost/pool/object_pool.hpp>
-#include <boost/smart_ptr/local_shared_ptr.hpp>
 
 #include <exception>
 #include <string>
@@ -29,11 +28,33 @@
 namespace memoria {
 namespace reactor {
 
-using FiberContext = boost::fibers::context;
+using FiberContext = fibers::FiberContext;
+
+// Runs a message's function. TEMPORARY: the function may still throw (tests,
+// the layers not yet converted, docs/error-model.md); in code built with
+// exceptions what it throws goes to `exception`, and the sender rethrows it.
+// A function that reports failures returns an Expected, which travels back
+// as the message's result.
+template <typename Fn>
+void run_capturing(std::exception_ptr& exception, Fn&& fn) noexcept
+{
+#if __cpp_exceptions
+    try {
+        std::forward<Fn>(fn)();
+    }
+    catch (...) {
+        exception = std::current_exception();
+    }
+#else
+    std::forward<Fn>(fn)();
+#endif
+}
 
 
-class Message: public MemoryObject {
+class Message {
 protected:
+
+    int cpu_;
 
     bool one_way_: 1;
     bool return_: 1;
@@ -44,18 +65,29 @@ protected:
 
     std::exception_ptr exception_;
 
+    // The next message in a reactor's overflow list for one destination
+    // (Outgoing), or in a CPU's queue of messages from threads that are not
+    // reactors (ThreadInbox); see inbox.hpp. Or in a reactor's list of tasks
+    // for a shared queue (SharedOutgoing, shared_queue.hpp). A message is in
+    // one list or queue at a time.
+    Message* next_out_{};
+
+    friend class Outgoing;
+    friend class ThreadInbox;
+    friend class SharedQueue;
+    friend class SharedOutgoing;
+
 public:
     Message(int cpu, bool one_way):
+        cpu_(cpu),
         one_way_(one_way),
         return_(false),
         run_in_fiber_(false)
-    {
-        this->owner_cpu_ = cpu;
-    }
-    
+    {}
+
     virtual ~Message() noexcept {}
-    
-    int cpu() const {return owner_cpu_;}
+
+    int cpu() const {return cpu_;}
     
     bool is_one_way() const {return one_way_;}
     bool is_return() const {return return_;}
@@ -73,7 +105,27 @@ public:
     
     virtual void process() noexcept = 0;
     virtual void finish() = 0;
-    
+
+    // Called by the reactor that processed a one-way message, after
+    // process(). A message that owns itself deletes itself here; one whose
+    // sender keeps it (Application::run's) does nothing. The message was
+    // allocated on the sender's CPU, so the delete is a remote free when the
+    // two CPUs differ.
+    virtual void dispose() noexcept {}
+
+    // A message that will never be processed: it was left in the queue of a
+    // CPU whose event loop ended, or dropped from an overflow list to such a
+    // CPU (M-R20, M-R14's open item: it was never disposed). A one-way
+    // message is disposed; a call's message is its sender's. A message whose
+    // work must happen anyway (a CPU task: a deletion) does it here, on the
+    // thread that finds it.
+    virtual void undelivered() noexcept
+    {
+        if (one_way_) {
+            dispose();
+        }
+    }
+
     virtual std::string describe() = 0;
 };
 
@@ -87,6 +139,12 @@ public:
     virtual void process() noexcept {}
     virtual void finish() {}
 
+    virtual void dispose() noexcept {
+        if (one_way_) {
+            delete this;
+        }
+    }
+
     virtual std::string describe() {
         return "DummyMessage";
     };
@@ -94,90 +152,5 @@ public:
     static DummyMessage* make_instance(int cpu);
 };
 
-
-class MemoryMessage: public Message {
-    MemoryObject* chain_;
-public:
-    MemoryMessage(int cpu, MemoryObject* chain):
-        Message(cpu, true),
-        chain_(chain)
-    {}
-
-    MemoryObject* chain() const {
-        return chain_;
-    }
-
-    virtual void process() noexcept {
-        chain_->run_finalizers();
-    }
-
-    virtual void finish() {}
-
-    virtual std::string describe() {
-        return std::string("MemoryMessage");
-    };
-
-    static MemoryMessage* make_instance(MemoryObject* obj);
-};
-
-template <typename T>
-class MessagePool;
-
-
-template <typename T>
-class MessagePool: public boost::enable_shared_from_this<MessagePool<T>> {
-    static_assert(std::is_base_of_v<Message, T>);
-    size_t allocated_{};
-    size_t max_{};
-public:
-
-    class MessageImpl final: public T {
-        alignas (T) std::byte object_storage_[sizeof(T)];
-        boost::local_shared_ptr<MessagePool> pool_;
-
-    public:
-        template <typename... Args>
-        MessageImpl(boost::local_shared_ptr<MessagePool>&& pool, Args&&... args):
-            T(std::forward<Args>(args)...),
-            pool_(std::move(pool))
-        {}
-
-        virtual ~MessageImpl() noexcept  = default;
-
-    protected:
-
-        void finalize_memory_object() {
-            pool_->release(this);
-        }
-    };
-
-    friend class MessageImpl;
-
-private:
-    boost::object_pool<MessageImpl> alloc_;//{4096};
-
-public:    
-    ~MessagePool() {
-        std::cout << "Delete MessagePool " << TypeNameFactory<T>::name() << std::endl;
-    }
-
-    template <typename... Args>
-    T* allocate(Args&&... args) {
-        allocated_++;
-
-        if (allocated_ > max_) {
-            max_ = allocated_;
-            //std::cout << TypeNameFactory<T>::name() << " " << allocated_ << std::endl;
-        }
-
-        return new (alloc_.malloc()) MessageImpl(this->shared_from_this(), std::forward<Args>(args)...);
-    }
-
-private:
-    void release(MessageImpl* holder) noexcept {
-        alloc_.destroy(holder);
-        allocated_--;
-    }
-};
 
 }}

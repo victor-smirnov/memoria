@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,10 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
-#include <memoria/prototypes/bt_fl/btfl_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 #include <memoria/containers/multimap/multimap_names.hpp>
 #include <memoria/containers/multimap/container/multimap_cr_api.hpp>
 #include <memoria/containers/multimap/container/multimap_cw_api.hpp>
@@ -33,151 +33,26 @@
 
 #include <tuple>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-//template <
-//    typename Profile,
-//    typename Key_,
-//    typename Value_
-//>
-//struct MultimapBTTypesBaseBase: public BTTypes<Profile, BTFreeLayout> {
-
-//    using Base = BTTypes<Profile, BTFreeLayout>;
-
-//    using Key   = Key_;
-//    using Value = Value_;
-
-//    using CommonContainerPartsList = MergeLists<
-//                typename Base::CommonContainerPartsList,
-//                multimap::CtrRApiName
-//    >;
-
-//    using RWCommonContainerPartsList = MergeLists<
-//                typename Base::RWCommonContainerPartsList,
-//                multimap::CtrWApiName
-//    >;
-
-//};
-
-
-
-//template <
-//    typename Profile,
-//    typename Key_,
-//    typename Value_
-//>
-//struct MultimapBTTypesBase: public MultimapBTTypesBaseBase<Profile, Key_, Value_> {
-
-//    using Base = MultimapBTTypesBaseBase<Profile, Key_, Value_>;
-
-//    using CtrSizeT = typename Base::CtrSizeT;
-
-//    using FirstStreamTF = bt::StreamTF<
-//        TL<
-//            TL<StreamSize>,
-//            TL<typename multimap::MMapKeyStructTF<Key_>::Type>
-//        >,
-//        multimap::MMapBranchStructTF
-//    >;
-
-//    using DataStreamTF = bt::StreamTF<
-//        TL<
-//            TL<StreamSize>,
-//            TL<typename multimap::MMapValueStructTF<Value_>::Type>
-//        >,
-//        multimap::MMapBranchStructTF
-//    >;
-
-//    using StructureStreamTF = bt::StreamTF<
-//        TL<
-//            TL<StreamSize>,
-//            TL<typename btfl::StructureStreamTF<2>::Type>
-//        >,
-//        multimap::MMapBranchStructTF
-//    >;
-
-
-//    using StreamDescriptors = TL<
-//        FirstStreamTF,
-//        DataStreamTF,
-//        StructureStreamTF
-//    >;
-
-
-//    static constexpr int32_t DataStreams = 2;
-//};
-
-
-
-
-
-
-
-template <
-    typename Profile,
-    typename Key_,
-    typename Value_
->
-struct BTTypes<Profile, Multimap<Key_, Value_>>:
-        public BTTypes<Profile, BTFreeLayout>,
-        public ICtrApiTypes<Multimap<Key_, Value_>, Profile>
-{
-
-    using Base = BTTypes<Profile, BTFreeLayout>;
-
-    using Key   = Key_;
-    using Value = Value_;
-
-    using CommonContainerPartsList = MergeLists<
-                typename Base::CommonContainerPartsList,
-                multimap::CtrRApiName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-                typename Base::RWCommonContainerPartsList,
-                multimap::CtrWApiName
-    >;
-
-    using CtrSizeT = typename Base::CtrSizeT;
-
-    using FirstStreamTF = bt::StreamTF<
-        TL<
-            TL<StreamSize>,
-            TL<typename multimap::MMapKeyStructTF<Key_>::Type>
-        >,
-        multimap::MMapBranchStructTF
-    >;
-
-    using DataStreamTF = bt::StreamTF<
-        TL<
-            TL<StreamSize>,
-            TL<typename multimap::MMapValueStructTF<Value_>::Type>
-        >,
-        multimap::MMapBranchStructTF
-    >;
-
-    using StructureStreamTF = bt::StreamTF<
-        TL<
-            TL<StreamSize>,
-            TL<typename btfl::StructureStreamTF<2>::Type>
-        >,
-        multimap::MMapBranchStructTF
-    >;
-
-
-    using StreamDescriptors = TL<
-        FirstStreamTF,
-        DataStreamTF,
-        StructureStreamTF
-    >;
-
-
-    static constexpr int32_t DataStreams = 2;
-};
-
-
-template <typename Profile, typename Key, typename Value, typename T>
-class CtrTF<Profile, Multimap<Key, Value>, T>: public CtrTF<Profile, BTFreeLayout, T> {
-};
+// Two data streams, keys and values; the layout adds the structure stream
+// (the symbol sequence that interleaves them) after them.
+template <typename Key, typename Value>
+constexpr ContainerSpec ctr_spec<Multimap<Key, Value>> = SpecBuilder(^^Multimap<Key, Value>)
+    .param("key", ^^Key)
+    .param("value", ^^Value)
+    .stream(^^multimap::MMapBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^typename multimap::MMapKeyStructTF<Key>::Type})
+    .stream(^^multimap::MMapBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^typename multimap::MMapValueStructTF<Value>::Type})
+    .structure_stream(^^multimap::MMapBranchStructTF)
+    .parts({^^multimap::CtrRApiPart, ^^multimap::CtrWApiPart})
+    .api(^^multimap::ReadApi, ^^multimap::WriteApi)
+    .build();
 
 }
+
+// Multimap<RowId, Value>: its factory and parts.
+#include <memoria/containers/multimap/rowid_multimap.hpp>

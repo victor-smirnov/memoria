@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +19,7 @@
 #include <memoria/core/ssrle/ssrle_common.hpp>
 
 #include <sstream>
+#include <algorithm>
 
 
 namespace memoria {
@@ -39,10 +41,14 @@ struct SSRLERunTraits<7>: SSRLERunCommonTraits<7> {
 
     static constexpr size_t DATA_BITS  = CODE_WORD_BITS - CODE_WORD_SIZE_BITS - LEN_BITS;
 
+    // The pattern's length field holds 7 at most, though 8 symbols of 7 bits
+    // fit the data bits (M-R2: a run of 8 was encoded as a padding run).
+    static constexpr size_t MAX_PATTERN_LENGTH = (size_t{1} << LEN_BITS) - 1;
+
     static constexpr bool is_fit(RunDataT pattern_length, size_t run_length)
     {
         size_t rl_size = run_length_bitsize(run_length);
-        return pattern_length * Bps + rl_size <= DATA_BITS;
+        return pattern_length <= MAX_PATTERN_LENGTH && pattern_length * Bps + rl_size <= DATA_BITS;
     }
 
     static std::string pattern_to_string(const SSRLERun<Bps>& run)
@@ -63,7 +69,7 @@ struct SSRLERunTraits<7>: SSRLERunCommonTraits<7> {
     }
 
     static size_t max_pattern_length() {
-        return DATA_BITS / Bps;
+        return std::min(DATA_BITS / Bps, MAX_PATTERN_LENGTH);
     }
 
     static size_t max_run_length(size_t pattern_length)

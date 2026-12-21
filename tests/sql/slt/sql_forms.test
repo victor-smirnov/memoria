@@ -1,0 +1,127 @@
+# SQL's forms of calls, FETCH FIRST, the regular expressions' matches
+# (docs/sql-engine-design.md 6.6). The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+query TTTT nosort
+SELECT substring('abcdef' FROM 2 FOR 3), substring('abcdef' FROM 4), substring('abcdef' FOR 2), substring('abcdef', 2, 2)
+----
+bcd
+def
+ab
+bc
+
+query III nosort
+SELECT position('cd' IN 'abcdef'), position('x' IN 'abc'), position('' IN 'abc')
+----
+3
+0
+1
+
+query TTTT nosort
+SELECT trim('  a  ') || '|', trim(BOTH 'x' FROM 'xxaxx'), trim(LEADING 'x' FROM 'xxaxx'), trim(TRAILING FROM '  a  ') || '|'
+----
+a|
+a
+axx
+  a|
+
+query TT nosort
+SELECT trim(FROM '  b  ') || '|', trim('xxbxx', 'x')
+----
+b|
+b
+
+query T nosort
+SELECT substring(upper(trim(' hello ')) FROM 2 FOR position('l' IN 'hello'))
+----
+ELL
+
+statement ok
+CREATE TABLE w(id integer, s text)
+
+statement ok
+INSERT INTO w VALUES (1, 'apple'), (2, 'Banana'), (3, 'cherry'), (4, NULL), (5, 'apricot 42')
+
+query I nosort
+SELECT id FROM w WHERE s ~ '^a' ORDER BY id
+----
+1
+5
+
+query I nosort
+SELECT id FROM w WHERE s ~* '^b' ORDER BY id
+----
+2
+
+query I nosort
+SELECT id FROM w WHERE s !~ 'an' ORDER BY id
+----
+1
+3
+5
+
+query I nosort
+SELECT id FROM w WHERE s !~* 'A' ORDER BY id
+----
+3
+
+query I nosort
+SELECT id FROM w WHERE s ~ '[0-9]+$' ORDER BY id
+----
+5
+
+query TB rowsort
+SELECT s, s ~ ('r' || 'r') FROM w
+----
+Banana
+f
+NULL
+NULL
+apple
+f
+apricot 42
+f
+cherry
+t
+
+query B nosort
+SELECT 'abc' ~ 'b' = true
+----
+t
+
+statement error
+SELECT 'a' ~ '('
+
+statement error
+SELECT 1 ~ 'a'
+
+query I nosort
+SELECT id FROM w ORDER BY id FETCH FIRST 2 ROWS ONLY
+----
+1
+2
+
+query I nosort
+SELECT id FROM w ORDER BY id OFFSET 1 ROW FETCH NEXT ROW ONLY
+----
+2
+
+query I nosort
+SELECT id FROM w ORDER BY id DESC OFFSET 2 ROWS
+----
+3
+2
+1
+
+query I nosort
+SELECT id FROM w ORDER BY id FETCH FIRST (1 + 1) ROWS ONLY
+----
+1
+2
+
+query T nosort
+SELECT s FROM w WHERE s LIKE 'a%' AND s ~ 'p{2}' ORDER BY 1
+----
+apple
+

@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,8 +16,8 @@
 
 #pragma once
 
-#include <memoria/core/hermes/hermes.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/strings/u8_string.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 namespace memoria::hrpc {
 

@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -46,36 +47,31 @@ void InitLMDBStore() {
 
 SharedPtr<ILMDBStore<ApiProfileT>> open_lmdb_store(U8StringView path)
 {
-    MaybeError maybe_error;
-    auto ptr = MakeShared<LMDBStore<Profile>>(maybe_error, path, false);
+    auto ptr = MakeShared<LMDBStore<Profile>>(path, LMDBStore<Profile>::OpenMode::READ_WRITE);
 
-    if (maybe_error) {
-        std::move(maybe_error.value()).do_throw();
-    }
 
     return ptr;
 }
 
 SharedPtr<ILMDBStore<ApiProfileT>> open_lmdb_store_readonly(U8StringView path)
 {
-    MaybeError maybe_error;
-    auto ptr = MakeShared<LMDBStore<Profile>>(maybe_error, path, true);
+    auto ptr = MakeShared<LMDBStore<Profile>>(path, LMDBStore<Profile>::OpenMode::READ_ONLY);
 
-    if (maybe_error) {
-        std::move(maybe_error.value()).do_throw();
-    }
+
+    return ptr;
+}
+
+SharedPtr<ILMDBStore<ApiProfileT>> inspect_lmdb_store(U8StringView path)
+{
+    auto ptr = MakeShared<LMDBStore<Profile>>(path, LMDBStore<Profile>::OpenMode::INSPECT);
+
 
     return ptr;
 }
 
 SharedPtr<ILMDBStore<ApiProfileT>> create_lmdb_store(U8StringView path, uint64_t store_size_mb)
 {
-    MaybeError maybe_error;
-    auto ptr = MakeShared<LMDBStore<Profile>>(maybe_error, path, store_size_mb);
-
-    if (maybe_error) {
-        std::move(maybe_error.value()).do_throw();
-    }
+    auto ptr = MakeShared<LMDBStore<Profile>>(path, store_size_mb);
 
     ptr->init_store();
 

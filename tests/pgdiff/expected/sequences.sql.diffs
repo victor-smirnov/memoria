@@ -1,0 +1,3 @@
+# sequences.sql: the units known to differ from PostgreSQL (docs/sql-sequences-design.md, S2).
+143   # nextval after a rollback: the values given again (the state is the snapshot's)
+145   # nextval after a failed statement: the value given again

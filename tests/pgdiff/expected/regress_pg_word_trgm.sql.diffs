@@ -1,0 +1,2 @@
+# regress_pg_word_trgm.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, R2).
+18    # EXPLAIN: the engine's plan's form (its GIN read, its top-N sort for <->)

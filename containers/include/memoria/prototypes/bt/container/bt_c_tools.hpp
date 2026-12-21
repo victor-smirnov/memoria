@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,108 +17,375 @@
 
 #pragma once
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 #include <memoria/core/strings/string.hpp>
+#include <memoria/core/error_adapters.hpp>
 
 #include <memoria/prototypes/bt/nodes/branch_node_so.hpp>
 #include <memoria/prototypes/bt/nodes/leaf_node_so.hpp>
 
-#include <memoria/prototypes/bt/bt_macros.hpp>
 
 #include <iostream>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::ToolsName)
+namespace bt {
 
-    using typename Base::Profile;
-    using typename Base::BlockID;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Position;
-    using typename Base::TreePathT;
-    using typename Base::CtrSizeT;
-    using typename Base::BranchNodeEntry;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) ToolsPart {
+    using MyType = bt::ReadCtr<Ctx>;
+
+
+    using Profile = typename Ctx::profile;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Position = typename Ctx::layout::Position;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
 
 
 public:
-    virtual void ctr_update_path(TreePathT& path, size_t level) MEMORIA_READ_ONLY_API
-    virtual void ctr_cow_clone_path(TreePathT& path, size_t level) MEMORIA_READ_ONLY_API
+    // ctr_update_path and ctr_cow_clone_path are write parts' members; an
+    // iterator over the read-only container type calls them through
+    // CtrCore's writable_update_path and writable_cow_clone_path.
 
-    TreeNodeConstPtr ctr_get_block(const BlockID& block_id) const
+    // Reads a node. The store validated the block when it was loaded, so
+    // the node's structure can be trusted from here on; the errors are I/O
+    // and CORRUPT_DATA from that validation.
+    //
+    // On the hot path of every navigation: the block is moved once, from the
+    // store's result into this one.
+    Expected<TreeNodeConstPtr> ctr_get_block(this const MyType& self, const BlockID& block_id)
     {
-        auto& self = this->self();
-        return static_cast_block<TreeNodeConstPtr>(self.store().getBlock(block_id));
+        auto block = self.store().getBlock(block_id);
+        if (MMA_UNLIKELY(!block)) {
+            return with_context(std::move(block.error()),
+                "while reading node {} of container {}", block_id, self.name()
+            );
+        }
+        return Expected<TreeNodeConstPtr>(std::in_place, std::move(*block));
     }
 
 
-    TreeNodeConstPtr ctr_get_root_node() const
+    // The root node: the one the container keeps (CtrCore::root_node_) while
+    // it is the root, or the store's. Checked either way (a root, of this
+    // container): a block can change in place under a kept handle.
+    Expected<TreeNodeConstPtr> ctr_get_root_node(this const MyType& self)
     {
-        auto& self = this->self();
-        return self.ctr_get_block(self.root());
+        const bool kept = self.root_node_.isSet() && self.root_node_->id() == self.root();
+        TreeNodeConstPtr root;
+        if (kept) [[likely]] {
+            root = self.root_node_;
+        }
+        else {
+            // A dropped container's handle (Q-R17: a null root dereferenced).
+            if (MMA_UNLIKELY(!self.root().isSet())) {
+                self.root_node_ = {};
+                return make_error(ErrorCode::NOT_FOUND, "Container {} has been dropped", self.name());
+            }
+            LOGOS_TRY(auto block, self.ctr_get_block(self.root()));
+            root = std::move(block);
+        }
+        if (MMA_UNLIKELY(root.isSet() && (!root->is_root() || root->header().ctr_type_hash() != self.hash()))) {
+            self.root_node_ = {};
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "The root node {} of container {} is not its root: root {}, container type {}",
+                root->id(), self.name(), root->is_root(), root->header().ctr_type_hash()
+            );
+        }
+        if (!kept && self.store_holder_) {
+            self.root_node_ = root;
+        }
+        return root;
+    }
+
+    // TEMPORARY: the boundary between the B-tree, which returns Expected,
+    // and the container API above it, which still throws
+    // (docs/error-model.md). A read returns the value or throws the error.
+    // A mutation also fails the snapshot: its trees may be changed halfway,
+    // so the store allows only a rollback afterwards.
+    template <typename T>
+    T mutation_value_or_throw(this const MyType& self, Expected<T>&& result)
+    {
+        if (MMA_UNLIKELY(!result)) {
+            self.store().mark_failed(result.error());
+            throw_error(std::move(result.error()));
+        }
+
+        if constexpr (!std::is_void_v<T>) {
+            return std::move(*result);
+        }
+    }
+
+    // A mutation of this container: reserves the blocks it may create in the
+    // worst case (ctr_reserve_for_update()), runs `fn`, which returns
+    // Expected, and converts its result at the container API boundary
+    // (mutation_value_or_throw()).
+    template <typename Fn>
+    auto ctr_mutate(this MyType& self, Fn&& fn, size_t paths = 1) -> typename std::invoke_result_t<Fn>::value_type
+    {
+        return self.ctr_mutate_as(false, std::forward<Fn>(fn), paths);
+    }
+
+    // A removal: it may spend the room a store keeps for removals
+    // (IStoreBase::reserve_blocks_to_free()), so that a store refused an
+    // insert for space can still remove.
+    template <typename Fn>
+    auto ctr_mutate_freeing(this MyType& self, Fn&& fn, size_t paths = 1) -> typename std::invoke_result_t<Fn>::value_type
+    {
+        return self.ctr_mutate_as(true, std::forward<Fn>(fn), paths);
+    }
+
+    template <typename Fn>
+    auto ctr_mutate_as(this MyType& self, bool frees, Fn&& fn, size_t paths) -> typename std::invoke_result_t<Fn>::value_type
+    {
+        // Nothing has changed yet: out of space here leaves the snapshot
+        // usable. A store with nothing to reserve still refuses a snapshot
+        // that is not writable or has failed.
+        // B5 Pre: a dropped container (no root) is NOT_FOUND here, before
+        // anything changes (its mutation read a null block ID and failed the
+        // snapshot).
+        if (MMA_UNLIKELY(!self.root().is_set())) {
+            throw_error(make_error(ErrorCode::NOT_FOUND,
+                "container {}: it has no root (dropped in this snapshot)", self.name()));
+        }
+        if (MMA_UNLIKELY(self.mutating_)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "container {}: changed by a function it called mid-operation (a batch's producer, "
+                "a callback); change it after the operation returns", self.name()));
+        }
+        if (self.store().reserves_space()) {
+            value_or_throw(self.ctr_reserve_for_update(paths, frees));
+        }
+        else {
+            value_or_throw(self.store().reserve_blocks(self.name(), 0, -1));
+        }
+
+        self.mutations_++;
+        self.mutating_ = true;
+        struct Clear {
+            bool& flag;
+            ~Clear() noexcept { flag = false; }
+        } clear{self.mutating_};
+        return self.mutation_value_or_throw(std::forward<Fn>(fn)());
+    }
+
+    // A point of a mutation where the tree is whole and the operation holds
+    // nothing of it (it finds its place anew after): `fn` may change the
+    // container. The allocation map's leaf walks (setup_bits(), touch_bits())
+    // refill the store's allocation pool there, which updates the map
+    // (T-R10: refused as a re-entry, the commit of a store failed).
+    template <typename Fn>
+    void ctr_reentry_point(this const MyType& self, Fn&& fn)
+    {
+        struct Restore {
+            bool& flag;
+            ~Restore() noexcept { flag = true; }
+        } restore{self.mutating_};
+        self.mutating_ = false;
+        std::forward<Fn>(fn)();
+    }
+
+    // A user function the container called (`what`'s) changed it: the
+    // operation's iterators are stale. CONFLICT, before the operation
+    // changes anything itself.
+    void ctr_check_unchanged_by(this const MyType& self, uint64_t mutations, const char* what)
+    {
+        if (MMA_UNLIKELY(self.mutations_ != mutations)) {
+            throw_error(make_error(ErrorCode::CONFLICT,
+                "container {}: {}'s function changed the container; change it after the call returns",
+                self.name(), what));
+        }
+    }
+
+    // Space for an update of `paths` root-to-leaf paths of the tree before
+    // anything changes (docs/error-model.md, "Failed mutations and space").
+    // An update of one path copies at most its H nodes (copy on write),
+    // splits each of them at most once and adds a new root (H + 1 new nodes),
+    // and a merge copies a sibling's path (H more): 3H + 2 blocks per path
+    // and stream. The nodes are counted at the root's block size, which is
+    // the largest a node of the tree has.
+    Expected<void> ctr_reserve_for_update(this const MyType& self, size_t paths = 1, bool frees = false)
+    {
+        if (!self.root().is_set()) {
+            return {};
+        }
+
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
+        uint64_t height = static_cast<uint64_t>(root->level()) + 1;
+        uint64_t streams = Ctx::layout::Streams;
+        uint64_t blocks = paths * streams * (3 * height + 2);
+
+        // New nodes are the container's new node size when it is larger than
+        // the root (set_new_block_size() grew it; a split's new leaf is that
+        // size, M-R11).
+        LOGOS_TRY(auto metadata, self.ctr_get_root_metadata());
+        const int32_t block_size = std::max<int32_t>(root->header().memory_block_size(), metadata.memory_block_size());
+
+        if (frees) {
+            return self.store().reserve_blocks_to_free(self.name(), blocks, block_size);
+        }
+        return self.store().reserve_blocks(self.name(), blocks, block_size);
     }
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(DumpBlockSizesFn, ctr_dump_block_sizes);
-    void ctr_dump_block_sizes(const TreeNodeConstPtr& node) const
-    {
-        return self().leaf_dispatcher().dispatch(node, DumpBlockSizesFn());
-    }
 
 
-    MEMORIA_V1_DECLARE_NODE_FN(MaxFn, max);
-    BranchNodeEntry ctr_get_node_max_keys(const TreeNodeConstPtr& node) const
+    struct MaxFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.max(std::forward<decltype(args)>(args)...);
+        }
+    };
+    BranchNodeEntry ctr_get_node_max_keys(this const MyType& self, const TreeNodeConstPtr& node)
     {
         BranchNodeEntry entry;
-        self().node_dispatcher().dispatch(node, MaxFn(), entry);
+        self.node_dispatcher().dispatch(node, MaxFn(), entry);
         return entry;
     }
 
-    MEMORIA_V1_DECLARE_NODE_FN(GetSizesFn, sizes);
-    Position ctr_get_node_sizes(const TreeNodeConstPtr& node) const
-    {
-        return self().node_dispatcher().dispatch(node, GetSizesFn());
-    }
-
-    Position ctr_get_leaf_sizes(const TreeNodeConstPtr& node) const
-    {
-        return self().leaf_dispatcher().dispatch(node, GetSizesFn());
-    }
-
-    MEMORIA_V1_DECLARE_NODE_FN(GetSizeFn, size);
-    auto ctr_get_node_size(const TreeNodeConstPtr& node, size_t stream) const
-    {
-        return self().node_dispatcher().dispatch(node, GetSizeFn(), stream);
-    }
-
-    MEMORIA_V1_DECLARE_NODE_FN(FindChildIdx, find_child_idx);
-    auto ctr_find_child_idx(const TreeNodeConstPtr& node, const BlockID& child_id) const
-    {
-        return self().branch_dispatcher().dispatch(node, FindChildIdx(), child_id);
-    }
-
-    size_t ctr_get_child_idx(const TreeNodeConstPtr& node, const BlockID& child_id) const
-    {
-        auto idx = ctr_find_child_idx(node, child_id);
-        if (MMA_LIKELY(idx < std::numeric_limits<size_t>::max())) {
-            return idx;
+    struct GetSizesFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.sizes(std::forward<decltype(args)>(args)...);
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Requested child is not found in the b-tree: {}", child_id).do_throw();
+    };
+    Position ctr_get_leaf_sizes(this const MyType& self, const TreeNodeConstPtr& node)
+    {
+        return self.leaf_dispatcher().dispatch(node, GetSizesFn());
+    }
+
+    struct GetSizeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.size(std::forward<decltype(args)>(args)...);
+        }
+    };
+    auto ctr_get_node_size(this const MyType& self, const TreeNodeConstPtr& node, size_t stream)
+    {
+        return self.node_dispatcher().dispatch(node, GetSizeFn(), stream);
+    }
+
+    struct FindChildIdx {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.find_child_idx(std::forward<decltype(args)>(args)...);
+        }
+    };
+    auto ctr_find_child_idx(this const MyType& self, const TreeNodeConstPtr& node, const BlockID& child_id)
+    {
+        return self.branch_dispatcher().dispatch(node, FindChildIdx(), child_id);
+    }
+
+    // A branch's column of the sizes of stream S's subtrees: where the
+    // uptree prefixes read them (BlockIterState::BranchPrefixFn).
+    template <size_t S>
+    struct StreamSizes {
+        using Paths = typename Ctx::layout::Paths;
+        using LeafPath = IntList<static_cast<int32_t>(S), 0>;
+        using BranchPath = typename Paths::template BranchPathOfLeaf<LeafPath>;
+        static constexpr size_t column = static_cast<size_t>(Paths::template leaf_offset<LeafPath>);
+    };
+
+    template <size_t S>
+    struct FirstChildWithEntriesFn {
+        size_t treeNode(const auto& node, size_t from) const
+        {
+            using SS = StreamSizes<S>;
+            const size_t size = node.size();
+            if (from >= size) {
+                return size;
+            }
+            const auto sizes = node.template substream<typename SS::BranchPath>();
+            for (size_t c = from; c < size; c++) {
+                if (sizes.access(SS::column, c) != 0) {
+                    return c;
+                }
+            }
+            return size;
+        }
+    };
+
+    // The first child of a branch, from `from`, whose subtree has entries of
+    // stream S; the branch's size when none has.
+    template <size_t S>
+    size_t ctr_first_child_with_entries(this const MyType& self, const TreeNodeConstPtr& node, size_t from)
+    {
+        return self.branch_dispatcher().dispatch(node, FirstChildWithEntriesFn<S>(), from);
+    }
+
+    struct ChildrenSizesFn {
+        template <size_t S>
+        static CtrSizeT prefix(const auto& node, size_t end)
+        {
+            using SS = StreamSizes<S>;
+            return end ? static_cast<CtrSizeT>(node.template substream<typename SS::BranchPath>().sum(SS::column, end))
+                       : CtrSizeT{};
+        }
+
+        void treeNode(const auto& node, size_t from, size_t to, Position& out) const
+        {
+            [&]<size_t... S>(std::index_sequence<S...>) {
+                ((out[S] += prefix<S>(node, to) - prefix<S>(node, from)), ...);
+            }(std::make_index_sequence<static_cast<size_t>(Ctx::layout::table.streams)>{});
+        }
+    };
+
+    // Adds the sizes of the children [from, to) of a branch, in every
+    // stream, to `out`.
+    void ctr_add_children_sizes(this const MyType& self, const TreeNodeConstPtr& node, size_t from, size_t to, Position& out)
+    {
+        if (from < to) {
+            self.branch_dispatcher().dispatch(node, ChildrenSizesFn(), from, to, out);
         }
     }
 
-    size_t ctr_get_parent_idx(const TreePathT& path, size_t level) const
+    // The index of a child in its parent. The path was built by descending
+    // from the parent, so a child that is not there is a broken invariant of
+    // the path (or a path used after the tree changed), not bad data.
+    size_t ctr_get_child_idx(this const MyType& self, const TreeNodeConstPtr& node, const BlockID& child_id)
+    {
+        auto idx = self.ctr_find_child_idx(node, child_id);
+        if (MMA_UNLIKELY(idx == std::numeric_limits<size_t>::max())) {
+            panic("Child {} is not found in its parent node {}", child_id, node->id());
+        }
+        return idx;
+    }
+
+    // The index of the path's node at `level` in its parent, from the
+    // path's hint where it is right (TreePath::child_idx_hint): a walk to
+    // the next leaf searched the parent's children for it at every step,
+    // 0.12 M instructions of a clone of 100000 values
+    // (docs/packed-performance.md, 5.23).
+    size_t ctr_get_child_idx_in_path(this const MyType& self, const TreePathT& path, size_t level)
+    {
+        const auto& parent = path[level + 1];
+        auto idx = self.branch_dispatcher().dispatch(parent, FindChildIdx(), path[level]->id(), size_t{path.child_idx_hint(level)});
+        if (MMA_UNLIKELY(idx == std::numeric_limits<size_t>::max())) {
+            panic("Child {} is not found in its parent node {}", path[level]->id(), parent->id());
+        }
+#ifndef NDEBUG
+        // The hint is taken only where the parent holds the child, and a
+        // child is in its parent once: the index is the search's. Inserts
+        // and removals rewrite a path's nodes and leave its hints stale;
+        // this checks that a stale hint is never taken.
+        const size_t searched = self.ctr_find_child_idx(parent, path[level]->id());
+        if (MMA_UNLIKELY(searched != idx)) {
+            panic("A path's hint gave child {} of node {} at {}, the search at {}", path[level]->id(), parent->id(), idx, searched);
+        }
+#endif
+        return idx;
+    }
+
+    size_t ctr_get_parent_idx(this const MyType& self, const TreePathT& path, size_t level)
     {
         if (MMA_UNLIKELY(level + 1 >= path.size())) {
             // FIXME: What should we return here?
             return 0; // -1?
         }
 
-        return self().ctr_get_child_idx(path[level + 1], path[level]->id());
+        return self.ctr_get_child_idx(path[level + 1], path[level]->id());
     }
 
-    void ctr_assign_path_nodes(const TreePathT& src, TreePathT& dst, size_t start_level = 0) const
+    void ctr_assign_path_nodes(this const MyType& self, const TreePathT& src, TreePathT& dst, size_t start_level = 0)
     {
         if (src.size() != dst.size()) {
             dst.resize(src.size());
@@ -128,22 +396,27 @@ public:
         }
     }
 
-    MEMORIA_V1_DECLARE_NODE_FN(CheckCapacitiesFn, checkCapacities);
-    bool ctr_check_node_capacities(const TreeNodeConstPtr& node, const Position& sizes) const
+
+
+    struct GenerateDataEventsFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.generateDataEvents(std::forward<decltype(args)>(args)...);
+        }
+    };
+
+    // The node's data as an event stream to any handler; the text dump is one.
+    void ctr_generate_data_events(this const MyType& self, const TreeNodeConstPtr& block, IBlockDataEventHandler& handler)
     {
-        return self().node_dispatcher().dispatch(node, CheckCapacitiesFn(), sizes);
+        self.node_dispatcher().dispatch(block, GenerateDataEventsFn(), &handler);
     }
 
-
-    MEMORIA_V1_DECLARE_NODE_FN(GenerateDataEventsFn, generateDataEvents);
-    void ctr_dump_node(const TreeNodeConstPtr& block, std::ostream& out = std::cout) const
+    void ctr_dump_node(this const MyType& self, const TreeNodeConstPtr& block, std::ostream& out = std::cout)
     {
-        const auto& self = this->self();
         if (block)
         {
             TextBlockDumper dumper(out);
 
-            self.node_dispatcher().dispatch(block, GenerateDataEventsFn(), &dumper);
+            self.ctr_generate_data_events(block, dumper);
 
             out<<std::endl;
             out<<std::endl;
@@ -153,29 +426,18 @@ public:
         }
     }
 
-    U8String ctr_describe_node(const TreeNodeConstPtr& block) const
+    U8String ctr_describe_node(this const MyType& self, const TreeNodeConstPtr& block)
     {
         std::stringstream ss;
-        self().ctr_dump_node(block, ss);
+        self.ctr_dump_node(block, ss);
         return ss.str();
     }
 
-    void ctr_dump_path(TreePathT& path, size_t level, std::ostream& out = std::cout) const
-    {
-        auto& self = this->self();
-
-        out << "Path:" << std::endl;
-
-        for (size_t ll = level; ll < path.size(); ll++)
-        {
-            self.ctr_dump_node(path[ll], out);
-        }
-    }
 
 
-protected:
+public:
 
-    bool ctr_is_the_same_sode(const TreeNodeConstPtr& node1, const TreeNodeConstPtr& node2) const
+    bool ctr_is_the_same_sode(this const MyType& self, const TreeNodeConstPtr& node1, const TreeNodeConstPtr& node2)
     {
         return node1->id() == node2->id();
     }
@@ -183,92 +445,66 @@ protected:
 
 
 
-    template <typename Node>
-    TreeNodeConstPtr ctr_get_child_fn(Node&& node, size_t idx) const
+    // A child of a branch node. Load-time validation checks each block on
+    // its own (a branch holds no null child ID, and every block is a node of
+    // a known type); what joins two blocks is checked here: the child is a
+    // node of this container, one level down, and not a root.
+    Expected<TreeNodeConstPtr> ctr_get_node_child(this const MyType& self, const TreeNodeConstPtr& node, size_t idx)
     {
-        auto& self = this->self();
-        return self.ctr_get_block(node.value(idx));
+        TreeNodeConstPtr child;
+        LOGOS_TRY_VOID(self.ctr_get_node_child_into(node, idx, child));
+        return child;
     }
 
-    template <typename Node>
-    TreeNodeConstPtr getLastChildFn(Node&& node) const
+    // ctr_get_node_child() into `child`: the navigation loops keep the
+    // node in place instead of moving it through an Expected at each level.
+    // `child` may be `node`.
+    Expected<void> ctr_get_node_child_into(this const MyType& self, const TreeNodeConstPtr& node, size_t idx, TreeNodeConstPtr& child)
     {
-        auto& self = this->self();
-        auto size = node.size();
-        return self.ctr_get_block(node.value(size - 1));
-    }
+        const ChildRef<BlockID> ref = self.ctr_get_child_ref(node, idx);
+        const BlockID& child_id = ref.id();
+        auto parent_level = node->level();
+        auto parent_id = node->id();
 
-    MEMORIA_V1_CONST_FN_WRAPPER(GetChildFn, ctr_get_child_fn);
-    TreeNodeConstPtr ctr_get_node_child(const TreeNodeConstPtr& node, size_t idx) const
-    {
-        auto result = self().branch_dispatcher().dispatch(node, GetChildFn(self()), idx);
-
-        if (result.isSet())
-        {
-            return result;
+        // E1 (docs/merkle-design.md 2.4): the store checks the child's seal
+        // against the reference's hash when it loads the block.
+        auto block = self.store().getChildBlock(child_id, ref.hash());
+        if (MMA_UNLIKELY(!block)) {
+            return with_context(std::move(block.error()),
+                "while reading node {} of container {}", child_id, self.name()
+            );
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Child must not be NULL").do_throw();
+        child = TreeNodeConstPtr(std::move(*block));
+
+        if (MMA_UNLIKELY(!child.isSet())) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "Branch node {} of container {} has no child at {}", parent_id, self.name(), idx
+            );
         }
+
+        if (MMA_UNLIKELY(
+                child->header().ctr_type_hash() != self.hash() ||
+                child->level() + 1 != parent_level ||
+                child->is_root()
+        )) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "Branch node {} of container {}: child {} at {} is not its child: level {}, root {}, container type {}",
+                parent_id, self.name(), child->id(), idx, child->level(), child->is_root(), child->header().ctr_type_hash()
+            );
+        }
+
+        return {};
     }
 
-    MEMORIA_V1_CONST_FN_WRAPPER(GetLastChildFn, getLastChildFn);
-    TreeNodeConstPtr ctr_get_node_last_child(const TreeNodeConstPtr& node) const
+    Expected<TreeNodeConstPtr> ctr_get_node_last_child(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        auto result = self().branch_dispatcher().dispatch(node, GetLastChildFn(self()));
-
-        if (result.isSet())
-        {
-            return result;
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Child must not be NULL").do_throw();
-        }
+        return self.ctr_get_node_child(node, self.ctr_get_branch_node_size(node) - 1);
     }
 
 
 
-    MEMORIA_V1_CONST_FN_WRAPPER(GetChildForUpdateFn, getChildForUpdateFn);
-    TreeNodePtr ctr_get_child_for_update(const TreeNodeConstPtr& node, size_t idx) const
-    {
-        auto result = self().branch_dispatcher().dispatch(node, GetChildForUpdateFn(self()), idx);
-
-        if (result.isSet())
-        {
-            return result;
-        }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Child must not be NULL").do_throw();
-        }
-    }
-
-    MEMORIA_V1_DECLARE_NODE_FN(NodeStreamSizesFn, size_sums);
-    Position ctr_node_stream_sizes(const TreeNodeConstPtr& node) const
-    {
-        return self().node_dispatcher().dispatch(node, NodeStreamSizesFn());
-    }
 
 
-
-    MEMORIA_V1_DECLARE_NODE_FN(SumsFn, sums);
-    void ctr_sums(const TreeNodeConstPtr& node, size_t start, size_t end, BranchNodeEntry& sums) const
-    {
-        return self().branch_dispatcher().dispatch(node, SumsFn(), start, end, sums);
-    }
-
-
-    void ctr_sums(const TreeNodeConstPtr& node, const Position& start, const Position& end, BranchNodeEntry& sums) const
-    {
-        return self().leaf_dispatcher().dispatch(node, SumsFn(), start, end, sums);
-    }
-
-    template <typename Path>
-    struct LeafSumsFn {
-        template <typename Node, typename... Args>
-        auto treeNode(Node&& node, Args&&... args) {
-            return node.template leaf_sums<Path>(std::forward<Args>(args)...);
-        }
-    };
 
     struct LeafSizesFn {
         template <typename Node, typename... Args>
@@ -277,88 +513,74 @@ protected:
         }
     };
 
-    template <typename Path, typename... Args>
-    auto ctr_leaf_sums(const TreeNodeConstPtr& node, Args&&... args) const
-    {
-        return self().leaf_dispatcher().dispatch(node, LeafSumsFn<Path>(), std::forward<Args>(args)...);
-    }
 
-
-    auto ctr_leaf_sizes(const TreeNodeConstPtr& node) const
+    auto ctr_leaf_sizes(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        return self().leaf_dispatcher().dispatch(node, LeafSizesFn());
+        return self.leaf_dispatcher().dispatch(node, LeafSizesFn());
     }
 
 public:
-    MEMORIA_V1_DECLARE_NODE_FN_RTN(GetINodeDataFn, value, BlockID);
-    BlockID ctr_get_child_id(const TreeNodeConstPtr& node, size_t idx) const
-    {
-        return self().branch_dispatcher().dispatch(node, GetINodeDataFn(), idx);
-    }
-
-
-
-    MEMORIA_V1_DECLARE_NODE_FN(LayoutNodeFn, layout);
-    void ctr_layout_branch_node(const TreeNodePtr& node) const
-    {
-        return self().branch_dispatcher().dispatch(node, LayoutNodeFn());
-    }
-
-    void ctr_layout_leaf_node(const TreeNodePtr& node) const
-    {
-        return self().leaf_dispatcher().dispatch(node, LayoutNodeFn());
-    }
-
-
-protected:
-    MEMORIA_V1_DECLARE_NODE_FN(GetActiveStreamsFn, active_streams);
-    uint64_t ctr_get_active_streams(const TreeNodeConstPtr& node) const
-    {
-        return self().node_dispatcher().dispatch(node, GetActiveStreamsFn());
-    }
-
-
-    MEMORIA_V1_DECLARE_NODE_FN(IsNodeEmpty, is_empty);
-    bool ctr_is_node_empty(const TreeNodePtr& node)
-    {
-        return self().node_dispatcher().dispatch(node, IsNodeEmpty());
-    }
-
-
-    MEMORIA_V1_DECLARE_NODE_FN(ForAllIDsFn, forAllValues);
-    void ctr_for_all_ids(const TreeNodeConstPtr& node, size_t start, size_t end, std::function<void (const BlockID&)> fn) const
-    {
-        return self().branch_dispatcher().dispatch(node, ForAllIDsFn(), start, end, fn);
-    }
-
-    // TODO: errors handling
-    void ctr_for_all_ids(const TreeNodeConstPtr& node, size_t start, std::function<void (const BlockID&)> fn) const
-    {
-        return self().branch_dispatcher().dispatch(node, ForAllIDsFn(), start, fn);
-    }
-
-    void ctr_for_all_ids(const TreeNodeConstPtr& node, std::function<void (const BlockID&)> fn) const
-    {
-        return self().branch_dispatcher().dispatch(node, ForAllIDsFn(), fn);
-    }
-
-
-    struct GetBranchNodeChildernCount {
-        template <typename CtrT, typename T, typename... Args>
-        auto treeNode(BranchNodeSO<CtrT, T>& node, Args&&... args) const
-        {
-            return node->size();
+    struct GetINodeDataFn {
+        BlockID treeNode(auto&& node, auto&&... args) const {
+            return node.value(std::forward<decltype(args)>(args)...);
         }
     };
+    BlockID ctr_get_child_id(this const MyType& self, const TreeNodeConstPtr& node, size_t idx)
+    {
+        return self.branch_dispatcher().dispatch(node, GetINodeDataFn(), idx);
+    }
 
-    template <size_t Stream>
-    struct GetLeafNodeStreamSize {
-        template <typename CtrT, typename T, typename... Args>
-        auto treeNode(const LeafNodeSO<CtrT, T>& node, Args&&... args) const
-        {
-            return node.template streamSize<Stream>();
+    struct GetINodeRefFn {
+        ChildRef<BlockID> treeNode(auto&& node, auto&&... args) const {
+            return node.value(std::forward<decltype(args)>(args)...);
         }
     };
+    // The child's ID and hash (docs/merkle-design.md 2.3).
+    ChildRef<BlockID> ctr_get_child_ref(this const MyType& self, const TreeNodeConstPtr& node, size_t idx)
+    {
+        return self.branch_dispatcher().dispatch(node, GetINodeRefFn(), idx);
+    }
+
+
+
+    struct LayoutNodeFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.layout(std::forward<decltype(args)>(args)...);
+        }
+    };
+    void ctr_layout_branch_node(this const MyType& self, const TreeNodePtr& node)
+    {
+        return self.branch_dispatcher().dispatch(node, LayoutNodeFn());
+    }
+
+
+
+public:
+
+
+
+
+    struct ForAllIDsFn {
+        auto treeNode(auto&& node, auto&&... args) const {
+            return node.forAllValues(std::forward<decltype(args)>(args)...);
+        }
+    };
+    void ctr_for_all_ids(this const MyType& self, const TreeNodeConstPtr& node, size_t start, size_t end, std::function<void (const BlockID&)> fn)
+    {
+        return self.branch_dispatcher().dispatch(node, ForAllIDsFn(), start, end, fn);
+    }
+
+    // The child IDs of a branch node, for loops whose body can fail.
+    std::vector<BlockID> ctr_get_child_ids(this const MyType& self, const TreeNodeConstPtr& node)
+    {
+        std::vector<BlockID> ids;
+        std::function<void (const BlockID&)> fn = [&](const BlockID& id) {
+            ids.push_back(id);
+        };
+        self.branch_dispatcher().dispatch(node, ForAllIDsFn(), fn);
+        return ids;
+    }
+
 
     struct GetLeafNodeStreamSizes {
         template <typename CtrT, typename T, typename... Args>
@@ -368,68 +590,26 @@ protected:
         }
     };
 
-    size_t ctr_get_node_children_count(const TreeNodeConstPtr& node) const
+
+
+    size_t ctr_get_branch_node_size(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        return self().branch_dispatcher().dispatch(node, GetBranchNodeChildernCount());
-    }
-
-
-
-    size_t ctr_get_branch_node_size(const TreeNodeConstPtr& node) const
-    {
-        return self().branch_dispatcher().dispatch(node, GetSizeFn());
+        return self.branch_dispatcher().dispatch(node, GetSizeFn());
     }
 
 public:
 
-    template <size_t StreamIdx>
-    size_t ctr_get_leaf_stream_size(const TreeNodeConstPtr& node) const
+    Position ctr_get_leaf_stream_sizes(this const MyType& self, const TreeNodeConstPtr& node)
     {
-        return self().leaf_dispatcher().dispatch(node, GetLeafNodeStreamSize<StreamIdx>());
+        return self.leaf_dispatcher().dispatch(node, GetLeafNodeStreamSizes());
     }
 
-    Position ctr_get_leaf_stream_sizes(const TreeNodeConstPtr& node) const
-    {
-        return self().leaf_dispatcher().dispatch(node, GetLeafNodeStreamSizes());
-    }
-
-protected:
-
-    template <typename SubstreamPath>
-    struct GetPackedStructFn {
-        template <typename CtrT, typename T>
-        auto treeNode(LeafNodeSO<CtrT, T>& node) const
-        {
-            return node.template substream<SubstreamPath>();
-        }
-
-        template <typename CtrT, typename T>
-        auto treeNode(const LeafNodeSO<CtrT, T>& node) const
-        {
-            return node.template substream<SubstreamPath>();
-        }
-    };
+public:
 
 
-    // TODO: error handling
-    template <typename SubstreamPath>
-    auto ctr_get_packed_struct(const TreeNodeConstPtr& leaf) const
-    {
-        return self().leaf_dispatcher().dispatch(leaf, GetPackedStructFn<SubstreamPath>());
-    }
+};
 
-    template <typename SubstreamPath>
-    auto ctr_get_packed_struct(TreeNodePtr& leaf)
-    {
-        return self().leaf_dispatcher().dispatch(leaf, GetPackedStructFn<SubstreamPath>());
-    }
+} // namespace bt
 
-MEMORIA_V1_CONTAINER_PART_END
-
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::ToolsName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +21,7 @@
 #include <memoria/store/lmdb/lmdb_store_superblock.hpp>
 #include <memoria/core/memory/memory.hpp>
 #include <memoria/core/container/ctr_impl.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/container/ctr_instance_pool.hpp>
 
 
@@ -29,7 +31,6 @@
 
 #include <atomic>
 #include <memory>
-#include <absl/container/btree_map.h>
 
 #include <lmdb.h>
 
@@ -54,13 +55,13 @@ protected:
     using typename Base::BlockID;
     using typename Base::SnapshotID;
     using typename Base::CtrID;
+    using typename Base::Shared;
 
     using Base::getBlock;
 
     using ApiProfileT = ApiProfile<Profile>;
 
     using Store                     = LMDBStore<Profile>;
-    using CtrReferenceableResult    = Result<CtrSharedPtr<CtrReferenceable<ApiProfileT>>>;
     using StoreT                    = Base;
 
     using Superblock                = LMDBSuperblock<Profile>;
@@ -71,6 +72,10 @@ protected:
     using DirectoryCtr      = ICtrApi<DirectoryCtrType, ApiProfileT>;
 
     static constexpr size_t BASIC_BLOCK_SIZE = Store::BASIC_BLOCK_SIZE;
+
+    int32_t default_block_size() const noexcept override {
+        return static_cast<int32_t>(BASIC_BLOCK_SIZE);
+    }
 
     SharedPtr<Store> store_;
     Superblock* superblock_;
@@ -88,13 +93,11 @@ protected:
 
     bool mutable_{false};
 
-    hermes::HermesCtr metadata_;
 
     template <typename> friend class SWMRMappedStoreHistoryView;
 
 public:
     LMDBStoreSnapshotBase(
-            MaybeError& maybe_error,
             SharedPtr<Store> store,
             MDB_env* mdb_env
     ):
@@ -115,12 +118,12 @@ public:
 
 
     CtrSharedPtr<CtrReferenceable<ApiProfileT>> create_ctr_instance(
-        const hermes::Datatype& decl, const CtrID& ctr_id
+        const TypeSignature& decl, const CtrID& ctr_id
     )
     {
         auto& instance_pool = this->instance_pool();
 
-        auto factory = ProfileMetadata<Profile>::local()->get_container_factories(decl.to_cxx_string());
+        auto factory = ProfileMetadata<Profile>::local()->get_container_factories(decl.name());
 
         if (!instance_pool.contains(ctr_id))
         {
@@ -177,15 +180,68 @@ public:
     }
 
 
-    hermes::HermesCtr metadata() {
-        return metadata_;
-    }
 
     virtual ObjectPools& object_pools() const {
         return object_pools_;
     }
 
-    virtual BlockID getRootID(const CtrID& ctr_id)
+    // The block interface of IStoreBase/IStore (docs/error-model.md).
+    // TEMPORARY: the snapshot's internals still throw; the *_legacy methods
+    // are caught here, at the boundary, until the store layer is converted.
+
+    Expected<SharedBlockConstPtr> getBlock(const BlockID& id) override {
+        return catch_as_error([&]{ return this->get_block_legacy(id); });
+    }
+
+    Expected<SharedBlockPtr> createBlock(int32_t initial_size, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->create_block_legacy(initial_size, ctr_id); });
+    }
+
+    Expected<SharedBlockPtr> cloneBlock(const SharedBlockConstPtr& block, const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->clone_block_legacy(block, ctr_id); });
+    }
+
+    Expected<BlockID> getRootID(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->get_root_id_legacy(ctr_id); });
+    }
+
+    Expected<void> setRoot(const CtrID& ctr_id, const BlockID& root) override {
+        return catch_as_error([&]{ return this->set_root_legacy(ctr_id, root); });
+    }
+
+    Expected<bool> hasRoot(const CtrID& ctr_id) override {
+        return catch_as_error([&]{ return this->has_root_legacy(ctr_id); });
+    }
+
+    Expected<void> updateBlock(Shared* block) override {
+        return catch_as_error([&]{ return this->update_block_legacy(block); });
+    }
+
+    Expected<void> resizeBlock(Shared* block, int32_t new_size) override {
+        return catch_as_error([&]{ return this->resize_block_legacy(block, new_size); });
+    }
+
+    Expected<void> removeBlock(const BlockID& id) override {
+        return catch_as_error([&]{ return this->remove_block_legacy(id); });
+    }
+
+    // A read-only snapshot has no space to reserve; the writable snapshot
+    // overrides both.
+    Expected<void> reserve_blocks(const CtrID&, uint64_t, int32_t) override {
+        return make_error(ErrorCode::UNSUPPORTED, "LMDB snapshot is read-only");
+    }
+
+    void mark_failed(const Error&) noexcept override {}
+
+    virtual SharedBlockConstPtr get_block_legacy(const BlockID& id) = 0;
+    virtual SharedBlockPtr create_block_legacy(int32_t initial_size, const CtrID& ctr_id) = 0;
+    virtual SharedBlockPtr clone_block_legacy(const SharedBlockConstPtr& block, const CtrID& ctr_id) = 0;
+    virtual void set_root_legacy(const CtrID& ctr_id, const BlockID& root) = 0;
+    virtual void update_block_legacy(Shared* block) = 0;
+    virtual void resize_block_legacy(Shared* block, int32_t new_size) = 0;
+    virtual void remove_block_legacy(const BlockID& id) = 0;
+
+    virtual BlockID get_root_id_legacy(const CtrID& ctr_id)
     {
         if (MMA_UNLIKELY(ctr_id == DirectoryCtrID))
         {
@@ -206,7 +262,7 @@ public:
 
 
 
-    virtual bool hasRoot(const CtrID& ctr_id)
+    virtual bool has_root_legacy(const CtrID& ctr_id)
     {
         if (MMA_UNLIKELY(ctr_id == DirectoryCtrID))
         {
@@ -226,7 +282,7 @@ public:
     }
 
     virtual CtrID createCtrName() {
-        return ProfileTraits<Profile>::make_random_ctr_id();
+        return profiles::make_random_ctr_id<Profile>();
     }
 
     virtual SnapshotID snaphsot_Id() const {
@@ -244,10 +300,19 @@ public:
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> find(const CtrID& ctr_id)
     {
-        auto root_id = getRootID(ctr_id);
+        auto root_id = get_root_id_legacy(ctr_id);
+        // The directory's pooled handle is the snapshot's own, detached from
+        // it (M-R17: handed to the user, it outlived the snapshot): the user
+        // gets a read-only instance of its own that keeps the snapshot.
+        if (MMA_UNLIKELY(ctr_id == DirectoryCtrID) && root_id.is_set()) {
+            auto block = get_block_legacy(root_id);
+            auto ctr_intf = ProfileMetadata<Profile>::local()->get_container_operations(block->ctr_type_hash());
+            auto pool = std::make_shared<CtrInstancePool<Profile>>();
+            return pool->put_new_instance(ctr_id, ctr_intf->create_ctr_instance(this->self_ptr(), block, false));
+        }
         if (root_id.is_set())
         {
-            auto block = getBlock(root_id);
+            auto block = get_block_legacy(root_id);
             return this->find_ctr_instance(ctr_id, block);
         }
 
@@ -256,7 +321,7 @@ public:
 
 
     virtual CtrSharedPtr<CtrReferenceable<ApiProfileT>> internal_create_by_name(
-            const hermes::Datatype& decl, const CtrID& ctr_id
+            const TypeSignature& decl, const CtrID& ctr_id
     ) = 0;
 
 
@@ -266,7 +331,7 @@ public:
     {
         if (root_block_id.is_set())
         {
-            auto block = this->getBlock(root_block_id);
+            auto block = this->get_block_legacy(root_block_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -280,12 +345,20 @@ public:
 
     virtual void check(const CheckResultConsumerFn& consumer)
     {
+        check_scoped(consumer, SnapshotCheckScopeFn<ApiProfileT>{});
+    }
+
+    virtual void check_scoped(const CheckResultConsumerFn& consumer, const SnapshotCheckScopeFn<ApiProfileT>& scope)
+    {
       directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-        auto block = getBlock(block_id);
+        auto block = get_block_legacy(block_id);
 
         auto ctr_intf = ProfileMetadata<Profile>::local()
                 ->get_container_operations(block->ctr_type_hash());
 
+        if (scope) {
+            scope(CtrID(ctr_name));
+        }
         ctr_intf->check(ctr_name, this->self_ptr(), consumer);
       });
     }
@@ -317,7 +390,7 @@ public:
         }
 
         directory_ctr_->for_each([&](auto ctr_name, auto root_id){
-          auto block = getBlock(root_id);
+          auto block = get_block_legacy(root_id);
 
           auto ctr_hash   = block->ctr_type_hash();
           auto ctr_intf   = ProfileMetadata<Profile>::local()
@@ -335,10 +408,10 @@ public:
 
     virtual U8String ctr_type_name(const CtrID& ctr_id)
     {
-        auto root_id = getRootID(ctr_id);
+        auto root_id = get_root_id_legacy(ctr_id);
         if (root_id.is_set())
         {
-            auto block = getBlock(root_id);
+            auto block = get_block_legacy(root_id);
 
             auto ctr_intf = ProfileMetadata<Profile>::local()
                     ->get_container_operations(block->ctr_type_hash());
@@ -376,7 +449,7 @@ public:
         std::vector<CtrID> names;
 
         directory_ctr_->for_each([&](auto ctr_name, auto block_id){
-          names.push_back(ctr_name.value_t());
+          names.push_back(ctr_name);
         });
 
         return std::move(names);
@@ -384,8 +457,8 @@ public:
 
     virtual Optional<U8String> ctr_type_name_for(const CtrID& name)
     {
-        auto root_id = getRootID(name);
-        auto block = getBlock(root_id);
+        auto root_id = get_root_id_legacy(name);
+        auto block = get_block_legacy(root_id);
 
         if (block)
         {
@@ -414,12 +487,10 @@ public:
 //        return instance->traverse_ctr(&node_handler);
     }
 
-    virtual void check_updates_allowed() {
+    virtual void check_updates_allowed_legacy() {
         MEMORIA_MAKE_GENERIC_ERROR("updated are not allowed for ReadOnly commits").do_throw();
     }
 
-    virtual void check(std::function<VoidResult(hermes::HermesCtr&)> callback) {
-    }
 
 protected:
 
@@ -437,10 +508,7 @@ protected:
     template<typename CtrName>
     CtrSharedPtr<ICtrApi<CtrName, ApiProfileT>> internal_create_by_name_typed(const CtrID& ctr_id)
     {
-        U8String signature = make_datatype_signature(CtrName{}).name();
-
-        auto doc = TypeSignature::parse(signature.to_std_string());
-        auto decl = doc.root().value().as_datatype();
+        auto decl = make_datatype_signature(CtrName{});
 
         auto ctr_ref = internal_create_by_name(decl, ctr_id);
 

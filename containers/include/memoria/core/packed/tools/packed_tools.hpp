@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,7 @@
 
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/tools/static_array.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 
 #include <memory>
@@ -67,7 +68,7 @@ static size_t FindTotalElementsNumber2(size_t block_size, Fn&& fn)
                 }
             }
 
-            MEMORIA_MAKE_GENERIC_ERROR("Can't find max_size in 64 steps. Stop.").do_throw();
+            panic("packed tools: no max_size for block size {} found", block_size);
         }
     }
 
@@ -86,7 +87,7 @@ static size_t FindTotalElementsNumber2(size_t block_size, Fn&& fn)
         }
     }
 
-    MEMORIA_MAKE_GENERIC_ERROR("Can't find max_size in 64 steps. Stop.").do_throw();
+    panic("packed tools: no max_size for block size {} found", block_size);
 }
 
 

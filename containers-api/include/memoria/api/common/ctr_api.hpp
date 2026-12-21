@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,25 +43,20 @@ struct ICtrApiTypes;
 
 template <typename CtrName, typename Allocator, typename Profile> class SharedCtr;
 template <typename CtrName, typename Allocator, typename Profile> class RWSharedCtr;
-template <typename CtrName, typename Profile> class SharedIter;
 
 namespace detail {
 
-template <typename Profile, int32_t Streams> struct ProfileCtrSizesTS: HasType<
-    core::StaticVector<ProfileCtrSizeT<Profile>, Streams>
-> {};
+template <typename Profile, int32_t Streams> struct ProfileCtrSizesTS: std::type_identity<core::StaticVector<ProfileCtrSizeT<Profile>, Streams>> {};
 
-template <typename Profile, int32_t Streams> struct ApiProfileCtrSizesTS: HasType<
-    core::StaticVector<ApiProfileCtrSizeT<Profile>, Streams>
-> {};
+template <typename Profile, int32_t Streams> struct ApiProfileCtrSizesTS: std::type_identity<core::StaticVector<ApiProfileCtrSizeT<Profile>, Streams>> {};
 
 }
 
 template <typename Profile, int32_t Streams> 
-using ProfileCtrSizesT = typename detail::ProfileCtrSizesTS<Profile, Streams>::Type;
+using ProfileCtrSizesT = typename detail::ProfileCtrSizesTS<Profile, Streams>::type;
 
 template <typename Profile, int32_t Streams>
-using ApiProfileCtrSizesT = typename detail::ApiProfileCtrSizesTS<Profile, Streams>::Type;
+using ApiProfileCtrSizesT = typename detail::ApiProfileCtrSizesTS<Profile, Streams>::type;
 
 
 #define MMA_DECLARE_ICTRAPI()           \
@@ -105,17 +101,31 @@ struct ChunkIteratorBase {
     virtual ChunkPtr next(CtrSizeT num = 1) const = 0;
     virtual ChunkPtr next_chunk() const = 0;
 
+    // The next leaf with entries: of a container whose leaves may have none
+    // (a multimap's, of values only), the leaves of none are passed by the
+    // tree's sizes, not visited. Null when there is none.
+    virtual ChunkPtr next_chunk_with_entries() const {
+        return next_chunk();
+    }
+
     virtual ChunkPtr prev(CtrSizeT num = 1) const = 0;
     virtual ChunkPtr prev_chunk() const = 0;
 
-    virtual void dump(ChunkDumpMode mode = ChunkDumpMode::HEADER, std::ostream& out = std::cout) const = 0;
+    // The chunk's position, its leaf or its path, as text.
+    virtual void describe(ChunkDumpMode mode, std::ostream& out) const = 0;
 
-    virtual void dump_leaf() const {
-        return dump(ChunkDumpMode::LEAF);
+    // Not virtual: a default argument of a virtual function is the one of
+    // the static type.
+    void dump(ChunkDumpMode mode = ChunkDumpMode::HEADER, std::ostream& out = std::cout) const {
+        describe(mode, out);
     }
 
-    virtual void dump_path() const {
-        return dump(ChunkDumpMode::PATH);
+    void dump_leaf() const {
+        describe(ChunkDumpMode::LEAF, std::cout);
+    }
+
+    void dump_path() const {
+        describe(ChunkDumpMode::PATH, std::cout);
     }
 };
 

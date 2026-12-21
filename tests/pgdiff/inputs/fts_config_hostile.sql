@@ -1,0 +1,173 @@
+--
+-- N-R3 (docs/extensions-partitions-review.md): the parser's tokens, dictionaries,
+-- user configurations, ts_headline and the tsvector triggers, hostile.
+--
+
+-- The default parser's tokens at their edges.
+SELECT alias, token FROM ts_debug('simple', 'http://example.com/a/b?c=d#e user@mail.example.org');
+SELECT alias, token FROM ts_debug('simple', 'https://user:pw@host:8080/x www.example.com/ ftp://x.y');
+SELECT alias, token FROM ts_debug('simple', 'foo-bar-baz foo--bar -foo- a-1 1-a');
+SELECT alias, token FROM ts_debug('simple', '1.5 -1.5 1e10 1.2.3 1,000 .5 5. 0x1F 007');
+SELECT alias, token FROM ts_debug('simple', '<b>bold</b> <a href="x">y</a> <!-- c --> &amp; &#169; &nbsp;');
+SELECT alias, token FROM ts_debug('simple', '/usr/local/bin ./rel ../up C:\path\file.txt');
+SELECT alias, token FROM ts_debug('simple', 'ёжик naïve café Straße ΑΒΓ 日本語 русский-English');
+SELECT alias, token FROM ts_debug('simple', 'ver 1.2.3-beta+build v2 3rd x86_64');
+SELECT alias, token FROM ts_debug('simple', E'tab\there\nnewline  spaces');
+SELECT alias, token FROM ts_debug('simple', 'a@b @c d@ e@@f');
+SELECT alias, token FROM ts_debug('simple', '');
+SELECT count(*) FROM ts_debug('simple', repeat('word ', 1000));
+SELECT * FROM ts_parse('default', 'a b');
+SELECT * FROM ts_token_type('default') WHERE tokid IN (1, 6, 23);
+SELECT * FROM ts_parse('nonexistent', 'a');
+SELECT * FROM ts_token_type(3722);
+SELECT * FROM ts_token_type(1);
+
+-- Built-in configurations and dictionaries.
+SELECT to_tsvector('english', 'The running runners ran quickly; a fox''s tails');
+SELECT to_tsvector('russian', 'Бегущие бегуны быстро бежали');
+SELECT to_tsvector('german', 'Häuser Hausmeister laufen');
+SELECT to_tsvector('french', 'Les chevaux courent rapidement');
+SELECT to_tsvector('spanish', 'Los niños corrían');
+SELECT to_tsvector('no_such_config', 'a');
+SELECT to_tsvector('english', 'the a an of'), to_tsquery('english', 'the & a');
+SELECT to_tsquery('english', 'the <-> fox'), to_tsquery('english', 'fox <-> the <-> dog');
+SELECT plainto_tsquery('english', 'the the the');
+SELECT ts_lexize('english_stem', 'running'), ts_lexize('english_stem', 'the'), ts_lexize('simple', 'The');
+SELECT ts_lexize('english_stem', ''), ts_lexize('simple', '');
+SELECT ts_lexize('no_such_dict', 'a');
+SELECT ts_lexize('english_stem', NULL);
+SELECT cfgname FROM pg_ts_config ORDER BY 1 LIMIT 5;
+SELECT dictname FROM pg_ts_dict WHERE dictname LIKE 'e%' ORDER BY 1;
+SHOW default_text_search_config;
+SET default_text_search_config = 'no_such';
+SET default_text_search_config = 'russian';
+SELECT to_tsvector('бегуны'), get_current_ts_config();
+RESET default_text_search_config;
+
+-- User dictionaries: templates, options, files that are not there.
+CREATE TEXT SEARCH DICTIONARY d_simple (TEMPLATE = simple, STOPWORDS = english);
+SELECT ts_lexize('d_simple', 'The'), ts_lexize('d_simple', 'Fox');
+CREATE TEXT SEARCH DICTIONARY d_accept (TEMPLATE = simple, ACCEPT = false);
+SELECT ts_lexize('d_accept', 'fox');
+CREATE TEXT SEARCH DICTIONARY d_bad (TEMPLATE = simple, STOPWORDS = no_such_file);
+CREATE TEXT SEARCH DICTIONARY d_bad2 (TEMPLATE = simple, NOPE = 1);
+CREATE TEXT SEARCH DICTIONARY d_bad3 (TEMPLATE = no_such_template);
+CREATE TEXT SEARCH DICTIONARY d_bad4 (STOPWORDS = english);
+CREATE TEXT SEARCH DICTIONARY d_syn (TEMPLATE = synonym, SYNONYMS = synonym_sample);
+SELECT ts_lexize('d_syn', 'postgres'), ts_lexize('d_syn', 'other');
+CREATE TEXT SEARCH DICTIONARY d_syn2 (TEMPLATE = synonym);
+CREATE TEXT SEARCH DICTIONARY d_syn3 (TEMPLATE = synonym, SYNONYMS = no_such_file);
+CREATE TEXT SEARCH DICTIONARY d_snow (TEMPLATE = snowball, LANGUAGE = english);
+SELECT ts_lexize('d_snow', 'running');
+CREATE TEXT SEARCH DICTIONARY d_snow2 (TEMPLATE = snowball, LANGUAGE = klingon);
+CREATE TEXT SEARCH DICTIONARY d_snow3 (TEMPLATE = snowball);
+CREATE TEXT SEARCH DICTIONARY d_simple (TEMPLATE = simple);
+ALTER TEXT SEARCH DICTIONARY d_simple (STOPWORDS);
+SELECT ts_lexize('d_simple', 'The');
+ALTER TEXT SEARCH DICTIONARY d_simple (STOPWORDS = english, ACCEPT = false);
+SELECT ts_lexize('d_simple', 'The'), ts_lexize('d_simple', 'fox');
+ALTER TEXT SEARCH DICTIONARY d_simple RENAME TO d_simple2;
+ALTER TEXT SEARCH DICTIONARY no_such RENAME TO x;
+SELECT dictname, dictinitoption FROM pg_ts_dict WHERE dictname LIKE 'd\_%' ORDER BY 1;
+
+-- User configurations: copies, mappings, dictionaries in use.
+CREATE TEXT SEARCH CONFIGURATION c1 (COPY = english);
+SELECT to_tsvector('c1', 'The running fox');
+CREATE TEXT SEARCH CONFIGURATION c2 (PARSER = default);
+SELECT to_tsvector('c2', 'The running fox');
+CREATE TEXT SEARCH CONFIGURATION c3 (PARSER = no_such);
+CREATE TEXT SEARCH CONFIGURATION c3 (COPY = no_such);
+CREATE TEXT SEARCH CONFIGURATION c3 (PARSER = default, COPY = english);
+ALTER TEXT SEARCH CONFIGURATION c2 ADD MAPPING FOR asciiword WITH d_simple2, english_stem;
+SELECT to_tsvector('c2', 'The running fox 123');
+ALTER TEXT SEARCH CONFIGURATION c2 ADD MAPPING FOR asciiword WITH simple;
+ALTER TEXT SEARCH CONFIGURATION c2 ADD MAPPING FOR no_such_token WITH simple;
+ALTER TEXT SEARCH CONFIGURATION c2 ALTER MAPPING FOR asciiword WITH d_syn;
+SELECT to_tsvector('c2', 'postgres running');
+ALTER TEXT SEARCH CONFIGURATION c2 ALTER MAPPING REPLACE d_syn WITH simple;
+SELECT to_tsvector('c2', 'postgres running');
+ALTER TEXT SEARCH CONFIGURATION c2 ALTER MAPPING FOR asciiword REPLACE simple WITH english_stem;
+SELECT to_tsvector('c2', 'postgres running');
+ALTER TEXT SEARCH CONFIGURATION c2 DROP MAPPING FOR asciiword;
+SELECT to_tsvector('c2', 'postgres running');
+ALTER TEXT SEARCH CONFIGURATION c2 DROP MAPPING FOR asciiword;
+ALTER TEXT SEARCH CONFIGURATION c2 DROP MAPPING IF EXISTS FOR asciiword;
+ALTER TEXT SEARCH CONFIGURATION c2 ADD MAPPING FOR asciiword, word WITH no_such_dict;
+SELECT alias, dictionaries, lexemes FROM ts_debug('c1', 'The fox') ORDER BY 1, 2;
+DROP TEXT SEARCH DICTIONARY d_simple2;
+DROP TEXT SEARCH DICTIONARY d_simple2 CASCADE;
+SELECT to_tsvector('c2', 'The running fox');
+DROP TEXT SEARCH DICTIONARY IF EXISTS no_such;
+DROP TEXT SEARCH CONFIGURATION c1, c2;
+DROP TEXT SEARCH CONFIGURATION IF EXISTS c1;
+BEGIN;
+CREATE TEXT SEARCH CONFIGURATION c4 (COPY = simple);
+SELECT to_tsvector('c4', 'A B');
+ROLLBACK;
+SELECT to_tsvector('c4', 'A B');
+CREATE SCHEMA tss;
+CREATE TEXT SEARCH CONFIGURATION tss.c5 (COPY = english);
+SELECT to_tsvector('tss.c5', 'running');
+SELECT to_tsvector('c5', 'running');
+CREATE TABLE uses_cfg (id int, v tsvector GENERATED ALWAYS AS (to_tsvector('tss.c5', 'running')) STORED);
+DROP SCHEMA tss;
+DROP SCHEMA tss CASCADE;
+DROP TABLE IF EXISTS uses_cfg;
+
+-- ts_headline: options at their edges.
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'));
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox & dog'), 'MaxWords=3, MinWords=1');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'), 'StartSel=<<, StopSel=>>');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'), 'HighlightAll=true');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox | dog'), 'MaxFragments=2, FragmentDelimiter=" ... ", MaxWords=4, MinWords=2');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'cat'));
+SELECT ts_headline('english', '', to_tsquery('english', 'fox'));
+SELECT ts_headline('english', 'fox', ''::tsquery);
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'MaxWords=0');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'MinWords=5, MaxWords=3');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'ShortWord=-1');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'NoSuchOption=1');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'MaxWords');
+SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'), 'MaxFragments=-1');
+SELECT ts_headline('english', 'The quick <b>brown</b> fox', to_tsquery('english', 'brown'));
+SELECT ts_headline('english', 'The quick brown fox jumps', to_tsquery('english', 'quick <-> fox'));
+SELECT ts_headline('english', 'The quick brown fox jumps', to_tsquery('english', 'quick <2> fox'));
+SELECT ts_headline('english', 'The quick brown fox jumps', to_tsquery('english', '!fox'));
+SELECT ts_headline('english', 'The quick brown fox jumps', to_tsquery('english', 'qu:*'));
+SELECT ts_headline('{"a": "the fox", "b": ["lazy dog", 1]}'::jsonb, to_tsquery('english', 'fox | dog'));
+SELECT ts_headline('english', '{"a": "the fox"}'::json, to_tsquery('english', 'fox'), 'StartSel=[, StopSel=]');
+
+-- The triggers: wrong arguments, columns, types, configurations.
+CREATE TABLE doc (id int, title text, body varchar(100), v tsvector, n int);
+CREATE TRIGGER t1 BEFORE INSERT OR UPDATE ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'pg_catalog.english', title, body);
+INSERT INTO doc (id, title, body) VALUES (1, 'Running foxes', 'lazy dogs'), (2, NULL, NULL), (3, '', 'the');
+SELECT id, v FROM doc ORDER BY id;
+UPDATE doc SET title = 'jumping' WHERE id = 1;
+SELECT id, v FROM doc ORDER BY id;
+DROP TRIGGER t1 ON doc;
+CREATE TRIGGER t2 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'english', title);
+INSERT INTO doc (id, title) VALUES (4, 'x');
+DROP TRIGGER t2 ON doc;
+CREATE TRIGGER t3 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'pg_catalog.english', n);
+INSERT INTO doc (id, n) VALUES (5, 1);
+DROP TRIGGER t3 ON doc;
+CREATE TRIGGER t4 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'pg_catalog.english', no_such);
+INSERT INTO doc (id) VALUES (6);
+DROP TRIGGER t4 ON doc;
+CREATE TRIGGER t5 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(title, 'pg_catalog.english', body);
+INSERT INTO doc (id, body) VALUES (7, 'x');
+DROP TRIGGER t5 ON doc;
+CREATE TRIGGER t6 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v);
+INSERT INTO doc (id) VALUES (8);
+DROP TRIGGER t6 ON doc;
+CREATE TRIGGER t7 AFTER INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'pg_catalog.english', title);
+INSERT INTO doc (id, title) VALUES (9, 'x');
+DROP TRIGGER t7 ON doc;
+CREATE TRIGGER t8 BEFORE INSERT ON doc FOR EACH STATEMENT EXECUTE FUNCTION tsvector_update_trigger(v, 'pg_catalog.english', title);
+INSERT INTO doc (id, title) VALUES (10, 'x');
+DROP TRIGGER t8 ON doc;
+CREATE TRIGGER t10 BEFORE INSERT ON doc FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger_column(v, title, body);
+INSERT INTO doc (id, title, body) VALUES (14, 'english', 'running');
+DROP TRIGGER t10 ON doc;
+SELECT count(*) FROM doc;
+DROP TABLE doc;

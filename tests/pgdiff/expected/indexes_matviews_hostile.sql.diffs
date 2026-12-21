@@ -1,0 +1,16 @@
+# indexes_matviews_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R7).
+56     # pg_index.indkey / indoption are int2[] here, PostgreSQL's int2vector shows "0 3"; pg_get_expr's ''::text: an index's expression is deparsed from its text, not its bound form
+57     # pg_get_indexdef's ''::text: the expression deparsed from its text (an unknown literal's cast not shown)
+70     # pg_get_indexdef after ALTER COLUMN TYPE: lower((s2)::text), the bound form's implicit cast, not shown
+71     # ALTER COLUMN TYPE under an index over lower(): the expression bound again (lower(integer) does not exist), PostgreSQL first refuses the index's collation over integer
+116    # COMMENT ON a built-in function: built-ins are not catalog objects that keep a comment
+118    # COMMENT ON a built-in type (int4): the same
+119    # the role postgres is PostgreSQL's bootstrap superuser, not msqld's
+127    # the same role
+131    # the same role
+150    # EXPLAIN's plan shape is the engine's
+152    # pg_matviews.definition: PostgreSQL's pretty deparse of the query, here its text
+182    # COPY from a server file: msqld refuses server files before it looks at the relation (PostgreSQL's superuser reaches the matview's error)
+186    # COPY TO of a matview: the rows in the store's order (a refreshed matview's heap order in PostgreSQL)
+193    # ALTER ... SET SCHEMA of a relation is not implemented
+204    # pg_matviews.definition after RENAME COLUMN: the text form, PostgreSQL's pretty deparse

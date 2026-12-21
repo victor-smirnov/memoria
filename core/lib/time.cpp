@@ -1,4 +1,5 @@
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,9 +16,7 @@
 
 #include <memoria/core/tools/time.hpp>
 
-#ifndef _MSC_VER
 #include <unistd.h>
-#endif
 
 #include <string>
 #include <iostream>
@@ -41,8 +40,9 @@ int64_t getTimeInMillis()
 }
 
 
+// Three digits (M-R15: 5 ms was "05", read as 50).
 U8String getMillisPart(int64_t millis) {
-    return millis < 100 ? U8String("0") + toString(millis) : toString(millis);
+    return millis < 10 ? U8String("00") + toString(millis) : millis < 100 ? U8String("0") + toString(millis) : toString(millis);
 }
 
 U8String getTwoDigitsPart(int64_t value) {

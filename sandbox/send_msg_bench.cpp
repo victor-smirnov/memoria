@@ -21,11 +21,13 @@ int main(int argc, char** argv, char** envp)
 
         int64_t t0 = memoria::getTimeInMillis();
 
-        MessageQueue queue = MessageQueue::make();
+        SharedQueuePtr queue = *engine().make_shared_queue();
 
-        for (size_t c = 1; c < engine().cpu_num(); c++) {
-            engine().add_queue_to(queue, c);
+        std::vector<int> pool;
+        for (int c = 1; c < engine().cpu_num(); c++) {
+            pool.push_back(c);
         }
+        engine().subscribe(queue, pool);
 
         int64_t total = 1000000;
 //        int cpu = engine().cpu();
@@ -39,18 +41,16 @@ int main(int argc, char** argv, char** envp)
 //                return ii + 1;
 //            });
 
-            engine().run_async(queue, [=]() {
+            (void)engine().submit(*queue, [=]() {
                 return ii + 1;
             });
 
-//            engine().run(queue, [=]() {
+//            engine().call(*queue, [=]() {
 //                return engine().cpu();
 //            });
 
             //engine().println("cpu = {}", cpu);
 
-//            DummyMessage* msg = DummyMessage::make_instance(cpu);
-//            engine().send_message(queue, msg);
 
             if (ii % 16 == 0) {
                 memoria::this_fiber::yield();

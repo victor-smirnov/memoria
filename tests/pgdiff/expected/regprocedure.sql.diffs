@@ -1,0 +1,8 @@
+# regprocedure.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G17).
+14    # a reg type's input error: no position (a constant's cast is looked up where it runs, as regclass's)
+15    # a reg type's input error: no position
+16    # a reg type's input error: no position
+17    # a reg type's input error: no position
+18    # a reg type's input error: no position
+23    # regproc's output: the name unqualified outside the search path (PostgreSQL's rp.f)
+28    # a reg type's array literal: numbers only (its names not looked up)

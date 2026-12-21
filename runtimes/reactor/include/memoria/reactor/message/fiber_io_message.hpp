@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +16,6 @@
 
 #pragma once
 
-#include <boost/fiber/context.hpp>
 #include "message.hpp"
 
 #include <tuple>
@@ -29,7 +29,7 @@ namespace reactor {
 
 class FiberIOMessage: public Message {
 protected:
-    boost::fibers::context* context_{};
+    FiberContext* context_{};
     
 public:
     FiberIOMessage(int cpu): 

@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,7 +36,7 @@ struct UTextUCharFuncsHolder {
         UText ut = UTEXT_INITIALIZER;
         UErrorCode status = U_ZERO_ERROR;
         utext_openUChars(&ut, array, 0, &status);
-        StringException::assertOk(status);
+        icu_assert_ok(status);
 
         funcs_ = ut.pFuncs;
 
@@ -120,8 +121,10 @@ shallow_text_clone(UText * dest, const UText * src, UErrorCode * status)
 template <typename PtrT>
 void u16string_close(UText *ut)
 {
-    PtrT* shared_ptr = ptr_cast<PtrT>(ut->q);
-    shared_ptr->~PtrT();
+    // Made by new (make_utext(), u16string_clone()): deleted, not only
+    // destroyed (M-R2: the holder leaked).
+    PtrT* shared_ptr = ptr_cast<PtrT>(const_cast<void*>(ut->q));
+    delete shared_ptr;
     ut->context = nullptr;
     ut->q = nullptr;
 }
@@ -179,7 +182,7 @@ UTextUniquePtr make_utext(const U16String& str)
     UErrorCode status = U_ZERO_ERROR;
     utext_openUChars(utp.get(), castChars((*ptr)->data()), (*ptr)->size(), &status);
 
-    StringException::assertOk(status);
+    icu_assert_ok(status);
 
     utp->pFuncs = &funcs.funcs_;
 
@@ -204,7 +207,7 @@ UTextUniquePtr make_utext(U16String&& str)
     UErrorCode status = U_ZERO_ERROR;
     utext_openUChars(utp.get(), castChars((*ptr)->data()), (*ptr)->size(), &status);
 
-    StringException::assertOk(status);
+    icu_assert_ok(status);
 
     utp->pFuncs = &funcs.funcs_;
 
@@ -225,7 +228,7 @@ UTextUniquePtr make_utext_ref(U16String& str)
     UErrorCode status = U_ZERO_ERROR;
     utext_openUChars(utp.get(), castChars(str.data()), str.size(), &status);
 
-    StringException::assertOk(status);
+    icu_assert_ok(status);
 
     return UTextUniquePtr(utp.release(), [](UText* ut0) {delete ut0;});
 }
@@ -342,8 +345,9 @@ public:
     virtual int64_t read_to(int64_t position, char16_t* data, size_t size)
     {
         UErrorCode status = U_ZERO_ERROR;
-        int64_t processed = utext_extract(utext_.get(), position, size, ptr_cast<UChar>(data), size, &status);
-        StringException::assertOk(status);
+        // utext_extract() takes the native limit, not a size (M-R2).
+        int64_t processed = utext_extract(utext_.get(), position, position + static_cast<int64_t>(size), ptr_cast<UChar>(data), size, &status);
+        icu_assert_ok(status);
         return processed;
     }
 
@@ -371,7 +375,7 @@ public:
                     }
                 }
                 else {
-                    MMA_THROW(Exception()) << WhatInfo(format_u8("Can't access UText at {}", position));
+                    panic("can't access UText at {}", position);
                 }
             }
             else {
@@ -387,7 +391,7 @@ public:
 
         UErrorCode status = U_ZERO_ERROR;
         utext_clone(utp.get(), utext_.get(), false, true, &status);
-        StringException::assertOk(status);
+        icu_assert_ok(status);
 
         UTextUniquePtr clone_ptr(utp.release(), [](UText* ut) {
             utext_close(ut);

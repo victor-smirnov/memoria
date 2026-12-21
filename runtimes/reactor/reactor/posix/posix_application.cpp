@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,9 +19,10 @@
 namespace memoria {
 namespace reactor {
 
-boost::filesystem::path get_image_name()
+Expected<std::filesystem::path> get_image_name()
 {
-    return get_program_path().filename();
+    LOGOS_TRY(auto path, get_program_path());
+    return path.filename();
 }
 
 

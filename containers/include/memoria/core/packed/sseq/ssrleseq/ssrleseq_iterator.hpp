@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,11 +21,12 @@
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/assert.hpp>
 #include <memoria/core/tools/span.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/ssrle/ssrle.hpp>
 
 #include <vector>
+#include <cstring>
 #include <functional>
 
 namespace memoria {
@@ -42,6 +44,10 @@ class SymbolsRunIterator {
     size_t idx_;
     size_t idx_next_;
 
+    static constexpr typename RunTraits::RunDataT make_mask(size_t bits) noexcept {
+        return (typename RunTraits::RunDataT{1} << bits) - 1;
+    }
+
 public:
     SymbolsRunIterator() noexcept: span_(), idx_(), idx_next_() {}
     SymbolsRunIterator(Span<const CodeUnitT> span) noexcept:
@@ -52,9 +58,26 @@ public:
         span_(span), idx_(idx), idx_next_()
     {}
 
-    RunT get() noexcept {
+    // A run is 1..4 code units: the code word is read by one 8-byte load
+    // (units are little-endian, unit c at bits 16c, as decode_unit_to()
+    // assembles them) and masked to the run's units; near the end of the
+    // span, unit by unit.
+    [[gnu::always_inline]] RunT get() noexcept {
         RunT run;
-        idx_next_ = idx_ + RunTraits::decode_unit_to(span_.data() + idx_, run);
+        constexpr size_t UnitsMax = RunTraits::CODE_UNITS_PER_WORD_MAX;
+        static_assert(sizeof(typename RunTraits::RunDataT) == UnitsMax * sizeof(CodeUnitT));
+        if (idx_ + UnitsMax <= span_.size()) [[likely]] {
+            typename RunTraits::RunDataT word;
+            std::memcpy(&word, span_.data() + idx_, sizeof(word));
+            const size_t unit_size = (word & make_mask(RunTraits::CODE_WORD_SIZE_BITS)) + 1;
+            if (unit_size < UnitsMax) {
+                word &= make_mask(unit_size * sizeof(CodeUnitT) * 8);
+            }
+            idx_next_ = idx_ + RunTraits::decode_unit_to(word, run, unit_size);
+        }
+        else {
+            idx_next_ = idx_ + RunTraits::decode_unit_to(span_.data() + idx_, run);
+        }
         return run;
     }
 

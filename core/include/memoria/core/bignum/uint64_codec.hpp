@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,15 +42,22 @@ public:
         return ValuePtr(buffer + idx, length(buffer, idx, -1ull));
     }
 
+    // The header of an 8-byte value, 248 + 8, wraps to 0 in a byte; 0 is no
+    // header of a short value (those are value + 1), so it reads as 8 bytes
+    // (M-R2: it decoded as UINT64_MAX, 1 byte long).
+    static constexpr size_t WRAPPED_HEADER_BYTES = 8;
+
+    // `limit` is the end of the buffer (one past its last byte): an encoding
+    // that does not fit before it has length 0 and decodes to nothing (M-R20:
+    // the limit was ignored, truncated input was read past its end).
     size_t length(const T* buffer, size_t idx, size_t limit = -1) const
     {
+        if (idx >= limit) {
+            return 0;
+        }
         auto head = buffer[idx];
-        if (head < UpperBound) {
-            return 1;
-        }
-        else {
-            return head - UpperBound + 1;
-        }
+        const size_t n = head == 0 ? WRAPPED_HEADER_BYTES + 1 : head < UpperBound ? 1 : head - UpperBound + 1;
+        return n <= limit - idx ? n : 0;
     }
 
     size_t length(const V& value) const
@@ -65,6 +73,9 @@ public:
 
     size_t decode(const T* buffer, V& value, size_t idx, size_t limit) const
     {
+        if (length(buffer, idx, limit) == 0) {
+            return 0;
+        }
         return decode(buffer, value, idx);
     }
 
@@ -72,7 +83,7 @@ public:
     {
         auto header = buffer[idx];
 
-        if (header < UpperBound)
+        if (header < UpperBound && header != 0)
         {
             value = header - 1;
             return 1;
@@ -80,7 +91,7 @@ public:
         else
         {
             value = 0;
-            size_t len = buffer[idx] - UpperBound;
+            size_t len = header == 0 ? WRAPPED_HEADER_BYTES : header - UpperBound;
 
             deserialize(buffer, value, idx + 1, len);
 

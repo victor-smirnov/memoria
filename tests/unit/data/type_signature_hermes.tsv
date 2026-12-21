@@ -1,0 +1,61 @@
+memoria::AllocationMap	memoria::AllocationMap	{1|1c7f37b12fbefc4a97826d10ed569eda1fe1b5729ac3af5faa8c80e75c71ce}
+memoria::BigInt	memoria::BigInt	{1|85a9e2816479946c954c1293af5856663f58da0df8381217b1f92c83109ac2}
+memoria::Boolean	memoria::Boolean	{1|2e9f2bf6dee11fa6d4ff078f063ce6e6563c2ae20e11e96e352ec2460d88a5}
+memoria::Double	memoria::Double	{1|c317e24ce2cbcc476237fbcde0d24da9fc542e6e87d9d1df238065369f4785}
+memoria::Hermes	memoria::Hermes	{1|ae1557a932df82423f91ec15626eb60031c6f3f29348b7999ffaa5293f5390}
+memoria::Integer	memoria::Integer	{1|405a808656a1ba5d569af9d1dceca0cef8c2fc91d0934586ed41c2a0b42297}
+memoria::Map<memoria::BigInt, memoria::BigInt>	memoria::Map<memoria::BigInt, memoria::BigInt>	{1|fb827d1c420ec2d614d8748b597b8a9b156321dfdae1361a3b98429ba11086}
+memoria::Map<memoria::BigInt, memoria::Varchar>	memoria::Map<memoria::BigInt, memoria::Varchar>	{1|9c2266cc0913a305603a518103b7ade08a738c8aa22e708f922605f3be3857}
+memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256> >	memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256>>	{1|c7085932c21be867caebc83d97d2975e0370f98d8471993067848e879b3500}
+memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256>>	memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID256>>	{1|c7085932c21be867caebc83d97d2975e0370f98d8471993067848e879b3500}
+memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64> >	memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64>>	{1|e3a0e4b305f6d2eae0ae3d9abcfd0cc2be13e3e0cc5334a24e14ecff9e562c}
+memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64>>	memoria::Map<memoria::UID256, memoria::CowBlockID<memoria::UID64>>	{1|e3a0e4b305f6d2eae0ae3d9abcfd0cc2be13e3e0cc5334a24e14ecff9e562c}
+memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT> >	memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>	{1|7845215fe55fe58415425e544caa44107c7baaaf5665598d66963380594bcf}
+memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>	memoria::Map<memoria::UID256, memoria::SnapshotMetadataDT<memoria::CoreApiProfileDT>>	{1|7845215fe55fe58415425e544caa44107c7baaaf5665598d66963380594bcf}
+memoria::Map<memoria::UID256, memoria::UID256>	memoria::Map<memoria::UID256, memoria::UID256>	{1|873f4a8bf4ecfa768a1d993e73981b9602e6e55a79c62cd4a4115b58067964}
+memoria::Map<memoria::UID256, memoria::UID64>	memoria::Map<memoria::UID256, memoria::UID64>	{1|737ecb5f1e903720e04187fa8841970dcd6c692f45adbd30ec82ea1a4aa54d}
+memoria::Map<memoria::Varchar, memoria::Varchar>	memoria::Map<memoria::Varchar, memoria::Varchar>	{1|31f4340badc2bf126fbd520b597001d3ba91bcb59af3b6c2230c6f89967214}
+memoria::Multimap<memoria::BigInt, memoria::UTinyInt>	memoria::Multimap<memoria::BigInt, memoria::UTinyInt>	{1|c642ae7e5553b173a7b0c631f6c4fe9e75e56bc06ff2e0fc1203655d1cd66d}
+memoria::Multimap<memoria::UBigInt, memoria::UBigInt>	memoria::Multimap<memoria::UBigInt, memoria::UBigInt>	{1|6fad734d3eb6c59d3dae7bcb053f0c137feb2d96dc2fd8c4336713a4fa4ad1}
+memoria::Multimap<memoria::UUID, memoria::UTinyInt>	memoria::Multimap<memoria::UUID, memoria::UTinyInt>	{1|8955511186860353b104ba223eb54445d73108442c869e196605708862bfa3}
+memoria::Multimap<memoria::Varchar, memoria::Varchar>	memoria::Multimap<memoria::Varchar, memoria::Varchar>	{1|75fbf355768def514585da14e9c1479f36da729224f128c146ec140ad42a7d}
+memoria::Own<memoria::hermes::ArrayView<memoria::BigInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::BigInt>, 3>	{1|892c0a00363979eaa438b0e0961aa42b8a7d1d766353f9decf90064bd3942e}
+memoria::Own<memoria::hermes::ArrayView<memoria::Double>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::Double>, 3>	{1|e31f856bcbedccfba6f81495bc8f8641af7a46b804dbc325e4f685269cb0ed}
+memoria::Own<memoria::hermes::ArrayView<memoria::Integer>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::Integer>, 3>	{1|2b1f047bd44a41565c7157d36da19483cb38f4707e237c9caeb8388aadf093}
+memoria::Own<memoria::hermes::ArrayView<memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|da2c5b6bb8175513b2940b9790668a1831cff7530a7a58dfc5c8bf55a6bf4c}
+memoria::Own<memoria::hermes::ArrayView<memoria::Real>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::Real>, 3>	{1|1fec81130759d2579157052dd44d32a2b1ebb6542ab99844e5701763e51bad}
+memoria::Own<memoria::hermes::ArrayView<memoria::SmallInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::SmallInt>, 3>	{1|20491f06fad3d6110cb3975e86f2992e0c1c133ccbcbe6e585ffe88b05db54}
+memoria::Own<memoria::hermes::ArrayView<memoria::TinyInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::TinyInt>, 3>	{1|e612bf68c20124dc15e00792440171427d3c75b90ce32fd014f936ea128ce2}
+memoria::Own<memoria::hermes::ArrayView<memoria::UBigInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::UBigInt>, 3>	{1|b77af5b8b72256b92137614f34090e4f86c6cdf12eaf100316f6467dd8647e}
+memoria::Own<memoria::hermes::ArrayView<memoria::UInteger>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::UInteger>, 3>	{1|31fa780659a01a43a045da830d769ab830a288601a8f3eb0d7d528b46b6de4}
+memoria::Own<memoria::hermes::ArrayView<memoria::USmallInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::USmallInt>, 3>	{1|544e8fde854e937d2d50b1c5e3c9d842391e49756c4e2fb4391b34f04d8223}
+memoria::Own<memoria::hermes::ArrayView<memoria::UTinyInt>, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ArrayView<memoria::UTinyInt>, 3>	{1|055a202b8fc320607769a82076a73ebef3eb2f6196f9fe54b57ba094a7f6b4}
+memoria::Own<memoria::hermes::DatatypeView, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::DatatypeView, 3>	{1|1c79576e3e8011eea43b4f58ba3e2881675a8b5d0432f526b3b42c3cd7bc12}
+memoria::Own<memoria::hermes::MapView<memoria::BigInt, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::BigInt, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|0381c3ea54d4baec09399aeb8df9e04719752fa6a4748255804cc6f883896d}
+memoria::Own<memoria::hermes::MapView<memoria::Double, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::Double, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|ec8341adae0d3f5f310c4f0e6c8fed5fbd2b9e887e9a8fffac0b6981ec6260}
+memoria::Own<memoria::hermes::MapView<memoria::Integer, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::Integer, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|7d358324c6e66a047e4382bc1912c08c7bef73b6d9d2efe4ab1352c6850104}
+memoria::Own<memoria::hermes::MapView<memoria::Real, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::Real, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|d6403ac87230ca76cdf50e8f7033463e484c07bd9fa40682898844910d02ce}
+memoria::Own<memoria::hermes::MapView<memoria::UBigInt, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::UBigInt, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|41126a92fe4dbba06f7ef709c5f11bdac655ad4c2c7db05966c37be6be32be}
+memoria::Own<memoria::hermes::MapView<memoria::UTinyInt, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::UTinyInt, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|a4c45c632fbbbf7fd2fe97083052680d7f0000cf6bb72ce65cbf9cdfa95f2b}
+memoria::Own<memoria::hermes::MapView<memoria::Varchar, memoria::Own<memoria::hermes::ObjectView, (memoria::OwningKind)4> >, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::MapView<memoria::Varchar, memoria::Own<memoria::hermes::ObjectView, 4>>, 3>	{1|ff270ea4d8ada7c4edb20af3b6238fcda91ad0e47fef87d6b90449eabc7318}
+memoria::Own<memoria::hermes::ParameterView, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::ParameterView, 3>	{1|bd59e61119b21c375b6725009b42d976a1177c92ca62c232e7b36f4552fab1}
+memoria::Own<memoria::hermes::TypedValueView, (memoria::OwningKind)3>	memoria::Own<memoria::hermes::TypedValueView, 3>	{1|21fd79ba12fb34bbfcb6e88f9b4dfae9c6da1d0aea3e4367f23e1c94ca0d1d}
+memoria::Real	memoria::Real	{1|1ce31038492b0c5272f229e9e9b809d6b6e836abff4a2faf1a6da7c51c9546}
+memoria::Sequence<2ull>	memoria::Sequence<2ull>	{1|b16036918a3bf2ef915dc07e620060a77057b4731230679d0a46d1e3fad698}
+memoria::Sequence<2ul>	memoria::Sequence<2ull>	{1|b16036918a3bf2ef915dc07e620060a77057b4731230679d0a46d1e3fad698}
+memoria::Sequence<4ull>	memoria::Sequence<4ull>	{1|56f185fda0d79a0dc51a152ad2cc67129246989b33a4db3c513716f242223b}
+memoria::Sequence<4ul>	memoria::Sequence<4ull>	{1|56f185fda0d79a0dc51a152ad2cc67129246989b33a4db3c513716f242223b}
+memoria::Set<memoria::FixedArray<16> >	memoria::Set<memoria::FixedArray<16>>	{1|6164ecf959f9fc1e9dd478a487ca9598d47a4d47a0be36b3081aad258d3db5}
+memoria::Set<memoria::UUID>	memoria::Set<memoria::UUID>	{1|aa932c01267493702b3840d0d46dab4122ebef8c950989de52cb5c5ab3d55c}
+memoria::Set<memoria::Varchar>	memoria::Set<memoria::Varchar>	{1|8e7f619c914cee163f9b9b41c0dfc099c711bf327bf1c82941b2afd9adb777}
+memoria::SmallInt	memoria::SmallInt	{1|fb824957552ef670f7da391d219d376a7bb73d702df570e2b7de1cb551d528}
+memoria::TinyInt	memoria::TinyInt	{1|cead7576ae6fbb65233dc708328542cc6b4762c905055125cc85d5faf95c0f}
+memoria::UBigInt	memoria::UBigInt	{1|ed32383898212a4c7b0e6b2e6127557a0b690ec848b59ce21c846d5bc40f86}
+memoria::Uid256	memoria::Uid256	{1|39dc2bafb6e2d6b5054a4389e44467eac68175e1398d4b56082391c8cecc2d}
+memoria::Uid64	memoria::Uid64	{1|a9293f6c4f84d4dd99e52121946d7e67de96f586a90b82047ae3f518d71e1d}
+memoria::UInteger	memoria::UInteger	{1|f697723e3c0831c40f1c66038ac1cdb5354bf6cd5f6c51a945fa2fff3a7f3c}
+memoria::USmallInt	memoria::USmallInt	{1|3b691a773f39eae95d8d6f4bd653c4dfe81a7a405f1a3d1f92279b80a007b8}
+memoria::UTinyInt	memoria::UTinyInt	{1|386feb7f171fd6b712a733960a496e1fcb2660af28ca411fb0927d63b1de13}
+memoria::Varchar	memoria::Varchar	{1|33cd5019929d101ce95726fdcc21baceb29a7ec977ca49ded44a9b5ad63f52}
+memoria::Vector<memoria::UTinyInt>	memoria::Vector<memoria::UTinyInt>	{1|a5b8d2b1b0000196cde8b33f8c9557f938bc5e0188d090afc70d96e401d43d}
+memoria::Vector<memoria::Varchar>	memoria::Vector<memoria::Varchar>	{1|a3b643b30cae0f367f3eb2fed2cc4cdc383af402d62ce3ccd053301ace2cdd}

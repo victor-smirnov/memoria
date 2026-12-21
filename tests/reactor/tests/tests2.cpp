@@ -1,5 +1,6 @@
  
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +20,10 @@
 
 #include <memoria/tests/runner.hpp>
 #include <memoria/tests/arg_helper.hpp>
+
+#include <ranges>
+#include <string>
+#include <vector>
 
 
 
@@ -44,8 +49,11 @@ int main(int argc, char** argv, char** envp)
         ("worker-num", po::value<size_t>(), "Worker's numeric identifier")
         ("workers", po::value<size_t>(), "Number of workers (default is number of cores/2)")
         ("print", "Print available test names")
+        ("suites", po::value<std::string>(),
+            "Comma-separated suite groups to run, by the suite name up to the first '.' (Map, SSRleSeq, SWMRStores...)")
         ("config", po::value<std::string>(), "Path to config file, defaults to tests2.yaml")
         ("output", po::value<std::string>(), "Path to tests' output directory, defaults to tests2.out in the CWD")
+        ("keep-output", "Keep the output files of passed tests (workers remove them)")
         ("coverage",
             po::value<std::string>()->default_value("tiny"),
             "Test coverage type: smoke, tiny, small, medium, large, xlarge"
@@ -98,13 +106,13 @@ int main(int argc, char** argv, char** envp)
                 return 1;
             }
 
-            IPAddress address = parse_ipv4(app().options()["server"].as<std::string>());
+            IPAddress address = value_or_throw(parse_ipv4(app().options()["server"].as<std::string>()));
             uint16_t port = app().options()["port"].as<uint16_t>();
             size_t worker_num = app().options()["worker-num"].as<size_t>();
 
             println("Starting worker {}, server {}, port {}", worker_num, address.to_string(), port);
 
-            boost::filesystem::path output_folder(app().options()["output"].as<std::string>());
+            std::filesystem::path output_folder(app().options()["output"].as<std::string>());
 
             tests::Worker worker(address, port, worker_num, output_folder);
             worker.run();
@@ -121,9 +129,25 @@ int main(int argc, char** argv, char** envp)
                 workers = app().options()["workers"].as<size_t>();
             }
 
-            tests::run_tests2(workers);
+            if (app().options().count("suites") != 0) {
+                std::vector<std::string> groups;
+                std::string list = app().options()["suites"].as<std::string>();
+                for (auto part: std::views::split(list, ',')) {
+                    if (!part.empty()) {
+                        groups.emplace_back(part.begin(), part.end());
+                    }
+                }
+                tests::set_suite_groups(std::move(groups));
+            }
 
-            engine().println("Done...");
+            size_t failed = tests::run_tests2(workers);
+
+            if (failed) {
+                engine().println("Done, {} test(s) failed", failed);
+                return 1;
+            }
+
+            engine().println("Done, all tests passed");
         }
 
         return 0;

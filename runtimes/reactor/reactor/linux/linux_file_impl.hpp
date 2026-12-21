@@ -1,5 +1,5 @@
-
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@
 
 #include <memoria/reactor/reactor.hpp>
 
-#include <boost/filesystem.hpp>
+#include <filesystem>
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -30,47 +30,59 @@ namespace reactor {
 
 class FileImplBase {
 protected:
-    boost::filesystem::path path_;
+    std::filesystem::path path_;
+    int fd_{-1};
 public:
-    FileImplBase (const boost::filesystem::path& file_path): path_(file_path) {}
-    virtual ~FileImplBase() noexcept {}
+    FileImplBase(std::filesystem::path file_path, int fd) noexcept:
+        path_(std::move(file_path)), fd_(fd)
+    {}
 
-    const boost::filesystem::path& path() const {return path_;}
+    // Closes the fd if close() did not.
+    virtual ~FileImplBase() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    const std::filesystem::path& path() const {return path_;}
+
+    bool is_closed() const {return fd_ < 0;}
+
+    [[nodiscard]] Expected<void> close();
+    [[nodiscard]] Expected<uint64_t> size();
 };
 
 
 
-
+// The files are made by a static open() (the create() form of
+// docs/error-model.md): the fallible open(2) first, then a constructor that
+// takes the fd and can't fail.
 class BufferedFileImpl: public FileImplBase, public IBinaryIOStream, public EnableSharedFromThis<BufferedFileImpl> {
-    int fd_{};
-    bool closed_{true};
 public:
-    BufferedFileImpl(boost::filesystem::path file_path, FileFlags flags, FileMode mode = FileMode::IDEFLT);
-    virtual ~BufferedFileImpl() noexcept;
+    BufferedFileImpl(std::filesystem::path file_path, int fd) noexcept:
+        FileImplBase(std::move(file_path), fd)
+    {}
 
+    [[nodiscard]] static Expected<LocalSharedPtr<BufferedFileImpl>> open(std::filesystem::path file_path, FileFlags flags, FileMode mode);
 
-    virtual void close();
+    [[nodiscard]] virtual Expected<void> close() {return FileImplBase::close();}
 
-    virtual bool is_closed() const {return closed_;}
+    virtual bool is_closed() const {return FileImplBase::is_closed();}
 
-    virtual uint64_t size() {
-        return boost::filesystem::file_size(path_);
-    }
+    [[nodiscard]] virtual Expected<uint64_t> seek(uint64_t position);
+    [[nodiscard]] virtual Expected<uint64_t> fpos();
 
-    virtual uint64_t seek(uint64_t position);
-    virtual uint64_t fpos();
+    [[nodiscard]] virtual Expected<size_t> read(uint8_t* buffer, size_t size);
+    [[nodiscard]] virtual Expected<size_t> write(const uint8_t* buffer, size_t size);
 
-    virtual size_t read(uint8_t* buffer, size_t size);
-    virtual size_t write(const uint8_t* buffer, size_t size);
+    [[nodiscard]] virtual Expected<size_t> read(uint8_t* buffer, uint64_t offset, size_t size);
+    [[nodiscard]] virtual Expected<size_t> write(const uint8_t* buffer, uint64_t offset, size_t size);
 
-    virtual size_t read(uint8_t* buffer, uint64_t offset, size_t size);
-    virtual size_t write(const uint8_t* buffer, uint64_t offset, size_t size);
+    [[nodiscard]] virtual Expected<void> fsync();
 
-    virtual void fsync();
+    [[nodiscard]] virtual Expected<void> fdsync();
 
-    virtual void fdsync();
-
-    virtual void flush() {}
+    [[nodiscard]] virtual Expected<void> flush() {return {};}
 
     virtual BinaryInputStream istream()
     {
@@ -87,33 +99,24 @@ public:
 
 
 class DMAFileImpl: public FileImplBase, public EnableSharedFromThis<DMAFileImpl> {
-    int fd_{};
-    bool closed_{true};
 public:
-    DMAFileImpl(boost::filesystem::path file_path, FileFlags flags, FileMode mode = FileMode::IDEFLT);
+    DMAFileImpl(std::filesystem::path file_path, int fd) noexcept:
+        FileImplBase(std::move(file_path), fd)
+    {}
 
-    virtual ~DMAFileImpl() noexcept;
+    [[nodiscard]] static Expected<LocalSharedPtr<DMAFileImpl>> open(std::filesystem::path file_path, FileFlags flags, FileMode mode);
 
     virtual uint64_t alignment() {return 512;}
 
-    virtual void close();
+    [[nodiscard]] virtual Expected<size_t> read(uint8_t* buffer, uint64_t offset, size_t size);
 
-    virtual uint64_t size() {
-        return boost::filesystem::file_size(path_);
-    }
+    [[nodiscard]] virtual Expected<size_t> write(const uint8_t* buffer, uint64_t offset, size_t size);
 
-
-    virtual bool is_closed() const {return closed_;}
-
-    virtual size_t read(uint8_t* buffer, uint64_t offset, size_t size);
-
-    virtual size_t write(const uint8_t* buffer, uint64_t offset, size_t size);
-
-    virtual size_t process_batch(IOBatchBase& batch, bool rise_ex_on_error);
+    [[nodiscard]] virtual Expected<size_t> process_batch(IOBatchBase& batch);
 
 
 private:
-    uint64_t process_single_io(uint8_t* buffer, uint64_t offset, uint64_t size, int command, const char* opname);
+    [[nodiscard]] Expected<size_t> process_single_io(uint8_t* buffer, uint64_t offset, uint64_t size, int command, const char* opname);
 };
 
 

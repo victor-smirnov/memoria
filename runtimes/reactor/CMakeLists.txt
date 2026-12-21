@@ -1,4 +1,5 @@
 # Copyright 2023 Victor Smirnov
+# Copyright 2026 Ralph Montague
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "The reactor runtime is Linux-only (its macOS and Windows implementations were removed)")
+endif()
+
 file(GLOB_RECURSE LIB_HEADERS include/*.hpp)
 
-set_target_properties(ReactorLib PROPERTIES CXX_STANDARD ${MEMORIA_INTERNAL_CXX_STANDARD})
 set_target_properties(ReactorLib PROPERTIES OUTPUT_NAME memoria_reactor)
 
-target_link_libraries(ReactorLib PUBLIC RuntimeApi Boost::program_options Boost::context Boost::fiber)
+target_link_libraries(ReactorLib PUBLIC RuntimeApi FibersLib Boost::program_options)
 target_include_directories(ReactorLib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/${MEMORIA_INCLUDES_INSTALL_DIR}/runtimes/reactor/include>

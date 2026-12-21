@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +20,7 @@
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/strings/format.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 #include <memoria/core/memory/malloc.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
@@ -49,7 +50,7 @@ enum class TestStatus {PASSED, TEST_FAILED, SETUP_FAILED};
 struct TestConfigurator {
     virtual ~TestConfigurator() noexcept {}
     virtual YAML::Node& configuration() = 0;
-    virtual boost::filesystem::path config_base_path() const = 0;
+    virtual std::filesystem::path config_base_path() const = 0;
 };
 
 struct TestContext {
@@ -59,7 +60,7 @@ struct TestContext {
 
     virtual TestConfigurator* configurator() noexcept  = 0;
     virtual std::ostream& out() noexcept               = 0;
-    virtual boost::filesystem::path data_directory() noexcept = 0;
+    virtual std::filesystem::path data_directory() noexcept = 0;
 
     virtual void passed() noexcept                     = 0;
     virtual void failed(TestStatus detail, std::exception_ptr ex, TestState* state) noexcept  = 0;

@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,10 +14,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 #pragma once
 
-#include <memoria/prototypes/bt_ss/btss_factory.hpp>
+#include <memoria/prototypes/bt/bt_factory.hpp>
 #include <memoria/api/allocation_map/allocation_map_api.hpp>
 
 #include <memoria/containers/allocation_map/container/allocation_map_cr_api.hpp>
@@ -26,89 +26,21 @@
 #include <memoria/containers/allocation_map/allocation_map_api_impl.hpp>
 #include <memoria/containers/allocation_map/allocation_map_chunk_impl.hpp>
 
-
 #include <memoria/core/packed/packed.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/datatypes/varchars/varchar_dt.hpp>
 
-namespace memoria {
+namespace memoria::bt::factory {
 
-//template <
-//    typename Profile
-//>
-//struct AllocationMapBTTypesBaseBase: public BTTypes<Profile, BTSingleStream> {
-
-//    using Base = BTTypes<Profile, BTSingleStream>;
-
-//    using CommonContainerPartsList = MergeLists<
-//                typename Base::CommonContainerPartsList,
-//                alcmap::CtrRApiName
-//    >;
-
-//    using RWCommonContainerPartsList = MergeLists<
-//                typename Base::RWCommonContainerPartsList,
-//                alcmap::CtrWApiName
-//    >;
-//};
-
-
-
-//template <
-//    typename Profile,
-//    int32_t Special = 0
-//>
-//struct AllocationMapBTTypesBase: public AllocationMapBTTypesBaseBase<Profile> {
-
-//    using LeafStruct = PkdAllocationMap<PkdAllocationMapTypes>;
-
-//    using StreamDescriptors = TL<
-//            bt::StreamTF<
-//                TL<
-//                    TL<StreamSize>,
-//                    TL<LeafStruct>
-//                >,
-//                alcmap::MapBranchStructTF
-//            >
-//    >;
-//};
-
-
-template <
-    typename Profile
->
-struct BTTypes<Profile, AllocationMap>:
-        public BTTypes<Profile, BTSingleStream>,
-        public ICtrApiTypes<AllocationMap, Profile>
-{
-    using Base = BTTypes<Profile, BTSingleStream>;
-
-    using CommonContainerPartsList = MergeLists<
-                typename Base::CommonContainerPartsList,
-                alcmap::CtrRApiName
-    >;
-
-    using RWCommonContainerPartsList = MergeLists<
-                typename Base::RWCommonContainerPartsList,
-                alcmap::CtrWApiName
-    >;
-
-    using LeafStruct = PkdAllocationMap<PkdAllocationMapTypes>;
-
-    using StreamDescriptors = TL<
-            bt::StreamTF<
-                TL<
-                    TL<StreamSize>,
-                    TL<LeafStruct>
-                >,
-                alcmap::MapBranchStructTF
-            >
-    >;
-};
-
-
-template <typename Profile, typename T>
-class CtrTF<Profile, AllocationMap, T>: public CtrTF<Profile, BTSingleStream, T> {
-};
+template <>
+inline constexpr ContainerSpec ctr_spec<AllocationMap> = SpecBuilder(^^AllocationMap)
+    .stream(^^alcmap::MapBranchStructTF)
+        .group({^^StreamSize})
+        .group({^^PkdAllocationMap<PkdAllocationMapTypes>})
+    .parts({^^alcmap::CtrRApiPart, ^^alcmap::CtrWApiPart, ^^alcmap::LeafLayoutPart})
+    .api(^^alcmap::ReadApi, ^^alcmap::WriteApi)
+    .build();
 
 }
+

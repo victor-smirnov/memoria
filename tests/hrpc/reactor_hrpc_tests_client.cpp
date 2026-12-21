@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +20,7 @@
 #include <memoria/memoria_core.hpp>
 
 #include "hrpc_tests_common.hpp"
+#include "hrpc_test_transport.hpp"
 
 #include <memoria/reactor/hrpc/hrpc.hpp>
 
@@ -28,6 +30,16 @@
 
 #include <catch2/catch_session.hpp>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// The client of the HRPC tests: runs the Catch2 tests over a session to
+// reactor_hrpc_tests_server, over the transport of --transport
+// (hrpc_test_transport.hpp).
+
 using namespace memoria;
 using namespace memoria::reactor;
 
@@ -35,6 +47,15 @@ using namespace memoria::reactor;
 int main(int argc, char** argv, char** envp)
 {
     InitMemoriaCoreExplicit();
+
+    if (auto parsed = parse_test_transport(argc, argv); !parsed) {
+        std::fprintf(stderr, "%s\n", to_string(parsed.error()).c_str());
+        return 2;
+    }
+    if (auto init = init_test_transport(false); !init) {
+        std::fprintf(stderr, "%s\n", describe(init.error()).c_str());
+        return 1;
+    }
 
     return Application::run(
         argc, argv,
@@ -45,32 +66,53 @@ int main(int argc, char** argv, char** envp)
         int result;
 
         in_fiber([&]{
-            println("HRPC Client running Catch2 tests");
+            println("HRPC Client running Catch2 tests over {} on port {}", test_transport().name, test_transport().port);
 
             auto endpoints = memoria::hrpc::st::EndpointRepository::make();
 
-            auto client_cfg = memoria::hrpc::TCPClientSocketConfig::of_host("127.0.0.1");
-            auto session = memoria::reactor::hrpc::open_tcp_session(client_cfg, endpoints);
+            auto session = value_or_terminate(open_test_session(endpoints, test_transport().port));
 
             set_session(session);
             auto dtr = MakeOnScopeExit([]{
                 set_session(SessionPtr{});
             });
 
-            boost::fibers::fiber ff_conn_h([=](){
-                session->handle_messages();
+            fibers::fiber ff_conn_h([=]() -> Expected<void> {
+                LOGOS_TRY_VOID(session->handle_messages());
                 println("Client connection is done");
+                return {};
             });
 
-            const char* argv0[] = {"test", 0};
-            result = Catch::Session().run( 1, argv0 );
+            // MEMORIA_HRPC_CATCH_ARGS: Catch's options and test specs,
+            // separated by spaces (a debugging aid: "-d yes [quic]").
+            std::vector<std::string> catch_args{"test"};
+            if (const char* extra = std::getenv("MEMORIA_HRPC_CATCH_ARGS")) {
+                std::string_view rest(extra);
+                while (!rest.empty()) {
+                    auto space = rest.find(' ');
+                    auto word = rest.substr(0, space);
+                    if (!word.empty()) {
+                        catch_args.emplace_back(word);
+                    }
+                    rest = space == std::string_view::npos ? std::string_view{} : rest.substr(space + 1);
+                }
+            }
+            std::vector<const char*> catch_argv;
+            for (auto& a: catch_args) {
+                catch_argv.push_back(a.c_str());
+            }
+            catch_argv.push_back(nullptr);
+            result = Catch::Session().run(static_cast<int>(catch_args.size()), catch_argv.data());
 
-            session->close();
+            value_or_terminate(session->close());
             println("Session has been closed");
-            ff_conn_h.join();
+            if (auto done = ff_conn_h.join(); !done) {
+                println("Client session failed: {}", done.error());
+                result = 1;
+            }
 
             println("Client is done");
-        }).join();
+        }).join().get();   // a fiber of void: its join() has no error to give
 
         return result;
     });

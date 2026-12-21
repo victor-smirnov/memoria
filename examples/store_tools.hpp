@@ -1,5 +1,6 @@
 
 // Copyright 2021-2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,6 +27,8 @@
 #include <memoria/api/store/swmr_store_api.hpp>
 #include <memoria/api/store/memory_store_api.hpp>
 
+#include <functional>
+
 namespace memoria {
 
 template <typename StoreT>
@@ -36,6 +39,9 @@ struct StoreOperations {
     using WritableSnapshotPtr = typename UnPtr<StoreT>::WritableSnapshotPtr;
 
     using CtrID = ApiProfileCtrID<ProfileT>;
+    // A write transaction's context (docs/write-transactions.md).
+    using TxnCtxT = TxnCtx<ProfileT, WritableSnapshotPtr>;
+    using WriteFn = std::function<void (TxnCtxT&)>;
 
     virtual ~StoreOperations() noexcept = default;
 
@@ -47,10 +53,10 @@ struct StoreOperations {
     virtual void close_store(StoreT store) = 0;
     virtual bool is_store_closed(StoreT store) = 0;
 
-    virtual void commit(WritableSnapshotPtr snp, ConsistencyPoint cp) = 0;
+    // fn in a write transaction, committed with `cp`.
+    virtual void write(StoreT store, ConsistencyPoint cp, const WriteFn& fn) = 0;
     virtual void flush(StoreT store) = 0;
 
-    virtual WritableSnapshotPtr begin_writable(StoreT store) = 0;
     virtual ReadOnlySnapshotPtr open_read_only(StoreT store) = 0;
 
     virtual void set_remove_existing_file(bool do_it) = 0;
@@ -119,8 +125,8 @@ public:
     {
         StoreT store = store_ops_->create_store();
 
-        CheckResultConsumerFn callback = [](CheckSeverity svr, const hermes::HermesCtr& doc){
-            std::cout << doc.to_pretty_string() << std::endl;
+        CheckResultConsumerFn callback = [](CheckSeverity svr, const U8String& msg){
+            std::cout << msg << std::endl;
             if (svr == CheckSeverity::ERROR) {
                 MEMORIA_MAKE_GENERIC_ERROR("Container check error").do_throw();
             }
@@ -134,10 +140,9 @@ public:
 
         {
             ctr_id_ = store_ops_->ctr_id();
-            auto snp = store_ops_->begin_writable(store);
-            auto ctr = create(snp, CtrType(), ctr_id_);
-
-            store_ops_->commit(snp, consistency_point_);
+            store_ops_->write(store, consistency_point_, [&](auto& snp) {
+                create(snp, CtrType(), ctr_id_);
+            });
 
             if (check_epocs_) {
                 store->check(callback);
@@ -151,27 +156,25 @@ public:
 
             for (CtrSizeT entry = 0; entry < entries_;)
             {
-                auto snp = store_ops_->begin_writable(store);
-                auto ctr = find<CtrType>(snp, ctr_id_);
+                store_ops_->write(store, consistency_point_, [&](auto& snp) {
+                    auto ctr = find<CtrType>(snp, ctr_id_);
 
-                CtrSizeT batch_size = batch_size_ <= entries_ ? batch_size_ : entries_;
+                    CtrSizeT batch_size = batch_size_ <= entries_ ? batch_size_ : entries_;
 
-                for (CtrSizeT bb = 0; bb < batch_size; bb++, entry++)
-                {
-                    U8String str = format_u8("Cool String ABCDEFGH :: {}", getBIRandomG());
-                    ctr->upsert(str);
+                    for (CtrSizeT bb = 0; bb < batch_size; bb++, entry++)
+                    {
+                        U8String str = format_u8("Cool String ABCDEFGH :: {}", getBIRandomG());
+                        ctr->upsert(str);
 
-                    if (read_back_ && !ctr->contains(str)) {
-                        MEMORIA_MAKE_GENERIC_ERROR("Can't find key {} in the container", str).do_throw();
+                        if (read_back_ && !ctr->contains(str)) {
+                            MEMORIA_MAKE_GENERIC_ERROR("Can't find key {} in the container", str).do_throw();
+                        }
+
+                        data_.push_back(str);
+
+                        ticker.tick();
                     }
-
-                    data_.push_back(str);
-
-                    ticker.tick();
-                }
-
-                //snp->set_transient(false);
-                store_ops_->commit(snp, consistency_point_);
+                });
                 epoc_commits++;
 
                 if (ticker.is_threshold())
@@ -267,16 +270,15 @@ public:
         return false;
     }
 
-    virtual void commit(WritableSnapshotPtr snp, ConsistencyPoint cp) {
-        snp->commit(cp);
+    virtual void write(StoreT store, ConsistencyPoint cp, const typename Base::WriteFn& fn) {
+        value_or_throw(store->write([&](auto& ctx) {
+            ctx.set_consistency_point(cp);
+            fn(ctx);
+        }));
     }
 
     virtual void flush(StoreT store) {
         store->flush();
-    }
-
-    virtual WritableSnapshotPtr begin_writable(StoreT store) {
-        return store->begin();
     }
 
     virtual ReadOnlySnapshotPtr open_read_only(StoreT store) {
@@ -303,10 +305,10 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
-        if (!boost::filesystem::exists(file_name_.data())) {
+        if (!std::filesystem::exists(file_name_.data())) {
             return create_lite_swmr_store(file_name_, store_size_);
         }
         else {
@@ -339,7 +341,7 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
         return create_swmr_store(file_name_, store_size_);
@@ -370,7 +372,7 @@ public:
     virtual StoreT create_store()
     {
         if (remove_existing_) {
-            boost::filesystem::remove(file_name_.data());
+            std::filesystem::remove(file_name_.data());
         }
 
         return create_lmdb_store(file_name_, store_size_);
@@ -428,20 +430,19 @@ public:
         store->store(file_name_);
     }
 
-    virtual void commit(WritableSnapshotPtr snp, ConsistencyPoint cp)
+    // The committed snapshot becomes the master; its parent is dropped.
+    virtual void write(StoreT store, ConsistencyPoint, const WriteFn& fn)
     {
-        snp->commit(cp);
-        snp->set_as_master();
+        auto id = value_or_throw(store->write([&](auto& ctx) {
+            ctx.set_as_master();
+            fn(ctx);
+            return ctx.snapshot_id();
+        }));
 
-        auto parent = snp->parent();
+        auto parent = store->find(id)->parent();
         if (parent->has_parent()) {
             parent->drop();
         }
-    }
-
-    virtual WritableSnapshotPtr begin_writable(StoreT store) {
-        auto snp = store->master()->branch();
-        return snp;
     }
 
     virtual ReadOnlySnapshotPtr open_read_only(StoreT store) {

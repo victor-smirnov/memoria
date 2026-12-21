@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -28,7 +30,7 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/static_array.hpp>
 #include <memoria/core/tools/optional.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/packed/tools/packed_allocator_types.hpp>
 
@@ -73,7 +75,7 @@ private:
     KeysExtData keys_ext_data_;
     ValuesExtData values_ext_data_;
 
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
 
     KeysSO keys_;
     ValuesSO values_;
@@ -87,7 +89,7 @@ public:
         data_(), keys_(), values_()
     {}
 
-    PackedMapSO(PkdStruct* data) noexcept:
+    PackedMapSO(PkdRef<PkdStruct> data) noexcept:
         data_(data),
         keys_(&keys_ext_data_, data->keys()),
         values_(&values_ext_data_, data->values())
@@ -106,18 +108,18 @@ public:
     }
 
 
-    void setup(PkdStruct* data) noexcept
+    void setup(PkdRef<PkdStruct> data) noexcept
     {
         data_ = data;
         refresh_so();
     }
 
     operator bool() const noexcept {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
-    const PkdStruct* data() const noexcept {return data_;}
-    PkdStruct* data() noexcept {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     void generateDataEvents(IBlockDataEventHandler* handler) const
     {
@@ -131,22 +133,22 @@ public:
         handler->endStruct();
     }
 
-    void check() const
+    Expected<void> check() const
     {
-        keys_.check();
-        values_.check();
+        LOGOS_TRY_VOID(keys_.check());
+        LOGOS_TRY_VOID(values_.check());
 
         auto keys_size = keys_.size();
         auto values_size = values_.size();
 
         if (keys_size != values_size)
         {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "PackedMap: keys size != values size: {} {}",
-                keys_size,
-                values_size
-            ).do_throw();
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedMap: keys size {} != values size {}", keys_size, values_size
+            );
         }
+
+        return {};
     }
 
     size_t size() const {
@@ -325,8 +327,8 @@ public:
 
 private:
     void refresh_so() noexcept {
-        keys_.setup(data_->keys());
-        values_.setup(data_->values());
+        keys_.setup(data_.template child<typename PkdStruct::KeysPkdStruct>(PkdStruct::KEYS));
+        values_.setup(data_.template child<typename PkdStruct::ValuesPkdStruct>(PkdStruct::VALUES));
     }
 };
 

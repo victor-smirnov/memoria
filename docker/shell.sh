@@ -1,10 +1,8 @@
 #!/bin/bash
-
+# Starts a shell in memoria-dev with the source tree mounted at /memoria.
+# Configure and build inside it with: cmake --preset debug && cmake --build --preset debug
 set -e
-parentdir="$(dirname $(pwd))"
-docker run \
-    --mount type=bind,source=${parentdir},target=/sources \
-    -v memoria-base-ubuntu:/build \
-    -v vcpkh-cache:/root/.cache/vcpkg \
-    -v vcpkg-repo:/vcpkg \
-    -it memoria-build:latest /bin/bash
+srcdir="$(cd "$(dirname "$0")/.." && pwd)"
+docker run --rm -it \
+    --mount type=bind,source="${srcdir}",target=/memoria \
+    memoria-dev:latest /bin/bash

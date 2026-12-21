@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +17,13 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/tools/cow.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <algorithm>
+#include <filesystem>
 
 #include <fstream>
 #include <limits>
@@ -28,7 +31,32 @@
 
 namespace memoria {
 
-struct InputStreamHandler {
+// A stream remembers its first failure instead of throwing, as std::iostream
+// does: after it, reads give zeros and writes do nothing. take_status() hands
+// the failure over; check it where a sequence of reads or writes ends, and
+// before acting on what was read.
+class StreamStatus {
+    Error error_;
+public:
+    bool failed() const noexcept { return !error_.empty(); }
+
+    // The first failure, moved out (the stream is good again), or success.
+    Expected<void> take_status() noexcept {
+        if (error_.empty()) {
+            return {};
+        }
+        return std::unexpected(std::move(error_));
+    }
+
+    // Records a failure; a stream that has failed keeps its first one.
+    void fail(Error&& error) noexcept {
+        if (error_.empty()) {
+            error_ = std::move(error);
+        }
+    }
+};
+
+struct InputStreamHandler: StreamStatus {
 
     virtual int32_t available()                             = 0;
     virtual void close()                                = 0;
@@ -65,11 +93,9 @@ struct InputStreamHandler {
             int32_t r = read(mem, ptr, size);
             if (r < 0) {
                 if (size != size0) {
-                    MMA_THROW(Exception()) << WhatCInfo("End Of File");
+                    fail(make_error(ErrorCode::END_OF_FILE, "end of stream after {} of {} bytes", size0 - size, size0));
                 }
-                else {
-                    return false;
-                }
+                return false;
             }
             else {
                 size -= r;
@@ -82,7 +108,7 @@ struct InputStreamHandler {
 
 
 
-struct OutputStreamHandler {
+struct OutputStreamHandler: StreamStatus {
 
     virtual int32_t bufferSize() = 0;
     virtual void flush() = 0;
@@ -106,18 +132,24 @@ struct OutputStreamHandler {
 
 class FileOutputStreamHandler: public OutputStreamHandler {
 public:
-    static std::unique_ptr<FileOutputStreamHandler> create(const char* file);
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileOutputStreamHandler>> create(const char* file);
     
-    static std::unique_ptr<FileOutputStreamHandler> create_buffered(const boost::filesystem::path& file);
+    // The reactor's buffered file (ReactorLib), for a fiber of a reactor.
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileOutputStreamHandler>> create_buffered(const std::filesystem::path& file);
 
     virtual ~FileOutputStreamHandler() noexcept {}
 };
 
 class FileInputStreamHandler: public InputStreamHandler {
 public:
-    static std::unique_ptr<FileInputStreamHandler> create(const char* file);
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileInputStreamHandler>> create(const char* file);
     
-    static std::unique_ptr<FileInputStreamHandler> create_buffered(const boost::filesystem::path& file);
+    // The reactor's buffered file (ReactorLib), for a fiber of a reactor.
+    // ErrorCode::IO when the file can't be opened.
+    static Expected<std::unique_ptr<FileInputStreamHandler>> create_buffered(const std::filesystem::path& file);
     
     virtual ~FileInputStreamHandler() noexcept {}
 };
@@ -180,29 +212,52 @@ inline InputStreamHandler& operator>>(InputStreamHandler& in, double& value) {
     return in;
 }
 
+namespace detail {
+
+// A string's bytes, the size read before them from the stream: grown by
+// what was read, not by the size (M-R18: a damaged size zero-filled up to
+// 2^63 bytes before the short read was seen; a negative one threw; one past
+// 2^31 was truncated by read()).
+inline void read_sized_string(InputStreamHandler& in, std::string& out)
+{
+    out.clear();
+    const int64_t size = in.readInt64();
+    if (in.failed()) {
+        return;
+    }
+    if (size < 0) {
+        in.fail(make_error(ErrorCode::CORRUPT_DATA, "a string of {} bytes in the stream", size));
+        return;
+    }
+    constexpr int64_t Chunk = 1 << 20;
+    for (int64_t done = 0; done < size; ) {
+        const int64_t n = std::min(Chunk, size - done);
+        out.resize(size_t(done + n));
+        if (!in.read(out.data() + done, int32_t(n))) {
+            if (!in.failed()) {
+                in.fail(make_error(ErrorCode::END_OF_FILE, "end of stream in a string of {} bytes", size));
+            }
+            out.clear();
+            return;
+        }
+        done += n;
+    }
+}
+
+}
+
 inline InputStreamHandler& operator>>(InputStreamHandler& in, U8String& value)
 {
-    int64_t size = in.readInt64();
-
-    value.to_std_string().clear();
-    value.to_std_string().insert(0, size, 0);
-
-    in.read(&value[0], size);
-
+    detail::read_sized_string(in, value.to_std_string());
     return in;
 }
 
 
 inline InputStreamHandler& operator>>(InputStreamHandler& in, U16String& value)
 {
-    int64_t size = in.readInt64();
-
-    U8String u8_value(size, ' ');
-
-    in.read(u8_value.data(), size);
-
+    U8String u8_value;
+    detail::read_sized_string(in, u8_value.to_std_string());
     value = u8_value.to_u16();
-
     return in;
 }
 

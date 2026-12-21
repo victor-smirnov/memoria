@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +23,7 @@
 #include <memoria/core/memory/malloc.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
 
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <string>
 #include <sstream>
@@ -74,7 +75,8 @@ struct TypeNameFactory
             return U8String(std::string(buf.get()));
         }
         else {
-            MMA_THROW(RuntimeException()) << format_ex("Demaingling failed for type {}", cname());
+            // Not a name the demangler knows: the mangled name is still a name.
+            return U8String(std::string(cname()));
         }
     }
 
@@ -95,7 +97,7 @@ static inline U8String demangle(const char* name)
         return U8String(std::string(buf.get()));
     }
     else {
-        MEMORIA_MAKE_GENERIC_ERROR("Demaingling failed for type {}", name).do_throw();
+        return U8String(std::string(name));
     }
 }
 

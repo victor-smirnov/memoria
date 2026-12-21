@@ -1,0 +1,18 @@
+# pgtemp_fns_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R9).
+58    # a function's dependents by RID: the permanent ones before the temporary (no creation order across the two) - D
+59    # a function's dependents by RID: the permanent ones before the temporary - D
+62    # CREATE AGGREGATE: user aggregates are not in the engine - D
+63    # the aggregate refused before - D
+74    # a function's dependents by RID: the permanent ones before the temporary - D
+75    # a function's dependents by RID: the permanent ones before the temporary - D
+91    # ROLLBACK TO a savepoint after a temporary object's change refused (the session's store has no savepoints, SS) - D
+92    # the transaction aborted by the refused rollback - D
+93    # the transaction aborted by the refused rollback - D
+94    # the transaction aborted by the refused rollback - D
+96    # DISCARD TEMP drops the session's temporary schema (PostgreSQL keeps it): pg_temp.f() is 3F000 then - D
+100   # a pg_temp_N of no live session: the engine sees no other session's temporary schemas, so says "of other sessions" - D
+101   # no pg_toast schema - D
+104   # CREATE OPERATOR: user operators are not in the engine - D
+105   # user operators are not in the engine - D
+106   # user operators are not in the engine - D
+107   # user operators are not in the engine - D

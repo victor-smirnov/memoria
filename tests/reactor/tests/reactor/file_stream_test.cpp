@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -57,7 +58,7 @@ auto file_stream_test = register_test_in_suite<FnTest<FileStreamTestState>>("Rea
 	auto wd = state.working_directory_;
     wd.append("file.bin");
 
-    File file = open_buffered_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE);
+    File file = assert_ok(open_buffered_file(wd, FileFlags::RDWR | FileFlags::CREATE | FileFlags::TRUNCATE));
 
     auto ostream = file.ostream();
     auto istream = file.istream();
@@ -77,14 +78,14 @@ auto file_stream_test = register_test_in_suite<FnTest<FileStreamTestState>>("Rea
             buffer.get()[c] = stream_state++;
         }
 
-        size_t written = ostream.write(buffer.get(), write_size);
+        size_t written = assert_ok(ostream.write(buffer.get(), write_size));
 		total_written += written;
     }
 
 	assert_equals(total_written, total_write_requested);
 
-    assert_equals(total_written, file.fpos());
-    assert_equals(0, file.seek(0));
+    assert_equals(total_written, assert_ok(file.fpos()));
+    assert_equals(0, assert_ok(file.seek(0)));
 
     uint64_t total_read{};
     stream_state = 0;
@@ -92,7 +93,7 @@ auto file_stream_test = register_test_in_suite<FnTest<FileStreamTestState>>("Rea
     while (total_read < total_written)
     {
         size_t read_size = getRandomG(state.buffer_size - 1) + 1;
-        size_t read = istream.read(buffer.get(), read_size);
+        size_t read = assert_ok(istream.read(buffer.get(), read_size));
 
         if (read == 0) {
             break;
@@ -108,9 +109,9 @@ auto file_stream_test = register_test_in_suite<FnTest<FileStreamTestState>>("Rea
     }
 
     assert_equals(total_written, total_read, "Check read size");
-    assert_equals(total_read, file.fpos(), "Check file position after read");
+    assert_equals(total_read, assert_ok(file.fpos()), "Check file position after read");
 
-    file.close();
+    assert_ok(file.close());
 });
 
 

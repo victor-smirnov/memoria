@@ -1,0 +1,10 @@
+# plpgsql_transaction.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F6;
+# pl/plpgsql/src/sql/plpgsql_transaction.sql as it is).
+79    # SET STORAGE: not in the engine
+84    # deferrable unique constraints: not in the engine
+85    # deferrable unique constraints: not in the engine
+88    # a FOR loop's rows are made before its body (F6): the error at the loop, not at COMMIT
+92    # a FOR loop's rows are made before its body (F6): the error at the loop, not at COMMIT
+94    # transaction isolation levels: one level here
+112   # transaction isolation levels: one level here
+116   # deferrable unique constraints: not in the engine

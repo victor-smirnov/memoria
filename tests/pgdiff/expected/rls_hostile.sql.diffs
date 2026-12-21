@@ -1,0 +1,7 @@
+# rls_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R11).
+45     # a function in HAVING called over the groups in the key's order (PostgreSQL's hashed groups in theirs); the same visible rows
+46     # a function in an EXISTS subquery called once a visible row (PostgreSQL's once a pair of the join); no hidden row
+47     # a function in a LEFT JOIN's ON called on the matched visible rows only (PostgreSQL's on each visible row); no hidden row
+58     # TABLESAMPLE (out of the plan's scope)
+110    # a cursor's rows after SET ROLE: current_user in a policy is the opening role's (PostgreSQL's evaluates it at each FETCH)
+188    # no regrole[] type

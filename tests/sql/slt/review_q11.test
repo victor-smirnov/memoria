@@ -1,0 +1,153 @@
+# Review Q-R11 (docs/sql-ctr-review.md): window functions, recursive CTEs.
+# Values checked against PostgreSQL 18.
+hash-threshold 1000
+
+# array_agg over a window: its value per row, not a view into the state.
+query T
+select array_agg(x) over ()::text from (values (1),(2)) s(x)
+----
+{1,2}
+{1,2}
+
+query IT
+select x, (array_agg(x) over (order by x))::text from (values (3),(1),(2)) s(x) order by x
+----
+1
+{1}
+2
+{1,2}
+3
+{1,2,3}
+
+query IT
+select x, (array_agg(x) over (partition by x % 2 order by x))::text from generate_series(1, 5) x order by x
+----
+1
+{1}
+2
+{2}
+3
+{1,3}
+4
+{2,4}
+5
+{1,3,5}
+
+# H-R6: string_agg is a window function too (PostgreSQL's).
+query T
+select string_agg(x::text, ',') over (order by x) from (values (1), (2)) s(x)
+----
+1
+1,2
+
+# A recursive CTE's column list: longer than its columns, refused; shorter,
+# it names the first.
+statement error
+with recursive r(a, b, c, d) as (select 1 union all select a+1 from r where a < 3) select * from r
+
+statement error
+with recursive r(a, b) as (select 1 union all select a+1 from r where a < 3) select * from r
+
+query II
+with recursive r(a) as (select 1, 2 union all select a+1, 3 from r where a < 3) select * from r order by a
+----
+1
+2
+2
+3
+3
+3
+
+# The recursive term's types must be the anchor's (42804), not cast back.
+statement error
+with recursive r(s) as (select 'ab'::varchar(2) union all select s || 'c' from r where length(s) < 4) select count(*) from r
+
+statement error
+with recursive r(n) as (select 1 union all select n + 0.4 from r where n < 3) select count(*) from r
+
+statement error
+with recursive r(n) as (select 1 union all select n+1.5 from r where n < 3) select * from r
+
+query I
+with recursive r(n) as (select 1::int8 union all select (n+1)::int4 from r where n < 3) select sum(n) from r
+----
+6
+
+# ntile's count is the partition's first row's.
+query II
+select x, ntile(x) over (order by x) from generate_series(1, 8) x order by x
+----
+1
+1
+2
+1
+3
+1
+4
+1
+5
+1
+6
+1
+7
+1
+8
+1
+
+query II
+select x, ntile(case when x = 1 then 2 else 0 end) over (order by x) from generate_series(1, 4) x order by x
+----
+1
+1
+2
+1
+3
+2
+4
+2
+
+# RANGE frames over infinities: PostgreSQL's in_range_float8_float8.
+query I
+select count(*) over (order by x range between 'Infinity' preceding and current row) from (values (1.0::float8),('-Infinity'),('Infinity')) s(x) order by x
+----
+1
+2
+3
+
+query I
+select count(*) over (order by x range between 'Infinity' following and 'Infinity' following) from (values (1.0::float8),('-Infinity'),('Infinity')) s(x) order by x
+----
+3
+1
+1
+
+statement error
+select count(*) over (order by x range between 'NaN' preceding and current row) from (values (1.0::float8)) s(x)
+
+# A numeric offset past the range: every row on its side, not 22003.
+query I
+select count(*) over (order by x range between 99999999999999999999999999999999999999 preceding and current row) from (values (1::numeric),(-99999999999999999999999999999999999999)) s(x) order by x
+----
+1
+1
+
+statement error
+select count(*) over (groups between 1 preceding and current row) from (values (1)) s(x)
+
+# No variance is 0, of no scale.
+query TTT
+select stddev(x)::text, var_pop(x)::text, var_samp(x)::text from (values (7),(7)) s(x)
+----
+0
+0
+0
+
+# An integer of another width in the recursive term is cast back, checked
+# (PostgreSQL refuses it; past the anchor's type it is 22003).
+query I
+with recursive r(n) as (select 1 union all select (n + 1)::int8 from r where n < 3) select sum(n) from r
+----
+6
+
+statement error
+with recursive r(n) as (select 1 union all select n::int8 * 3000000000 from r where n < 2) select * from r

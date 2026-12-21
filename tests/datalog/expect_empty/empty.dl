@@ -1,0 +1,6 @@
+// A tuple whose text is empty (M-R20, M-R13's open item): --expect compares
+// it as an empty line.
+.decl s(x: symbol)
+.output s
+s("").
+s("a").

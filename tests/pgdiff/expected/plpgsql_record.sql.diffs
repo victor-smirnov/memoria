@@ -1,0 +1,90 @@
+# plpgsql_record.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_record.sql as it is).
+9     # differs: select retc(42);
+11    # differs: select retc(42);
+15    # differs: select retc(42);
+17    # differs: select retc(42);
+19    # differs: select retc(42);
+23    # composite types and domains: not in the engine
+24    # composite types and domains: not in the engine
+25    # composite types and domains: not in the engine
+26    # composite types and domains: not in the engine
+27    # composite types and domains: not in the engine
+28    # composite types and domains: not in the engine
+29    # composite types and domains: not in the engine
+30    # composite types and domains: not in the engine
+31    # composite types and domains: not in the engine
+32    # composite types and domains: not in the engine
+33    # composite types and domains: not in the engine
+34    # composite types and domains: not in the engine
+37    # differs: select getq1(row(1,2));
+46    # composite types and domains: not in the engine
+47    # differs: do $$
+76    # composite types and domains: not in the engine
+78    # composite types and domains: not in the engine
+82    # differs: select getf2(row(1,2));
+84    # composite types and domains: not in the engine
+89    # differs: select returnssetofholes();
+91    # differs: select returnssetofholes();
+102   # composite types and domains: not in the engine
+104   # composite types and domains: not in the engine
+107   # composite types and domains: not in the engine
+112   # composite types and domains: not in the engine
+117   # composite types and domains: not in the engine
+125   # debug_discard_caches: not a setting here
+127   # composite types and domains: not in the engine
+129   # debug_discard_caches: not a setting here
+137   # differs: do $$
+140   # differs: do $$
+143   # differs: do $$
+153   # composite types and domains: not in the engine
+157   # composite types and domains: not in the engine
+162   # system columns in triggers: not in the engine
+163   # differs: table mutable;
+164   # debug_discard_caches: not a setting here
+167   # composite types and domains: not in the engine
+168   # differs: do $$
+169   # differs: do $$
+170   # composite types and domains: not in the engine
+171   # composite types and domains: not in the engine
+174   # composite types and domains: not in the engine
+175   # composite types and domains: not in the engine
+178   # composite types and domains: not in the engine
+179   # composite types and domains: not in the engine
+180   # composite types and domains: not in the engine
+181   # composite types and domains: not in the engine
+183   # debug_discard_caches: not a setting here
+187   # system columns in triggers: not in the engine
+188   # composite types and domains: not in the engine
+189   # differs: drop table sysparam, sysparam_old;
+194   # differs: DO $$
+197   # differs: DO $$
+201   # differs: table mutable;
+204   # differs: table mutable;
+205   # composite types and domains: not in the engine
+206   # composite types and domains: not in the engine
+207   # differs: select read_ordered_int8s(row(1, 2));
+208   # composite types and domains: not in the engine
+209   # composite types and domains: not in the engine
+210   # differs: select build_ordered_int8s(1,2);
+211   # composite types and domains: not in the engine
+212   # composite types and domains: not in the engine
+213   # differs: select build_ordered_int8s_2(1,2);
+214   # composite types and domains: not in the engine
+215   # composite types and domains: not in the engine
+216   # differs: select build_ordered_int8s_3(1,2);
+217   # composite types and domains: not in the engine
+218   # composite types and domains: not in the engine
+219   # differs: select build_ordered_int8s_4(1,2);
+220   # composite types and domains: not in the engine
+221   # composite types and domains: not in the engine
+222   # differs: select build_ordered_int8s_a(1,2);
+223   # composite types and domains: not in the engine
+224   # composite types and domains: not in the engine
+225   # composite types and domains: not in the engine
+226   # composite types and domains: not in the engine
+228   # composite types and domains: not in the engine
+233   # composite types and domains: not in the engine
+234   # composite types and domains: not in the engine
+235   # composite types and domains: not in the engine
+239   # \c: the database's name

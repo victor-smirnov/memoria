@@ -1,0 +1,4 @@
+# plpgsql_cache.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_cache.sql as it is).
+5     # a statement is bound again when a variable's type changes (PostgreSQL fails)
+10    # a statement is bound again when a variable's type changes (PostgreSQL fails)

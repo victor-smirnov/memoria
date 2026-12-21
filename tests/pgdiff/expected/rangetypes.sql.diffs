@@ -1,0 +1,33 @@
+# rangetypes.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G14;
+# src/test/regress/sql/rangetypes.sql as it is).
+172   # a GiST / SP-GiST index: out of scope (separate work) - D
+227   # the GiST / SP-GiST index was refused, so its DROP fails - D
+228   # a GiST / SP-GiST index: out of scope (separate work) - D
+250   # a GiST / SP-GiST index: out of scope (separate work) - D
+286   # the GiST / SP-GiST index was refused, so its DROP fails - D
+287   # a GiST / SP-GiST index: out of scope (separate work) - D
+299   # EXPLAIN's plan text is the engine's own - D
+309   # a GiST / SP-GiST index: out of scope (separate work) - D
+310   # EXPLAIN's plan text is the engine's own - D
+314   # EXCLUDE USING gist: out of scope (needs GiST) - D
+315   # the EXCLUDE table was refused (314) - D
+316   # the EXCLUDE table was refused (314) - D
+317   # the EXCLUDE table was refused (314) - D
+318   # the EXCLUDE table was refused (314) - D
+319   # the EXCLUDE table was refused (314) - D
+322   # timestamptz is shown in UTC (the test sets the time zone to -08; the engine has no zone output) - D
+389   # ALTER TYPE ... ADD ATTRIBUTE is not supported (G3c composites are made whole) - D
+408   # EXPLAIN's plan text is the engine's own - D
+409   # EXPLAIN's plan text is the engine's own - D
+410   # EXPLAIN's plan text is the engine's own - D
+411   # EXPLAIN's plan text is the engine's own - D
+412   # EXPLAIN's plan text is the engine's own - D
+413   # EXPLAIN's plan text is the engine's own - D
+414   # EXPLAIN's plan text is the engine's own - D
+415   # EXPLAIN's plan text is the engine's own - D
+416   # EXPLAIN's plan text is the engine's own - D
+417   # EXPLAIN's plan text is the engine's own - D
+418   # EXPLAIN's plan text is the engine's own - D
+419   # EXPLAIN's plan text is the engine's own - D
+420   # EXPLAIN's plan text is the engine's own - D
+424   # EXPLAIN's plan text is the engine's own - D

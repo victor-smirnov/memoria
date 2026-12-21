@@ -1,0 +1,343 @@
+# Schemas (docs/sql-tables-design.md, T7, T-c3): CREATE and DROP SCHEMA,
+# qualified names, the search path. The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+query T nosort
+SHOW search_path
+----
+"$user", public
+
+statement ok
+CREATE SCHEMA s1
+
+statement error
+CREATE SCHEMA s1
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s1
+
+statement error
+CREATE SCHEMA pg_mine
+
+statement ok
+CREATE TABLE s1.t(a integer PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO s1.t VALUES (1, 'one'), (2, 'two')
+
+# not on the search path
+statement error
+SELECT * FROM t
+
+query IT rowsort
+SELECT a, b FROM s1.t
+----
+1
+one
+2
+two
+
+# the same name in another schema
+statement ok
+CREATE TABLE t(a integer, c text)
+
+statement ok
+INSERT INTO t VALUES (10, 'ten')
+
+query IT rowsort
+SELECT a, c FROM t
+----
+10
+ten
+
+query IT rowsort
+SELECT a, c FROM public.t
+----
+10
+ten
+
+# three-part names, and two relations of one name in one FROM
+query IT rowsort
+SELECT s1.t.a, s1.t.b FROM s1.t WHERE s1.t.a = 2
+----
+2
+two
+
+query IIT rowsort
+SELECT x.a, public.t.a, x.b FROM s1.t x, public.t
+----
+1
+10
+one
+2
+10
+two
+
+query I rowsort
+SELECT s1.t.a FROM s1.t JOIN public.t ON public.t.a > s1.t.a
+----
+1
+2
+
+query IT rowsort
+SELECT s1.t.* FROM s1.t
+----
+1
+one
+2
+two
+
+statement error
+SELECT s2.t.a FROM s1.t
+
+# DML on qualified names
+statement ok
+UPDATE s1.t SET b = 'uno' WHERE a = 1
+
+statement ok
+DELETE FROM s1.t WHERE s1.t.a = 2
+
+statement error
+INSERT INTO s1.t VALUES (1, 'again')
+
+statement ok
+INSERT INTO s1.t VALUES (3, 'three') RETURNING a
+
+query IT rowsort
+SELECT a, b FROM s1.t
+----
+1
+uno
+3
+three
+
+# the search path
+statement ok
+SET search_path TO s1, public
+
+query T nosort
+SHOW search_path
+----
+s1, public
+
+query IT rowsort
+SELECT a, b FROM t
+----
+1
+uno
+3
+three
+
+statement ok
+CREATE TABLE u(x integer)
+
+statement ok
+INSERT INTO u VALUES (7)
+
+query I rowsort
+SELECT x FROM s1.u
+----
+7
+
+statement error
+SELECT x FROM public.u
+
+statement ok
+SET search_path = public
+
+query IT rowsort
+SELECT a, c FROM t
+----
+10
+ten
+
+statement error
+SELECT x FROM u
+
+statement ok
+SET search_path TO DEFAULT
+
+query T nosort
+SHOW search_path
+----
+"$user", public
+
+# a path of no schema that exists: nothing to create in
+statement ok
+SET search_path TO nosuch
+
+statement error
+CREATE TABLE w(a integer)
+
+statement ok
+CREATE TABLE public.w(a integer)
+
+statement ok
+RESET search_path
+
+query I rowsort
+SELECT count(*) FROM w
+----
+0
+
+# SET is undone by ROLLBACK
+statement ok
+BEGIN
+
+statement ok
+SET search_path TO s1
+
+query IT rowsort
+SELECT a, b FROM t WHERE a = 1
+----
+1
+uno
+
+statement ok
+ROLLBACK
+
+query T nosort
+SHOW search_path
+----
+"$user", public
+
+# indexes and views in schemas
+statement ok
+CREATE INDEX t_b ON s1.t(b)
+
+statement ok
+CREATE INDEX t_b ON t(c)
+
+statement ok
+CREATE VIEW s1.v AS SELECT a, b FROM s1.t WHERE a > 1
+
+query IT rowsort
+SELECT a, b FROM s1.v
+----
+3
+three
+
+statement ok
+CREATE VIEW pv AS SELECT a FROM t
+
+# a view reads what its names named when it was made
+statement ok
+SET search_path TO s1, public
+
+query I rowsort
+SELECT a FROM public.pv
+----
+10
+
+query I rowsort
+SELECT a FROM pv
+----
+10
+
+statement ok
+RESET search_path
+
+statement ok
+DROP INDEX s1.t_b
+
+statement ok
+DROP INDEX t_b
+
+statement error
+DROP INDEX t_b
+
+statement ok
+ALTER TABLE s1.t RENAME TO t2
+
+query IT rowsort
+SELECT a, b FROM s1.v
+----
+3
+three
+
+statement error
+SELECT * FROM s1.t
+
+# DROP SCHEMA: RESTRICT, CASCADE (a view elsewhere that reads its relations too)
+statement ok
+CREATE VIEW pv2 AS SELECT b FROM s1.t2
+
+statement error
+DROP SCHEMA s1
+
+statement error
+DROP SCHEMA s1 RESTRICT
+
+statement error
+DROP SCHEMA nosuch
+
+statement ok
+DROP SCHEMA IF EXISTS nosuch
+
+statement ok
+DROP SCHEMA s1 CASCADE
+
+statement error
+SELECT * FROM s1.t2
+
+statement error
+SELECT * FROM pv2
+
+query I rowsort
+SELECT a FROM pv
+----
+10
+
+statement error
+CREATE TABLE s1.t(a integer)
+
+statement error
+DROP SCHEMA pg_catalog
+
+# an empty schema, CREATE TABLE AS into one, TRUNCATE of a qualified name
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE TABLE s2.c AS SELECT a, c FROM t
+
+query IT rowsort
+SELECT a, c FROM s2.c
+----
+10
+ten
+
+statement ok
+TRUNCATE s2.c
+
+query I rowsort
+SELECT count(*) FROM s2.c
+----
+0
+
+statement ok
+DROP TABLE s2.c
+
+statement ok
+DROP SCHEMA s2
+
+# public can go too
+statement ok
+DROP SCHEMA public CASCADE
+
+statement error
+SELECT * FROM t
+
+statement error
+CREATE TABLE t(a integer)
+
+statement ok
+CREATE SCHEMA public
+
+statement ok
+CREATE TABLE t(a integer)
+
+query I rowsort
+SELECT count(*) FROM t
+----
+0
+

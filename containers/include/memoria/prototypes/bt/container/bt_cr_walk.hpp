@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,43 +19,48 @@
 
 #include <iostream>
 
-#include <memoria/core/container/macros.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/profiles/common/container_operations.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
+namespace bt {
 
-    using typename Base::Types;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::Profile;
-    using typename Base::CtrID;
-    using typename Base::BlockID;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read) WalkRPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
 
-    void ctr_walk_tree(ContainerWalker<Profile>* walker) const
+    // Types: the context Ctx
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using Profile = typename Ctx::profile;
+    using CtrID = ProfileCtrID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+
+
+    Expected<void> ctr_walk_tree(this const MyType& self, ContainerWalker<Profile>* walker)
     {
-        auto& self = this->self();
 
-        auto root = self.ctr_get_root_node();
+        LOGOS_TRY(auto root, self.ctr_get_root_node());
 
         walker->beginCtr(
-            TypeNameFactory<typename Types::ContainerTypeName>::name().data(),
+            TypeNameFactory<typename Ctx::name>::name().data(),
             self.name(),
             root->id()
         );
 
-        this->ctr_traverse_tree(root, walker);
+        LOGOS_TRY_VOID(self.ctr_traverse_tree(root, walker));
 
         walker->endCtr();
+        return {};
     }
 
     // FIXME: error handling
-    void ctr_begin_node(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    void ctr_begin_node(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
         if (node->is_root())
         {
@@ -76,7 +82,7 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
     }
 
     // TODO: error handling
-    void ctr_end_node(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    void ctr_end_node(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
         if (node->is_root())
         {
@@ -93,34 +99,31 @@ MEMORIA_V1_CONTAINER_PART_BEGIN(bt::WalkRName)
 
 
 
-private:
+public:
 
-    void ctr_traverse_tree(const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker) const
+    Expected<void> ctr_traverse_tree(this const MyType& self, const TreeNodeConstPtr& node, ContainerWalker<Profile>* walker)
     {
-        auto& self = this->self();
 
         self.ctr_begin_node(node, walker);
 
         if (!node->is_leaf())
         {
-            auto node_size = self.ctr_get_node_size(node, 0);
-
-            self.ctr_for_all_ids(node, 0, node_size, [&self, walker](const BlockID& id) {
-                auto child = self.ctr_get_block(id);
-                return self.ctr_traverse_tree(child, walker);
-            });
+            // Through the references' hashes (E1), as a descent loads them
+            // (M-R20, M-R12's open item: by ID only, S3).
+            const size_t size = self.ctr_get_branch_node_size(node);
+            for (size_t c = 0; c < size; c++) {
+                LOGOS_TRY(auto child, self.ctr_get_node_child(node, c));
+                LOGOS_TRY_VOID(self.ctr_traverse_tree(child, walker));
+            }
         }
 
         self.ctr_end_node(node, walker);
+        return {};
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::WalkRName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

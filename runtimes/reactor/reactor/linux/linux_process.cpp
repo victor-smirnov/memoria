@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,34 +49,34 @@ size_t find_zero(const uint8_t* mem, size_t max)
 
 }
 
-boost::filesystem::path get_program_path()
+Expected<std::filesystem::path> get_program_path()
 {
     const char* link_path = "/proc/self/cmdline";
 
     size_t buf_size = 1024;
     auto buf = allocate_system_zeroed<uint8_t>(buf_size);
-    auto file = open_buffered_file(link_path, FileFlags::RDONLY);
+    LOGOS_TRY(auto file, open_buffered_file(link_path, FileFlags::RDONLY));
 
     U8String str;
 
     while (true)
     {
-        auto read = file.read(buf.get(), buf_size - 1);
+        LOGOS_TRY(size_t read, file.read(buf.get(), buf_size - 1));
         *(buf.get() + read) = 0;
 
         size_t zero_pos = find_zero(buf.get(), read);
 
         str += U8String(ptr_cast<char>(buf.get()), zero_pos);
 
-        if (zero_pos < read)
+        if (zero_pos < read || read == 0)
         {
             break;
         }
     }
 
-    file.close();
+    LOGOS_TRY_VOID(file.close());
 
-    return str.to_std_string();
+    return std::filesystem::path(str.to_std_string());
 }
 
 }}

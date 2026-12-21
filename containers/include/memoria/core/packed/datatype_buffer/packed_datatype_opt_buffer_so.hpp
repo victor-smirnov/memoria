@@ -1,5 +1,6 @@
 
 // Copyright 2019-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/packed/tools/packed_ref.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/tools/assert.hpp>
 
@@ -35,7 +37,7 @@ namespace memoria {
 template <typename ExtData, typename PkdStruct>
 class PackedDataTypeOptBufferSO {
 
-    PkdStruct* data_;
+    PkdRef<PkdStruct> data_;
     ExtData* ext_data_;
 
     using BitmapExtData = std::tuple<>;
@@ -85,7 +87,7 @@ public:
         data_(), ext_data_()
     {}
 
-    PackedDataTypeOptBufferSO(ExtData* ext_data, PkdStruct* data) :
+    PackedDataTypeOptBufferSO(ExtData* ext_data, PkdRef<PkdStruct> data) :
         data_(data), ext_data_(ext_data)
     {}
 
@@ -94,7 +96,7 @@ public:
         ext_data_ = nullptr;
     }
 
-    void setup(ExtData* ext_data, PkdStruct* data)
+    void setup(ExtData* ext_data, PkdRef<PkdStruct> data)
     {
         ext_data_ = ext_data;
         data_ = data;
@@ -104,34 +106,39 @@ public:
         ext_data_ = ext_data;
     }
 
-    void setup(PkdStruct* data)  {
+    void setup(PkdRef<PkdStruct> data)  {
         data_ = data;
     }
 
+    // The block the buffer is in (its top-level allocator).
+    const void* top_level() const noexcept {
+        return data_.top_level();
+    }
+
     operator bool() const  {
-        return data_ != nullptr;
+        return bool(data_);
     }
 
     const ExtData* ext_data() const  {return ext_data_;}
     ExtData* ext_data()  {return ext_data_;}
 
-    const PkdStruct* data() const  {return data_;}
-    PkdStruct* data()  {return data_;}
+    PkdPtr<const PkdStruct> data() const {return data_.cptr();}
+    PkdPtr<PkdStruct> data() {return data_.ptr();}
 
     ArraySO array() const {
-        return ArraySO(const_cast<ExtData*>(ext_data_), const_cast<Array*>(data_->array()));
+        return ArraySO(const_cast<ExtData*>(ext_data_), data_.template child<Array>(PkdStruct::ARRAY));
     }
 
     ArraySO array() {
-        return ArraySO(ext_data_, data_->array());
+        return ArraySO(ext_data_, data_.template child<Array>(PkdStruct::ARRAY));
     }
 
     BitmapSO bitmap() const {
-        return BitmapSO(const_cast<BitmapExtData*>(&bitmap_ext_data_), const_cast<Bitmap*>(data_->bitmap()));
+        return BitmapSO(const_cast<BitmapExtData*>(&bitmap_ext_data_), data_.template child<Bitmap>(PkdStruct::BITMAP));
     }
 
     BitmapSO bitmap() {
-        return BitmapSO(&bitmap_ext_data_, data_->bitmap());
+        return BitmapSO(&bitmap_ext_data_, data_.template child<Bitmap>(PkdStruct::BITMAP));
     }
 
 
@@ -147,22 +154,22 @@ public:
         handler->endStruct();
     }
 
-    void check() const
+    Expected<void> check() const
     {
-        bitmap().check();
-        array().check();
+        LOGOS_TRY_VOID(bitmap().check());
+        LOGOS_TRY_VOID(array().check());
 
         auto rnk1 = bitmap().rank_eq(1);
         auto array_size = array().size();
 
         if (rnk1 != array_size)
         {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "PackedDataTypeOptBufferSO: Bitmap.rank(1) != array.size(): {} {}",
-                rnk1,
-                array_size
-            ).do_throw();
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "PackedDataTypeOptBuffer: bitmap rank(1) {} != array size {}", rnk1, array_size
+            );
         }
+
+        return {};
     }
 
     size_t size() const  {
@@ -172,11 +179,23 @@ public:
 
     /*********************** API *********************/
 
+    /// The row of the largest value: the last non-null row. If every row is
+    /// null (the array is empty), the last row, so that access() at it
+    /// gives an empty Optional. Callers check size() > 0 first.
+    ///
+    /// The all-null case is real: in a BTFL container (Multimap) a leaf that
+    /// holds only values of one entry has no keys, its branch entry key is
+    /// null, and a branch node whose children are all such leaves has only
+    /// null keys. Taking array().size() - 1 there wrapped around, and the
+    /// bitmap access at the returned row failed `pos < size`.
     size_t max_element_idx() const
     {
-        size_t array_idx = array().size() - 1;
-        size_t bm_idx = bitmap_idx(array_idx);
-        return bm_idx;
+        size_t array_size = array().size();
+        if (array_size == 0) {
+            return size() - 1;
+        }
+
+        return bitmap_idx(array_size - 1);
     }
 
     const Value value(size_t block, size_t idx) const
@@ -301,11 +320,15 @@ public:
         update_state.configure();
         MEMORIA_ASSERT(row_at, <=, this->size());
 
+        // The array gets the set ones of the elements: the i-th of them is
+        // the element set_rows[i].
         std::vector<SymbolsRunT> syms;
-        size_t set_elements_num{};
+        std::vector<size_t> set_rows;
         for (size_t i = 0; i < size; i++) {
             SymbolsRunT sym = is_not_empty(elements(0, i));
-            set_elements_num += sym.symbol(0);
+            if (sym.symbol(0)) {
+                set_rows.push_back(i);
+            }
             syms.push_back(sym);
         }
 
@@ -315,13 +338,9 @@ public:
             return PkdUpdateStatus::FAILURE;
         }
 
-        //size_t set_elements_num = bitmap.rank_eq(row_at, row_at + size, 1);
-        //size_t array_row_at = array_idx(row_at);
-
-        size_t array_row_at = 0;
-        PkdUpdateStatus arr_status = array().prepare_insert(array_row_at, set_elements_num, update_state.array_update_state(), [&](size_t col, size_t arr_idx)  {
-            size_t bm_idx = bitmap_idx(bitmap, row_at + arr_idx);
-            return elements(col, bm_idx - row_at).value();
+        size_t array_row_at = array_idx(bitmap, row_at);
+        PkdUpdateStatus arr_status = array().prepare_insert(array_row_at, set_rows.size(), update_state.array_update_state(), [&](size_t col, size_t arr_idx)  {
+            return elements(col, set_rows[arr_idx]).value();
         });
 
         return arr_status;
@@ -333,16 +352,21 @@ public:
     {
         MEMORIA_ASSERT(row_at, <=, this->size());
 
+        std::vector<size_t> set_rows;
+        for (size_t i = 0; i < size; i++) {
+            if (is_not_empty(elements(0, i)).symbol(0)) {
+                set_rows.push_back(i);
+            }
+        }
+
+        // The bitmap's update was prepared (its runs are in the state).
         std::vector<SymbolsRunT> syms;
         BitmapSO bitmap = this->bitmap();
         bitmap.commit_insert(row_at, update_state.bitmap_update_state(), to_const_span(syms));
 
-        size_t set_elements_num = bitmap.rank_eq(row_at, row_at + size, 1);
         size_t array_row_at = array_idx(row_at);
-
-        array().commit_insert(array_row_at, set_elements_num, update_state.array_update_state(), [&](size_t col, size_t arr_idx)  {
-            size_t bm_idx = bitmap_idx(bitmap, row_at + arr_idx);
-            return elements(col, bm_idx - row_at).value();
+        array().commit_insert(array_row_at, set_rows.size(), update_state.array_update_state(), [&](size_t col, size_t arr_idx)  {
+            return elements(col, set_rows[arr_idx]).value();
         });
     }
 

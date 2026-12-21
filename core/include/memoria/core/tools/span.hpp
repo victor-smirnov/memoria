@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +19,7 @@
 
 #include <memoria/core/types.hpp>
 
-#include <absl/types/span.h>
+#include <span>
 #include <ostream>
 #include <vector>
 
@@ -26,7 +27,7 @@
 namespace memoria {
 
 template <typename T>
-using Span = absl::Span<T>;
+using Span = std::span<T>;
 
 template <typename T>
 std::ostream& operator<<(std::ostream& out, Span<const T> span)

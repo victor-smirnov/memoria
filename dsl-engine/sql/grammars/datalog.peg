@@ -1,0 +1,299 @@
+// datalog.peg: the Datalog front end of the SQL engine (docs/sql-engine-design.md,
+// 5.1, 5.2 and 6.7), Soufflé's syntax, the subset of stage Q2. peg_gen generates the
+// parser in AST mode: the parse is a Writ document of TOM nodes, as Logos's grammars,
+// with no target language in the grammar. Memoria's reader of the tree is
+// lib/datalog.cpp (to the core IR, memoria/ee/ir.hpp).
+//
+//   program    := item*
+//   item       := .decl | .type | .input/.output/.printsize | .pragma | clause
+//   clause     := atom (',' atom)* (':-' body)? '.'
+//   body       := conj (';' conj)*              -- split into rules (DNF) by the reader
+//   conj       := term (',' term)*
+//   term       := literal | '(' body ')'
+//   literal    := '!' atom | expr cmp expr | match(e, e) | contains(e, e)
+//               | true | false | atom
+//   expr       := Soufflé's precedence: lor, lxor, land, bor, bxor, band,
+//                 shifts, + -, * / %, ^, unary - bnot lnot, primary
+//   primary    := aggregate | functor(args) | var | _ | constant | '(' expr ')'
+//   aggregate  := (count | sum e | min e | max e | mean e) ':' (atom | '{' literals '}')
+//
+// Soufflé's keywords (the operators' words, match, contains, true, false, the
+// aggregates) are tokens, as in Soufflé's lexer. A token captured is its text as
+// written; a name whose place an error may name is a node (its SRC_SPAN).
+
+%meta {
+    name:      "datalog"
+    version:   "2.0"
+    namespace: "memoria::sql::datalog_grammar"
+    output:    "datalog_parser"
+    prefix:    "Datalog"
+    quiet:     "true"
+    lexer:     "dfa"
+}
+
+%memo { expr atom }
+
+%export { program }
+
+%fields {
+    CODE        = 0
+    NAME        = 1     // a NAME node, or a token's text
+    ITEMS       = 2
+    VALUE       = 3
+    OP          = 4     // an operator's or a keyword's text
+    LHS         = 5
+    RHS         = 6
+    ARGS        = 7     // LIST of expressions, or null
+    TYPE        = 8
+    PARAMS      = 9
+    BODY        = 10
+    HEADS       = 11
+    QUALS       = 12
+    BASES       = 13
+    SRC_LINE    = 50
+    SRC_SPAN    = 51
+}
+
+%nodes {
+    PROGRAM     = 1     // ITEMS: the items
+    LIST        = 2     // ITEMS
+    NAME_REF    = 3     // VALUE: IDENT
+    DECL        = 4     // NAME: LIST of NAME_REF, ARGS: LIST of ATTR, QUALS: QUALIFIER array
+    ATTR        = 5     // NAME, TYPE: IDENT tokens
+    QUALIFIER   = 6     // VALUE
+    TYPE_DEF    = 7     // NAME: NAME_REF, ITEMS: one NAME_REF (<:) or a LIST of them (=)
+    IO          = 8     // OP: .input | .output | .printsize, ITEMS: IO_TARGET
+    IO_TARGET   = 9     // NAME, PARAMS: IO_PARAMS or null
+    IO_PARAMS   = 10    // ITEMS: LIST of IO_PARAM, or null
+    IO_PARAM    = 11    // NAME, VALUE: STRING, IDENT or NUMBER text
+    PRAGMA_ITEM = 12
+    CLAUSE      = 13    // HEADS: LIST of ATOM, BODY: DISJ or null
+    DISJ        = 14    // ITEMS: CONJ
+    CONJ        = 15    // ITEMS: literals and DISJ (a parenthesised body)
+    NEG_LIT     = 16    // VALUE: an ATOM or a constraint
+    CMP         = 17    // LHS, RHS: CMP_RHS
+    CMP_RHS     = 18    // OP, RHS
+    PRED        = 19    // NAME: match | contains, LHS, RHS
+    BOOL_LIT    = 20    // VALUE: true | false
+    ATOM        = 21    // NAME, ARGS
+    BINOP       = 22    // OP, LHS, RHS
+    NEG_EXPR    = 23    // VALUE: unary minus's operand
+    UNOP        = 24    // OP: bnot | lnot, VALUE
+    FUNCTOR     = 25    // NAME, ARGS
+    VAR         = 26    // NAME
+    INT_CONST   = 27    // VALUE: decimal, 0x or 0b
+    UINT_CONST  = 28    // VALUE: with its u
+    FLOAT_CONST = 29    // VALUE
+    STR_CONST   = 30    // VALUE: with its quotes
+    AGGREGATE   = 31    // NAME, VALUE: the target or null, BODY: ATOM or CONJ
+    COMP_DEF    = 32    // V7.1: NAME, PARAMS: LIST of NAME_REF or null, BASES: LIST of COMP_REF or null, ITEMS
+    COMP_REF    = 33    // NAME, ARGS: LIST of QNAME or null
+    INIT        = 34    // NAME, VALUE: COMP_REF
+    OVERRIDE    = 35    // NAME
+    QNAME       = 36    // ITEMS: NAME_REF, a qualified name's parts (a.b.c)
+    RECORD_TYPE = 37    // V7.2: ITEMS: LIST of ATTR (or null: [])
+    RECORD      = 38    // ARGS: LIST of expressions or null
+    NIL         = 39
+    ADT_TYPE    = 40    // V7.3: ITEMS: ADT_BRANCH
+    ADT_BRANCH  = 41    // NAME, ITEMS: LIST of ATTR or null
+    CTOR        = 42    // NAME, ARGS: LIST of expressions or null ($Branch(args), $Branch)
+    CHOICE      = 43    // V7.5: ITEMS: LIST of keys, each a LIST of NAME_REF
+}
+
+%tokens {
+    DECL       = ".decl"
+    TYPE       = ".type"
+    INPUT      = ".input"
+    OUTPUT     = ".output"
+    PRINTSIZE  = ".printsize"
+    PRAGMA     = ".pragma"
+    COMP       = ".comp"
+    INIT       = ".init"
+    OVERRIDE   = ".override"
+    IF         = ":-"
+    SUBTYPE    = "<:"
+    NE         = "!="
+    LE         = "<="
+    GE         = ">="
+    LT         = "<"
+    GT         = ">"
+    EQ         = "="
+    LPAREN     = "("
+    RPAREN     = ")"
+    DOLLAR     = "$"
+    LBRACKET   = "["
+    RBRACKET   = "]"
+    LBRACE     = "{"
+    RBRACE     = "}"
+    COMMA      = ","
+    DOT        = "."
+    SEMI       = ";"
+    COLON      = ":"
+    BANG       = "!"
+    PIPE       = "|"
+    PLUS       = "+"
+    MINUS      = "-"
+    STAR       = "*"
+    SLASH      = "/"
+    PERCENT    = "%"
+    CARET      = "^"
+    KW_LOR     = "lor"
+    KW_LXOR    = "lxor"
+    KW_LAND    = "land"
+    KW_BOR     = "bor"
+    KW_BXOR    = "bxor"
+    KW_BAND    = "band"
+    KW_BSHL    = "bshl"
+    KW_BSHR    = "bshr"
+    KW_BSHRU   = "bshru"
+    KW_BNOT    = "bnot"
+    KW_LNOT    = "lnot"
+    KW_MATCH   = "match"
+    KW_CONTAINS = "contains"
+    KW_TRUE    = "true"
+    KW_FALSE   = "false"
+    KW_CHOICE  = "choice-domain"
+    KW_COUNT   = "count"
+    KW_SUM     = "sum"
+    KW_MIN     = "min"
+    KW_MAX     = "max"
+    KW_MEAN    = "mean"
+    KW_NIL     = "nil"
+    STRING     = /"([^"\\]|\\.)*"/
+    FLOAT      = /[0-9]+\.[0-9]+([eE][-+]?[0-9]+)?/
+    HEX        = /0x[0-9a-fA-F]+/
+    BIN        = /0b[01]+/
+    UNSIGNED   = /[0-9]+u/
+    NUMBER     = /[0-9]+/
+    IDENT      = /[_?a-zA-Z][_?a-zA-Z0-9]*/
+    %skip      = /[ \t\n\r]+/
+    %skip      = /\/\/[^\n]*/
+    %skip      = /\/\*([^*]|\*+[^*\/])*\*+\//
+}
+
+%rules {
+    program <- item* => { CODE: PROGRAM, ITEMS: $1 }
+
+    item <- decl / type_decl / io_decl / pragma / comp / init / override / clause
+
+    // ── Components (docs/sql-engine-design.md, 5.2.1, V7.1) ───────────────
+
+    comp <- COMP IDENT comp_params? comp_bases? LBRACE item* RBRACE
+            => { CODE: COMP_DEF, NAME: $2, PARAMS: $3, BASES: $4, ITEMS: $6 }
+    comp_params <- LT rel_name (COMMA rel_name)* GT => { CODE: LIST, ITEMS: $... }
+    comp_bases <- COLON comp_ref (COMMA comp_ref)* => { CODE: LIST, ITEMS: $... }
+    comp_ref <- IDENT comp_args? => { CODE: COMP_REF, NAME: $1, ARGS: $2 }
+    comp_args <- LT qname (COMMA qname)* GT => { CODE: LIST, ITEMS: $... }
+    init <- INIT IDENT EQ comp_ref => { CODE: INIT, NAME: $2, VALUE: $4 }
+    override <- OVERRIDE IDENT => { CODE: OVERRIDE, NAME: $2 }
+    // A relation's name, qualified by instances (a.b.r).
+    qname <- rel_name (DOT rel_name)* => { CODE: QNAME, ITEMS: $... }
+
+    // An optimiser's hint (magic sets): no meaning here.
+    pragma <- PRAGMA STRING STRING? => { CODE: PRAGMA_ITEM }
+
+    // ── Declarations ──────────────────────────────────────────────────────
+
+    // `.decl a, b(x: number)`: relations of one shape.
+    decl <- DECL rel_names LPAREN attrs? RPAREN qualifier* => { CODE: DECL, NAME: $2, ARGS: $4, QUALS: $6 }
+    rel_names <- rel_name (COMMA rel_name)* => { CODE: LIST, ITEMS: $... }
+    rel_name <- IDENT => { CODE: NAME_REF, VALUE: $1 }
+    attrs <- attr (COMMA attr)* => { CODE: LIST, ITEMS: $... }
+    attr <- IDENT COLON IDENT => { CODE: ATTR, NAME: $1, TYPE: $3 }
+    // `btree`, `output`, ...: an IDENT not opening an atom (the next clause's head).
+    qualifier <- KW_CHOICE choice_key (COMMA choice_key)* => { CODE: CHOICE, ITEMS: $... }
+               / IDENT !LPAREN !DOT => { CODE: QUALIFIER, VALUE: $1 }
+    // An attribute, or a tuple of them: a key of the relation's choice (V7.5).
+    choice_key <- LPAREN rel_name (COMMA rel_name)* RPAREN => { CODE: LIST, ITEMS: $... }
+                / rel_name !LPAREN !DOT => { CODE: LIST, ITEMS: $... }
+
+    type_decl <- TYPE rel_name EQ record_type => { CODE: TYPE_DEF, NAME: $2, VALUE: $4 }
+               / TYPE rel_name EQ adt_type => { CODE: TYPE_DEF, NAME: $2, VALUE: $4 }
+               / TYPE rel_name SUBTYPE rel_name => { CODE: TYPE_DEF, NAME: $2, ITEMS: $4 }
+               / TYPE rel_name EQ type_parts => { CODE: TYPE_DEF, NAME: $2, ITEMS: $4 }
+    type_parts <- rel_name (PIPE rel_name)* => { CODE: LIST, ITEMS: $... }
+    record_type <- LBRACKET attrs? RBRACKET => { CODE: RECORD_TYPE, ITEMS: $2 }
+    adt_type <- adt_branch (PIPE adt_branch)* => { CODE: ADT_TYPE, ITEMS: $... }
+    adt_branch <- IDENT LBRACE attrs? RBRACE => { CODE: ADT_BRANCH, NAME: $1, ITEMS: $3 }
+
+    io_decl <- io_kw io_target (COMMA io_target)* => { CODE: IO, OP: $1, ITEMS: $... }
+    io_kw <- INPUT / OUTPUT / PRINTSIZE
+    io_target <- qname io_params? => { CODE: IO_TARGET, NAME: $1, PARAMS: $2 }
+    io_params <- LPAREN params? RPAREN => { CODE: IO_PARAMS, ITEMS: $2 }
+    params <- param (COMMA param)* => { CODE: LIST, ITEMS: $... }
+    param <- IDENT EQ param_value => { CODE: IO_PARAM, NAME: $1, VALUE: $3 }
+    param_value <- STRING / IDENT / NUMBER
+
+    // ── Clauses ───────────────────────────────────────────────────────────
+
+    clause <- heads body_part? DOT => { CODE: CLAUSE, HEADS: $1, BODY: $2 }
+    heads <- atom (COMMA atom)* => { CODE: LIST, ITEMS: $... }
+    body_part <- IF disj
+
+    disj <- conj (SEMI conj)* => { CODE: DISJ, ITEMS: $... }
+    conj <- term (COMMA term)* => { CODE: CONJ, ITEMS: $... }
+    term <- literal / LPAREN disj RPAREN
+
+    literal <- BANG constraint => { CODE: NEG_LIT, VALUE: $2 }
+             / BANG atom => { CODE: NEG_LIT, VALUE: $2 }
+             / constraint
+             / atom
+
+    constraint <- expr cmp_rhs => { CODE: CMP, LHS: $1, RHS: $2 }
+                / pred_kw LPAREN expr COMMA expr RPAREN => { CODE: PRED, NAME: $1, LHS: $3, RHS: $5 }
+                / bool_kw => { CODE: BOOL_LIT, VALUE: $1 }
+    cmp_rhs <- cmpop expr => { CODE: CMP_RHS, OP: $1, RHS: $2 }
+    cmpop <- EQ / NE / LE / GE / LT / GT
+    pred_kw <- KW_MATCH / KW_CONTAINS
+    bool_kw <- KW_TRUE / KW_FALSE
+
+    atom <- qname LPAREN args? RPAREN => { CODE: ATOM, NAME: $1, ARGS: $3 }
+    args <- expr (COMMA expr)* => { CODE: LIST, ITEMS: $... }
+
+    // ── Expressions ───────────────────────────────────────────────────────
+
+    expr <- e_lor
+
+    e_lor <- e_lxor ( KW_LOR e_lxor => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_lxor <- e_land ( KW_LXOR e_land => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_land <- e_bor ( KW_LAND e_bor => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_bor <- e_bxor ( KW_BOR e_bxor => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_bxor <- e_band ( KW_BXOR e_band => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_band <- e_shift ( KW_BAND e_shift => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    e_shift <- e_add ( shiftop e_add => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    shiftop <- KW_BSHRU / KW_BSHR / KW_BSHL
+    e_add <- e_mul ( addop e_mul => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    addop <- PLUS / MINUS
+    e_mul <- e_pow ( mulop e_pow => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )*
+    mulop <- STAR / SLASH / PERCENT
+    // Right-associative.
+    e_pow <- e_unary ( CARET e_pow => { CODE: BINOP, OP: $1, LHS: $0, RHS: $2 } )?
+
+    e_unary <- MINUS e_unary => { CODE: NEG_EXPR, VALUE: $2 }
+             / unop e_unary => { CODE: UNOP, OP: $1, VALUE: $2 }
+             / primary
+    unop <- KW_BNOT / KW_LNOT
+
+    primary <- aggregate
+             / LBRACKET args? RBRACKET => { CODE: RECORD, ARGS: $2 }
+             / KW_NIL   => { CODE: NIL }
+             / DOLLAR IDENT LPAREN args? RPAREN => { CODE: CTOR, NAME: $2, ARGS: $4 }
+             / DOLLAR IDENT => { CODE: CTOR, NAME: $2 }
+             / IDENT LPAREN args? RPAREN => { CODE: FUNCTOR, NAME: $1, ARGS: $3 }
+             / minmax LPAREN args? RPAREN => { CODE: FUNCTOR, NAME: $1, ARGS: $3 }
+             / IDENT    => { CODE: VAR, NAME: $1 }
+             / FLOAT    => { CODE: FLOAT_CONST, VALUE: $1 }
+             / UNSIGNED => { CODE: UINT_CONST, VALUE: $1 }
+             / HEX      => { CODE: INT_CONST, VALUE: $1 }
+             / BIN      => { CODE: INT_CONST, VALUE: $1 }
+             / NUMBER   => { CODE: INT_CONST, VALUE: $1 }
+             / STRING   => { CODE: STR_CONST, VALUE: $1 }
+             / LPAREN expr RPAREN
+    minmax <- KW_MIN / KW_MAX
+
+    aggregate <- agg_kw expr? COLON agg_body => { CODE: AGGREGATE, NAME: $1, VALUE: $2, BODY: $4 }
+    agg_kw <- KW_COUNT / KW_SUM / KW_MIN / KW_MAX / KW_MEAN
+    agg_body <- atom
+              / LBRACE literals RBRACE
+    literals <- literal (COMMA literal)* => { CODE: CONJ, ITEMS: $... }
+}

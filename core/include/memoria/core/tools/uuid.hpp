@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +17,10 @@
 
 #pragma once
 
+#include <compare>
+
 #include <memoria/core/types.hpp>
+#include <memoria/core/error.hpp>
 #include <memoria/core/tools/stream.hpp>
 
 #include <memoria/core/datatypes/traits.hpp>
@@ -76,25 +80,11 @@ public:
         return hi_ == uuid.hi_ && lo_ == uuid.lo_;
     }
 
-    bool operator!=(const UUID& uuid) const noexcept {
-        return hi_ != uuid.hi_ || lo_ != uuid.lo_;
-    }
-
-
-    bool operator<(const UUID& other) const noexcept {
-        return hi_ < other.hi_ || (hi_ == other.hi_ && lo_ < other.lo_);
-    }
-
-    bool operator<=(const UUID& other) const noexcept {
-        return hi_ < other.hi_ || (hi_ == other.hi_ && lo_ <= other.lo_);
-    }
-
-    bool operator>(const UUID& other) const noexcept {
-        return hi_ > other.hi_ || (hi_ == other.hi_ && lo_ > other.lo_);
-    }
-
-    bool operator>=(const UUID& other) const noexcept {
-        return hi_ > other.hi_ || (hi_ == other.hi_ && lo_ >= other.lo_);
+    std::strong_ordering operator<=>(const UUID& other) const noexcept {
+        if (auto order = hi_ <=> other.hi_; order != 0) {
+            return order;
+        }
+        return lo_ <=> other.lo_;
     }
 
     constexpr operator bool() const noexcept {
@@ -111,7 +101,9 @@ public:
 
     static UUID make_random();
     static UUID make_time();
-    static UUID parse(const char* in);
+    // The canonical text, with or without braces and dashes; other text is
+    // INVALID_ARGUMENT (M-R15: Boost's exception escaped).
+    static Expected<UUID> parse(const char* in);
 
     static constexpr UUID make(uint64_t hi, uint64_t lo) noexcept {
         return UUID(hi, lo);
@@ -129,7 +121,7 @@ public:
     }
 
     uint64_t variant() const noexcept {
-        return (lo_ >> 4) & 0x7;
+        return (lo_ >> 5) & 0x7;   // where set_variant() writes (M-R15)
     }
 
     void set_version(uint64_t version) noexcept {
@@ -178,19 +170,6 @@ inline OutputStreamHandler& operator<<(OutputStreamHandler& out, const UUID& val
     return out;
 }
 
-template <typename T> struct FromString;
-
-template <>
-struct FromString<UUID> {
-    static UUID convert(U16StringRef str) {
-        return convert(str.to_u8().to_std_string());
-    }
-
-    static UUID convert(U8StringRef str)
-    {
-        return UUID::parse(str.data());
-    }
-};
 
 template <>
 struct DataTypeTraits<UUID>: FixedSizeDataTypeTraits<UUID, UUID> {};

@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,14 +19,14 @@
 
 #include <memoria/core/config.hpp>
 
-#include <boost/exception/all.hpp>
-#include <boost/stacktrace.hpp>
-#include <boost/utility/string_view.hpp>
+
 
 #include <string>
 #include <sstream>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 #include <exception>
 #include <stdint.h>
 
@@ -71,8 +72,6 @@ template <bool Value>
 using BoolValue = ConstValue<bool, Value>;
 
 
-template <typename...> using VoidT = void;
-
 
 template <typename T> struct TypeHash; // must define Value constant
 
@@ -100,9 +99,6 @@ using IntList = ValueList<int32_t, Values...>;
 template <size_t... Values>
 using SizeTList = ValueList<size_t, Values...>;
 
-template <uint32_t... Values>
-using UInt32List = ValueList<uint32_t, Values...>;
-
 template <uint64_t... Values>
 using UInt64List = ValueList<uint64_t, Values...>;
 
@@ -114,8 +110,6 @@ template <typename> struct TypeHash;
  */
 
 struct BT {};
-
-struct Composite    {};
 
 template <typename ChildType = void>
 class CoreApiProfileT {};
@@ -133,15 +127,7 @@ struct IDType {};
 
 
 
-struct NullType {};
 struct EmptyType {};
-
-struct IncompleteType;
-struct TypeIsNotDefined {};
-
-template <typename Name>
-struct TypeNotFound;
-struct TypeIsNotDefined;
 
 struct SerializationData {
     char* buf;
@@ -150,8 +136,62 @@ struct SerializationData {
     SerializationData(): buf(nullptr), total(0) {}
 };
 
+// The reader of a serialized block (a memory image's). Bounded (M-R20,
+// M-R18's open item: a bare pointer, and the sizes a block's own bytes gave
+// were written into the block unchecked): `end` ends the source, `dst_begin`
+// and `dst_end` the block written into; a copy past either is not made, and
+// `overrun` says so (the loader refuses the block: CORRUPT_DATA). Null bounds
+// are no bounds. The packed allocators check that their layouts lie in the
+// block, so no pointer the bytes give leads out of it.
 struct DeserializationData {
-    const char* buf;
+    const char* buf{};
+    const char* end{};
+    const char* dst_begin{};
+    const char* dst_end{};
+    bool overrun{false};
+    const char* why{};   // what overran
+    // The packed allocators read so far, in the block: a nested one's parent
+    // is one of them (its offset is the bytes', and leads anywhere).
+    std::vector<const void*> allocators;
+
+    void refuse(const char* reason) noexcept
+    {
+        if (!overrun) {
+            overrun = true;
+            why = reason;
+        }
+    }
+
+    // `n` bytes from the source to `dst`; false (nothing copied) past a bound.
+    bool copy(void* dst, size_t n) noexcept
+    {
+        const char* d = static_cast<const char*>(dst);
+        if (overrun) {
+            return false;
+        }
+        if (end && n > static_cast<size_t>(end - buf)) {
+            refuse("a read past the bytes");
+            return false;
+        }
+        // A write into the block stays in it. A destination outside it is
+        // a reader's local (an ID's atoms); the packed structures' pointers
+        // into the block come from layouts checked to lie in it.
+        const uintptr_t ud = reinterpret_cast<uintptr_t>(d);
+        if (dst_end && ud >= reinterpret_cast<uintptr_t>(dst_begin) && ud <= reinterpret_cast<uintptr_t>(dst_end)
+            && n > static_cast<size_t>(reinterpret_cast<uintptr_t>(dst_end) - ud))
+        {
+            refuse("a write past the block");
+            return false;
+        }
+        std::memmove(dst, buf, n);
+        buf += n;
+        return true;
+    }
+
+    // A count from the source, as a byte size: a negative one overruns.
+    static size_t bytes(int64_t count, size_t size) noexcept {
+        return count < 0 ? SIZE_MAX : static_cast<size_t>(count) * size;
+    }
 };
 
 enum class WalkDirection {
@@ -170,50 +210,6 @@ extern int64_t DebugCounter;
 extern int64_t DebugCounter1;
 extern int64_t DebugCounter2;
 extern int64_t DebugCounter3;
-
-namespace detail {
-template <typename T>  struct AsTupleH {
-    using Type = T;
-};
-
-template <typename... TypeT>
-struct AsTupleH<TL<TypeT...>> {
-    using Type = std::tuple<typename AsTupleH<TypeT>::Type ...>;
-};
-
-}
-
-template <typename List>
-using AsTuple = typename detail::AsTupleH<List>::Type;
-
-
-template <typename T>
-struct HasType {
-    using Type = T;
-};
-
-template <typename T, T V_>
-struct HasValue {
-    static constexpr T Value = V_;
-};
-
-template <uint64_t V>
-using HasU64Value = HasValue<uint64_t, V>;
-
-namespace detail {
-    template <typename T, bool Flag, typename... AdditionalTypes>
-    struct FailIfT {
-        static_assert(!Flag, "Template failed");
-        using Type = T;
-    };
-}
-
-template <bool Flag, typename T, typename... AdditionalTypes>
-using FailIf = typename detail::FailIfT<T, Flag, AdditionalTypes...>::Type;
-
-template <bool Flag, size_t V, typename... AdditionalTypes>
-constexpr size_t FailIfV = detail::FailIfT<IntValue<V>, Flag, AdditionalTypes...>::Type::Value;
-
 
 template <typename T> class ValueCodec;
 template <typename T> struct FieldFactory;
@@ -252,13 +248,13 @@ struct IsComplete : detail::IsCompleteHelper<T>::Type {};
 
 
 template <typename T>
-struct HasValueCodec: HasValue<bool, IsComplete<ValueCodec<T>>::type::value> {};
+struct HasValueCodec: std::bool_constant<IsComplete<ValueCodec<T>>::type::value> {};
 
 template <typename T>
-struct HasFieldFactory: HasValue<bool, IsComplete<FieldFactory<T>>::type::value> {};
+struct HasFieldFactory: std::bool_constant<IsComplete<FieldFactory<T>>::type::value> {};
 
 template <typename T>
-struct IsExternalizable: HasValue<bool, HasValueCodec<T>::Value || HasFieldFactory<T>::Value || DataTypeTraits<T>::isDataType> {};
+struct IsExternalizable: std::bool_constant<HasValueCodec<T>::value || HasFieldFactory<T>::value || DataTypeTraits<T>::isDataType> {};
 
 
 struct Referenceable {
@@ -273,7 +269,10 @@ template <typename T>
 constexpr bool IsPackedAlignedV = alignof (T) <= 8;
 
 
-[[noreturn]] void terminate(const char* msg) noexcept;
+// Prints `msg` and calls std::terminate(); inside an AssertionScope
+// (core/tools/assert.hpp) throws AssertionFailure instead, so it is not noexcept.
+// Called from a noexcept function, it terminates in both modes.
+[[noreturn]] void terminate(const char* msg);
 
 
 template <typename Profile>
@@ -301,10 +300,6 @@ enum class SeqOpType: size_t {
     EQ_NLT
 };
 
-// This helper class is usable when we need to provide a type
-// to a template method, and don't want to pepend keyword
-// 'template' at the call site.
-template <typename T> struct TypeTag{};
 
 
 template <typename T>
@@ -317,7 +312,7 @@ constexpr size_t SizeTMax = std::numeric_limits<size_t>::max();
 
 template <typename CodeT>
 class NamedTypedCode {
-    using StringViewT = boost::string_view;
+    using StringViewT = std::string_view;
 
     CodeT code_;
     StringViewT name_;

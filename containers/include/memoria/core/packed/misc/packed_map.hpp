@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -45,7 +46,7 @@ public:
 
     using SparseObject = PackedMapSO<PackedMap>;
 
-    using FieldsList = MergeLists<
+    using FieldsList = meta::concat<
                 typename Base::FieldsList,
                 typename KeysPkdStruct::FieldsList,
                 typename ValuesPkdStruct::FieldsList,
@@ -96,6 +97,27 @@ public:
         return keys()->size();
     }
 
+    // Load-time validation, for a map with `available` bytes (its slot): the
+    // allocator, the keys and values buffers are valid and have the same
+    // size. Fails with ErrorCode::CORRUPT_DATA.
+    Expected<void> validate(size_t available) const
+    {
+        constexpr const char* NAME = "PackedMap";
+
+        LOGOS_TRY_VOID(Base::validate(available));
+        LOGOS_TRY_VOID(Base::validate_elements(STRUCTS_NUM__, NAME));
+        MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<KeysPkdStruct>(this, KEYS, true), "{}: the keys", NAME);
+        MEMORIA_TRY_VOID_CONTEXT(validate_packed_slot<ValuesPkdStruct>(this, VALUES, true), "{}: the values", NAME);
+
+        if (keys()->size() != values()->size()) {
+            return make_error(ErrorCode::CORRUPT_DATA,
+                "{}: {} keys, {} values", NAME, keys()->size(), values()->size()
+            );
+        }
+
+        return {};
+    }
+
 
 
 
@@ -112,6 +134,11 @@ public:
     void deserialize(DeserializationData& buf)
     {
         Base::deserialize(buf);
+        if constexpr (requires { buf.overrun; }) {
+            if (buf.overrun) {
+                return;     // its allocator refused (M-R20): nothing is read through it
+            }
+        }
 
         keys()->deserialize(buf);
         return values()->deserialize(buf);

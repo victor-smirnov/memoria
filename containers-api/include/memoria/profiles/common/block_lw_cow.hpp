@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -230,49 +231,9 @@ template <
         typename T,
         typename U
 >
-Result<T> static_cast_block(Result<LWSharedBlockPtr<U>>&& src) noexcept {
-    using BlkPtrT = T;
-    using ResultT = Result<BlkPtrT>;
-
-    if (MMA_LIKELY(src.is_ok()))
-    {
-        BlkPtrT tgt(std::move(src).get());
-        return ResultT::of(std::move(tgt));
-    }
-
-    return std::move(src).transfer_error();
-}
-
-
-template <
-        typename T,
-        typename U
->
 T static_cast_block(LWSharedBlockPtr<U>&& src) noexcept {
     T tgt(std::move(src));
     return std::move(tgt);
-}
-
-
-
-template <
-        typename T,
-        typename U,
-        typename = std::enable_if_t<
-            std::is_const<typename T::BlockType>::value
-        >
->
-Result<T> static_cast_block(Result<LWSharedBlockPtr<const U>>&& src) noexcept {
-    using BlkPtrT = T;
-    using ResultT = Result<BlkPtrT>;
-
-    if (MMA_LIKELY(src.is_ok()))
-    {
-        BlkPtrT tgt(std::move(src).get());
-        return ResultT::of(std::move(tgt));
-    }
-
-    return std::move(src).transfer_error();
 }
 
 

@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +18,10 @@
 
 #include <memoria/reactor/pipe_streams.hpp>
 
-#include <boost/fiber/all.hpp>
+#include <memoria/fibers/fiber.hpp>
 
 #include <memoria/core/memory/ptr_cast.hpp>
+#include <memoria/core/strings/string.hpp>
 
 #include <vector>
 
@@ -33,22 +35,24 @@ class InputStreamReader {
 	PipeInputStream pipe_in_;
 	Buffer buffer_;
 
-    boost::fibers::fiber reader_;
+    fibers::fiber reader_;
 
 public:
 	InputStreamReader(PipeInputStream pipe_in): 
 		pipe_in_(pipe_in)
 	{
-        reader_ = boost::fibers::fiber([&] {
-			do_read_data();
+        reader_ = fibers::fiber([this] {
+			return do_read_data();
 		});
 	}
 
 	Buffer& buffer() { return buffer_; }
 	const Buffer& buffer() const { return buffer_; }
 
-	void join() {
-		reader_.join();
+	// Waits for the end of the pipe; the error that stopped the reading, if
+	// one did.
+	[[nodiscard]] Expected<void> join() {
+		return reader_.join();
 	}
 
     U8String to_u8() const {
@@ -60,14 +64,15 @@ public:
 	}
 
 private:
-	void do_read_data() 
+	[[nodiscard]] Expected<void> do_read_data()
 	{
 		uint8_t buf[256];
 		while (!pipe_in_.is_closed())
 		{
-			size_t read = pipe_in_.read(buf, sizeof(buf));
+			LOGOS_TRY(size_t read, pipe_in_.read(buf, sizeof(buf)));
 			buffer_.insert(buffer_.end(), buf, buf + read);
 		}
+		return {};
 	}
 };
 
@@ -77,31 +82,33 @@ class InputStreamReaderWriter {
     PipeInputStream pipe_in_;
     BinaryOutputStream output_;
 
-    boost::fibers::fiber reader_;
+    fibers::fiber reader_;
 
 public:
     InputStreamReaderWriter(PipeInputStream pipe_in, BinaryOutputStream output):
         pipe_in_(pipe_in),
         output_(output)
     {
-        reader_ = boost::fibers::fiber([&] {
-            do_read_data();
+        reader_ = fibers::fiber([this] {
+            return do_read_data();
         });
     }
 
-    void join() {
-        reader_.join();
+    // Waits for the end of the pipe; the error that stopped the copying, if
+    // one did.
+    [[nodiscard]] Expected<void> join() {
+        return reader_.join();
     }
 private:
-    void do_read_data()
+    [[nodiscard]] Expected<void> do_read_data()
     {
         uint8_t buf[1024];
         while (!pipe_in_.is_closed())
         {
-            size_t read = pipe_in_.read(buf, sizeof(buf));
+            LOGOS_TRY(size_t read, pipe_in_.read(buf, sizeof(buf)));
             if (read > 0)
             {
-                size_t written = output_.write(buf, read);
+                LOGOS_TRY(size_t written, output_.write(buf, read));
                 if (written < read) {
                     break;
                 }
@@ -110,6 +117,7 @@ private:
                 break;
             }
         }
+        return {};
     }
 };
 

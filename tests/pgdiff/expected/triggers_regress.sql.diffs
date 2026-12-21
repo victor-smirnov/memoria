@@ -1,0 +1,30 @@
+# triggers_regress.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F5;
+# test/regress/sql/triggers.sql its first 1224 lines).
+3     # C trigger functions (F5 open)
+48    # timeofday(): not in the engine
+72    # transition tables (F5 open)
+76    # follows 74
+93    # system columns in triggers: not in the engine
+153   # DISABLE TRIGGER ALL does not disable foreign keys (F5 open)
+193   # C trigger functions (F5 open)
+195   # suppress_redundant_updates_trigger (C, F5 open)
+241   # a view's definition as written, not deparsed
+266   # UPDATE with an alias without AS or FROM: not in the engine
+270   # follows 266
+278   # not in the engine
+279   # not in the engine
+280   # not in the engine
+282   # follows 278 (rules)
+285   # follows 278
+286   # follows 278
+287   # follows 278
+288   # UPDATE with an alias without AS or FROM: not in the engine
+290   # follows 266, 288
+326   # MERGE: not in the engine
+330   # MERGE: not in the engine
+354   # rows in another order than the heap's: another row's 27000 first
+360   # partitions and inheritance: not in the engine
+363   # follows 360
+365   # follows 360
+366   # follows 360
+389   # ON CONFLICT DO SELECT: not in the engine

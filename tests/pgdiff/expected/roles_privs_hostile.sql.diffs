@@ -1,0 +1,1 @@
+# roles_privs_hostile.sql: the units known to differ from PostgreSQL 19 (docs/pg-gaps-cluster-review.md, H-R5).

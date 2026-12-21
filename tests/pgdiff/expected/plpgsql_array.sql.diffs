@@ -1,0 +1,13 @@
+# plpgsql_array.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_array.sql as it is).
+10    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+11    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+12    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+13    # assignment to a field of an array's element (a[1].i := ...): not in PL/pgSQL's targets
+22    # differs: do $$ declare a int[];
+24    # differs: do $$ declare a real;
+25    # composite types and domains: not in the engine
+26    # differs: do $$
+27    # composite types and domains: not in the engine
+28    # differs: do $$
+31    # differs: do $$

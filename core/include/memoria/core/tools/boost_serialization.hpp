@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 #pragma once
 
 #include <memoria/core/tools/uuid.hpp>
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/tools/optional.hpp>
 #include <memoria/core/integer/integer.hpp>
 #include <memoria/core/strings/string.hpp>
@@ -59,7 +61,7 @@ void load(Archive& ar, memoria::UUID& uuid, const unsigned int version)
 {
     std::string str;
     ar & str;
-    uuid = memoria::UUID::parse(str.c_str());
+    uuid = value_or_throw(memoria::UUID::parse(str.c_str()));
 }
 
 template<class Archive>

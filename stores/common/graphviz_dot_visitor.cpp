@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -114,10 +115,10 @@ public:
     {
         file_.open(file_name_.data(), std::ios_base::out);
 
-        id_remapping_[format_u8("{}", UUID::parse("cc2cd24f-6518-4977-81d3-dad21d4f45cc"))] = "DirectoryCtrID";
-        id_remapping_[format_u8("{}", UUID::parse("a64d654b-ec9b-4ab7-870f-83816c8d0ce2"))] = "AllocationMapCtrID";
-        id_remapping_[format_u8("{}", UUID::parse("0bc70e1f-adaf-4454-afda-7f6ac7104790"))] = "HistoryCtrID";
-        id_remapping_[format_u8("{}", UUID::parse("177b946a-f700-421f-b5fc-0a177195b82f"))] = "BlockMapCtrID";
+        id_remapping_[format_u8("{}", value_or_throw(UUID::parse("cc2cd24f-6518-4977-81d3-dad21d4f45cc")))] = "DirectoryCtrID";
+        id_remapping_[format_u8("{}", value_or_throw(UUID::parse("a64d654b-ec9b-4ab7-870f-83816c8d0ce2")))] = "AllocationMapCtrID";
+        id_remapping_[format_u8("{}", value_or_throw(UUID::parse("0bc70e1f-adaf-4454-afda-7f6ac7104790")))] = "HistoryCtrID";
+        id_remapping_[format_u8("{}", value_or_throw(UUID::parse("177b946a-f700-421f-b5fc-0a177195b82f")))] = "BlockMapCtrID";
     }
 
     ~GraphvizDotWritingVisitor() noexcept {

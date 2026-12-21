@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +17,4 @@
 
 #pragma once
 
-#include <memoria/core/types/list/typelist.hpp>
-#include <memoria/core/types/list/misc.hpp>
-#include <memoria/core/types/list/append.hpp>
-#include <memoria/core/types/list/sublist.hpp>
-#include <memoria/core/types/list/tuple.hpp>
-#include <memoria/core/types/list/list_tree.hpp>
-#include <memoria/core/types/list/linearize.hpp>
-#include <memoria/core/types/list/transform.hpp>
+#include <memoria/core/meta/list.hpp>

@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +22,6 @@
 namespace memoria {
 namespace multimap {
 
-class CtrRApiName        {};
-class CtrWApiName        {};
 
 }
 

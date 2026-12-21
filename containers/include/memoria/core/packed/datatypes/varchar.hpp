@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +21,7 @@
 #include <memoria/core/tools/span.hpp>
 
 #include <memoria/core/tools/bitmap.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <memoria/core/datatypes/varchars/varchar_dt.hpp>
 
@@ -79,7 +80,7 @@ public:
 
     static void rowwise_insert(ArraySO& array, size_t row_at, Span<const Span<const ViewType>> elements) noexcept
     {
-        size_t size = elements.length();
+        size_t size = elements.size();
         return insert(array, row_at, size, [&] (size_t col, size_t row) -> const ViewType& {
             return elements[row][col];
         });
@@ -87,7 +88,7 @@ public:
 
     static void columnwise_insert(ArraySO& array, size_t row_at, Span<const Span<const ViewType>> elements) noexcept
     {
-        size_t size = elements[0].length();
+        size_t size = elements[0].size();
         return insert(array, row_at, size, [&] (size_t col, size_t row) -> const ViewType& {
             return elements[col][row];
         });

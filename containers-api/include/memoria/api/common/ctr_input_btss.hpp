@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +26,7 @@
 namespace memoria {
 
 template <size_t StreamIdx, size_t SubstreamIdx, typename DT>
-decltype(auto) get_ctr_batch_input_substream(const HermesDTBuffer<DT>& input) {
+decltype(auto) get_ctr_batch_input_substream(const BatchDTBuffer<DT>& input) {
     return input;
 }
 
@@ -57,7 +58,7 @@ auto ctr_batch_input_size_btss(const IOSSRLEBuffer<AlphabetSize>& input) {
 }
 
 template <typename DT>
-auto ctr_batch_input_size_btss(const HermesDTBuffer<DT>& input) {
+auto ctr_batch_input_size_btss(const BatchDTBuffer<DT>& input) {
     return input.size();
 }
 

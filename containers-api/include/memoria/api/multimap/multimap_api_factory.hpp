@@ -1,5 +1,6 @@
 
 // Copyright 2019 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +18,11 @@
 
 #include <memoria/core/datatypes/traits.hpp>
 #include <memoria/core/reflection/typehash.hpp>
+#include <memoria/core/reflection/type_signature.hpp>
 
 #include <memoria/api/common/ctr_api_btfl.hpp>
 #include <memoria/api/common/ctr_input_btfl.hpp>
+#include <memoria/api/common/writ_key_input.hpp>
 
 namespace memoria {
 
@@ -41,29 +44,29 @@ public:
 
 template <typename Key, typename Value>
 class MultimapInputBuffer: public FLCtrBatchInput<TL<
-        TL<HermesDTBuffer<Key>>,
-        TL<HermesDTBuffer<Value>>
+        TL<BatchDTBuffer<Key>>,
+        TL<BatchDTBuffer<Value>>
 >>{
     using Base = FLCtrBatchInput<TL<
-        TL<HermesDTBuffer<Key>>,
-        TL<HermesDTBuffer<Value>>
+        TL<BatchDTBuffer<Key>>,
+        TL<BatchDTBuffer<Value>>
     >>;
 public:
     MultimapInputBuffer(): Base() {}
 
-    HermesDTBuffer<Key>& keys() {
+    BatchDTBuffer<Key>& keys() {
         return Base::template get<0, 1>();
     }
 
-    const HermesDTBuffer<Key>& keys() const {
+    const BatchDTBuffer<Key>& keys() const {
         return Base::template get<0, 1>();
     }
 
-    HermesDTBuffer<Value>& values() {
+    BatchDTBuffer<Value>& values() {
         return Base::template get<1, 1>();
     }
 
-    const HermesDTBuffer<Value>& values() const {
+    const BatchDTBuffer<Value>& values() const {
         return Base::template get<1, 1>();
     }
 };
@@ -72,6 +75,19 @@ public:
 template <typename Key, typename Value, typename Profile>
 struct ICtrApiTypes<Multimap<Key, Value>, Profile> {
     using CtrInputBuffer = MultimapInputBuffer<Key, Value>;
+};
+
+// A Multimap of Writ keys is declared with its key type:
+// memoria::Multimap<memoria::WritKey(20ull), V>.
+template <typename Value>
+struct TypeDeclText<Multimap<WritKey, Value>> {
+    static U8String text(const Multimap<WritKey, Value>& map) {
+        return format_u8("memoria::Multimap<{}, {}>", writ_key_declaration(map.key()), TypeNameFactory<Value>::name());
+    }
+
+    static Multimap<WritKey, Value> make(const TypeSignature& signature) {
+        return Multimap<WritKey, Value>(value_or_throw(writ_key_of_declaration(signature.declaration(), 0)), Value());
+    }
 };
 
 template <typename Key, typename Value>
@@ -85,9 +101,7 @@ struct DataTypeTraits<Multimap<Key, Value>> {
     using InputView = EmptyType;
     using Ptr       = EmptyType*;
 
-    using Parameters = TL<Key, Value>;
 
-    static constexpr bool HasTypeConstructors = false;
 };
 
 }

@@ -1,0 +1,28 @@
+# arrays_regress.sql: the units known to differ from PostgreSQL 19 (docs/sql-pg-gaps-design.md, G12;
+# src/test/regress/sql/arrays.sql as it is, tenk1 made in it).
+5     # COPY FROM a server file: refused to a role that is not pg_read_server_files' (the regress data file is not there) - D
+214   # `x * ANY (...)` with an operator that is not boolean: a syntax of ANY's call, not ScalarArrayOpExpr's message - D
+215   # `x * ANY (44)`: as 214 - D
+304   # oidvector: not a type of the engine - D
+305   # int2vector: not a type of the engine - D
+435   # int2vector: not a type of the engine - D
+436   # int2vector: not a type of the engine - D
+437   # int2vector: not a type of the engine - D
+438   # oidvector: not a type of the engine - D
+439   # oidvector: not a type of the engine - D
+440   # oidvector: not a type of the engine - D
+441   # int2vector: not a type of the engine - D
+442   # int2vector: not a type of the engine - D
+443   # oidvector: not a type of the engine - D
+444   # oidvector: not a type of the engine - D
+447   # oidvector: not a type of the engine - D
+448   # oidvector: not a type of the engine - D
+449   # oidvector: not a type of the engine - D
+450   # oidvector: not a type of the engine - D
+454   # SET / INSERT of a field of an array's element (f1[5].q1): not in the grammar - D
+456   # as 454 - D
+474   # timestamptz's special inputs 'yesterday', 'today', 'tomorrow': not in the engine - D
+505   # int2vector: not a type of the engine - D
+514   # int2vector: not a type of the engine - D
+516   # xid: not a type of the engine - D
+517   # xid: not a type of the engine - D

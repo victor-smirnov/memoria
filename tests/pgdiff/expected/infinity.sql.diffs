@@ -1,0 +1,2 @@
+# infinity.sql: the units known to differ from PostgreSQL (docs/sql-testing-plan.md).
+16   # generate_series to infinity: refused at once, PostgreSQL's fails at the range's end - D

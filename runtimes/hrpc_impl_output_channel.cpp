@@ -1,5 +1,5 @@
-
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,15 +23,13 @@ HRPCOutputChannelImpl::HRPCOutputChannelImpl(
     const SessionImplPtr& session,
     CallID call_id,
     ChannelCode code,
-    uint64_t batch_size_limit,
     bool call_side
 ):
     session_(session),
     call_id_(call_id),
     code_(code),
     closed_(),
-    call_side_(call_side),
-    batch_size_limit_(batch_size_limit)
+    call_side_(call_side)
 {}
 
 
@@ -39,54 +37,99 @@ PoolSharedPtr<Session> HRPCOutputChannelImpl::session() {
     return session_;
 }
 
-void HRPCOutputChannelImpl::push(const Message& msg)
-{
-    if (!closed_)
-    {
-        if (batch_size_ >= batch_size_limit_)
-        {
-            wait_for_lease();
-        }
-
-        MessageType msg_type = call_side_ ? MessageType::CALL_CHANNEL_MESSAGE : MessageType::CONTEXT_CHANNEL_MESSAGE;
-        batch_size_ += session_->send_message(
-            msg.object().ctr(),
-            [&](MessageHeader& header){
-                header.set_message_type(msg_type);
-                header.set_call_id(call_id_);
-                header.set_channel_code(code_);
-            }
-        );
-    }
-    else {
-        MEMORIA_MAKE_GENERIC_ERROR("Channel {} for {} has been closed", code_, call_id_);
-    }
+uint64_t HRPCOutputChannelImpl::window() const {
+    // Read when needed: a call's channels are made before the session is
+    // negotiated, and the window is the smaller of the two sides' sizes.
+    return session_->channel_buffer_size();
 }
 
-void HRPCOutputChannelImpl::close()
+bool HRPCOutputChannelImpl::window_closed() const {
+    return session_->channel_windows() && bytes_in_flight() >= window();
+}
+
+Expected<void> HRPCOutputChannelImpl::push(const Message& msg)
 {
+    if (closed_) [[unlikely]] {
+        return make_error(ErrorCode::CLOSED, "HRPC: output channel {} of call {} is closed", code_, call_id_);
+    }
+
+    MessageType msg_type = call_side_ ? MessageType::CALL_CHANNEL_MESSAGE : MessageType::CONTEXT_CHANNEL_MESSAGE;
+    MEMORIA_TRY_VOID_CONTEXT(session_->send_message(
+        0,
+        msg.doc(),
+        [&](MessageHeader& header){
+            header.set_message_type(msg_type);
+            header.set_call_id(call_id_);
+            header.set_channel_code(code_);
+        },
+        false,
+        // After the negotiation, with the framed size: wait for the window,
+        // then count the bytes before they are written. Counted first because
+        // the write may suspend this fiber, and the receiver's credit for
+        // these bytes may be handled before it resumes.
+        [&](size_t size) -> Expected<void> {
+            if (window_closed() && !closed_) {
+                wait_for_lease();
+            }
+            if (closed_) [[unlikely]] {
+                return make_error(ErrorCode::CLOSED, "HRPC: output channel {} of call {} is closed", code_, call_id_);
+            }
+            sent_bytes_ += size;
+            return {};
+        }
+    ), "HRPC: pushing to output channel {} of call {}", code_, call_id_);
+
+    return {};
+}
+
+Expected<void> HRPCOutputChannelImpl::close()
+{
+    if (peer_ended_) {
+        return {};
+    }
+
+    do_close_channel();
+
     MessageType msg_type = call_side_ ? MessageType::CALL_CLOSE_INPUT_CHANNEL : MessageType::CONTEXT_CLOSE_INPUT_CHANNEL;
 
-    session_->send_message(
+    MEMORIA_TRY_VOID_CONTEXT(session_->send_header_message(
+        0,
         [&](MessageHeader& header){
             header.set_message_type(msg_type);
             header.set_call_id(call_id_);
             header.set_channel_code(code_);
         }
-    );
-
-    do_close_channel();
+    ), "HRPC: closing output channel {} of call {}", code_, call_id_);
+    return {};
 }
 
 void HRPCOutputChannelImpl::do_close_channel() {
     closed_ = true;
-    reset_buffer_size();
-}
-
-void HRPCOutputChannelImpl::reset_buffer_size() {
-    batch_size_ = 0;
+    peer_ended_ = true;
     notify_lease_ready();
 }
 
+void HRPCOutputChannelImpl::stop_channel() {
+    closed_ = true;
+    notify_lease_ready();
+}
+
+Expected<void> HRPCOutputChannelImpl::add_credit(uint64_t consumed)
+{
+    if (consumed < credited_bytes_) [[unlikely]] {
+        return make_error(ErrorCode::PARSE_ERROR,
+            "HRPC: the credit {} is below the previous one, {}", consumed, credited_bytes_);
+    }
+    if (consumed > sent_bytes_) [[unlikely]] {
+        return make_error(ErrorCode::PARSE_ERROR,
+            "HRPC: the credit {} is above the {} bytes sent", consumed, sent_bytes_);
+    }
+
+    credited_bytes_ = consumed;
+    if (!window_closed()) {
+        notify_lease_ready();
+    }
+    return {};
+}
 
 }

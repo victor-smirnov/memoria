@@ -1,0 +1,33 @@
+-- Q-R35 (docs/sql-ctr-review.md): dates and times: an interval's fields, the
+-- transaction's clock, timestamp's upper end, justify_* overflow, leap seconds.
+select interval '1' year, '1'::interval hour, interval '2' day;
+select interval '1.5' year, interval '3' month, interval '90' minute, interval '7.25' second;
+select interval '1 year 2 months 3 days 4:05:06.789' hour;
+select interval '1 year 2 months 3 days 4:05:06.789' year;
+select interval '1 year 2 months 3 days 4:05:06.789' month;
+select interval '1 year 2 months 3 days 4:05:06.789' day to minute;
+select interval '1 year 2 months 3 days 4:05:06.789' day to second(1);
+select interval '1-2' year to month, interval '3 4:05' day to minute, interval '4:05' hour to minute;
+select interval '1:2' minute to second, interval '-1:2' minute to second;
+select cast('5 days 3 hours' as interval day), '1 day 2:03:04.5678'::interval second(2);
+select interval '-1 year -2 months 3 days -4:05:06' hour;
+create table q35 (a interval hour, b interval year to month, c interval day to second(3), d interval(2));
+insert into q35 values ('1 day 2:03:04', '1 year 2 months 3 days', '1 day 2:03:04.56789', '1.23456 seconds');
+select * from q35;
+select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'q35'::regclass and attnum > 0 order by attnum;
+select pg_typeof(interval '1' hour), pg_typeof('1'::interval day to second);
+select extract(year from interval '1' year) as year, interval '1 day' as day;
+select date '294277-01-01'::timestamp;
+select date '294277-01-01'::timestamptz;
+select date '294276-12-31' + time '24:00';
+select date '294276-12-31' + time '23:59';
+select make_timestamp(294277, 1, 1, 0, 0, 0);
+select make_timestamp(294276, 12, 31, 23, 59, 59.9999999);
+select justify_days(interval '2147483647 months 30 days');
+select justify_interval(interval '2147483647 months 30 days');
+select justify_hours(interval '2147483647 days 24 hours');
+select justify_days(interval '1 month 65 days'), justify_hours(interval '-1 day 50 hours'), justify_interval(interval '1 mon -1 day 25 hours');
+select '2020-01-01 23:59:60'::timestamp, '2020-01-01 12:59:60'::timestamp, '23:59:60'::time, '12:59:60'::time;
+select '2020-12-31 23:59:60.5'::timestamp;
+select interval '1:59:60';
+select '2020-01-01 23:59:61'::timestamp;

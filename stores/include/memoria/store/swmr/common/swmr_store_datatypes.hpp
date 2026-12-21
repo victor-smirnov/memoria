@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -281,7 +282,6 @@ struct TypeHash<SnapshotMetadataDT<ProfileDT>>: UInt64Value<
 template <typename ProfileDT>
 struct DataTypeTraits<SnapshotMetadataDT<ProfileDT>>: FixedSizeDataTypeTraits<SWMRSnapshotMetadata<ProfileFromDataType<ProfileDT>>, SnapshotMetadataDT<ProfileDT>> {
 
-    using Parameters = TL<ProfileDT>;
 };
 
 }

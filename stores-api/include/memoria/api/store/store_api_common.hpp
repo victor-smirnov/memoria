@@ -1,5 +1,6 @@
 
 // Copyright 2017-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,16 +16,26 @@
 
 #pragma once
 
+#include <memoria/core/error_adapters.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/reflection/type_signature.hpp>
 #include <memoria/core/datatypes/traits.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/tools/checks.hpp>
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/api/common/ctr_api.hpp>
 
+// The diagnostics of the explicit writer calls (docs/write-transactions.md,
+// "Diagnostics"): the members are deleted with these messages.
+#define MEMORIA_WRITE_TXN_BEGIN_MSG "a write transaction is a lambda: store->write([&](auto& ctx) { ... }) (docs/write-transactions.md)"
+#define MEMORIA_WRITE_TXN_END_MSG "a write transaction commits when its write() lambda returns a value, and rolls back on an error, ctx.abort() or an exception (docs/write-transactions.md)"
+
 
 namespace memoria {
+
+// write()'s and the internal writer handle's access to the writers
+// (txn_ctx.hpp).
+struct WriterAccess;
 
 template <typename Profile>
 class IROStoreSnapshotCtrOps {
@@ -64,6 +75,7 @@ protected:
     virtual SnpSharedPtr<StoreT> snapshot_ref_opening_allowed() = 0;
 };
 
+// kb-anchor: store.common.consistency_point
 enum class ConsistencyPoint {
     AUTO, NO, YES, FULL
 };
@@ -77,22 +89,26 @@ public:
     using CtrID = ApiProfileCtrID<Profile>;
     using CtrReferenceableT = CtrSharedPtr<CtrReferenceable<Profile>>;
 
-    virtual CtrReferenceableT create(const hermes::Datatype& decl, const CtrID& ctr_id) = 0;
-    virtual CtrReferenceableT create(const hermes::Datatype& decl) = 0;
+    virtual CtrReferenceableT create(const TypeSignature& decl, const CtrID& ctr_id) = 0;
+    virtual CtrReferenceableT create(const TypeSignature& decl) = 0;
 
     virtual CtrReferenceableT create(U8StringView type_def, const CtrID& ctr_id) {
-        auto doc = TypeSignature::parse(type_def);
-        auto decl = doc.root().value().as_datatype();
+        auto decl = value_or_throw(TypeSignature::make_normalized(type_def));
         return this->create(decl, ctr_id);
     }
 
     virtual CtrReferenceableT create(U8StringView type_def) {
-        auto doc = TypeSignature::parse(type_def);
-        auto decl = doc.root().value().as_datatype();
+        auto decl = value_or_throw(TypeSignature::make_normalized(type_def));
         return this->create(decl);
     }
 
-    virtual void commit(ConsistencyPoint cp = ConsistencyPoint::AUTO) = 0;
+    // The commit is write()'s (docs/write-transactions.md).
+    void commit(ConsistencyPoint cp = ConsistencyPoint::AUTO) = delete(MEMORIA_WRITE_TXN_END_MSG);
+
+    // True after a mutating container operation failed in this snapshot
+    // (docs/error-model.md, "Failed mutations and space"): its containers may
+    // be changed halfway, it can't be committed, only rolled back (dropped).
+    virtual bool is_failed() const noexcept = 0;
 
     virtual void flush_open_containers() = 0;
 
@@ -106,6 +122,14 @@ public:
 
 protected:
     virtual SnpSharedPtr<ApIROStoreBaseT> snapshot_ref_creation_allowed() = 0;
+
+    friend struct WriterAccess;
+    virtual void commit_writer(ConsistencyPoint cp) = 0;
+    // The writer handed over to the current fiber (W3's owner changed; the
+    // internal handle's, docs/write-transactions.md): a writer whose work
+    // moves between fibers that run one at a time. A store whose writer is
+    // its thread's (LMDB) has nothing to change.
+    virtual void adopt_writer() {}
 };
 
 
@@ -116,9 +140,7 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
         const ApiProfileCtrID<Profile>& ctr_id
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
 
     auto ctr_ref = alloc->create(decl, ctr_id);
     return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));
@@ -132,9 +154,7 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> create(
         const CtrName& ctr_type_name
 )
 {
-    U8String signature = make_datatype_signature<CtrName>(ctr_type_name).name();
-    auto doc = TypeSignature::parse(signature.to_std_string());
-    auto decl = doc.root().value().as_datatype();
+    auto decl = make_datatype_signature<CtrName>(ctr_type_name);
     auto ctr_ref = alloc->create(decl);
     return memoria_static_pointer_cast<ICtrApi<CtrName, Profile>>(std::move(ctr_ref));
 }
@@ -181,7 +201,9 @@ CtrSharedPtr<ICtrApi<CtrName, Profile>> find_or_create(
 {
     auto type_name = alloc->ctr_type_name_for(ctr_id);
     if (type_name) {
-        return find<CtrName>(alloc, ctr_id);
+        // The read-only interface's find(): Profile is not deduced through a
+        // conversion of the pointer (this did not compile).
+        return find<CtrName>(memoria_static_pointer_cast<IROStoreSnapshotCtrOps<Profile>>(alloc), ctr_id);
     }
     else {
         return create<CtrName>(alloc, ctr_type_name, ctr_id);

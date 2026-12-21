@@ -1,0 +1,24 @@
+-- R1: pg_trgm's settings' bounds.
+CREATE EXTENSION pg_trgm;
+SET pg_trgm.similarity_threshold = 2;
+SET pg_trgm.word_similarity_threshold = -0.1;
+SET pg_trgm.strict_word_similarity_threshold = 'abc';
+SELECT set_limit(2);
+SELECT set_limit(-1);
+SELECT show_limit();
+SET pg_trgm.similarity_threshold = 1;
+SELECT show_limit(), 'abc' % 'abc', 'abc' % 'abd';
+SET pg_trgm.similarity_threshold = 0;
+SELECT 'abc' % 'xyz';
+RESET ALL;
+SELECT show_limit();
+BEGIN;
+SET LOCAL pg_trgm.similarity_threshold = 0.9;
+SELECT show_limit();
+COMMIT;
+SELECT show_limit();
+SELECT current_setting('pg_trgm.similarity_threshold');
+SELECT set_config('pg_trgm.similarity_threshold', '0.7', false), show_limit();
+SELECT show_trgm(repeat('ab', 50));
+SELECT similarity(repeat('x', 1000), repeat('x', 999));
+DROP EXTENSION pg_trgm;

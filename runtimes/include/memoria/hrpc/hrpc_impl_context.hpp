@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,8 +33,6 @@ protected:
     std::vector<InputChannelImplPtr> input_channels_;
     std::vector<OutputChannelImplPtr> output_channels_;
 
-    uint64_t batch_size_limit_{1024*1024};
-
     bool cancelled_{};
 
     CancelCallListenerFn cancel_listener_;
@@ -63,11 +62,7 @@ public:
             return input_channels_[idx];
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Channel code is out of range: {}, max is {}",
-                idx,
-                input_channels_.size()
-            ).do_throw();
+            panic("HRPC: input channel {} is out of range, the call has {}", idx, input_channels_.size());
         }
     }
 
@@ -77,31 +72,42 @@ public:
             return output_channels_[idx];
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR(
-                "Channel code is out of range: {}, max is {}",
-                idx,
-                output_channels_.size()
-            ).do_throw();
+            panic("HRPC: output channel {} is out of range, the call has {}", idx, output_channels_.size());
         }
     }
 
-    hermes::MaybeObject get(NamedCode name) override {
+    MaybeObject get(NamedCode name) override {
         return {};
     }
 
-    void set(NamedCode name, hermes::MaybeObject object) override {}
+    void set(NamedCode name, MaybeObject object) override {}
 
     EndpointID endpoint_id() override {
         return endpoint_id_;
     }
 
-    void new_message(Message&& msg, ChannelCode code);
+    // The channels of that code, or null: a peer's message for a code the
+    // call does not have is malformed.
+    InputChannelImplPtr input_channel_impl(ChannelCode code);
 
-    void close_channel(bool input, ChannelCode code);
+    bool close_channel(bool input, ChannelCode code);
 
+    // The output channel of that code, or null.
+    OutputChannelImplPtr output_channel_impl(ChannelCode code);
+
+    // The caller cancelled the call: the input channels fail as cancelled,
+    // the output channels stop. The output channels still tell the peer
+    // when the handler finishes.
     void cancel_call();
 
-    void reset_output_channel_buffer(ChannelCode code);
+    // The session ended: the input channels fail (ErrorCode::CLOSED), the
+    // output channels close, the call is cancelled.
+    void end_call();
+
+    // The handler has finished: each output channel the peer has not seen
+    // end is closed toward it, as close() does. The send's failure means
+    // the session has ended, and there is no one to tell.
+    void finish_output_channels();
 
 
     bool is_cancelled() override {

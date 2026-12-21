@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +17,11 @@
 
 #pragma once
 
+#include <memoria/core/tools/assert.hpp>
 #include <memoria/core/types.hpp>
-#include <memoria/core/types/fn_traits.hpp>
 #include <memoria/core/exceptions/exceptions.hpp>
-#include <memoria/core/types/list/typelist.hpp>
-#include <memoria/core/types/algo/select.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/meta/list.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 
 #include <type_traits>
 #include <utility>
@@ -36,13 +36,13 @@ template <typename CtrT, typename Types> class NDT2<CtrT, Types, -1>;
 template <typename CtrT, typename Types, int Idx> class NDTTree;
 template <typename CtrT, typename Types> class NDTTree<CtrT, Types, -1>;
 
-template <typename CtrT, typename Types, int Idx = ListSize<typename Types::List> - 1>
+template <typename CtrT, typename Types, int Idx = meta::size<typename Types::List> - 1>
 class NDTTree {
 
     using TreeNodePtr = typename Types::TreeNodePtr;
     using TreeNodeConstPtr = typename Types::TreeNodeConstPtr;
 
-    using Head      = Select<Idx, typename Types::List>;
+    using Head      = meta::at<Idx, typename Types::List>;
 
     static const uint64_t HASH  = Head::BLOCK_HASH;
     static const bool Leaf      = Head::Leaf;
@@ -74,7 +74,7 @@ public:
         {
             const ConstNodeSO parent_so(ctr_, const_cast<Head*>(static_cast<const Head*>(parent.block())));
 
-            return NDT2<CtrT, Types, ListSize<typename Types::ChildList> - 1>(ctr_).dispatchTreeConst(
+            return NDT2<CtrT, Types, meta::size<typename Types::ChildList> - 1>(ctr_).dispatchTreeConst(
                     parent_so,
                     child,
                     std::forward<Functor>(functor),
@@ -96,7 +96,7 @@ class NDTTree<CtrT, Types, 0> {
     using TreeNodePtr = typename Types::TreeNodePtr;
     using TreeNodeConstPtr = typename Types::TreeNodeConstPtr;
 
-    using Head      = Select<Idx, typename Types::List>;
+    using Head      = meta::at<Idx, typename Types::List>;
 
     static const uint64_t HASH  = Head::BLOCK_HASH;
     static const bool Leaf      = Head::Leaf;
@@ -108,7 +108,7 @@ class NDTTree<CtrT, Types, 0> {
     CtrT* ctr_;
 
 public:
-    using NDT2Start = NDT2<CtrT, Types, ListSize<typename Types::ChildList> - 1>;
+    using NDT2Start = NDT2<CtrT, Types, meta::size<typename Types::ChildList> - 1>;
 
     NDTTree()  {}
     NDTTree(CtrT* ctr) : ctr_(ctr) {}
@@ -140,7 +140,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", parent->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", parent->block_type_hash()));
         }
     }
 };
@@ -153,7 +153,7 @@ class NDT2 {
     using TreeNodePtr  = typename Types::TreeNodePtr;
     using TreeNodeConstPtr = typename Types::TreeNodeConstPtr;
 
-    using Head       = Select<Idx, typename Types::ChildList>;
+    using Head       = meta::at<Idx, typename Types::ChildList>;
 
     using NextNDT2 = NDT2<CtrT, Types, Idx - 1>;
 
@@ -166,10 +166,6 @@ class NDT2 {
 public:
     NDT2()  {}
     NDT2(CtrT* ctr) : ctr_(ctr) {}
-
-    void set_ctr(CtrT* ctr) {
-        ctr_ = ctr;
-    }
 
     template <typename Node, typename Functor, typename... Args>
     auto dispatchTree(
@@ -206,7 +202,7 @@ class NDT2<CtrT, Types, 0> {
     using TreeNodePtr      = typename Types::TreeNodePtr;
     using TreeNodeConstPtr = typename Types::TreeNodeConstPtr;
 
-    using Head          = Select<Idx, typename Types::ChildList>;
+    using Head          = meta::at<Idx, typename Types::ChildList>;
 
     static const uint64_t HASH = Head::BLOCK_HASH;
 
@@ -217,10 +213,6 @@ class NDT2<CtrT, Types, 0> {
 public:
     NDT2()  {}
     NDT2(CtrT* ctr) : ctr_(ctr) {}
-
-    void set_ctr(CtrT* ctr)  {
-        ctr_ = ctr;
-    }
 
     template <typename Node, typename Functor, typename... Args>
     auto dispatchTree(
@@ -241,7 +233,7 @@ public:
             );
         }
         else {
-            MEMORIA_MAKE_GENERIC_ERROR("Can't dispatch btree node type: {}", child->block_type_hash()).do_throw();
+            ::memoria::assertion_failed(__FILE__, __LINE__, BOOST_CURRENT_FUNCTION, "node type", format_u8("Can\'t dispatch btree node type: {}", child->block_type_hash()));
         }
     }
 };

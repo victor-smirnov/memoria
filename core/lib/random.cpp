@@ -1,4 +1,5 @@
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,6 +14,7 @@
 // limitations under the License.
 
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/tools/random.hpp>
 
 #include <memoria/core/exceptions/exceptions.hpp>
@@ -43,10 +45,9 @@ int32_t getRandomG(int32_t max_v)
     return max_v > 0 ? getGlobalIntGenerator()(max_v) : 0;
 }
 
-void Seed(int32_t value)
+void Seed(int64_t value)
 {
-    std::seed_seq ss({value});
-    getGlobalIntGenerator().engine().seed(ss);
+    seed_engine(getGlobalIntGenerator().engine(), value);
 }
 
 
@@ -62,8 +63,7 @@ int64_t getBIRandomG(int64_t max)
 
 void SeedBI(int64_t value)
 {
-    std::seed_seq ss({value});
-    getGlobalInt64Generator().engine().seed(ss);
+    seed_engine(getGlobalInt64Generator().engine(), value);
 }
 
 
@@ -76,7 +76,7 @@ int32_t getNonZeroRandomG(int32_t size)
         return value;
     }
     else {
-        MMA_THROW(RuntimeException()) << WhatCInfo("Invalid argument");
+        panic("getNonZeroRandomG: size {} must be greater than 1", size);
     }
 }
 

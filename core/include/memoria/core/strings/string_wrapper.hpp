@@ -1,5 +1,6 @@
 
 // Copyright 2016 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 #include <memoria/core/memory/malloc.hpp>
 
@@ -55,7 +57,7 @@ public:
 
             if (!tmp)
             {
-                throw Exception(MA_RAW_SRC, "Can't allocate data buffer for U8String");
+                panic("can't allocate a string buffer of {} code units", length_);   // out of memory
             }
 
             CopyBuffer(data, tmp, length_);

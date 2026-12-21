@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/core/construct.hpp>
 #include <memoria/core/memory/smart_ptrs.hpp>
 #include <memoria/core/regexp/icu_regexp.hpp>
 #include <memoria/core/memory/malloc.hpp>
@@ -24,7 +26,7 @@
 #include <memoria/reactor/process.hpp>
 #include <memoria/reactor/application.hpp>
 
-#include <memoria/reactor/count_down_latch.hpp>
+#include <memoria/fibers/latch.hpp>
 
 #include <unistd.h>
 #include <fstream>
@@ -122,7 +124,7 @@ private:
 
 
 class ProcessBuilderImpl {
-    boost::filesystem::path exe_path_;
+    std::filesystem::path exe_path_;
 
     CharPtrList args_;
     CharPtrList envp_;
@@ -130,7 +132,7 @@ class ProcessBuilderImpl {
     bool use_vfork_{false};
 
 public:
-    ProcessBuilderImpl(boost::filesystem::path&& exe_path) :
+    ProcessBuilderImpl(std::filesystem::path&& exe_path) :
         exe_path_(std::move(exe_path))
 	{
         with_env(app().env().entries_list());
@@ -148,7 +150,7 @@ public:
         return use_vfork_;
     }
 
-    boost::filesystem::path& exe_path() {
+    std::filesystem::path& exe_path() {
 		return exe_path_;
 	}
 
@@ -164,7 +166,8 @@ public:
 
     void with_args(U8String&& args)
     {
-        auto space = ICURegexPattern::compile(u"\\p{WSpace=yes}+");
+        // A constant pattern: a failure to compile it is a programming error.
+        auto space = value_or_terminate(ICURegexPattern::compile(u"\\p{WSpace=yes}+"));
 
         auto arg_tokens = space.split(args);
 
@@ -221,36 +224,43 @@ public:
 
 
 
+// Made by make_local_shared_init() (core/construct.hpp): the thread pool
+// task that waits for the child refers to the object, so it starts once the
+// object has its final address, in the constructor.
 class ProcessImpl {
+    friend struct memoria::Construct;
 
     PipeOutputStream in_stream_;
     PipeInputStream  out_stream_;
     PipeInputStream  err_stream_;
 
-    pid_t pid_;
+    pid_t pid_{-1};
 
     bool finished_{false};
     int32_t status_{};
     int32_t error_code_{};
     int32_t waitpid_ret_{};
 
-    boost::fibers::count_down_latch<int32_t> process_status_latch_{1};
+    fibers::latch process_status_latch_{1};
 
-public:
-    ProcessImpl(ProcessBuilderImpl* builder)
+    ProcessImpl(Error& err, ProcessBuilderImpl* builder)
     {
-        auto pipe_out = open_pipe();
-        auto pipe_in  = open_pipe();
-        auto pipe_err = open_pipe();
+        MEMORIA_CTOR_TRY_VOID(err, start(builder));
+    }
+
+    Expected<void> start(ProcessBuilderImpl* builder)
+    {
+        LOGOS_TRY(auto pipe_out, open_pipe());
+        LOGOS_TRY(auto pipe_in, open_pipe());
+        LOGOS_TRY(auto pipe_err, open_pipe());
 
         in_stream_  = pipe_in.output;
         out_stream_ = pipe_out.input;
         err_stream_ = pipe_err.input;
 
-        int32_t stdout_child_fd = pipe_out.output.detach();
-        int32_t stderr_child_fd = pipe_err.output.detach();
-        int32_t stdin_child_fd  = pipe_in.input.detach();
-
+        LOGOS_TRY(int32_t stdout_child_fd, pipe_out.output.detach());
+        LOGOS_TRY(int32_t stderr_child_fd, pipe_err.output.detach());
+        LOGOS_TRY(int32_t stdin_child_fd, pipe_in.input.detach());
 
         if (builder->is_use_vfork()) {
             pid_ = vfork();
@@ -261,7 +271,11 @@ public:
 
         if (pid_ == -1)
         {
-            MMA_THROW(SystemException()) << format_ex("Can't create process {}", builder->exe_path().string());
+            int err = errno;
+            close(stdout_child_fd);
+            close(stderr_child_fd);
+            close(stdin_child_fd);
+            return make_io_error(err, "can't start process {}", builder->exe_path().string());
         }
         else if (pid_ == 0)
         {
@@ -299,21 +313,23 @@ public:
                 exit(-1);
             }
         }
-        else {
-            // parent
-            close(stdout_child_fd);
-            close(stderr_child_fd);
-            close(stdin_child_fd);
 
-            engine().run_in_thread_pool_special([&]() noexcept {
-                wait_for_pid();
-            }, [&](auto fiber_context){
-                process_status_latch_.dec();
-                finished_ = true;
-            });
-        }
+        // parent
+        close(stdout_child_fd);
+        close(stderr_child_fd);
+        close(stdin_child_fd);
+
+        engine().run_in_thread_pool_special([this]() noexcept {
+            wait_for_pid();
+        }, [this](auto fiber_context){
+            process_status_latch_.count_down();
+            finished_ = true;
+        });
+
+        return {};
     }
 
+public:
     virtual ~ProcessImpl() noexcept {}
 
     void add_flags(int fd, int flags)
@@ -331,7 +347,7 @@ public:
 
     Process::Status join()
     {
-        process_status_latch_.wait(0);
+        process_status_latch_.wait();
         return status();
     }
 
@@ -371,6 +387,10 @@ public:
 
     int32_t exit_code() const {
         return WEXITSTATUS(status_);
+    }
+
+    int32_t term_signal() const {
+        return (finished_ && WIFSIGNALED(status_)) ? WTERMSIG(status_) : 0;
     }
 
     auto out_stream() {

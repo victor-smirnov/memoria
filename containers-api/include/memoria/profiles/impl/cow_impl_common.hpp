@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -43,8 +44,7 @@ struct FieldFactory<CowBlockID<ValueHolder>> {
     template <typename DeserializationData>
     static void deserialize(DeserializationData& data, Type& field)
     {
-        std::memcpy(&field.value(), data.buf, Size);
-        data.buf += Size;
+        data.copy(&field.value(), Size);
     }
 
     template <typename SerializationData>
@@ -63,8 +63,7 @@ struct FieldFactory<CowBlockID<ValueHolder>> {
     {
         for (int32_t c = 0; c < size; c++)
         {
-            std::memcpy(&field[c].value(), data.buf, Size);
-            data.buf += Size;
+            data.copy(&field[c].value(), Size);
         }
     }
 };

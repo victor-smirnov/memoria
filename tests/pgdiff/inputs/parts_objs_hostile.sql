@@ -1,0 +1,171 @@
+--
+-- N-R7 (docs/extensions-partitions-review.md): a tree's indexes, keys,
+-- triggers and foreign keys, hostile.
+--
+
+CREATE TABLE p (id int, k int, v text) PARTITION BY RANGE (id);
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200) PARTITION BY LIST (k);
+CREATE TABLE p2a PARTITION OF p2 FOR VALUES IN (1, 2);
+CREATE TABLE p2b PARTITION OF p2 DEFAULT;
+
+-- Keys: must include the partition key, at every level.
+ALTER TABLE p ADD PRIMARY KEY (k);
+ALTER TABLE p ADD PRIMARY KEY (id);
+ALTER TABLE p ADD UNIQUE (id, k);
+ALTER TABLE p ADD CONSTRAINT pk_expr UNIQUE (v);
+CREATE UNIQUE INDEX p_lower ON p (lower(v));
+CREATE UNIQUE INDEX p_part ON p (id) WHERE k > 0;
+ALTER TABLE p ADD CONSTRAINT p_excl EXCLUDE USING btree (id WITH =);
+INSERT INTO p VALUES (1, 1, 'a'), (101, 1, 'b'), (150, 9, 'c');
+INSERT INTO p VALUES (1, 2, 'dup');
+INSERT INTO p VALUES (101, 2, 'samekey-other-leaf');
+INSERT INTO p VALUES (101, 1, 'dup2');
+UPDATE p SET id = 1 WHERE id = 150;
+UPDATE p SET k = 2 WHERE id = 101;
+INSERT INTO p VALUES (101, 1, 'x') ON CONFLICT (id, k) DO UPDATE SET v = 'conflict' RETURNING tableoid::regclass, *;
+INSERT INTO p VALUES (102, 9, 'x') ON CONFLICT (id, k) DO NOTHING RETURNING *;
+INSERT INTO p VALUES (1, 1, 'x') ON CONFLICT (id) DO NOTHING;
+INSERT INTO p VALUES (1, 1, 'x') ON CONFLICT ON CONSTRAINT p_pkey DO UPDATE SET v = 'c2' RETURNING *;
+SELECT tableoid::regclass, * FROM p ORDER BY id, k;
+SELECT conname, conrelid::regclass, conparentid <> 0 AS has_parent, contype FROM pg_constraint WHERE conrelid::regclass::text ~ '^p[0-9a-z]*$' AND conrelid::regclass::text !~ '^pg_' AND contype IN ('p', 'u') ORDER BY conrelid::regclass::text, conname;
+SELECT indexrelid::regclass, indrelid::regclass, indisunique, indisprimary, indisvalid FROM pg_index WHERE indrelid::regclass::text ~ '^p[0-9a-z]*$' AND indrelid::regclass::text !~ '^pg_' ORDER BY indexrelid::regclass::text;
+SELECT inhrelid::regclass, inhparent::regclass FROM pg_inherits WHERE inhparent::regclass::text ~ '^p_' ORDER BY inhrelid::regclass::text;
+
+-- Indexes: ON ONLY, ATTACH, invalid parents, mismatched definitions.
+CREATE INDEX p_v ON ONLY p (v);
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'p_v'::regclass;
+CREATE INDEX p1_v ON p1 (v);
+ALTER INDEX p_v ATTACH PARTITION p1_v;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'p_v'::regclass;
+CREATE INDEX p2_v ON ONLY p2 (v);
+ALTER INDEX p_v ATTACH PARTITION p2_v;
+SELECT indisvalid FROM pg_index WHERE indexrelid IN ('p_v'::regclass, 'p2_v'::regclass) ORDER BY indexrelid;
+CREATE INDEX p2a_v ON p2a (v);
+CREATE INDEX p2b_v ON p2b (lower(v));
+ALTER INDEX p2_v ATTACH PARTITION p2a_v;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v;
+CREATE INDEX p2b_v2 ON p2b (v) WHERE k > 0;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v2;
+CREATE INDEX p2b_v5 ON p2b (v DESC);
+CREATE INDEX p2b_v6 ON p2b (v NULLS FIRST);
+CREATE INDEX p2b_v7 ON p2b (v COLLATE "C");
+CREATE INDEX p2b_v8 ON p2b (v text_pattern_ops);
+CREATE INDEX p2b_v9 ON p2b (v) INCLUDE (k);
+CREATE UNIQUE INDEX p2b_v10 ON p2b (v);
+ALTER INDEX p2_v ATTACH PARTITION p2b_v7;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v8;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v9;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v10;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v5;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v6;
+ALTER INDEX p2_v ATTACH PARTITION p2b_v5;
+SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid IN ('p_v'::regclass, 'p2_v'::regclass) ORDER BY indexrelid::regclass::text;
+DROP INDEX p2b_v5;
+DROP INDEX p2b_v6, p2b_v7, p2b_v8, p2b_v9, p2b_v10;
+SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid IN ('p_v'::regclass, 'p2_v'::regclass) ORDER BY indexrelid::regclass::text;
+ALTER INDEX p2_v ATTACH PARTITION p1_v;
+ALTER INDEX p_v ATTACH PARTITION p2a_v;
+DROP INDEX p1_v;
+DROP INDEX p_v;
+SELECT count(*) FROM pg_class WHERE relname IN ('p_v', 'p1_v', 'p2_v', 'p2a_v', 'p2b_v5');
+CREATE TABLE hx (a int) PARTITION BY LIST (a);
+CREATE TABLE hx1 PARTITION OF hx FOR VALUES IN (1);
+CREATE INDEX hx_a ON ONLY hx (a);
+CREATE INDEX hx1_a ON hx1 USING hash (a);
+ALTER INDEX hx_a ATTACH PARTITION hx1_a;
+DROP TABLE hx;
+CREATE INDEX p_kv ON p (k, v DESC NULLS LAST) INCLUDE (id);
+SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid::regclass::text ~ 'kv' ORDER BY indexrelid::regclass::text;
+REINDEX INDEX p_kv;
+REINDEX TABLE p;
+ALTER INDEX p_kv RENAME TO p_kv2;
+DROP INDEX p1_k_v_id_idx;
+CREATE TABLE p3 (id int, k int, v text);
+CREATE INDEX p3_k ON p3 (k, v DESC NULLS LAST) INCLUDE (id);
+ALTER TABLE p ATTACH PARTITION p3 FOR VALUES FROM (200) TO (300);
+SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'p3'::regclass ORDER BY indexrelid::regclass::text;
+SELECT count(*) FROM p WHERE k = 1 AND v = 'a';
+
+-- Triggers: row and statement, transition tables, WHEN, clones, renames.
+CREATE TABLE log (msg text);
+CREATE FUNCTION tlog() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO log VALUES (TG_NAME || ' ' || TG_WHEN || ' ' || TG_LEVEL || ' ' || TG_OP || ' ' || TG_TABLE_NAME
+                          || coalesce(' ' || CASE WHEN TG_LEVEL = 'ROW' THEN coalesce(NEW.id, OLD.id)::text END, ''));
+  RETURN coalesce(NEW, OLD);
+END $$;
+CREATE TRIGGER a_row AFTER INSERT OR UPDATE OR DELETE ON p FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE TRIGGER b_stmt BEFORE INSERT OR UPDATE OR DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION tlog();
+CREATE TRIGGER c_when AFTER UPDATE ON p FOR EACH ROW WHEN (OLD.v IS DISTINCT FROM NEW.v) EXECUTE FUNCTION tlog();
+CREATE TRIGGER d_cols AFTER UPDATE OF k ON p FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE TRIGGER e_leaf BEFORE INSERT ON p2a FOR EACH ROW EXECUTE FUNCTION tlog();
+INSERT INTO p VALUES (5, 1, 'n'), (105, 2, 'n'), (205, 3, 'n');
+UPDATE p SET v = 'm' WHERE id IN (5, 105);
+UPDATE p SET k = 9 WHERE id = 105;
+UPDATE p SET id = 6 WHERE id = 205;
+DELETE FROM p WHERE id = 6;
+SELECT msg FROM log ORDER BY msg;
+DELETE FROM log;
+CREATE TRIGGER f_tt AFTER INSERT ON p REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION tlog();
+CREATE TRIGGER f_tt2 AFTER INSERT ON p REFERENCING NEW TABLE AS nt FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE TRIGGER f_tt3 AFTER INSERT ON p1 REFERENCING NEW TABLE AS nt FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE TRIGGER g_inst INSTEAD OF INSERT ON p FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE CONSTRAINT TRIGGER h_con AFTER INSERT ON p DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tlog();
+BEGIN;
+INSERT INTO p VALUES (7, 1, 'd');
+SELECT count(*) FROM log WHERE msg ~ '^h_con';
+COMMIT;
+SELECT msg FROM log WHERE msg ~ '^h_con' ORDER BY msg;
+SELECT tgname, tgrelid::regclass, tgparentid <> 0 AS cloned FROM pg_trigger WHERE tgrelid::regclass::text ~ '^p' AND NOT tgisinternal ORDER BY tgrelid::regclass::text, tgname;
+DROP TRIGGER a_row ON p1;
+ALTER TRIGGER a_row ON p1 RENAME TO zz;
+ALTER TRIGGER a_row ON p RENAME TO a_row2;
+SELECT tgname, tgrelid::regclass FROM pg_trigger WHERE tgname ~ '^a_row' ORDER BY tgrelid::regclass::text;
+ALTER TABLE p DISABLE TRIGGER a_row2;
+SELECT tgname, tgrelid::regclass, tgenabled FROM pg_trigger WHERE tgname = 'a_row2' ORDER BY tgrelid::regclass::text;
+ALTER TABLE p1 ENABLE TRIGGER a_row2;
+DELETE FROM log;
+INSERT INTO p VALUES (8, 1, 'e'), (108, 1, 'e');
+SELECT msg FROM log ORDER BY msg;
+CREATE OR REPLACE TRIGGER a_row2 AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION tlog();
+CREATE OR REPLACE TRIGGER a_row2 AFTER DELETE ON p1 FOR EACH ROW EXECUTE FUNCTION tlog();
+DROP TRIGGER a_row2 ON p;
+SELECT count(*) FROM pg_trigger WHERE tgname = 'a_row2';
+
+-- Foreign keys from and to a tree.
+CREATE TABLE ref (id int PRIMARY KEY);
+INSERT INTO ref VALUES (1), (2), (9);
+ALTER TABLE p ADD CONSTRAINT p_fk FOREIGN KEY (k) REFERENCES ref ON DELETE CASCADE;
+ALTER TABLE p ADD CONSTRAINT p_fk2 FOREIGN KEY (k) REFERENCES ref ON DELETE CASCADE;
+DELETE FROM p WHERE k = 3;
+ALTER TABLE p ADD CONSTRAINT p_fk FOREIGN KEY (k) REFERENCES ref ON DELETE CASCADE;
+SELECT k, count(*) FROM p GROUP BY k ORDER BY k;
+INSERT INTO p VALUES (9, 5, 'nofk');
+UPDATE p SET k = 5 WHERE id = 1;
+DELETE FROM ref WHERE id = 9;
+SELECT tableoid::regclass, * FROM p WHERE k = 9;
+ALTER TABLE p1 DROP CONSTRAINT p_fk;
+ALTER TABLE p DETACH PARTITION p1;
+SELECT conname, conrelid::regclass, conparentid <> 0 AS has_parent FROM pg_constraint WHERE conname ~ '^p_fk' ORDER BY conrelid::regclass::text, conname;
+INSERT INTO p1 VALUES (10, 5, 'detached-nofk');
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (100);
+DELETE FROM p1 WHERE k = 5;
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (100);
+CREATE TABLE child (pid int, pk int, FOREIGN KEY (pid, pk) REFERENCES p (id, k) ON UPDATE CASCADE ON DELETE SET NULL);
+INSERT INTO child VALUES (1, 1), (101, 1);
+INSERT INTO child VALUES (1, 2);
+UPDATE p SET k = 2 WHERE id = 1 AND k = 1;
+UPDATE p SET k = 2 WHERE id = 101 AND k = 1;
+SELECT * FROM child ORDER BY pid;
+UPDATE p SET id = 50 WHERE id = 101 AND k = 2;
+SELECT * FROM child ORDER BY pid NULLS FIRST;
+DELETE FROM p WHERE id = 1;
+SELECT * FROM child ORDER BY pid NULLS FIRST;
+ALTER TABLE p DETACH PARTITION p2;
+TRUNCATE p;
+TRUNCATE p, child;
+DROP TABLE p1;
+DROP TABLE p CASCADE;
+DROP TABLE child, ref, log, p3;
+DROP FUNCTION tlog();

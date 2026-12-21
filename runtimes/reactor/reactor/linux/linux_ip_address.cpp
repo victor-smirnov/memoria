@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +16,8 @@
 
 
 #include <memoria/reactor/linux/linux_socket_impl.hpp>
-#include <memoria/core/tools/perror.hpp>
+#include <memoria/core/tools/bzero_struct.hpp>
+#include <memoria/core/error.hpp>
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -35,18 +37,18 @@ namespace reactor {
 
 IPAddress::IPAddress()
 {
-    boost::get<in_addr>(address_) = tools::make_zeroed<in_addr>();
-    boost::get<in_addr>(address_).s_addr = INADDR_ANY;
+    std::get<in_addr>(address_) = tools::make_zeroed<in_addr>();
+    std::get<in_addr>(address_).s_addr = INADDR_ANY;
 }
     
 IPAddress::IPAddress(const char* addr, bool v4)
 {
     if (v4) 
     {
-        inet_pton(AF_INET, addr, &boost::get<in_addr>(address_));
+        inet_pton(AF_INET, addr, &std::get<in_addr>(address_));
     }
     else {
-        inet_pton(AF_INET6, addr, &boost::get<in6_addr>(address_));
+        inet_pton(AF_INET6, addr, &address_.emplace<in6_addr>());
     }
 }
 
@@ -58,7 +60,7 @@ IPAddress::IPAddress(uint8_t oct3, uint8_t oct2, uint8_t oct1, uint8_t oct0)
     
     addr.s_addr = htonl(value);
     
-    boost::get<in_addr>(address_) = addr;
+    std::get<in_addr>(address_) = addr;
 }
 
 IPAddress::IPAddress(const uint8_t* octets, bool v4) 
@@ -71,7 +73,7 @@ IPAddress::IPAddress(const uint8_t* octets, bool v4)
             addr.s_addr |= ((in_addr_t)octets[c]) << (c * 8);
         }
         
-        boost::get<in_addr>(address_) = addr;
+        std::get<in_addr>(address_) = addr;
     }
     else {
         auto addr = tools::make_zeroed<in6_addr>();
@@ -80,7 +82,7 @@ IPAddress::IPAddress(const uint8_t* octets, bool v4)
             addr.__in6_u.__u6_addr8[c] = octets[c];
         }
         
-        boost::get<in6_addr>(address_) = addr;
+        address_ = addr;
     }
 }    
 
@@ -93,48 +95,33 @@ std::string IPAddress::to_string() const
     
     if (is_v4())
     {
-        if (inet_ntop(AF_INET, &boost::get<in_addr>(address_), str, sizeof(str))) 
+        if (inet_ntop(AF_INET, &std::get<in_addr>(address_), str, sizeof(str))) 
         {
             return std::string(str);
         }
-        else {
-            MMA_THROW(RuntimeException()) << WhatCInfo("Can't convert IPv4 address to std::string");
-        }
+        // The buffer fits any address: a failure is a programming error.
+        panic("inet_ntop() of an IPv4 address failed: {}", memoria::detail::errno_text(errno));
     }
     else {
-        if (inet_ntop(AF_INET6, &boost::get<in6_addr>(address_), str, sizeof(str))) 
+        if (inet_ntop(AF_INET6, &std::get<in6_addr>(address_), str, sizeof(str))) 
         {
             return std::string(str);
         }
-        else {
-            MMA_THROW(RuntimeException()) << WhatCInfo("Can't convert IPv6 address to std::string");
-        }
+        panic("inet_ntop() of an IPv6 address failed: {}", memoria::detail::errno_text(errno));
     }
 }    
 
 bool IPAddress::is_v4() const
 {
-    struct AddTypeChecker: boost::static_visitor<>
-    {
-        bool v4_{true};
-        
-        void operator()(const in_addr&) {}
-        void operator()(const in6_addr&) {
-            v4_ = false;
-        }
-    };
-    
-    AddTypeChecker visitor;
-    boost::apply_visitor(visitor, address_);
-    return visitor.v4_;
+    return std::holds_alternative<in_addr>(address_);
 }
 
 IPAddress::operator bool () const {
     if (is_v4()) {
-        return boost::get<in_addr>(address()).s_addr != 0;
+        return std::get<in_addr>(address()).s_addr != 0;
     }
     else {
-        return std::memcmp(&boost::get<in6_addr>(address()), &in6addr_any, sizeof(in6_addr)) != 0;
+        return std::memcmp(&std::get<in6_addr>(address()), &in6addr_any, sizeof(in6_addr)) != 0;
     }
 }
 

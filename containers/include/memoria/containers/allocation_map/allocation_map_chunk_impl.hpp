@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,22 +16,20 @@
 
 #pragma once
 
+#include <memoria/prototypes/bt/rides/standard.hpp>
 #include <memoria/api/allocation_map/allocation_map_api.hpp>
 #include <memoria/core/tools/arena_buffer.hpp>
-#include <memoria/prototypes/bt/shuttles/bt_select_shuttle.hpp>
-#include <memoria/prototypes/bt/shuttles/bt_skip_shuttle.hpp>
 
-#include <memoria/containers/allocation_map/allocation_map_shuttles.hpp>
 
 namespace memoria {
 
 
 template<typename Types>
 class AllocationMapChunkImpl final:
-        public Iter<typename Types::BlockIterStateTypes>,
+        public Types::BlockIterState,
         public AllocationMapChunk<ApiProfile<typename Types::Profile>>
 {
-    using Base = Iter<typename Types::BlockIterStateTypes>;
+    using Base = typename Types::BlockIterState;
     using MyType = AllocationMapChunkImpl;
     using ChunkImpl = AllocationMapChunkImpl;
 
@@ -53,7 +52,7 @@ protected:
     using LeafPath = IntList<Stream, 1>;
 
 public:
-    using Base::leaf_position_;
+    CtrSizeT leaf_pos() const { return Base::iter_leaf_position(Stream); }
 
 protected:
 
@@ -63,41 +62,67 @@ protected:
 public:
 
 
-    virtual CtrSizeT rank(size_t level) const
+    // The container API keeps raw integers; the ride paths below are typed
+    // (bt/rides/coords.hpp).
+    virtual CtrSizeT rank(size_t level) const {
+        return iter_rank(bt::rides::Level{static_cast<uint32_t>(level)}).value();
+    }
+
+    // The free units of the level before the iterator's position.
+    bt::rides::Rank iter_rank(bt::rides::Level level) const
     {
-        bt::AlcMapRankShuttle<ShuttleTypes, LeafPath> shuttle(leaf_position_, level);
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.rank();
+        // The units before the unit of the position: the ride counts the
+        // units that start before a position, so it runs at the first bit of
+        // the position's unit (in this leaf: leaves start at unit
+        // boundaries, which the clamp keeps to).
+        const uint64_t mask = (uint64_t{1} << level.value()) - 1;
+        const uint64_t into_unit = static_cast<uint64_t>(entry_offset()) & mask;
+        const uint64_t lp = static_cast<uint64_t>(leaf_pos());
+        const size_t at = static_cast<size_t>(lp > into_unit ? lp - into_unit : 0);
+        auto r = value_or_throw(Base::ctr().template ctr_ride_uptree<bt::rides::standard::rank_free>(
+            Base::path(), at, bt::rides::ClassTarget{0, static_cast<int>(level.value()), SeqOpType::EQ}));
+        return bt::rides::Rank{static_cast<bt::rides::CoordValue>(r.acc.also[0])};
     }
 
     virtual ChunkPtr select_fw(size_t level, CtrSizeT rank) const {
-        return iter_select_fw(level, rank);
+        return value_or_throw(iter_select_fw(bt::rides::Level{static_cast<uint32_t>(level)}, bt::rides::Rank{rank}));
     }
 
-    auto iter_select_fw(size_t level, CtrSizeT rank) const
+    // The free unit number `rank` of the level from the iterator's unit on.
+    auto iter_select_fw(bt::rides::Level level, bt::rides::Rank rank) const
     {
-        using ShuttleT = bt::SelectForwardShuttle<ShuttleTypes, LeafPath, ChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, rank, level, SeqOpType::EQ);
+        return Base::ctr().template ctr_ride_fw_from<bt::rides::standard::select_free_fw, Stream>(
+            this, bt::rides::ClassTarget{static_cast<uint64_t>(rank.value()), static_cast<int>(level.value()), SeqOpType::EQ});
     }
 
 
     virtual std::tuple<CtrSizeT, ChunkPtr> count_fw() const
     {
-        CtrSizeT cnt;
+        bt::rides::UnitCount cnt;
         ChunkImplPtr next;
-        std::tie(cnt, next) = iter_count_fw();
-        return std::tuple<CtrSizeT, ChunkPtr>{cnt, next};
+        std::tie(cnt, next) = value_or_throw(iter_count_fw(bt::rides::Level{0}));
+        return std::tuple<CtrSizeT, ChunkPtr>{cnt.value(), next};
     }
 
-    std::tuple<CtrSizeT, ChunkImplPtr> iter_count_fw() const
+    // The run of free units of the level from the iterator's unit: its
+    // length in units of the level, and the iterator after it.
+    Expected<std::tuple<bt::rides::UnitCount, ChunkImplPtr>> iter_count_fw(bt::rides::Level level) const
     {
-        using ShuttleT = bt::CountForwardShuttle<ShuttleTypes, LeafPath, ChunkImpl>;
-        ShuttleT shuttle(0);
-        auto tgt = Base::ctr().ctr_ride_fw(this, shuttle);
-        return std::tuple<CtrSizeT, ChunkImplPtr>{
-            shuttle.sum(),
+        bt::rides::Result r;
+        const bt::rides::ClassTarget target{0, static_cast<int>(level.value()), SeqOpType::EQ};
+        auto ride = [&]() {
+            return Base::ctr().template ctr_ride_fw_from<bt::rides::standard::count_free_run, Stream>(this, target, &r);
+        };
+        LOGOS_TRY(auto tgt, ride());
+        return std::tuple<bt::rides::UnitCount, ChunkImplPtr>{
+            bt::rides::UnitCount{static_cast<bt::rides::CoordValue>(tgt ? r.acc.guide[0] : 0), level},
             tgt
         };
+    }
+
+    // The iterator's level-0 position.
+    bt::rides::StreamPos<0> iter_level0_pos() const {
+        return bt::rides::StreamPos<0>{static_cast<bt::rides::CoordValue>(entry_offset())};
     }
 
 
@@ -111,9 +136,8 @@ public:
 
     virtual CtrSizeT chunk_offset() const
     {
-        bt::GlobalLeafPrefixShuttle<ShuttleTypes, Stream> shuttle;
-        Base::ctr().ctr_ride_uptree(Base::path(), shuttle);
-        return shuttle.prefix();
+        // The iterator's prefix in its stream: a read, not a ride.
+        return Base::iter_leaf_prefix(Stream);
     }
 
     virtual size_t chunk_size() const {
@@ -121,7 +145,7 @@ public:
     }
 
     virtual size_t entry_offset_in_chunk() const {
-        return leaf_position_;
+        return leaf_pos();
     }
 
 
@@ -130,22 +154,21 @@ public:
     }
 
     virtual bool is_after_end() const {
-        return leaf_position_ >= size_;
+        return leaf_pos() >= size_;
     }
 
     virtual ChunkPtr next(CtrSizeT num = 1) const
     {
-        return iter_next(num);
+        return value_or_throw(iter_next(num));
     }
 
     auto iter_next(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipForwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_fw(this, TypeTag<ShuttleT>{}, num);
+        return Base::ctr().template ctr_skip_fw<Stream>(this, num);
     }
 
     virtual ChunkPtr next_chunk() const {
-        return Base::ctr().ctr_next_leaf(this);
+        return value_or_throw(Base::ctr().ctr_next_leaf(this));
     }
 
     auto iter_next_chunk() const {
@@ -155,31 +178,28 @@ public:
 
     virtual ChunkPtr prev(CtrSizeT num = 1) const
     {
-        using ShuttleT = bt::SkipBackwardShuttle<ShuttleTypes, Stream, ChunkImpl>;
-        return Base::ctr().ctr_ride_bw(this, TypeTag<ShuttleT>{}, num);
+        return value_or_throw(Base::ctr().template ctr_skip_bw<Stream>(this, num));
     }
 
     virtual ChunkPtr prev_chunk() const {
-        return Base::ctr().ctr_prev_leaf(this);
+        return value_or_throw(Base::ctr().ctr_prev_leaf(this));
     }
 
     void reset_state() noexcept
     {
         Base::reset_state();
-        //span_ = Span<const RunT>{};
-        //runs_.clear();
     }
 
     void finish_ride(size_t pos, size_t size, bool before_start)
     {
-        leaf_position_ = pos;
+        Base::iter_set_leaf_position(pos, Stream);
         size_ = size;
         before_start_ = before_start;
     }
 
-    virtual void dump(ChunkDumpMode mode = ChunkDumpMode::LEAF, std::ostream& out = std::cout) const
+    void describe(ChunkDumpMode mode, std::ostream& out) const override
     {
-        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_position_, size_, before_start_, Base::path().leaf()->id());
+        println(out, "Position: {}, size: {}, before_start: {}, id::{}", leaf_pos(), size_, before_start_, Base::path().leaf()->id());
         if (mode == ChunkDumpMode::LEAF) {
             Base::ctr().ctr_dump_node(Base::path().leaf());
         }
@@ -206,17 +226,18 @@ public:
 
     virtual void iter_reset_caches()
     {
-       // span_ = Span<const RunT>{};
-        //runs_.clear();
+        // The leaf may have changed under the chunk (an insert): its size
+        // is read again, not kept from the ride that made the chunk.
+        size_ = seq_struct().size();
     }
 
 
-
-    void iter_clone_path()
+    Expected<void> iter_clone_path()
     {
-        Base::ctr().ctr_cow_clone_path(Base::path(), 0);
-    }
+        LOGOS_TRY_VOID(Base::ctr().writable_cow_clone_path(Base::path(), 0));
 
+        return {};
+    }
 
 
     struct GetBitsFn {
@@ -233,20 +254,15 @@ public:
         }
     };
 
-    size_t iter_get_bit(int32_t level, int32_t pos) const
-    {
-        return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetBitsFn(), level, pos);
-    }
-
     size_t iter_get_bit(int32_t level) const
     {
-        return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetBitsFn(), level, leaf_position_ >> level);
+        return Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), GetBitsFn(), level, leaf_pos() >> level);
     }
 
 
     struct PopulateLeafFn {
         template <typename T>
-        void treeNode(T&& node_so, Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT base) const noexcept
+        void treeNode(T&& node_so, Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT base) const
         {
             auto bitmap = node_so.template substream<IntList<0, 1>>();
 
@@ -277,10 +293,12 @@ public:
         }
     };
 
-    void iter_populate_leaf(Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT leaf_base)
+    Expected<void> iter_populate_leaf(Span<const AllocationMetadataT> leaf_allocations, bool set_bits, CtrSizeT leaf_base)
     {
         Base::ctr().leaf_dispatcher().dispatch(Base::path().leaf(), PopulateLeafFn(), leaf_allocations, set_bits, leaf_base);
-        Base::ctr().ctr_update_path(Base::path(), 0);
+        LOGOS_TRY_VOID(Base::ctr().writable_update_path(Base::path(), 0));
+
+        return {};
     }
 
     virtual CtrSizeT level0_pos() const {
@@ -291,8 +309,10 @@ public:
         return size_;
     }
 
+    // The leaf's bitmap, to read while the chunk is not moved and its leaf not
+    // updated.
     virtual const PkdAllocationMap<PkdAllocationMapTypes>* bitmap() const {
-        return seq_struct().data();
+        return seq_struct().data().raw();
     }
 
 
@@ -301,7 +321,7 @@ public:
     }
 
     virtual size_t current_bit(size_t level) const {
-        size_t idx = leaf_position_ >> level;
+        size_t idx = leaf_pos() >> level;
         return seq_struct().data()->get_bit(level, idx);
     }
 

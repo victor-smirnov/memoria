@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +22,9 @@
 #include <memoria/core/tools/span.hpp>
 #include <memoria/core/tools/optional.hpp>
 
-#include <boost/variant2/variant.hpp>
+#include <variant>
 
+#include <concepts>
 #include <type_traits>
 #include <iostream>
 
@@ -36,93 +38,14 @@ template <typename> class WeakPtr;
 template <typename> class enable_shared_from_this;
 }
 
-namespace hermes {
-class HermesCtrView;
-}
 
 namespace arena {
 class ArenaAllocator;
 }
 
-class MemoryObject;
-class MemoryObjectList;
-
-
-
-class MemoryObjectList {
-    MemoryObject* head_;
-    size_t size_;
-public:
-    MemoryObjectList():
-        head_(), size_()
-    {}
-
-    MemoryObject* head() const {return head_;}
-    size_t size() const {return size_;}
-
-    // FIXME: needs reworking in new Reactor build
-    void link(MemoryObject* msg) {}
-
-    MemoryObject* detach_all() {
-        MemoryObject* tmp = head_;
-        head_ = nullptr;
-        size_ = 0;
-        return tmp;
-    }
-
-    static MemoryObjectList& list(int cpu) {
-        return object_lists()[cpu];
-    }
-
-private:
-    static std::vector<MemoryObjectList>& object_lists();
-};
-
-class MemoryObject {
-    MemoryObjectList* list_;
-    MemoryObject* next_;
-
-protected:
-    int owner_cpu_;
-
-    friend class MemoryObjectList;
-public:
-    MemoryObject():
-        list_(), next_(), owner_cpu_()
-    {}
-
-    ~MemoryObject() noexcept = default;
-
-    virtual void finalize_memory_object() {}
-
-    bool is_put_to_list() const {
-        return list_ != nullptr;
-    }
-
-    void put_to_list() {
-        list_->link(this);
-    }
-
-    int owner_cpu() const {
-        return owner_cpu_;
-    }
-
-    void set_list(MemoryObjectList* list) {
-        list_ = list;
-    }
-
-    void run_finalizers()
-    {
-        MemoryObject* obj = this;
-        while (obj) {
-            MemoryObject* next = obj->next_;
-            obj->finalize_memory_object();
-            obj = next;
-        }
-    }
-};
-
-class SharedPtrHolder: public MemoryObject {
+// An object released on another CPU than its owner's is sent back with
+// memory::CpuOwnedPtr (core/memory/cpu_owned_ptr.hpp, docs/memory-design.md).
+class SharedPtrHolder {
     long use_count_{1};
     long weak_count_{1};
 
@@ -195,7 +118,7 @@ class LWMemHolder {
     using HolderT = SharedPtrHolder;
 
 public:
-    using MemData = boost::variant2::variant<
+    using MemData = std::variant<
         arena::ArenaAllocator*,
         Span<uint8_t>,
         EmptyType
@@ -206,6 +129,19 @@ private:
 
     mutable HolderT* owner_;
     int64_t references_{};
+
+public:
+    // Borrows (true) or releases (false) a block the views point into.
+    using BorrowFn = void (*)(const void* block, bool borrow) noexcept;
+
+private:
+#ifdef MEMORIA_PKD_CHECKS
+    // The block the views of this holder point into, borrowed while any of
+    // them is alive: a shift of its zones then panics (packed_checks.hpp).
+    const void* view_block_{};
+    BorrowFn borrow_fn_{};
+#endif
+
 public:
     LWMemHolder():
         mem_data_(EmptyType{}),
@@ -240,14 +176,50 @@ public:
         return owner_;
     }
 
+    // The views handed out from now on point into `block`; while any view is
+    // alive, the block is borrowed by `borrow_fn` (with MEMORIA_PKD_CHECKS;
+    // without, nothing). A block borrowed by live views is moved to the new one.
+    void set_view_block(const void* block, BorrowFn borrow_fn) noexcept
+    {
+#ifdef MEMORIA_PKD_CHECKS
+        if (block != view_block_)
+        {
+            if (references_ > 0 && view_block_) {
+                borrow_fn_(view_block_, false);
+            }
+
+            view_block_ = block;
+            borrow_fn_ = borrow_fn;
+
+            if (references_ > 0 && view_block_) {
+                borrow_fn_(view_block_, true);
+            }
+        }
+#else
+        (void)block;
+        (void)borrow_fn;
+#endif
+    }
+
     void ref_copy() {
         if (MMA_UNLIKELY((bool)(references_++ == 0))) {
+#ifdef MEMORIA_PKD_CHECKS
+            if (view_block_) {
+                borrow_fn_(view_block_, true);
+            }
+#endif
             owner_->ref_copy();
         }
     }
 
     void unref() noexcept {
         if (MMA_UNLIKELY((bool)(--references_ == 0))) {
+#ifdef MEMORIA_PKD_CHECKS
+            if (view_block_) {
+                borrow_fn_(view_block_, false);
+            }
+#endif
+            // May destroy this holder.
             owner_->unref();
         }
     }
@@ -293,16 +265,19 @@ public:
         }
     }
 
+    // The new reference is taken before the old one is dropped: a
+    // self-assignment and a source living in the old holder's memory are not
+    // special cases (M-R1).
     MemHolderHandle& operator=(const MemHolderHandle& other)
     {
-        if (holder_) {
-            holder_->unref();
-        }
-
+        LWMemHolder* old = holder_;
         holder_ = other.holder_;
 
         if (holder_) {
             holder_->ref_copy();
+        }
+        if (old) {
+            old->unref();
         }
 
         return *this;
@@ -310,12 +285,14 @@ public:
 
     MemHolderHandle& operator=(MemHolderHandle&& other)
     {
-        if (holder_) {
-            holder_->unref();
+        if (this != &other) {
+            LWMemHolder* old = holder_;
+            holder_ = other.holder_;
+            other.holder_ = nullptr;
+            if (old) {
+                old->unref();
+            }
         }
-
-        holder_ = other.holder_;
-        other.holder_ = nullptr;
 
         return *this;
     }
@@ -363,7 +340,7 @@ public:
 }
 
 template <typename T>
-struct IsWrappingView: HasValue<bool, false> {};
+struct IsWrappingView: std::integral_constant<bool, false> {};
 
 struct MoveOwnershipTag{};
 
@@ -423,7 +400,7 @@ struct OwnNonNullHolding: BoolValue<false>{};
 template <typename ViewT>
 constexpr OwningKind OwningKindOf = detail::HasGetMemHolderMethod<ViewT>::Value ?
         (OwnNonNullHolding<ViewT>::Value ? OwningKind::HOLDING_NON_NULL : OwningKind::HOLDING):
-            IsWrappingView<ViewT>::Value ?
+            IsWrappingView<ViewT>::value ?
                 OwningKind::WRAPPING :
         OwningKind::EMBEDDED;
 
@@ -505,15 +482,17 @@ public:
     Own& operator=(const Own& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (mem_holder_) {
-                mem_holder_->unref();
-            }
-
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            auto* old = mem_holder_;
             view_ = other.view_;
             mem_holder_ = other.mem_holder_;
 
             if (mem_holder_){
                 mem_holder_->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -523,13 +502,13 @@ public:
     Own& operator=(Own&& other) noexcept {
         if (MMA_LIKELY(&other != this))
         {
-            if (MMA_UNLIKELY(mem_holder_ != nullptr)) {
-                mem_holder_->unref();
-            }
-
+            auto* old = mem_holder_;
             view_ = other.view_;
             mem_holder_ = other.mem_holder_;
             other.mem_holder_ = nullptr;
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;
@@ -623,7 +602,13 @@ public:
     {}
 
 
-    Own(const Optional<Own>& other):
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {}
 
@@ -739,7 +724,13 @@ public:
         }
     }
 
-    Own(const Optional<Own>& other) noexcept:
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {
         MemHolder* holder = this->get_mem_holder();
@@ -774,17 +765,17 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (holder) {
-                holder->unref();
-            }
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = *static_cast<const ViewT*>(&other);
 
-            holder = this->get_mem_holder();
-            if (holder){
+            if (MemHolder* holder = this->get_mem_holder()) {
                 holder->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -795,15 +786,14 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (MMA_UNLIKELY(holder != nullptr)) {
-                holder->unref();
-            }
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = std::move(*static_cast<const ViewT*>(&other));
 
             other.reset_mem_holder();
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;
@@ -906,7 +896,13 @@ public:
         }
     }
 
-    Own(const Optional<Own>& other) noexcept:
+    // Unwraps an engaged optional; throws std::bad_optional_access otherwise.
+    // The parameter is constrained to the exact optional type on purpose:
+    // with a plain `const Optional<Own>&` parameter, checking
+    // is_constructible<Own, X> makes std::optional<Own>'s converting
+    // constructors check is_constructible<Own, X> again, recursively.
+    template <std::same_as<Optional<Own>> OptT>
+    Own(const OptT& other):
         Base(*static_cast<const ViewT*>(&other.value()))
     {
         MemHolder* holder = this->get_mem_holder();
@@ -941,17 +937,17 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (holder) {
-                holder->unref();
-            }
+            // The new reference before the old one is dropped: `other`
+            // may live in the old one's memory (M-R1).
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = *static_cast<const ViewT*>(&other);
 
-            holder = this->get_mem_holder();
-            if (holder){
+            if (MemHolder* holder = this->get_mem_holder()) {
                 holder->ref_copy();
+            }
+            if (old) {
+                old->unref();
             }
         }
 
@@ -962,15 +958,14 @@ public:
     {
         if (MMA_LIKELY(&other != this))
         {
-            MemHolder* holder = this->get_mem_holder();
-
-            if (MMA_UNLIKELY(holder != nullptr)) {
-                holder->unref();
-            }
+            MemHolder* old = this->get_mem_holder();
 
             *static_cast<ViewT*>(this) = std::move(*static_cast<const ViewT*>(&other));
 
             other.reset_mem_holder();
+            if (MMA_UNLIKELY(old != nullptr)) {
+                old->unref();
+            }
         }
 
         return *this;

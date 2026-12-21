@@ -1,68 +1,59 @@
-
 #include <memoria/reactor/console_streams.hpp>
 #include <memoria/reactor/reactor.hpp>
-#include <memoria/core/exceptions/exceptions.hpp>
 
 #include <unistd.h>
 
 namespace memoria {
 namespace reactor {
 
-size_t ConsoleInputStream::read(uint8_t* data, size_t size)
+Expected<size_t> ConsoleInputStream::read(uint8_t* data, size_t size)
 {
-    ssize_t result{};
-    int32_t errno_v{};
-
-    std::tie(result, errno_v) = engine().run_in_thread_pool([&]{
+    auto [result, err] = engine().run_in_thread_pool([&]{
         ssize_t result0 = ::read(fd_, data, size);
-        return std::make_tuple(result0, (int32_t)errno);
+        return std::make_pair(result0, result0 < 0 ? errno : 0);
     });
 
-    if (result < 0)
-    {
-        MMA_THROW(SystemException()) << WhatInfo(strerror(errno_v));
+    if (result < 0) {
+        return make_io_error(err, "can't read from console fd {}", fd_);
     }
 
-    return result;
+    return static_cast<size_t>(result);
 }
 
-size_t ConsoleOutputStream::write(const uint8_t* data, size_t size)
+Expected<size_t> ConsoleOutputStream::write(const uint8_t* data, size_t size)
 {
-    size_t result{};
+    if (size == 0 || ext_closed_) {
+        return 0;
+    }
 
-    if (size > 0 && !ext_closed_)
-    {
-        int32_t errno_v{};
-        bool error_v{};
-
-        std::tie(result, errno_v, error_v) = engine().run_in_thread_pool([&]{
-            size_t total{};
-
-            while (total < size)
+    auto [total, err] = engine().run_in_thread_pool([&]{
+        size_t total{};
+        while (total < size)
+        {
+            ssize_t result0 = ::write(fd_, data + total, size - total);
+            if (result0 < 0)
             {
-                ssize_t result0 = ::write(fd_, data + total, size - total);
-                if (result0 < 0)
-                {
-                    return std::make_tuple(total, (int32_t)errno, true);
+                if (errno == EINTR) {
+                    continue;
                 }
-
-                total += result0;
+                return std::make_pair(total, errno);
             }
 
-            return std::make_tuple(total, (int32_t)errno, false);
-        });
-
-        if (error_v)
-        {
-            MMA_THROW(SystemException()) << WhatInfo(strerror(errno_v));
+            total += result0;
         }
+
+        return std::make_pair(total, 0);
+    });
+
+    if (err) {
+        return make_io_error(err, "can't write {} bytes to console fd {} ({} written)", size, fd_, total);
     }
 
-    return result;
+    return total;
 }
 
-void ConsoleOutputStream::flush() {
-
+Expected<void> ConsoleOutputStream::flush() {
+    return {};
 }
 
 }}

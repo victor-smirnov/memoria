@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -88,18 +89,18 @@ template <typename BranchTypes, typename LeafTypes, typename NodeTypes> struct N
 template <typename BranchTypes, typename LeafTypes, typename Head, typename... Tail>
 struct NodeTypeListBuilder<BranchTypes, LeafTypes, TypeList<Head, Tail...>> {
 
-    typedef MergeLists<
+    typedef meta::concat<
             typename Head::template AllTypesList<BranchTypes, LeafTypes>,
             typename NodeTypeListBuilder<BranchTypes, LeafTypes, TypeList<Tail...>>::AllTypesList
     >                                                                           AllTypesList;
 
 
-    typedef MergeLists<
+    typedef meta::concat<
             typename Head::template LeafTypesList<LeafTypes>,
             typename NodeTypeListBuilder<BranchTypes, LeafTypes, TypeList<Tail...>>::LeafTypesList
     >                                                                           LeafTypesList;
 
-    typedef MergeLists<
+    typedef meta::concat<
             typename Head::template BranchTypesList<BranchTypes>,
             typename NodeTypeListBuilder<BranchTypes, LeafTypes, TypeList<Tail...>>::BranchTypesList
     >                                                                           BranchTypesList;
@@ -122,7 +123,7 @@ template <typename Types, typename NodeTypes> struct DefaultNodeTypeListBuilder;
 template <typename Types, typename Head, typename... Tail>
 struct DefaultNodeTypeListBuilder<Types, TypeList<Head, Tail...>> {
 
-    typedef MergeLists<
+    typedef meta::concat<
             typename Head::template Type<Types>,
             typename DefaultNodeTypeListBuilder<Types, TypeList<Tail...>>::List
     >                                                                           List;
@@ -173,7 +174,7 @@ public:
     };
 
     struct DefaultDTypes: NodeTypesBase {
-        using List = MergeLists<
+        using List = meta::concat<
                 typename DefaultNodeTypeListBuilder<LeafTypes, DefaultLeafNodeTypesList>::List,
                 typename DefaultNodeTypeListBuilder<BranchTypes, DefaultBranchNodeTypesList>::List
         >;

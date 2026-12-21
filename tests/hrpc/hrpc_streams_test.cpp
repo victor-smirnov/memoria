@@ -1,5 +1,6 @@
 
 // Copyright 2023 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,16 +20,20 @@ namespace memoria {
 
 using namespace hrpc;
 
-Response input_stream_handler(ContextPtr context)
+Expected<Response> input_stream_handler(ContextPtr context)
 {
     println("Start input_stream_handler");
     auto ch = context->input_channel(0);
 
     int64_t sum{}, cnt{};
     Message msg;
-    while (ch->pop(msg)) {
+    while (true) {
+        LOGOS_TRY(bool got, ch->pop(msg));
+        if (!got) {
+            break;
+        }
         cnt++;
-        auto val = msg.data().to_i32();
+        auto val = msg.data().value().as_i64().value();
         sum += val;
         if (cnt % 10000 == 0) {
             println("cnt: {}", cnt);
@@ -39,23 +44,24 @@ Response input_stream_handler(ContextPtr context)
     return Response::ok(sum);
 }
 
-Response output_stream_handler(ContextPtr context)
+Expected<Response> output_stream_handler(ContextPtr context)
 {
     println("Start output_stream_handler");
 
-    int32_t size = context->request().parameters().expect(ARG1).to_i32();
+    LOGOS_TRY(auto params, context->request().parameters());
+    LOGOS_TRY(int64_t size, params.expect_i64(ARG1));
     auto ch = context->output_channel(0);
 
     int64_t sum = 0;
     for (int c = 0; c < size; c++)
     {
-        Message msg(hermes::HermesCtr::make_pooled());
-        msg.set_data(msg.object().ctr().make(c));
-        ch->push(msg);
+        Message msg = Message::empty();
+        msg.set_data(c);
+        LOGOS_TRY_VOID(ch->push(msg));
         sum += c;
     }
 
-    ch->close();
+    LOGOS_TRY_VOID(ch->close());
 
     println("Finish output_stream_handler");
     return Response::ok(sum);
@@ -72,25 +78,24 @@ TEST_CASE( "Input channel handling" ) {
     auto rq = Request::make();
     rq.set_output_channels(1);
 
-    auto call = session()->call(INPUT_CHANNEL_TEST, rq);
+    auto call = require_value(session()->call(INPUT_CHANNEL_TEST, rq));
     auto ch = call->output_channel(0);
 
     size_t sum = 0;
     for (int c = 0; c < STREAM_SIZE; c++)
     {
-        Message msg(hermes::HermesCtr::make_pooled());
-        msg.set_data(msg.object().ctr().make(c));
+        Message msg = Message::empty();
+        msg.set_data(c);
         sum += c;
-        ch->push(msg);
+        require_value(ch->push(msg));
     }
 
-    ch->close();
-    call->wait();
+    require_value(ch->close());
 
-    hrpc::Response rs = call->response();
+    hrpc::Response rs = require_value(call->wait());
     REQUIRE(rs.status_code() == hrpc::StatusCode::OK);
 
-    int64_t result = rs.result().to_i64();
+    int64_t result = rs.result().value().as_i64().value();
     CHECK(result == sum);
 }
 
@@ -101,25 +106,23 @@ TEST_CASE( "Output channel handling" ) {
 
     rq.set_parameter(ARG1, STREAM_SIZE);
 
-    auto call = session()->call(OUTPUT_CHANNEL_TEST, rq);
+    auto call = require_value(session()->call(OUTPUT_CHANNEL_TEST, rq));
     auto ch = call->input_channel(0);
 
     Message msg;
     size_t sum{}, cnt{};
-    while (ch->pop(msg)) {
+    while (require_value(ch->pop(msg))) {
         cnt++;
-        auto val = msg.data().to_i32();
+        auto val = msg.data().value().as_i64().value();
         sum += val;
         if (cnt % 10000 == 0) {
             println("cnt: {}", cnt);
         }
     }
 
-    call->wait();
-
-    hrpc::Response rs = call->response();
+    hrpc::Response rs = require_value(call->wait());
     REQUIRE(rs.status_code() == hrpc::StatusCode::OK);
 
-    int64_t result = rs.result().to_i64();
+    int64_t result = rs.result().value().as_i64().value();
     CHECK(result == sum);
 }

@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include <memoria/store/internal/writer.hpp>
 #include <memoria/tests/tests.hpp>
 #include <memoria/tests/assertions.hpp>
 #include <memoria/tests/yaml.hpp>
@@ -60,7 +62,7 @@ protected:
 
     using Store = typename StoreType::element_type;
     using StorePtr = StoreType;
-    using SnapshotPtr = typename Store::SnapshotPtr;
+    using SnapshotPtr = typename Store::WritableSnapshotPtr;
 
     using SnapshotID    = ApiProfileSnapshotID<Profile>;
     using CtrID         = ApiProfileCtrID<Profile>;
@@ -78,10 +80,18 @@ public:
     MMA_STATE_FILEDS(size_, snapshot_id_)
     MMA_INDIRECT_STATE_FILEDS(store_)
 
+    // The fixture holds a committed snapshot or a writer in one variable;
+    // a committed one is only read (the writer's type refuses a mutation of
+    // it at run time).
+    template <typename Ptr>
+    static SnapshotPtr as_writer_type(Ptr&& ptr) {
+        return memoria_dynamic_pointer_cast<typename SnapshotPtr::element_type>(std::forward<Ptr>(ptr));
+    }
+
     BTTestBase()
     {
         store_ = create_memory_store();
-        snapshot_  = store_->master();
+        snapshot_  = as_writer_type(store_->master());
     }
 
     auto& store() {
@@ -104,12 +114,12 @@ public:
     {
         if (snapshot_) {
             if (snapshot_->is_active()) {
-                snapshot_->commit();
+                ::memoria::store::internal::commit(snapshot_);
             }
-            snapshot_ = snapshot_->branch();
+            snapshot_ = ::memoria::store::internal::branch(*(snapshot_));
         }
         else {
-            snapshot_ = store_->master()->branch();
+            snapshot_ = ::memoria::store::internal::branch(*(store_->master()));
         }
 
         snapshot_id_ = snapshot_->uuid();
@@ -119,7 +129,7 @@ public:
 
     void commit()
     {
-        snapshot_->commit();
+        ::memoria::store::internal::commit(snapshot_);
         snapshot_->set_as_master();
 
         if (snapshot_->has_parent())
@@ -143,7 +153,7 @@ public:
 
         parent->set_as_master();
 
-        snapshot_ = parent;
+        snapshot_ = as_writer_type(parent);
 
         store_->pack();
     }
@@ -173,7 +183,7 @@ public:
     {
         if (is_replay())
         {
-            snapshot_ = store_->find(snapshot_id_);
+            snapshot_ = as_writer_type(store_->find(snapshot_id_));
         }
     }
 
@@ -186,7 +196,7 @@ public:
             if (snapshot_->is_active())
             {
                 snapshot_id_ = snapshot_->parent()->uuid();
-                snapshot_->commit();
+                ::memoria::store::internal::commit(snapshot_);
 
                 store_->pack();
             }
@@ -224,7 +234,7 @@ public:
 
     U8String getResourcePath(const U8String& resource)
     {
-        boost::filesystem::path path = this->working_directory_;
+        std::filesystem::path path = this->working_directory_;
         path.append(resource.to_std_string());
 
         return path.string();

@@ -1,0 +1,4 @@
+# fts3b_dicts.sql: the units known to differ from PostgreSQL 19 (docs/sql-fts-extensions-design.md, FTS3b).
+9     # a missing file's path: the engine's share/tsearch_data (or --tsearch-data's), not an installation's
+43    # a missing file's path, as 9
+44    # a missing file's path, as 9

@@ -1,4 +1,5 @@
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,6 +15,7 @@
 
 #pragma once
 
+#include <memoria/core/error.hpp>
 #include <memoria/core/types.hpp>
 
 #include <memoria/core/exceptions/exceptions.hpp>
@@ -202,7 +204,7 @@ public:
             return view_;
         }
         else {
-            MMA_THROW(RuntimeException()) << WhatCInfo("Accessing stale view");
+            panic("accessing a stale view");
         }
     }
 
@@ -211,7 +213,7 @@ public:
             return view_;
         }
         else {
-            MMA_THROW(RuntimeException()) << WhatCInfo("Accessing stale view");
+            panic("accessing a stale view");
         }
     }
 

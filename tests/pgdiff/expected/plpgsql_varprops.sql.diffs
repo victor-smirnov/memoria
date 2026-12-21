@@ -1,0 +1,12 @@
+# plpgsql_varprops.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_varprops.sql as it is).
+2     # composite types and domains: not in the engine
+3     # composite types and domains: not in the engine
+29    # composite types and domains: not in the engine
+30    # composite types and domains: not in the engine
+31    # composite types and domains: not in the engine
+32    # composite types and domains: not in the engine
+33    # composite types and domains: not in the engine
+34    # composite types and domains: not in the engine
+35    # composite types and domains: not in the engine
+36    # composite types and domains: not in the engine

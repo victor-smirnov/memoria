@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +17,11 @@
 
 #pragma once
 
+// The implementation headers of CowProfile. The profile itself is its
+// description, memoria/profiles/defs/cow.hpp.
+
+#include <memoria/profiles/defs/cow.hpp>
+
 #include <memoria/profiles/common/common.hpp>
 #include <memoria/profiles/common/block_cow.hpp>
 #include <memoria/profiles/common/block_lw_cow.hpp>
@@ -25,86 +31,3 @@
 #include <memoria/core/container/store.hpp>
 #include <memoria/core/tools/uid_256.hpp>
 
-#include <unordered_set>
-#include <ostream>
-
-namespace memoria {
-
-template <typename ChildType = void>
-class CowProfileT  {};
-
-using CowProfile = CowProfileT<>;
-
-template<>
-struct TypeHash<CowProfile>: HasValue<uint64_t, 4863967982592845444ull> {};
-
-template <>
-struct ProfileTraits<CowProfile>: ApiProfileTraits<CoreApiProfile> {
-    using Base = ApiProfileTraits<CoreApiProfile>;
-
-    using typename Base::CtrID;
-    using typename Base::CtrSizeT;
-    using typename Base::SnapshotID;
-
-    using BlockGUID     = UID256;
-
-    using BlockID       = CowBlockID<BlockGUID>;
-    using Profile       = CowProfile;
-
-    using Block = AbstractPage<BlockID, SnapshotID>;
-    using BlockType = Block;
-
-    using StoreType = ICowStore<Profile>;
-
-    using BlockShared = PageShared<StoreType, Block, BlockID>;
-
-    template <typename TargetBlockType>
-    using SharedBlockPtrTF  = CowSharedBlockPtr<TargetBlockType, StoreType, BlockShared>;
-
-    using SharedBlockPtr        = CowSharedBlockPtr<Block, StoreType, BlockShared>;
-    using SharedBlockConstPtr   = CowSharedBlockPtr<const Block, StoreType, BlockShared>;
-
-    static constexpr bool IsCoW = true;
-
-    static BlockID make_random_block_id() {
-        return BlockID{BlockGUID::make_random()};
-    }
-
-    static BlockGUID make_random_block_guid() {
-        return BlockGUID::make_random();
-    }
-
-    static CtrID make_random_ctr_id() {
-        return CtrID::make_random();
-    }
-
-    static SnapshotID make_random_snapshot_id() {
-        return SnapshotID::make_random();
-    }
-};
-
-template <>
-struct ProfileSpecificBlockTools<CowProfile>{
-    template <typename BlockT>
-    static void after_deserialization(BlockT* block) noexcept {
-        // do nothing here
-    }
-};
-
-template <>
-struct IBlockOperations<CowProfile>: IBlockOperationsBase<CowProfile> {
-
-    using Base = IBlockOperationsBase<CowProfile>;
-    using typename Base::IDValueResolver;
-    using typename Base::BlockType;
-
-    virtual void cow_resolve_ids(BlockType* block, const IDValueResolver* id_resolver) const = 0;
-};
-
-
-template <>
-struct ContainerOperations<CowProfile>: ContainerOperationsBase<CowProfile> {
-
-};
-
-}

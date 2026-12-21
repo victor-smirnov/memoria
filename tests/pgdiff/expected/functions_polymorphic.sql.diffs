@@ -1,0 +1,2 @@
+# functions_polymorphic.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F7).
+56    # a default's text as written, not deparsed (F1 open)

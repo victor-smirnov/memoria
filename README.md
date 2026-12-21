@@ -18,15 +18,52 @@ Memoria does recognize and welcome generative AI, but without hype and fanaticis
 
 # OS & Platforms
 
-Only modern *Linux* is currently supported. Some modules like Hermes and VM will be fully supported on other platforms, but certain storage options may not be avaialble or have reduced functionality (due to the limited OS support). 
+Memoria supports only *Linux*. The reference environment is the latest Ubuntu LTS (currently 26.04).
 
 # Build and Run
 
-Memoria relies on third-party libraries that either may not be available on supported developenment platfroms or have outdated versions there. Vcpkg package manager is currently being used for dependency management. Memoria itself is avaialble via [custom Vcpkg registry](https://github.com/victor-smirnov/memoria-vcpkg-registry). Conan recipies and source packages for Linux distributions (via CPack) may be provided in the future.
+Memoria is written in C++23 and is built as C++26 with GCC 16.2 and its libstdc++. The other dependencies come from Ubuntu packages; the list is in [docker/ubuntu-packages.txt](docker/ubuntu-packages.txt):
 
-See the [Dockerfile](https://github.com/victor-smirnov/memoria/blob/master/docker/Dockerfile) on how to configure development environment on Ubuntu 22.04. Standard development environment will be the latest Ubuntu LTS. 
+```
+sudo apt install $(cat docker/ubuntu-packages.txt)
+```
 
-Standard compiler is the *latest stable Clang*. Certain versions of GCC may crash while building Memoria or fail in another way (GCC 13.1 is known to work). Standard library is platform-specific: libstdc++ on Linux. 
+## Toolchain
+
+The presets build with GCC 16.2 from `~/opt/gcc-16.2` (the cache variable `MEMORIA_GCC_ROOT`; override it with `-DMEMORIA_GCC_ROOT=<prefix>`), with `-std=c++26 -freflection` (C++26 static reflection, `MEMORIA_REFLECTION`). The Ubuntu `g++-16` package is a snapshot that rejects some valid reflection code, so GCC 16.2 is built from source into that prefix. Configure stops with a message naming the missing file if the prefix has no `bin/gcc`, `bin/g++` or `lib64/libstdc++.so.6`.
+
+Every executable and shared library gets an rpath (RUNPATH) to `$MEMORIA_GCC_ROOT/lib64`, so at run time it loads GCC 16.2's `libstdc++.so.6` and sanitizer runtimes, not the older system ones, from ctest, a shell or a debugger alike, without `LD_LIBRARY_PATH`. Libraries built by the system compilers (Writ/C++ from Logos, Boost, ICU, fmt) need only symbols that the newer libstdc++ also exports, so one process has one libstdc++.
+
+MBT, the host tool that writes the container instantiation files, is built by the same GCC with `-freflection`: it reads the container registry (`containers-api/include/memoria/generator/registry.hpp`) by reflection. `mbt --explain <file>` (the binary is `build/<preset>/mbt-explicit/mbt`) prints how an instance came about. Profiles are switched off with `-DMEMORIA_DISABLED_PROFILES=<names>`.
+
+Memoria takes Writ/C++ from a Logos build (see [cmake/LogosWrit.cmake](cmake/LogosWrit.cmake)): pass `-DLogosWrit_DIR=<logos-build>`, or put `logosc` on `PATH`. A Writ library built by clang links as is.
+
+## Presets
+
+Configure, build and test with the CMake presets:
+
+```
+cmake --preset dev -DLogosWrit_DIR=<logos-build>
+cmake --build --preset dev
+ctest --preset dev
+```
+
+| Preset | Compiler | Flags | Use |
+|---|---|---|---|
+| `dev` | GCC 16.2 | `-O2 -g`, assertions on, C++26 with reflection | everyday work and tests |
+| `release` | GCC 16.2 | `-O3`, `NDEBUG` | benchmarks, packaging |
+| `asan`, `tsan` | GCC 16.2 | `-O2 -g` with sanitizers (`asan` adds UBSan) | memory and thread checks |
+| `debug` | GCC 16.2 | `-O0 -g` | stepping in a debugger only; the tests are too slow at `-O0` |
+
+The build directory is `build/<preset>`. MBT is built automatically during configuration.
+
+The ctest label `golden` compares the build with snapshots of type hashes, node layouts and MBT outputs ([tests/golden](tests/golden/README.md)).
+
+[docker/](docker/) has a development image with the same packages: `docker/build-image.sh` builds it, and `docker/shell.sh` starts a shell in it with the source tree mounted at `/memoria`. The image does not have GCC 16.2 yet.
+
+# Datascope
+
+`datascope` (built at `build/dev/tools/datascope/datascope`) runs SQL over introspection relations and is also an MCP server for AI agents; the repository's `.mcp.json` starts it for Claude Code. Usage is in [tools/datascope/README.md](tools/datascope/README.md), the design in [docs/datascope-design.md](docs/datascope-design.md).
 
 # IDE Instructions
 

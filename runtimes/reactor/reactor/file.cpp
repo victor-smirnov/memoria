@@ -1,5 +1,5 @@
-
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,26 +14,13 @@
 // limitations under the License.
 
 
-#ifdef __linux__
 #include "linux/linux_file_impl.hpp"
-#elif __APPLE__
-#include "macosx/macosx_file_impl.hpp"
-#elif _WIN32
-#include "msvc/msvc_file_impl.hpp"
-#else
-#error "Unsupported platform"
-#endif
-
-
-
 
 
 namespace memoria {
 namespace reactor {
 
-    
-
-void File::close() {
+Expected<void> File::close() {
     return this->ptr_->close();
 }
 
@@ -41,68 +28,57 @@ bool File::is_closed() const {
     return this->ptr_->is_closed();
 }
 
-
-uint64_t File::size() {
+Expected<uint64_t> File::size() {
     return this->ptr_->size();
 }
 
-size_t File::read(uint8_t* buffer, size_t size)
-{
+Expected<size_t> File::read(uint8_t* buffer, size_t size) {
     return this->ptr_->read(buffer, size);
 }
 
-size_t File::write(const uint8_t* buffer, size_t size)
-{
+Expected<size_t> File::write(const uint8_t* buffer, size_t size) {
     return this->ptr_->write(buffer, size);
 }
 
-size_t File::read(uint8_t* buffer, uint64_t offset, size_t size)
-{
+Expected<size_t> File::read(uint8_t* buffer, uint64_t offset, size_t size) {
     return this->ptr_->read(buffer, offset, size);
 }
 
-size_t File::write(const uint8_t* buffer, uint64_t offset, size_t size)
-{
+Expected<size_t> File::write(const uint8_t* buffer, uint64_t offset, size_t size) {
     return this->ptr_->write(buffer, offset, size);
 }
 
-
-
-void File::fsync() {
+Expected<void> File::fsync() {
     return this->ptr_->fsync();
 }
 
-void File::fdsync()
-{
+Expected<void> File::fdsync() {
     return this->ptr_->fdsync();
 }
 
-BinaryInputStream File::istream()
-{
+BinaryInputStream File::istream() {
     return this->ptr_->istream();
 }
 
-BinaryOutputStream File::ostream()
-{
+BinaryOutputStream File::ostream() {
     return this->ptr_->ostream();
 }
-    
-const boost::filesystem::path& File::path()
-{
+
+const std::filesystem::path& File::path() {
     return this->ptr_->path();
 }
 
-uint64_t File::seek(uint64_t pos) {
+Expected<uint64_t> File::seek(uint64_t pos) {
     return this->ptr_->seek(pos);
 }
 
-uint64_t File::fpos() {
+Expected<uint64_t> File::fpos() {
     return this->ptr_->fpos();
 }
 
 
 
-void DMAFile::close() {
+Expected<void> DMAFile::close() {
     return this->ptr_->close();
 }
 
@@ -110,36 +86,28 @@ bool DMAFile::is_closed() const {
     return this->ptr_->is_closed();
 }
 
-
-
 uint64_t DMAFile::alignment() {
     return this->ptr_->alignment();
 }
 
-uint64_t DMAFile::size() {
+Expected<uint64_t> DMAFile::size() {
     return this->ptr_->size();
 }
 
-size_t DMAFile::read(uint8_t* buffer, uint64_t offset, size_t size)
-{
+Expected<size_t> DMAFile::read(uint8_t* buffer, uint64_t offset, size_t size) {
     return this->ptr_->read(buffer, offset, size);
 }
 
-size_t DMAFile::write(const uint8_t* buffer, uint64_t offset, size_t size)
-{
+Expected<size_t> DMAFile::write(const uint8_t* buffer, uint64_t offset, size_t size) {
     return this->ptr_->write(buffer, offset, size);
 }
 
-size_t DMAFile::process_batch(IOBatchBase& batch, bool rise_ex_on_error)
-{
-    return this->ptr_->process_batch(batch, rise_ex_on_error);
+Expected<size_t> DMAFile::process_batch(IOBatchBase& batch) {
+    return this->ptr_->process_batch(batch);
 }
 
-
-const boost::filesystem::path& DMAFile::path()
-{
+const std::filesystem::path& DMAFile::path() {
     return this->ptr_->path();
 }
-
 
 }}

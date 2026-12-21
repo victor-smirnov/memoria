@@ -1,5 +1,6 @@
 
 // Copyright 2011-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,13 +17,15 @@
 
 #pragma once
 
+#include <memoria/profiles/forward.hpp>
 #include <memoria/profiles/common/block_operations.hpp>
 
 #include <memoria/core/tools/id.hpp>
+#include <memoria/core/tools/block_hash.hpp>
 #include <memoria/core/tools/stream.hpp>
 #include <memoria/core/tools/uuid.hpp>
 #include <memoria/core/tools/assert.hpp>
-#include <memoria/core/tools/result.hpp>
+#include <memoria/core/tools/generic_error.hpp>
 #include <memoria/core/reflection/typehash.hpp>
 #include <memoria/core/memory/ptr_cast.hpp>
 
@@ -95,10 +98,6 @@ public:
 
 
 
-template <typename Profile>
-struct ProfileSpecificBlockTools;
-
-
 template <
         typename BlockIdT,
         typename SnapshotID
@@ -106,7 +105,8 @@ template <
 class AbstractPage {
 
 public:
-    static constexpr uint32_t VERSION = 1;
+    // 2: the seal (docs/merkle-design.md, 2.2).
+    static constexpr uint32_t VERSION = 2;
 
 private:
     BasicBlockHeader header_;
@@ -125,6 +125,10 @@ private:
     BlockIdT id_;
     SnapshotID snapshot_id_;
 
+    // XXH3-128 of the block's canonical bytes (seal_hash()), written before
+    // the block reaches a device (docs/merkle-design.md, S1-S4).
+    Hash128 seal_;
+
 public:
     using FieldsList = TypeList<
                 ConstValue<uint32_t, VERSION>,
@@ -139,7 +143,9 @@ public:
                 decltype(log_sequence_number_),
                 decltype(uid_),
                 decltype(id_),
-                decltype(snapshot_id_)
+                decltype(snapshot_id_),
+                uint64_t, // seal, low half
+                uint64_t  // seal, high half
     >;
 
     using BlockID = BlockIdT;
@@ -206,6 +212,41 @@ public:
         return header_.block_size();
     }
 
+    const Hash128& seal() const noexcept { return seal_; }
+
+    // The hash of the block's `size` bytes from its start, with the fields
+    // that are not its content left out (hashed as zeros): the cache traits
+    // and the reserved bytes of the basic header, the run-time reference
+    // counter, the seal itself (docs/merkle-design.md, 2.2).
+    Hash128 seal_hash(size_t size) const noexcept
+    {
+        const uint8_t* base = ptr_cast<const uint8_t>(this);
+        auto off = [&](const void* field) {
+            return static_cast<size_t>(ptr_cast<const uint8_t>(field) - base);
+        };
+        const size_t traits_at = off(&header_) + sizeof(BlkSizeT);
+        const HashHole holes[] = {
+            {traits_at, sizeof(BasicBlockHeader) - sizeof(BlkSizeT)},
+            {off(&references_), sizeof(references_)},
+            {off(&seal_), sizeof(seal_)},
+        };
+        return block_hash(std::span<const uint8_t>(base, size), std::span<const HashHole>(holes));
+    }
+
+    // A seal computed over another form of the block (the memory store's
+    // image form, docs/merkle-design.md 2.6).
+    void set_seal(const Hash128& seal) noexcept { seal_ = seal; }
+
+    // S1: the block's `size` bytes sealed.
+    void seal_block(size_t size) noexcept {
+        seal_ = seal_hash(size);
+    }
+
+    // S3: the seal is the hash of the bytes.
+    bool seal_matches(size_t size) const noexcept {
+        return seal_ == seal_hash(size);
+    }
+
     uint64_t& next_block_pos() noexcept {
         return next_block_pos_;
     }
@@ -262,6 +303,9 @@ public:
 
         int64_t refs = references();
         handler->value("REFERENCES",        &refs);
+
+        handler->value("SEAL_LO",           &seal_.lo);
+        handler->value("SEAL_HI",           &seal_.hi);
     }
 
 
@@ -287,6 +331,9 @@ public:
 
         int64_t refs = references();
         FieldFactory<int64_t>::serialize(buf, refs);
+
+        FieldFactory<uint64_t>::serialize(buf, seal_.lo);
+        FieldFactory<uint64_t>::serialize(buf, seal_.hi);
     }
 
     template <template <typename T> class FieldFactory, typename SerializationData, typename IDResolver>
@@ -311,6 +358,9 @@ public:
 
         int64_t refs = references();
         FieldFactory<int64_t>::serialize(buf, refs);
+
+        FieldFactory<uint64_t>::serialize(buf, seal_.lo);
+        FieldFactory<uint64_t>::serialize(buf, seal_.hi);
     }
 
     template <typename IDResolver>
@@ -344,6 +394,9 @@ public:
         int64_t refs;
         FieldFactory<int64_t>::deserialize(buf, refs);
         set_references(refs);
+
+        FieldFactory<uint64_t>::deserialize(buf, seal_.lo);
+        FieldFactory<uint64_t>::deserialize(buf, seal_.hi);
     }
 };
 
@@ -359,7 +412,8 @@ struct BlockPtrCastable<BasicBlockHeader, AbstractPage<BlockIdT, SnapshotID>, X>
 }
 
 
-template <typename StoreT, typename PageT, typename BlockID, typename Base = EmptyType>
+// The default of Base is in memoria/profiles/forward.hpp.
+template <typename StoreT, typename PageT, typename BlockID, typename Base>
 class PageShared: public Base {
 protected:
     BlockID id_;

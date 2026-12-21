@@ -1,0 +1,24 @@
+# regress_index_including.sql: the units known to differ from PostgreSQL 19 (docs/sql-pgboss-design.md,
+# PB4; src/test/regress/sql/index_including.sql, its box columns text).
+9     # ALTER TABLE ... ADD UNIQUE USING INDEX: not supported - D
+23    # ADD PRIMARY KEY USING INDEX: not supported - D
+29    # pg_index.indkey an int2[] (int2vector's text "1 2 3 4" is not), indclass's btree opclass OIDs 0 - D
+34    # as 29 - D
+39    # EXPLAIN: the engine's plan - D
+42    # as 39 - D
+47    # as 29 - D
+52    # as 29 - D
+58    # EXCLUDE constraints: not supported - D
+59    # as 58 (its table not made) - D
+60    # as 58 - D
+61    # as 58 - D
+62    # as 58 - D
+63    # as 58 - D
+85    # ALTER INDEX ... ALTER COLUMN n SET STATISTICS: not supported - D
+86    # as 85 - D
+87    # as 85 - D
+88    # as 85 - D
+106   # gist of a text column: no gist access method but pg_trgm's / tsvector's (another error) - D
+107   # spgist: not supported - D
+110   # rtree: PostgreSQL's substitution of gist not made (another error) - D
+133   # EXPLAIN: the engine's plan - D

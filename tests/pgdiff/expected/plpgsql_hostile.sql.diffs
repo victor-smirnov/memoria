@@ -1,0 +1,2 @@
+# plpgsql_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R6).
+43    # PostgreSQL revalidates the cached plan after ALTER TABLE DROP COLUMN (no expression CONTEXT line); the engine compiles the function again

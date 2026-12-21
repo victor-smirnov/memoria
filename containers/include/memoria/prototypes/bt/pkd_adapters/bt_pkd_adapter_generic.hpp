@@ -1,5 +1,6 @@
 
 // Copyright 2011 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -161,8 +162,20 @@ public:
 
         if (size)
         {
-            for (int32_t c = 0; c < Indexes; c++) {
-                accum[c + Offset] = pkd_struct_.sum(c);
+            // All the sums at once where the struct counts them in one pass
+            // (an SSRLE sequence: a scan of its runs a sum).
+            if constexpr (requires (Span<T> out) { pkd_struct_.sums(out); })
+            {
+                T sums[Indexes];
+                pkd_struct_.sums(Span<T>(sums, Indexes));
+                for (int32_t c = 0; c < Indexes; c++) {
+                    accum[c + Offset] = sums[c];
+                }
+            }
+            else {
+                for (int32_t c = 0; c < Indexes; c++) {
+                    accum[c + Offset] = pkd_struct_.sum(c);
+                }
             }
         }
         else {

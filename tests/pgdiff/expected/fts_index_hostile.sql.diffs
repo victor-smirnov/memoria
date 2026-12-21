@@ -1,0 +1,2 @@
+# fts_index_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R4).
+76    # pg_indexes: an index expression deparsed without its constants' casts ('english', not 'english'::regconfig; FTS4) - D

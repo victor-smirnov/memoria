@@ -1,5 +1,6 @@
 
 // Copyright 2016-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +18,8 @@
 #pragma once
 
 
+#include <memoria/core/error_adapters.hpp>
+#include <memoria/store/device/execution_id.hpp>
 #include <memoria/core/tools/stream.hpp>
 #include <memoria/core/tools/pair.hpp>
 #include <memoria/core/tools/latch.hpp>
@@ -31,6 +34,7 @@
 #include <memoria/profiles/impl/cow_lite_profile.hpp>
 
 #include <memoria/api/store/memory_store_api.hpp>
+#include <memoria/store/memory_cow/common/image_file.hpp>
 
 #include <memoria/store/memory_cow/common/snapshot_base_cow.hpp>
 
@@ -90,7 +94,10 @@ public:
         using HLockGuardT 	= typename MyType::SnapshotLockGuardT;
 
     private:
-        MyType* allocator_;
+        // The store as its base class: the master node is made in
+        // MemoryStoreBase's constructor, before the derived store exists, so
+        // the pointer is converted to MyType only when it is used.
+        MemoryStoreBase* store_base_;
 
         HistoryNode* parent_;
         U8String metadata_;
@@ -98,6 +105,9 @@ public:
         std::vector<HistoryNode*> children_{};
 
         BlockID root_id_{};
+        // The directory root's seal (docs/merkle-design.md 2.6): zero while
+        // the root is set by this snapshot (R1), filled by M1 at the commit.
+        Hash128 root_hash_{};
 
         Status status_;
 
@@ -105,41 +115,48 @@ public:
 
         int64_t references_ = 0;
 
+        // The thread/fiber an active snapshot's mutations are allowed from
+        // (docs/write-transactions.md, W3): its branch()'s, or its commit's
+        // or rollback's.
+        store::ExecutionId owner_{};
+
         mutable HMutexT mutex_;
 
         int64_t uses_ = 0;
 
     public:
 
-        HistoryNode(MyType* allocator, Status status = Status::ACTIVE):
-        	allocator_(allocator),
+        HistoryNode(MemoryStoreBase* store_base, Status status = Status::ACTIVE):
+        	store_base_(store_base),
             parent_(nullptr),
             status_(status),
-            snapshot_id_(ProfileTraits<Profile>::make_random_snapshot_id())
+            snapshot_id_(profiles::make_random_snapshot_id<Profile>())
         {
         }
 
         HistoryNode(HistoryNode* parent, Status status = Status::ACTIVE):
-        	allocator_(parent->allocator_),
+        	store_base_(parent->store_base_),
 			parent_(parent),
             status_(status),
-            snapshot_id_(ProfileTraits<Profile>::make_random_snapshot_id())
+            snapshot_id_(profiles::make_random_snapshot_id<Profile>())
         {
             if (parent_)
             {
                 root_id_ = parent->root_id();
+                root_hash_ = parent->root_hash();
                 parent_->children().push_back(this);
         	}
         }
 
-        HistoryNode(MyType* allocator, const SnapshotID& snapshot_id, HistoryNode* parent, Status status):
-        	allocator_(allocator),
+        HistoryNode(MemoryStoreBase* store_base, const SnapshotID& snapshot_id, HistoryNode* parent, Status status):
+        	store_base_(store_base),
             parent_(parent),
             status_(status),
             snapshot_id_(snapshot_id)
         {
             if (parent_) {
                 root_id_ = parent->root_id();
+                root_hash_ = parent->root_hash();
                 parent_->children().push_back(this);
             }
         }
@@ -157,19 +174,19 @@ public:
         }
 
 
-        auto* store() {
-        	return allocator_;
+        MyType* store() {
+        	return static_cast<MyType*>(store_base_);
         }
 
-        const auto* cstore() const {
-        	return allocator_;
+        const MyType* cstore() const {
+        	return static_cast<const MyType*>(store_base_);
         }
 
-        auto& allocator_mutex() {return allocator_->mutex_;}
-        const auto& allocator_mutex() const {return allocator_->mutex_;}
+        auto& allocator_mutex() {return store()->mutex_;}
+        const auto& allocator_mutex() const {return cstore()->mutex_;}
 
-        auto& store_mutex() {return allocator_->store_mutex_;}
-        const auto& store_mutex() const {return allocator_->store_mutex_;}
+        auto& store_mutex() {return store()->store_mutex_;}
+        const auto& store_mutex() const {return cstore()->store_mutex_;}
 
         auto& snapshot_mutex() {return mutex_;}
         const auto& snapshot_mutex() const {return mutex_;}
@@ -218,8 +235,12 @@ public:
             return root_id_;
         }
 
+        const Hash128& root_hash() const noexcept { return root_hash_; }
+        void set_root_hash(const Hash128& hash) noexcept { root_hash_ = hash; }
+
         void reset_root_id()  {
             root_id_ = BlockID{};
+            root_hash_ = Hash128{};
         }
 
         BlockID update_directory_root(BlockID new_root)
@@ -238,6 +259,7 @@ public:
             ref_root(new_root);
 
             root_id_ = new_root;
+            root_hash_ = Hash128{};   // R1
 
             return to_remove;
         }
@@ -247,7 +269,7 @@ public:
         }
 
         BlockID new_node_id() {
-            return ProfileTraits<Profile>::make_random_block_id();
+            return profiles::make_random_block_id<Profile>();
         }
 
         const auto& parent() const  {return parent_;}
@@ -301,6 +323,9 @@ public:
         auto unref()  {
             return --references_;
         }
+
+        const store::ExecutionId& owner() const noexcept {return owner_;}
+        void set_owner(const store::ExecutionId& owner) noexcept {owner_ = owner;}
     };
 
     struct HistoryNodeBuffer {
@@ -322,6 +347,7 @@ public:
         std::vector<SnapshotID> children_;
 
         BlockID root_id_{};
+        Hash128 root_hash_{};
 
         typename HistoryNode::Status status_;
 
@@ -341,6 +367,8 @@ public:
 
         auto& root_id() {return root_id_;}
         const auto& root_id() const {return root_id_;}
+        auto& root_hash() {return root_hash_;}
+        const auto& root_hash() const {return root_hash_;}
 
         const auto& parent() const {return parent_;}
         auto& parent() {return parent_;}
@@ -436,12 +464,11 @@ protected:
     uint64_t id_counter_{1};
 
 public:
-    MemoryStoreBase(MaybeError& maybe_error)
+    MemoryStoreBase()
     {
-        wrap_construction(maybe_error, [&](){
-            master_ = history_tree_ = new HistoryNode(&self(), HistoryNode::Status::ACTIVE);
-            snapshot_map_[history_tree_->snapshot_id()] = history_tree_;
-        });
+        master_ = history_tree_ = new HistoryNode(this, HistoryNode::Status::ACTIVE);
+        history_tree_->set_owner(store::ExecutionId::current());
+        snapshot_map_[history_tree_->snapshot_id()] = history_tree_;
     }
 
 protected:
@@ -475,15 +502,7 @@ public:
 
     static AllocSharedPtr<IMemoryStore<Profile>> create()
     {
-        MaybeError maybe_error;
-        auto store = alloc_make_shared<MyType>(maybe_error);
-
-        if (!maybe_error) {
-            return std::move(store);
-        }
-        else {
-            std::move(*maybe_error).do_throw();
-        }
+        return alloc_make_shared<MyType>();
     }
 
     auto newBlockId()  {
@@ -518,6 +537,9 @@ public:
     {
         char signature[16] = {};
         input->read(signature, sizeof(signature));
+        if (!input->take_status()) {
+            return false;
+        }
 
         if (!(
                 signature[0] == 'M' &&
@@ -531,7 +553,10 @@ public:
             return false;
         }
 
-        if (!(signature[7] == 0 || signature[7] == 1))
+        // 0..2: an image of before the Merkle tree, refused by load() with a
+        // message; 3, 4: sealed blocks, 4 with a trailer
+        // (docs/memory-store-image.md), little-endian.
+        if (!(signature[7] >= 0 && signature[7] <= ImageSealed))
         {
             return false;
         }
@@ -555,6 +580,7 @@ public:
         char signature[16] = {};
 
         input->read(signature, sizeof(signature));
+        value_or_throw(input->take_status());
 
         if (!(
                 signature[0] == 'M' &&
@@ -571,7 +597,15 @@ public:
             MEMORIA_MAKE_GENERIC_ERROR("The stream does not start from MEMORIA signature: {}", sig_str).do_throw();
         }
 
-        if (!(signature[7] == 0 || signature[7] == 1))
+        if (signature[7] >= 0 && signature[7] < ImageMerkle)
+        {
+            // Review MR-2: its history records and blocks have another layout.
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store image: saved before its blocks were sealed (format {}, docs/merkle-design.md 2.6); "
+                "this version reads format {} and {} only", (int32_t)signature[7], ImageMerkle, ImageSealed
+            ));
+        }
+        if (!(signature[7] == ImageMerkle || signature[7] == ImageSealed))
         {
             MEMORIA_MAKE_GENERIC_ERROR("Endiannes filed value is out of bounds {}", (int32_t)signature[7]).do_throw();
         }
@@ -590,6 +624,28 @@ public:
         HistoryTreeNodeMap      history_node_map;
         BlockMap                block_map;
 
+        // A load that fails frees what it read (M-R20, M-R9's open item: the
+        // history nodes and the blocks were kept). The history nodes read are
+        // temporary; the blocks are the store's once the history tree holds
+        // them.
+        bool blocks_owned = false;
+        OnScopeExit free_read([&]() noexcept {
+            for (auto& entry: history_node_map) {
+                delete entry.second;
+            }
+            if (!blocks_owned) {
+                // The history nodes made before the failure, then the blocks
+                // they name (a node's destructor does not touch its root).
+                for (auto& entry: allocator->snapshot_map_) {
+                    delete entry.second;
+                }
+                allocator->snapshot_map_.clear();
+                for (auto& entry: block_map) {
+                    ::free(entry.second);
+                }
+            }
+        });
+
         AllocatorMetadata metadata;
 
         Checksum checksum;
@@ -600,6 +656,7 @@ public:
         {
             uint8_t type;
             *input >> type;
+            value_or_throw(input->take_status());
 
             switch (type)
             {
@@ -615,12 +672,75 @@ public:
                     MEMORIA_MAKE_GENERIC_ERROR("Unknown record type: {}", (int32_t)type).do_throw();
             }
 
+            value_or_throw(input->take_status());
             allocator->records_++;
         }
 
         if (allocator->records_ != checksum.records())
         {
             MEMORIA_MAKE_GENERIC_ERROR("Invalid records checksum: actual={}, expected={}", allocator->records_, checksum.records()).do_throw();
+        }
+
+        // E1 (docs/merkle-design.md 2.6): every reference holds its child's
+        // seal. The references are still the image's uids here.
+        for (auto& entry: block_map)
+        {
+            BlockType* block = entry.second;
+            ProfileMetadata<Profile>::local()
+                    ->get_block_operations(block->ctr_type_hash(), block->block_type_hash())
+                    ->for_each_child_ref(block, [&](ChildRef<BlockID>& ref) {
+                        auto ii = block_map.find(ref.id());
+                        if (MMA_UNLIKELY(ii != block_map.end() && ii->second->seal() != ref.hash())) {
+                            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                                "Memory store dump: block {} is not the block its parent {} sealed: its seal is {}, the parent's hash {}",
+                                ref.id(), block->uid(), ii->second->seal().to_string(), ref.hash().to_string()
+                            ));
+                        }
+                    });
+        }
+
+        // The reference counts are the references the image holds: its
+        // blocks' child references and its snapshots' roots (M-R20, M-R9's
+        // open item: they were the image's, which the seal excludes; a
+        // damaged count in an unsealed image loaded, and a count of the
+        // saved store's live references, unsaved blocks' included, kept
+        // blocks for good). A block nothing references is not loaded.
+        {
+            std::unordered_map<BlockType*, int64_t> counted;
+            for (auto& entry: block_map) {
+                counted.emplace(entry.second, 0);
+            }
+            for (auto& entry: block_map)
+            {
+                BlockType* block = entry.second;
+                ProfileMetadata<Profile>::local()
+                        ->get_block_operations(block->ctr_type_hash(), block->block_type_hash())
+                        ->for_each_child_ref(block, [&](ChildRef<BlockID>& ref) {
+                            auto ii = block_map.find(ref.id());
+                            if (ii != block_map.end()) {
+                                counted[ii->second]++;
+                            }
+                        });
+            }
+            for (auto& entry: history_node_map) {
+                if (!entry.second->root_id().is_null()) {
+                    auto ii = block_map.find(entry.second->root_id());
+                    if (ii != block_map.end()) {
+                        counted[ii->second]++;
+                    }
+                }
+            }
+            for (auto ii = block_map.begin(); ii != block_map.end();)
+            {
+                const int64_t refs = counted[ii->second];
+                if (refs == 0) {
+                    ::free(ii->second);
+                    ii = block_map.erase(ii);
+                    continue;
+                }
+                ii->second->set_references(refs);
+                ++ii;
+            }
         }
 
         IDToMemBlockIDResolver id_to_mem_resolver(&block_map);
@@ -641,6 +761,7 @@ public:
         auto tree_node = allocator->build_history_tree(metadata.root(), nullptr, history_node_map, block_map);
 
         allocator->history_tree_ = tree_node;
+        blocks_owned = true;
 
         if (allocator->snapshot_map_.find(metadata.master()) != allocator->snapshot_map_.end())
         {
@@ -661,12 +782,6 @@ public:
             else {
                 MEMORIA_MAKE_GENERIC_ERROR("Specified snapshot uuid {} is not found", entry.first).do_throw();
             }
-        }
-
-        for (auto& entry: history_node_map)
-        {
-            auto node = entry.second;
-            delete node;
         }
 
         allocator->do_delete_dropped();
@@ -748,6 +863,10 @@ protected:
     }
 
 
+    // The history tree of the dump from `snapshot_id`, with an explicit stack
+    // (M-R20, M-R18's open item: it recursed once per generation, and a deep
+    // history overflowed the stack). The nodes are in snapshot_map_ as they
+    // are made; a load that fails frees them.
     HistoryNode* build_history_tree(
         const SnapshotID& snapshot_id,
         HistoryNode* parent,
@@ -755,52 +874,58 @@ protected:
         const BlockMap& block_map
     )
     {
-        auto iter = history_map.find(snapshot_id);
-
-        if (iter != history_map.end())
+        HistoryNode* top = nullptr;
+        std::vector<std::pair<SnapshotID, HistoryNode*>> pending{{snapshot_id, parent}};
+        while (!pending.empty())
         {
+            auto [id, node_parent] = pending.back();
+            pending.pop_back();
+
+            // A node reached twice is a cycle in the dump's children (M-R18: it
+            // recursed until the stack overflowed) or a node with two parents.
+            if (MMA_UNLIKELY(snapshot_map_.find(id) != snapshot_map_.end())) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "Memory store dump: snapshot {} is reached twice in the history", id));
+            }
+
+            auto iter = history_map.find(id);
+            if (iter == history_map.end()) {
+                MEMORIA_MAKE_GENERIC_ERROR("Specified snapshot_id {} is not found in history data", id).do_throw();
+            }
             HistoryNodeBuffer* buffer = iter->second;
 
-            // FIXME memory leak in case of exception!
-            HistoryNode* node = new HistoryNode(&self(), snapshot_id, parent, buffer->status());
-
-            IDToMemBlockIDResolver id_resolver(&block_map);
-
+            HistoryNode* node = new HistoryNode(&self(), id, node_parent, buffer->status());
+            snapshot_map_[id] = node;
+            if (!top) {
+                top = node;
+            }
             node->set_metadata(buffer->metadata());
-
-            snapshot_map_[snapshot_id] = node;
 
             if (!buffer->root_id().is_null())
             {
                 auto block_iter = block_map.find(buffer->root_id());
-
-                if (block_iter != block_map.end())
-                {
-                    node->assign_root_no_ref(block_iter->second);
-
-                    for (const auto& child_snapshot_id: buffer->children())
-                    {
-                        build_history_tree(child_snapshot_id, node, history_map, block_map);
-                    }
-
-                    return node;
-                }
-                else {
+                if (block_iter == block_map.end()) {
                     MEMORIA_MAKE_GENERIC_ERROR("Specified node_id {} is not found in persistent tree data", buffer->root_id()).do_throw();
                 }
-            }
-            else {
-                for (const auto& child_snapshot_id: buffer->children())
-                {
-                    build_history_tree(child_snapshot_id, node, history_map, block_map);
+                // E1 (docs/merkle-design.md 2.6): the snapshot's root
+                // is the block its commit sealed.
+                if (MMA_UNLIKELY(block_iter->second->seal() != buffer->root_hash())) {
+                    throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                        "Memory store dump: the root {} of snapshot {} is not the block its commit sealed: its seal is {}, the snapshot's hash {}",
+                        buffer->root_id(), id, block_iter->second->seal().to_string(), buffer->root_hash().to_string()
+                    ));
                 }
+                node->assign_root_no_ref(block_iter->second);
+                node->set_root_hash(buffer->root_hash());
+            }
 
-                return node;
+            // The children in their order: the first is made first.
+            const auto& children = buffer->children();
+            for (auto ii = children.rbegin(); ii != children.rend(); ++ii) {
+                pending.emplace_back(*ii, node);
             }
         }
-        else {
-            MEMORIA_MAKE_GENERIC_ERROR("Specified snapshot_id {} is not found in history data", snapshot_id).do_throw();
-        }
+        return top;
     }
 
 
@@ -845,6 +970,18 @@ protected:
 //        }
     }
 
+    // A count read from the dump: a failed stream's or a negative one is the
+    // dump's damage, not a loop of zeros (review Q-R15: unbounded allocation).
+    static void check_count(InputStreamHandler& in, int64_t n, const char* what)
+    {
+        if (MMA_UNLIKELY(in.failed())) {
+            throw_error(with_context(std::move(in.take_status().error()), "Memory store dump: {} cut short", what));
+        }
+        if (MMA_UNLIKELY(n < 0 || n > (int64_t(1) << 32))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA, "Memory store dump: {} of {} entries", what, n));
+        }
+    }
+
     void read_metadata(InputStreamHandler& in, AllocatorMetadata& metadata)
     {
         in >> metadata.master();
@@ -854,6 +991,7 @@ protected:
         int64_t size;
 
         in >>size;
+        check_count(in, size, "named branches");
 
         for (int64_t c = 0; c < size; c++)
         {
@@ -862,6 +1000,7 @@ protected:
 
             SnapshotID value;
             in >> value;
+            if (MMA_UNLIKELY(in.failed())) check_count(in, 0, "named branches");
 
             metadata.named_branches()[name] = value;
         }
@@ -884,6 +1023,8 @@ protected:
 
         in >> node->snapshot_id();
         in >> node->root_id();
+        in >> node->root_hash().lo;
+        in >> node->root_hash().hi;
 
         in >> node->parent();
 
@@ -891,11 +1032,13 @@ protected:
 
         int64_t children;
         in >>children;
+        check_count(in, children, "history node's children");
 
         for (int64_t c = 0; c < children; c++)
         {
             SnapshotID child_snapshot_id;
             in >> child_snapshot_id;
+            if (MMA_UNLIKELY(in.failed())) check_count(in, 0, "history node's children");
 
             node->children().push_back(child_snapshot_id);
         }
@@ -925,16 +1068,66 @@ protected:
         uint64_t block_hash;
         in >> block_hash;
 
+        // The dump is data read from a file: a block that does not
+        // validate is CORRUPT_DATA (docs/error-model.md). TEMPORARY: the load
+        // still throws, as the error of the store API.
+        if (MMA_UNLIKELY(block_data_size <= 0 || block_size < static_cast<int32_t>(sizeof(BlockType)))) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store dump: a block of {} bytes with {} bytes of data", block_size, block_data_size
+            ));
+        }
+
+        const auto* block_ops = ProfileMetadata<Profile>::local()->find_block_operations(ctr_hash, block_hash);
+        if (MMA_UNLIKELY(!block_ops)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store dump: unknown block type, container type hash {}, block type hash {}", ctr_hash, block_hash
+            ));
+        }
+
         auto block_data = allocate_system<uint8_t>(block_data_size);
         auto block = allocate_block_of_size<BlockType>(block_size);
 
         in.read(block_data.get(), 0, block_data_size);
+        // A short read: nothing to deserialize (review Q-R15: memory a short
+        // read left unwritten was deserialized).
+        if (MMA_UNLIKELY(in.failed())) {
+            throw_error(with_context(std::move(in.take_status().error()), "Memory store dump: a block's data is cut short"));
+        }
 
-        ProfileMetadata<Profile>::local()
-                ->get_block_operations(ctr_hash, block_hash)
-                ->deserialize(block_data.get(), block_data_size, block.get());
+        // S3 (docs/merkle-design.md 2.6): the image bytes hash to the seal
+        // they carry, before they are parsed. Every saved block is sealed
+        // (store() saves committed snapshots only).
+        using ImageSeal = MemoryImageSeal<Profile>;
+        if (MMA_UNLIKELY(static_cast<size_t>(block_data_size) < ImageSeal::HEADER_END)) {
+            throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                "Memory store dump: a block of {} bytes of data, shorter than its header", block_data_size
+            ));
+        }
+        {
+            const std::span<const uint8_t> image(block_data.get(), static_cast<size_t>(block_data_size));
+            const Hash128 seal = ImageSeal::seal_in(image);
+            const Hash128 actual = ImageSeal::hash(image);
+            if (MMA_UNLIKELY(seal.is_zero() || seal != actual)) {
+                throw_error(make_error(ErrorCode::CORRUPT_DATA,
+                    "Memory store dump: a block's bytes hash to {}, its seal is {}", actual.to_string(), seal.to_string()
+                ));
+            }
+        }
+
+        // Bounded by the bytes and the block (M-R20, M-R18's open item: the
+        // sizes in the bytes were written into the block unchecked).
+        if (auto d = block_ops->deserialize(block_data.get(), block_data_size, block.get(), block_size); MMA_UNLIKELY(!d)) {
+            throw_error(with_context(std::move(d.error()), "Memory store dump: a block does not deserialize"));
+        }
 
         block->id() = detail::IDValueHolderH<BlockID>::to_id(block.get());
+
+        // Load-time validation; the child IDs are the dump's and are resolved
+        // to the new blocks later.
+        auto valid = validate_loaded_block<Profile>(block.get(), block_size, block->id());
+        if (MMA_UNLIKELY(!valid)) {
+            throw_error(with_context(std::move(valid.error()), "Memory store dump: block {} is corrupt", block->uid()));
+        }
 
         if (map.find(block->uid()) == map.end()) {
             map[block->uid()] = block.get();
@@ -1003,6 +1196,8 @@ protected:
         else {
             out << BlockID{};
         }
+        out << history_node->root_hash().lo;
+        out << history_node->root_hash().hi;
 
         if (history_node->parent())
         {
@@ -1108,7 +1303,7 @@ protected:
     	for (const auto& branch: named_branches_)
     	{
     		auto node = branch.second;
-            if (node->root_id().is_null() && node->references() == 0)
+            if (!node->is_active() && node->root_id().is_null() && node->references() == 0)
     		{
     			do_remove_history_node(node);
     		}
@@ -1127,6 +1322,9 @@ protected:
                 std::cout << "MEMORIA: do_remove_history_node: " << node->snapshot_id() << std::endl;
             }
 
+            // The map forgets it too (M-R9: find(), describe() and
+            // snapshot_status() of its ID locked the freed node's mutex).
+            snapshot_map_.erase(node->snapshot_id());
             delete node;
 
             return true;
@@ -1142,6 +1340,9 @@ protected:
                 std::cout << "MEMORIA: do_remove_history_node: " << node->snapshot_id() << std::endl;
             }
 
+            // The map forgets it too (M-R9: find(), describe() and
+            // snapshot_status() of its ID locked the freed node's mutex).
+            snapshot_map_.erase(node->snapshot_id());
             delete node;
 
             parent->children().push_back(child);

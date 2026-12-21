@@ -1,0 +1,335 @@
+==== psql -f demo.sql
+-- Memoria's SQL engine behind msqld, used from PostgreSQL's own psql.
+-- Everything below goes over PostgreSQL's wire protocol; psql does not know
+-- it talks to anything else.
+SELECT version();
+            version            
+-------------------------------
+ PostgreSQL 17.0 (Memoria SQL)
+(1 row)
+
+-- A schema: keys, a check, a default, an index.
+CREATE TABLE customers(
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    city text
+);
+CREATE TABLE
+CREATE TABLE orders(
+    id integer PRIMARY KEY,
+    customer integer NOT NULL,
+    amount numeric(10, 2) CHECK (amount > 0),
+    placed date NOT NULL,
+    note text DEFAULT 'none'
+);
+CREATE TABLE
+CREATE INDEX orders_customer ON orders(customer);
+CREATE INDEX
+INSERT INTO customers VALUES (1, 'Ann', 'Paris'), (2, 'Bob', 'Berlin'), (3, 'Cid', 'Paris'), (4, 'Dee', NULL);
+INSERT 0 4
+INSERT INTO orders(id, customer, amount, placed) VALUES
+    (1, 1, 12.50, '2026-12-01'), (2, 2, 7.25, '2026-12-01'), (3, 1, 30.00, '2026-12-02'),
+    (4, 3, 7.25, '2026-12-03'), (5, 2, 1.00, '2026-12-03'), (6, 1, 4.75, '2026-12-04');
+INSERT 0 6
+-- psql's describe commands read the catalog (pg_class, pg_attribute, pg_index, ...).
+\dt
+           List of tables
+ Schema |   Name    | Type  | Owner 
+--------+-----------+-------+-------
+ public | customers | table | demo
+ public | orders    | table | demo
+(2 rows)
+
+\d orders
+                     Table "public.orders"
+  Column  |     Type      | Collation | Nullable |   Default    
+----------+---------------+-----------+----------+--------------
+ id       | integer       |           | not null | 
+ customer | integer       |           | not null | 
+ amount   | numeric(10,2) |           |          | 
+ placed   | date          |           | not null | 
+ note     | text          |           |          | 'none'::text
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_customer" btree (customer)
+Check constraints:
+    "orders_amount_check" CHECK (amount > 0)
+
+-- Joins and aggregates.
+SELECT c.name, count(o.id) AS orders, coalesce(sum(o.amount), 0) AS total
+FROM customers c LEFT JOIN orders o ON o.customer = c.id
+GROUP BY c.name
+ORDER BY total DESC, c.name;
+ name | orders | total 
+------+--------+-------
+ Ann  |      3 | 47.25
+ Bob  |      2 |  8.25
+ Cid  |      1 |  7.25
+ Dee  |      0 |     0
+(4 rows)
+
+-- Ordered and filtered aggregates.
+SELECT city, string_agg(name, ', ' ORDER BY name) AS names, count(*) FILTER (WHERE id > 1) AS after_first
+FROM customers GROUP BY city ORDER BY city NULLS LAST;
+  city  |  names   | after_first 
+--------+----------+-------------
+ Berlin | Bob      |           1
+ Paris  | Ann, Cid |           1
+        | Dee      |           1
+(3 rows)
+
+-- Window functions: a running total per customer, a rank over all.
+SELECT id, customer, amount,
+       sum(amount) OVER (PARTITION BY customer ORDER BY placed, id) AS running,
+       rank() OVER (ORDER BY amount DESC) AS by_amount
+FROM orders ORDER BY customer, placed, id;
+ id | customer | amount | running | by_amount 
+----+----------+--------+---------+-----------
+  1 |        1 |  12.50 |   12.50 |         2
+  3 |        1 |  30.00 |   42.50 |         1
+  6 |        1 |   4.75 |   47.25 |         5
+  2 |        2 |   7.25 |    7.25 |         3
+  5 |        2 |   1.00 |    8.25 |         6
+  4 |        3 |   7.25 |    7.25 |         3
+(6 rows)
+
+-- A recursive CTE.
+WITH RECURSIVE fib(n, a, b) AS (
+    SELECT 1, 0::bigint, 1::bigint
+    UNION ALL
+    SELECT n + 1, b, a + b FROM fib WHERE n < 10
+)
+SELECT n, a AS fib FROM fib;
+ n  | fib 
+----+-----
+  1 |   0
+  2 |   1
+  3 |   1
+  4 |   2
+  5 |   3
+  6 |   5
+  7 |   8
+  8 |  13
+  9 |  21
+ 10 |  34
+(10 rows)
+
+-- Set-returning functions and arrays.
+SELECT array_agg(x ORDER BY x DESC) AS down, array_length(array_agg(x), 1) AS n FROM generate_series(1, 5) x;
+    down     | n 
+-------------+---
+ {5,4,3,2,1} | 5
+(1 row)
+
+SELECT d::date AS day, count(o.id) AS orders
+FROM generate_series('2026-12-01'::date, '2026-12-05'::date, interval '1 day') d
+LEFT JOIN orders o ON o.placed = d::date
+GROUP BY d ORDER BY d;
+    day     | orders 
+------------+--------
+ 2026-12-01 |      2
+ 2026-12-02 |      1
+ 2026-12-03 |      2
+ 2026-12-04 |      1
+ 2026-12-05 |      0
+(5 rows)
+
+-- The plan: the index on orders(customer) is used.
+EXPLAIN SELECT * FROM orders WHERE customer = 2;
+                QUERY PLAN                
+------------------------------------------
+ Project (5 columns)
+   ->  Filter
+         ->  Index Scan orders (customer)
+(3 rows)
+
+-- An upsert, with the rows it wrote returned.
+INSERT INTO customers VALUES (2, 'Bob', 'Munich')
+ON CONFLICT (id) DO UPDATE SET city = excluded.city
+RETURNING *;
+ id | name |  city  
+----+------+--------
+  2 | Bob  | Munich
+(1 row)
+
+INSERT 0 1
+-- Errors as PostgreSQL's: SQLSTATE, message, and where in the statement.
+\set VERBOSITY verbose
+SELECT nmae FROM customers;
+psql:demo.sql:72: ERROR:  42703: column "nmae" does not exist
+LINE 1: SELECT nmae FROM customers;
+               ^
+INSERT INTO orders VALUES (1, 1, 5.00, '2026-12-05');
+psql:demo.sql:73: ERROR:  23505: duplicate key value violates unique constraint "orders_pkey"
+DETAIL:  Key (id)=(1) already exists.
+SCHEMA NAME:  public
+TABLE NAME:  orders
+CONSTRAINT NAME:  orders_pkey
+INSERT INTO orders VALUES (9, 1, -5.00, '2026-12-05');
+psql:demo.sql:74: ERROR:  23514: new row for relation "orders" violates check constraint "orders_amount_check"
+DETAIL:  Failing row contains (9, 1, -5.00, 2026-12-05, none).
+SCHEMA NAME:  public
+TABLE NAME:  orders
+CONSTRAINT NAME:  orders_amount_check
+\set VERBOSITY default
+-- Transactions and savepoints.
+BEGIN;
+BEGIN
+DELETE FROM orders WHERE customer = 1;
+DELETE 3
+SAVEPOINT before_all;
+SAVEPOINT
+DELETE FROM orders;
+DELETE 3
+SELECT count(*) FROM orders;
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK TO SAVEPOINT before_all;
+ROLLBACK
+SELECT count(*) FROM orders;
+ count 
+-------
+     3
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT count(*) FROM orders;
+ count 
+-------
+     6
+(1 row)
+
+-- A failed statement aborts the transaction, as in PostgreSQL.
+BEGIN;
+BEGIN
+SELECT 1 / 0;
+psql:demo.sql:90: ERROR:  division by zero
+SELECT 1;
+psql:demo.sql:91: ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK;
+ROLLBACK
+-- Cursors.
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT id, amount FROM orders ORDER BY id;
+DECLARE CURSOR
+FETCH 2 FROM c;
+ id | amount 
+----+--------
+  1 |  12.50
+  2 |   7.25
+(2 rows)
+
+FETCH NEXT FROM c;
+ id | amount 
+----+--------
+  3 |  30.00
+(1 row)
+
+CLOSE c;
+CLOSE CURSOR
+COMMIT;
+COMMIT
+-- Prepared statements: SQL's PREPARE and EXECUTE.
+PREPARE by_customer(int) AS SELECT id, amount FROM orders WHERE customer = $1 ORDER BY id;
+PREPARE
+EXECUTE by_customer(2);
+ id | amount 
+----+--------
+  2 |   7.25
+  5 |   1.00
+(2 rows)
+
+EXECUTE by_customer(3);
+ id | amount 
+----+--------
+  4 |   7.25
+(1 row)
+
+DEALLOCATE by_customer;
+DEALLOCATE
+-- Notices.
+DROP TABLE IF EXISTS no_such_table;
+psql:demo.sql:109: NOTICE:  table "no_such_table" does not exist, skipping
+DROP TABLE
+-- psql's own features work as with PostgreSQL: variables, \gset, \x, csv.
+SELECT count(*) AS n, max(amount) AS top FROM orders \gset
+\echo :n orders, the largest :top
+6 orders, the largest 30.00
+\x on
+Expanded display is on.
+SELECT * FROM customers WHERE id = 1;
+-[ RECORD 1 ]
+id   | 1
+name | Ann
+city | Paris
+
+\x off
+Expanded display is off.
+\pset format csv
+Output format is csv.
+SELECT id, name, city FROM customers ORDER BY id;
+id,name,city
+1,Ann,Paris
+2,Bob,Munich
+3,Cid,Paris
+4,Dee,
+\pset format aligned
+Output format is aligned.
+-- One writer at a time: while this session's transaction writes, another
+-- session reads the committed rows at once, and its write waits, here at most
+-- lock_timeout.
+BEGIN;
+BEGIN
+UPDATE orders SET note = 'checked' WHERE id = 1;
+UPDATE 1
+\! psql -X -q -c "SELECT id, note FROM orders WHERE id = 1"
+ id | note 
+----+------
+  1 | none
+(1 row)
+
+\! psql -X -q -c "SET lock_timeout = '300ms'" -c "UPDATE orders SET note = 'other' WHERE id = 2"
+ERROR:  canceling statement due to lock timeout
+DETAIL:  Another session's transaction writes the branch (one writer at a time).
+COMMIT;
+COMMIT
+\! psql -X -q -c "SELECT id, note FROM orders WHERE id = 1"
+ id |  note   
+----+---------
+  1 | checked
+(1 row)
+
+
+==== msqld stopped and started again on the same file
+==== psql -f after_restart.sql
+-- msqld was stopped (it writes the database to its file then) and started
+-- again on the same file: the data are there.
+SELECT count(*) AS orders, sum(amount) AS total FROM orders;
+ orders | total 
+--------+-------
+      6 | 62.75
+(1 row)
+
+SELECT id, name, city FROM customers ORDER BY id;
+ id | name |  city  
+----+------+--------
+  1 | Ann  | Paris
+  2 | Bob  | Munich
+  3 | Cid  | Paris
+  4 | Dee  | 
+(4 rows)
+
+\di
+                   List of indexes
+ Schema |      Name       | Type  | Owner |   Table   
+--------+-----------------+-------+-------+-----------
+ public | customers_pkey  | index | demo  | customers
+ public | orders_customer | index | demo  | orders
+ public | orders_pkey     | index | demo  | orders
+(3 rows)
+

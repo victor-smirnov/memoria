@@ -1,5 +1,6 @@
 
 // Copyright 2021 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,14 +29,17 @@ class LiteAllocationMap {
     using CtrSizeT = ApiProfileCtrSizeT<Profile>;
 
     AllocSharedPtr<IMemoryStore<Profile>> store_;
-    SnpSharedPtr<IMemorySnapshot<Profile>> snp_;
+    // A scratch writer the map lives in for its whole life (the internal
+    // writer access: docs/write-transactions.md).
+    SnpSharedPtr<IMemoryWritableSnapshot<Profile>> snp_;
     CtrSharedPtr<ICtrApi<AllocationMap, Profile>> ctr_;
 
 public:
     LiteAllocationMap(CtrSizeT map_size)
     {
         store_ = create_memory_store();
-        snp_ = store_->master()->branch();
+        auto master = store_->master();
+        snp_ = WriterAccess::branch(*master);
         ctr_ = create<AllocationMap>(snp_, AllocationMap());
 
         ctr_->expand(map_size);
@@ -69,7 +73,7 @@ public:
 
     void close()
     {
-        snp_->commit();
+        WriterAccess::commit(snp_, ConsistencyPoint::AUTO);
         ctr_.reset();
         snp_.reset();
         store_.reset();

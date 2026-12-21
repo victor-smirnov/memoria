@@ -1,0 +1,64 @@
+$ kb check
+kb/README.md:1: error K1: kb/README.md has no header: an entry starts with a ```writ block
+    a file of kb/ that is not an entry is listed in pages of kb/kb.writ
+kb/array-anchors.md:10: error K1: anchors must be a map: { "area.component.thing": "<stamp>", .. }
+kb/array-anchors.md:11: error K1: stamped_at must be a commit hash, 7 to 64 hex digits
+kb/bad-comment.md:4: error K1: the header does not parse: an unterminated comment
+    the header is Writ text: { key: value, .. }, strings in double quotes, no trailing commas
+kb/bad-parse.md:6: error K1: the header does not parse: a ',' or '}' in a map
+    the header is Writ text: { key: value, .. }, strings in double quotes, no trailing commas
+kb/broken.md:2: error K1: required field 'problem' is missing
+kb/broken.md:3: error K1: id "brokn" differs from the file name (broken.md)
+kb/broken.md:4: error K1: title is unfinished: "TODO: the title"
+    replace the TODO with the text
+kb/broken.md:5: error K1: status "done" is not one of works, partial, planned
+kb/broken.md:6: error K1: reviewed must be a date, YYYY-MM-DD
+kb/broken.md:7: error K1: unknown field 'colour'
+    the fields are: id, title, status, reviewed, problem, forces, use_when, avoid_when, alternatives, anchors, stamped_at, docs, examples, evidence, related
+kb/broken.md:8: error K1: use_when is empty
+kb/broken.md:9: error K1: avoid_when is empty
+    say when Memoria is the wrong tool and what to use instead (docs/solutions-kb-design.md, section 1)
+kb/broken.md:10: error K1: alternatives[0] has an unknown field 'cost'
+    the fields of alternatives are: name, try_first_if, fails_when
+kb/broken.md:12: error K2: anchor demo.map.fnd is not defined
+    defined near it: demo.map.find
+    kb anchors demo lists the anchors that match
+kb/broken.md:13: error K2: anchor demo.lone.thing is not defined
+    kb anchors demo lists the anchors that match
+kb/broken.md:15: error K7: document docs/none.md does not exist
+kb/broken.md:15: error K7: docs/guide.md has no heading "Nope"
+    the part after '#' is a heading's text as written, without the leading #'s
+kb/broken.md:16: error K6: example src/a.cpp is not under kb/examples/broken/
+    an entry's examples live in kb/examples/<id>/, where ctest builds and runs them
+kb/broken.md:16: error K6: example kb/examples/broken/none.cpp does not exist
+kb/broken.md:18: error K1: evidence e1 is named twice
+kb/broken.md:18: error K2: evidence e1: anchor demo.map.gone is not defined
+    defined near it: demo.map.find
+kb/broken.md:21: error K5: related entry ghost does not exist
+kb/broken.md:25: error K8: [ev:nope] names no evidence of the entry
+    a number in the body is cited from the header's evidence by name
+kb/kb.writ: error K1: scan directory 'missing-dir' does not exist
+kb/works-no-example.md:2: error K6: status works, but the entry has no example
+    add a program to kb/examples/works-no-example/ that shows the solution, or set status to partial
+kb/works-no-example.md:10: error K4: anchor demo.map.find is not stamped
+    review the entry against src/dup.hpp:2; then kb stamp works-no-example
+src/dup.hpp:1: error K3: anchor demo.map.find is defined more than once
+    also at src/dup.hpp:4
+src/dup.hpp:4: error K3: anchor demo.map.find is defined more than once
+    also at src/dup.hpp:1
+src/dup.hpp:7: error K3: malformed anchor name 'Bad'
+    an anchor name is dotted lower case, two parts or more: area.component.thing
+src/dup.hpp:10: error K5: kb: ghost-entry names no entry
+    there is no kb/ghost-entry.md; fix the name or kb new ghost-entry
+kb: 31 error(s), 0 warning(s)
+[exit 1]
+
+$ kb stamp array-anchors
+kb stamp: kb/array-anchors.md breaks the schema; kb check says how, fix it first
+[exit 1]
+
+$ kb show array-anchors
+kb/array-anchors.md  status: planned  reviewed: 2026-01-01
+
+[exit 0]
+

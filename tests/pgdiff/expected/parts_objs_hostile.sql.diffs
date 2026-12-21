@@ -1,0 +1,9 @@
+# parts_objs_hostile.sql: the units known to differ from PostgreSQL 19 (docs/extensions-partitions-review.md, N-R7).
+11    # EXCLUDE constraints are not in the engine (a syntax error) - D
+66    # USING hash is a btree index here (F23): attached to a btree parent - D
+93    # transition tables (REFERENCING) refused (F5) - D
+97    # constraint triggers refused (F5) - D
+102   # the constraint trigger refused before (F5) - D
+103   # pg_trigger without the refused f_tt and h_con (F5) - D
+111   # the log without the refused triggers' rows (F5) - D
+113   # the log without the refused triggers' rows (F5) - D

@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,8 +24,7 @@
 
 #include <memoria/core/strings/format.hpp>
 
-#include <boost/mpl/size_t.hpp>
-#include <boost/variant.hpp>
+#include <variant>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -45,7 +45,7 @@ namespace reactor {
     
 class IPAddress {
     
-    using AddressT = boost::variant<in_addr, in6_addr>;
+    using AddressT = std::variant<in_addr, in6_addr>;
     
     AddressT address_{};
 public:
@@ -64,11 +64,11 @@ public:
     AddressT& address() {return address_;}
     const AddressT& address() const {return address_;}
     
-    in_addr& to_in_addr() {return boost::get<in_addr>(address_);}
-    const in_addr& to_in_addr() const {return boost::get<in_addr>(address_);}
+    in_addr& to_in_addr() {return std::get<in_addr>(address_);}
+    const in_addr& to_in_addr() const {return std::get<in_addr>(address_);}
     
-    in6_addr& to_in6_addr() {return boost::get<in6_addr>(address_);}
-    const in6_addr& to_in6_addr() const {return boost::get<in6_addr>(address_);}
+    in6_addr& to_in6_addr() {return std::get<in6_addr>(address_);}
+    const in6_addr& to_in6_addr() const {return std::get<in6_addr>(address_);}
 
     operator bool () const;
 };
@@ -90,15 +90,21 @@ class SocketConnectionData {
     {}
 
 public:
-    SocketConnectionData(SocketConnectionData&& other):
-        fd_(other.take_fd())
+    SocketConnectionData(SocketConnectionData&& other) noexcept:
+        fd_(other.take_fd()),
+        ip_address_(other.ip_address_),
+        ip_port_(other.ip_port_)
     {}
 
+    SocketConnectionData(const SocketConnectionData&) = delete;
+    SocketConnectionData& operator=(const SocketConnectionData&) = delete;
+    SocketConnectionData& operator=(SocketConnectionData&&) = delete;
+
+    // Dropping an accepted connection that ServerSocketConnection::create()
+    // did not take is a programming error.
     ~SocketConnectionData() noexcept {
-        if (fd_ >= 0)
-        {
-            std::cout << "Untaken SocketConnectionData. Aborting." << std::endl;
-            std::terminate();
+        if (fd_ >= 0) {
+            panic("an accepted connection (fd {}) was dropped without a ServerSocketConnection", fd_);
         }
     }
 
@@ -109,7 +115,7 @@ public:
     uint16_t ip_port() const {return ip_port_;}
 
 private:
-    int take_fd()
+    int take_fd() noexcept
     {
         int fd = fd_;
         fd_ = -1;

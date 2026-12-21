@@ -1,0 +1,127 @@
+# CREATE TABLE ... AS: a table of the query's columns and rows. The catalog
+# keeps it as a CREATE TABLE of its columns: a ROLLBACK TO reads the catalog
+# again. The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE t(id integer PRIMARY KEY, a integer, b text, c numeric(10,2), d date, ts timestamptz)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x', 1.5, '2020-01-01', '2020-01-01 10:00:00+00'), (2, NULL, 'y', NULL, NULL, NULL), (3, 30, NULL, 2.25, '1999-12-31', '1999-12-31 23:59:59+00')
+
+statement ok
+CREATE TABLE c1 AS SELECT * FROM t WHERE id > 1
+
+query ITTRTT rowsort
+SELECT * FROM c1
+----
+2
+NULL
+y
+NULL
+NULL
+NULL
+3
+30
+NULL
+2.250
+1999-12-31
+1999-12-31 23:59:59+00
+
+statement ok
+CREATE TABLE c2 (k, "Mixed Case", total) AS SELECT id, b || '!', a * 2 FROM t
+
+query ITI rowsort
+SELECT k, "Mixed Case", total FROM c2
+----
+1
+x!
+20
+2
+y!
+NULL
+3
+NULL
+60
+
+statement ok
+CREATE TABLE c3 AS SELECT a, count(*) AS n, max(d) AS last FROM t GROUP BY a
+
+query IIT rowsort
+SELECT * FROM c3
+----
+10
+1
+2020-01-01
+30
+1
+1999-12-31
+NULL
+1
+NULL
+
+statement error
+CREATE TABLE c1 AS SELECT 1
+
+statement ok
+CREATE TABLE IF NOT EXISTS c1 AS SELECT 1
+
+statement error
+CREATE TABLE c4 (x, y, z) AS SELECT 1, 2
+
+statement error
+CREATE TABLE c4 (x, x) AS SELECT 1, 2
+
+statement ok
+CREATE TABLE c5 AS SELECT id FROM t WHERE false
+
+query I nosort
+SELECT count(*) FROM c5
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE c6 AS SELECT id, b AS "quoted ""name""" FROM t
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO c6 VALUES (9, 'nine')
+
+statement ok
+ROLLBACK TO s
+
+query IT rowsort
+SELECT * FROM c6
+----
+1
+x
+2
+y
+3
+NULL
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO c1 SELECT * FROM t WHERE id = 1
+
+query I nosort
+SELECT count(*) FROM c1
+----
+3
+
+statement ok
+CREATE TABLE c7 AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100) SELECT n, n % 7 AS m FROM r
+
+query II nosort
+SELECT count(*), sum(m) FROM c7
+----
+100
+297
+

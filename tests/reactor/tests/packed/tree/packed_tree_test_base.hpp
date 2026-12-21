@@ -1,5 +1,6 @@
 
 // Copyright 2013 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,25 +34,24 @@
 namespace memoria {
 namespace tests {
 
-template <typename T> struct TypeTag {};
 
 template <typename R, typename T>
-R from_number(TypeTag<R> tag, T value);
+R from_number(std::type_identity<R> tag, T value);
 
 template <typename T>
-UUID from_number(TypeTag<UUID>, T value) {
+UUID from_number(std::type_identity<UUID>, T value) {
     return UUID(value, value);
 }
 
 template <size_t BitLength, typename T>
-UnsignedAccumulator<BitLength> from_number(TypeTag<UnsignedAccumulator<BitLength>>, T value)
+UnsignedAccumulator<BitLength> from_number(std::type_identity<UnsignedAccumulator<BitLength>>, T value)
 {
     return UnsignedAccumulator<BitLength>(value);
 }
 
 
 template <typename R, typename T>
-R from_number(TypeTag<R>, T value) {
+R from_number(std::type_identity<R>, T value) {
     return value;
 }
 
@@ -123,7 +123,7 @@ public:
         for (auto& v: vals)
         {
             for (size_t b = 0; b < Blocks; b++) {
-                v[b] = from_number(TypeTag<Value>(), getRandom(max_value) + min);
+                v[b] = from_number(std::type_identity<Value>(), getRandom(max_value) + min);
             }
         }
 
@@ -159,7 +159,7 @@ public:
         Values values;
 
         for (size_t c = 0; c < Blocks; c++) {
-            values[c] = from_number(TypeTag<Value>(), getRandom(max));
+            values[c] = from_number(std::type_identity<Value>(), getRandom(max));
         }
 
         return values;
@@ -173,7 +173,7 @@ public:
         {
             for (size_t b = 0; b < Blocks; b++)
             {
-                vals[c][b] = from_number(TypeTag<Value>(), getRandom(max_value));
+                vals[c][b] = from_number(std::type_identity<Value>(), getRandom(max_value));
             }
         }
 
@@ -216,7 +216,7 @@ public:
     void assertIndexCorrect(const char* src, const TreeSO& tree)
     {
         try {
-            tree.check();
+            assert_ok(tree.check());
         }
         catch (Exception& e)
         {

@@ -1,5 +1,5 @@
-
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,28 +24,30 @@ namespace reactor {
 class IPipeInputStream: public IBinaryInputStream {
 public:
     virtual IOHandle handle() const = 0;
-    virtual IOHandle detach() = 0;
+    [[nodiscard]] virtual Expected<IOHandle> detach() = 0;
 };
 
 class IPipeOutputStream: public IBinaryOutputStream {
 public:
     virtual IOHandle handle() const = 0;
-    virtual IOHandle detach() = 0;
+    [[nodiscard]] virtual Expected<IOHandle> detach() = 0;
 };
 
 
+// The ends of a pipe in the calling thread's reactor. A failed system call is
+// an error, ErrorCode::IO; the end of the stream reads 0 bytes.
 class PipeInputStream: public PimplBase<IPipeInputStream> {
 
     using Base = PimplBase<IPipeInputStream>;
 public:
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS_NO_DTR(PipeInputStream)
 
-    size_t read(uint8_t* data, size_t size) {
+    [[nodiscard]] Expected<size_t> read(uint8_t* data, size_t size) {
         return this->ptr_->read(data, size);
     }
 
-    void close() {
-        this->ptr_->close();
+    [[nodiscard]] Expected<void> close() {
+        return this->ptr_->close();
     }
 
     bool is_closed() const {
@@ -56,7 +58,9 @@ public:
         return this->ptr_->handle();
     }
 
-    IOHandle detach() {
+    // Takes the fd out of the reactor, makes it blocking and hands it over
+    // (to a child process); the stream is closed after it.
+    [[nodiscard]] Expected<IOHandle> detach() {
         return this->ptr_->detach();
     }
 
@@ -71,16 +75,16 @@ class PipeOutputStream: public PimplBase<IPipeOutputStream> {
 public:
     MMA_PIMPL_DECLARE_DEFAULT_FUNCTIONS_NO_DTR(PipeOutputStream)
 
-    size_t write(const uint8_t* data, size_t size) {
+    [[nodiscard]] Expected<size_t> write(const uint8_t* data, size_t size) {
         return this->ptr_->write(data, size);
     }
 
-    void flush() {
-        this->ptr_->flush();
+    [[nodiscard]] Expected<void> flush() {
+        return this->ptr_->flush();
     }
 
-    void close() {
-        this->ptr_->close();
+    [[nodiscard]] Expected<void> close() {
+        return this->ptr_->close();
     }
 
     bool is_closed() const {
@@ -91,7 +95,8 @@ public:
         return this->ptr_->handle();
     }
 
-    IOHandle detach() {
+    // As PipeInputStream::detach().
+    [[nodiscard]] Expected<IOHandle> detach() {
         return this->ptr_->detach();
     }
 
@@ -100,17 +105,15 @@ public:
     }
 };
 
-
-
 struct PipeStreams {
     PipeInputStream  input;
     PipeOutputStream output;
 };
 
-PipeStreams open_pipe();
-PipeStreams duplicate_pipe(IOHandle input, IOHandle output);
+[[nodiscard]] Expected<PipeStreams> open_pipe();
+[[nodiscard]] Expected<PipeStreams> duplicate_pipe(IOHandle input, IOHandle output);
 
-PipeInputStream open_input_pipe(const char* name);
-PipeOutputStream open_output_pipe(const char* name);
+[[nodiscard]] Expected<PipeInputStream> open_input_pipe(const char* name);
+[[nodiscard]] Expected<PipeOutputStream> open_output_pipe(const char* name);
 
 }}

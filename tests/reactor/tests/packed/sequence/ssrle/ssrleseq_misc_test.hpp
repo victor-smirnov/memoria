@@ -1,5 +1,6 @@
 
 // Copyright 2022 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -45,6 +46,7 @@ class PackedSSRLESearchableSequenceMiscTest: public PackedSSRLESequenceTestBase<
     using typename Base::SeqSizeT;
     using typename Base::RunSizeT;
     using typename Base::SymbolT;
+    using typename Base::CodeUnitT;
 
     using Base::getRandom;
     using Base::getRandom1;
@@ -163,7 +165,7 @@ public:
             SeqPtr seq_ss = make_sequence(syms1);
             SeqSO seq = get_so(seq_ss);
 
-            seq.check();
+            assert_ok(seq.check());
 
             assert_equals(size, SeqSizeT{seq.size()});
 
@@ -200,7 +202,7 @@ public:
             SeqPtr seq1_ss = make_sequence(syms1);
             SeqSO seq1 = get_so(seq1_ss);
 
-            seq1.check();
+            assert_ok(seq1.check());
 
             assert_equals(size, SeqSizeT{seq1.size()});
 
@@ -250,13 +252,13 @@ public:
             SeqPtr seq1_ss = make_sequence(syms1);
             SeqSO seq1 = get_so(seq1_ss);
 
-            seq1.check();
+            assert_ok(seq1.check());
 
 
             SeqPtr seq2_ss = make_sequence(syms2, 10);
             SeqSO seq2 = get_so(seq2_ss);
 
-            seq2.check();
+            assert_ok(seq2.check());
 
             auto state = seq2.make_update_state();
             assert_success(seq1.prepare_merge_with(seq2, state.first));
@@ -298,7 +300,7 @@ public:
                 auto update_state = seq.make_update_state();
                 assert_success(seq.prepare_insert(pos, update_state.first, src));
                 seq.commit_insert(pos, update_state.first, src);
-                seq.check();
+                assert_ok(seq.check());
 
                 std::vector<SymbolsRunT> vv = seq.iterator().as_vector();
 
@@ -326,16 +328,29 @@ public:
             {
                 uint64_t size = count(syms);
 
-                std::vector<SymbolsRunT> src = make_random_sequence(data_size / 8);
                 uint64_t start = getBIRandomG(size);
                 uint64_t end   = start + getBIRandomG(size - start + 1);
 
-                syms = remove_from_buffer(syms, start, end);
+                std::vector<SymbolsRunT> remaining = remove_from_buffer(syms, start, end);
 
                 auto state = seq.make_update_state();
-                assert_success(seq.prepare_remove(start, end, state.first));
-                seq.commit_remove(start, end, state.first);
-                seq.check();
+                PkdUpdateStatus status = seq.prepare_remove(start, end, state.first);
+
+                // Removing symbols from inside a run splits the run, so the
+                // encoded sequence may grow. prepare_remove() must fail exactly
+                // when the result does not fit into the memory block, and then
+                // the sequence must stay unchanged.
+                assert_equals(fits_into_block(*seq_ss, remaining), is_success(status));
+
+                if (is_success(status)) {
+                    seq.commit_remove(start, end, state.first);
+                    syms = std::move(remaining);
+                }
+                else {
+                    println("Removal of [{}, {}) does not fit into the block", start, end);
+                }
+
+                assert_ok(seq.check());
 
                 std::vector<SymbolsRunT> vv = seq.iterator().as_vector();
 
@@ -348,6 +363,15 @@ public:
         }
     }
 
+private:
+    // True if a sequence holding `runs` fits into the holder's memory block.
+    bool fits_into_block(const PkdStructHolder<Seq>& holder, std::vector<SymbolsRunT> runs) const
+    {
+        RunTraits::compactify_runs(runs);
+        size_t code_units = RunTraits::compute_size(runs, 0);
+        size_t required_block_size = Seq::compute_block_size(code_units * sizeof(CodeUnitT));
+        return required_block_size <= holder.memory_block_size();
+    }
 };
 
 

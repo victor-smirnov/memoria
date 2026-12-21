@@ -1,0 +1,272 @@
+# ALTER TABLE ADD / DROP / RENAME COLUMN (docs/sql-tables-design.md, T-h): heap
+# and clustered tables, indexes kept and dropped, defaults evaluated for the
+# rows there, constraints that go with a column, a rollback, large values.
+# The results are PostgreSQL's (tests/sql/pg-oracle.sh).
+hash-threshold 1000
+
+statement ok
+CREATE TABLE h(a integer, b text, c numeric)
+
+statement ok
+INSERT INTO h VALUES (1, 'one', 1.5), (2, 'two', NULL), (3, NULL, 3.25)
+
+statement ok
+CREATE INDEX h_b ON h(b)
+
+statement ok
+CREATE UNIQUE INDEX h_ac ON h(a, c)
+
+statement ok
+ALTER TABLE h ADD COLUMN d integer
+
+query IITI nosort
+SELECT a, d, b, d IS NULL FROM h ORDER BY a
+----
+1
+NULL
+one
+1
+2
+NULL
+two
+1
+3
+NULL
+NULL
+1
+
+statement ok
+ALTER TABLE h ADD COLUMN e text NOT NULL DEFAULT 'x'
+
+statement ok
+ALTER TABLE h ADD f integer DEFAULT 7
+
+query ITI nosort
+SELECT a, e, f FROM h ORDER BY a
+----
+1
+x
+7
+2
+x
+7
+3
+x
+7
+
+statement ok
+INSERT INTO h(a, b) VALUES (4, 'four')
+
+query ITI nosort
+SELECT a, e, f FROM h WHERE a = 4
+----
+4
+x
+7
+
+statement error
+ALTER TABLE h ADD COLUMN g integer NOT NULL
+
+statement error
+ALTER TABLE h ADD COLUMN b integer
+
+statement ok
+ALTER TABLE h ADD COLUMN IF NOT EXISTS b integer
+
+statement ok
+ALTER TABLE h RENAME COLUMN b TO name
+
+query T nosort
+SELECT name FROM h WHERE name = 'two'
+----
+two
+
+statement error
+SELECT b FROM h
+
+statement error
+ALTER TABLE h RENAME COLUMN nope TO x
+
+statement ok
+ALTER TABLE h DROP COLUMN c
+
+query ITTI nosort
+SELECT a, name, e, f FROM h ORDER BY a
+----
+1
+one
+x
+7
+2
+two
+x
+7
+3
+NULL
+x
+7
+4
+four
+x
+7
+
+# h_ac went with c; h_b kept: a's values repeat now
+statement ok
+INSERT INTO h(a, name) VALUES (1, 'again')
+
+query I nosort
+SELECT count(*) FROM h WHERE name = 'again'
+----
+1
+
+statement error
+ALTER TABLE h DROP COLUMN c
+
+statement ok
+ALTER TABLE h DROP COLUMN IF EXISTS c
+
+statement ok
+ALTER TABLE h DROP d
+
+query I nosort
+SELECT count(*) FROM information_schema.columns WHERE table_name = 'h'
+----
+4
+
+# clustered by its key; a CHECK that goes with its column
+statement ok
+CREATE TABLE k(id integer PRIMARY KEY, v integer CHECK (v > 0), w text)
+
+statement ok
+INSERT INTO k VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+ALTER TABLE k ADD COLUMN z integer DEFAULT 0 CHECK (z >= 0)
+
+statement error
+UPDATE k SET z = -1 WHERE id = 1
+
+statement ok
+ALTER TABLE k DROP COLUMN v
+
+statement ok
+INSERT INTO k VALUES (4, 'd', 5)
+
+query ITI nosort
+SELECT id, w, z FROM k ORDER BY id
+----
+1
+a
+0
+2
+b
+0
+3
+c
+0
+4
+d
+5
+
+statement error
+INSERT INTO k VALUES (4, 'dup', 1)
+
+statement ok
+ALTER TABLE k RENAME COLUMN id TO key
+
+query T nosort
+SELECT w FROM k WHERE key = 3
+----
+c
+
+# the primary key's column dropped: no key, no clustering
+statement ok
+ALTER TABLE k DROP COLUMN key
+
+statement ok
+INSERT INTO k VALUES ('e', 1), ('e', 1)
+
+query TI nosort
+SELECT w, count(*) FROM k GROUP BY w ORDER BY w
+----
+a
+1
+b
+1
+c
+1
+d
+1
+e
+2
+
+# rolled back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE k ADD COLUMN q integer DEFAULT 1
+
+statement ok
+ALTER TABLE k RENAME COLUMN w TO ww
+
+statement ok
+ROLLBACK
+
+query TI nosort
+SELECT w, z FROM k WHERE w = 'a'
+----
+a
+0
+
+statement error
+SELECT q FROM k
+
+# a view that reads the column
+statement ok
+CREATE TABLE vt(x integer, y integer)
+
+statement ok
+INSERT INTO vt VALUES (1, 2)
+
+statement ok
+CREATE VIEW vv AS SELECT x FROM vt
+
+statement error
+ALTER TABLE vt DROP COLUMN x
+
+statement ok
+ALTER TABLE vt DROP COLUMN y
+
+statement ok
+ALTER TABLE vt DROP COLUMN x CASCADE
+
+statement error
+SELECT * FROM vv
+
+# large values carried over
+statement ok
+CREATE TABLE lv(id integer, s text)
+
+statement ok
+INSERT INTO lv VALUES (1, repeat('a', 100000)), (2, repeat('b', 5000))
+
+statement ok
+ALTER TABLE lv ADD COLUMN t integer DEFAULT 5
+
+query III nosort
+SELECT id, length(s), t FROM lv ORDER BY id
+----
+1
+100000
+5
+2
+5000
+5
+
+statement error
+ALTER TABLE nope ADD COLUMN x integer
+
+statement ok
+ALTER TABLE IF EXISTS nope ADD COLUMN x integer
+

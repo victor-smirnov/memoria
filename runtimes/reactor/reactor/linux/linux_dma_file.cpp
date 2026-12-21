@@ -1,5 +1,6 @@
 
 // Copyright 2017 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,11 +19,11 @@
 #include <memoria/reactor/linux/linux_io_poller.hpp>
 #include <memoria/reactor/reactor.hpp>
 #include <memoria/reactor/message/fiber_io_message.hpp>
+#include <memoria/fibers/fiber.hpp>
 #include <memoria/reactor/file_streams.hpp>
 
 #include <memoria/core/memory/ptr_cast.hpp>
 #include <memoria/core/tools/bzero_struct.hpp>
-#include <memoria/core/tools/perror.hpp>
 
 #include "linux_file_impl.hpp"
 #include "linux_io_messages.hpp"
@@ -54,7 +55,7 @@ public:
     FileSingleIOMessage(int cpu, int fd, int eventfd, uint8_t* buffer, uint64_t offset, size_t size, int command):
         FileIOMessage(cpu),
         block_(tools::make_zeroed<iocb>()),
-        fiber_context_(boost::fibers::context::active())
+        fiber_context_(engine().running_fiber())
     {
         block_.aio_fildes = fd;
         block_.aio_lio_opcode = command;
@@ -88,7 +89,7 @@ public:
     
     virtual void finish() 
     {
-        engine().scheduler()->resume(fiber_context_);
+        engine().resume_fiber(fiber_context_);
     }
     
     virtual std::string describe() {
@@ -96,7 +97,7 @@ public:
     }
    
     void wait_for() {
-        engine().scheduler()->suspend(fiber_context_);
+        engine().suspend_fiber("file io");
     }
     
     int64_t size() const {return size_;}
@@ -106,38 +107,24 @@ public:
 }; 
     
 
-DMAFileImpl::DMAFileImpl(boost::filesystem::path file_path, FileFlags flags, FileMode mode):
-    FileImplBase(file_path)
+Expected<LocalSharedPtr<DMAFileImpl>> DMAFileImpl::open(std::filesystem::path file_path, FileFlags flags, FileMode mode)
 {
-    fd_ = engine().run_in_thread_pool([&]{
-        return ::open(file_path.c_str(), (int)flags | O_DIRECT, (mode_t)mode);
+    auto [fd, err] = engine().run_in_thread_pool([&]{
+        int fd = ::open(file_path.c_str(), (int)flags | O_DIRECT, (mode_t)mode);
+        return std::make_pair(fd, fd < 0 ? errno : 0);
     });
-    
-    if (fd_ < 0) {
-        MMA_THROW(SystemException()) << format_ex("Can't open file {}", file_path.string());
-    }
-}
 
-DMAFileImpl::~DMAFileImpl() noexcept
-{
-    if (!closed_) {
-        ::close(fd_);
+    if (fd < 0) {
+        return make_io_error(err, "can't open file {} for direct I/O", file_path.string());
     }
-}
-    
-void DMAFileImpl::close()
-{
-    if ((!closed_) && (::close(fd_) < 0))
-    {
-        MMA_THROW(SystemException()) << format_ex("Can't close file ", path_.string());
-    }
-    closed_ = true;
+
+    return MakeLocalShared<DMAFileImpl>(std::move(file_path), fd);
 }
 
 
 
 
-size_t DMAFileImpl::process_single_io(uint8_t* buffer, uint64_t offset, size_t size, int command, const char* opname)
+Expected<size_t> DMAFileImpl::process_single_io(uint8_t* buffer, uint64_t offset, size_t size, int command, const char* opname)
 {
     Reactor& r = engine();
     
@@ -149,25 +136,41 @@ size_t DMAFileImpl::process_single_io(uint8_t* buffer, uint64_t offset, size_t s
     {
         int res = io_submit(r.io_poller().aio_context(), 1, &pblock);
     
-        if (res > 0) 
+        if (res > 0)
         {
             message.wait_for();
-            
+
+            // The result of an AIO operation is the byte count or -errno.
             if (message.size() < 0) {
-                MMA_THROW(SystemException(errno)) << format_ex("AIO {} operation failed for file {}", opname, path_.string());
+                return make_io_error(
+                    static_cast<int>(-message.size()), "AIO {} of {} bytes at {} failed for file {}",
+                    opname, size, offset, path_.string()
+                );
             }
-            
-            return message.size();
+
+            return static_cast<size_t>(message.size());
         }
         else if (res < 0)
         {
-            MMA_THROW(SystemException(errno)) << format_ex("Can't submit AIO  {} operation for file {}", opname, path_.string());
+            int err = errno;
+            if (err != EINTR && err != EAGAIN) {
+                return make_io_error(err, "can't submit AIO {} for file {}", opname, path_.string());
+            }
+            if (err == EAGAIN) {
+                // The AIO context is full: its slots come back when the
+                // event loop reaps completions, which a retry at once never
+                // let it do (M-R5: the reactor spun forever).
+                fibers::this_fiber::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+        else {
+            fibers::this_fiber::sleep_for(std::chrono::microseconds(100));    // nothing submitted: as on EAGAIN
         }
     }
 }
 
 
-size_t DMAFileImpl::read(uint8_t* buffer, uint64_t offset, size_t size)
+Expected<size_t> DMAFileImpl::read(uint8_t* buffer, uint64_t offset, size_t size)
 {    
     return process_single_io(buffer, offset, size, IOCB_CMD_PREAD, "read");
 }
@@ -175,7 +178,7 @@ size_t DMAFileImpl::read(uint8_t* buffer, uint64_t offset, size_t size)
 
 
 
-size_t DMAFileImpl::write(const uint8_t* buffer, uint64_t offset, size_t size)
+Expected<size_t> DMAFileImpl::write(const uint8_t* buffer, uint64_t offset, size_t size)
 {    
     return process_single_io(const_cast<uint8_t*>(buffer), offset, size, IOCB_CMD_PWRITE, "write");
 }
@@ -199,7 +202,7 @@ public:
         FileIOMessage(cpu),
         batch_(batch),
         remaining_(batch.nblocks()),
-        fiber_context_(boost::fibers::context::active())
+        fiber_context_(engine().running_fiber())
     {
         batch.configure(fd, event_fd, this);
         return_ = true;
@@ -223,7 +226,7 @@ public:
     {
         if (--remaining_ == 0) 
         {
-            engine().scheduler()->resume(fiber_context_);
+            engine().resume_fiber(fiber_context_);
         }
     }
     
@@ -232,7 +235,7 @@ public:
     }
    
     void wait_for() {
-        engine().scheduler()->suspend(fiber_context_);
+        engine().suspend_fiber("file io");
     }
     
     void add_submited(size_t num) 
@@ -247,7 +250,7 @@ public:
 
 
 
-size_t DMAFileImpl::process_batch(IOBatchBase& batch, bool rise_ex_on_error)
+Expected<size_t> DMAFileImpl::process_batch(IOBatchBase& batch)
 {
     Reactor& r = engine();
     
@@ -272,7 +275,13 @@ size_t DMAFileImpl::process_batch(IOBatchBase& batch, bool rise_ex_on_error)
         } 
         else if (res < 0)
         {
-            MMA_THROW(SystemException()) << format_ex("Can't submit AIO batch operations for file {}", path_.string());
+            int err = errno;
+            if (err != EINTR && err != EAGAIN) {
+                return make_io_error(err, "can't submit a batch of {} AIO operations for file {}", to_submit, path_.string());
+            }
+            if (err == EAGAIN) {
+                fibers::this_fiber::sleep_for(std::chrono::microseconds(100));    // as above
+            }
         }
         else {
             return 0;
@@ -296,17 +305,19 @@ DMABuffer allocate_dma_buffer(size_t size)
 			return buf;
 		}
 		else {
-            MMA_THROW(OOMException()) << format_ex("Cant allocate dma buffer of {} bytes", size);
+            // Out of memory terminates (docs/error-model.md).
+            panic("can't allocate a DMA buffer of {} bytes", size);
 		}
 	}
 	else {
-        MMA_THROW(OOMException()) << WhatCInfo("Can't allocate dma buffer of 0 bytes");
+        panic("a DMA buffer of 0 bytes");
 	}
 }
 
-DMAFile open_dma_file(boost::filesystem::path file_path, FileFlags flags, FileMode mode)
+Expected<DMAFile> open_dma_file(std::filesystem::path file_path, FileFlags flags, FileMode mode)
 {
-    return MakeLocalShared<DMAFileImpl>(file_path, flags, mode);
+    LOGOS_TRY(auto impl, DMAFileImpl::open(std::move(file_path), flags, mode));
+    return DMAFile(std::move(impl));
 }
     
 }}

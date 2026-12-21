@@ -1,5 +1,6 @@
 
 // Copyright 2015 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +18,7 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 #include <memoria/prototypes/bt/nodes/branch_node.hpp>
 #include <memoria/prototypes/bt/nodes/leaf_node.hpp>
@@ -28,18 +28,23 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::InsertBatchFixedName)
+namespace bt {
+
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::write, bt::When::branch_fixed) InsertBatchFixedPart {
+    using MyType = bt::WriteCtr<Ctx>;
 
 
-    using typename Base::BlockID;
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::BranchNodeEntry;
-    using typename Base::CtrSizeT;
-    using typename Base::TreePathT;
 
-    using typename Base::Checkpoint;
-    using typename Base::ILeafProvider;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using BranchNodeEntry = typename Ctx::layout::BranchNodeEntry;
+    using CtrSizeT = ProfileCtrSizeT<typename Ctx::profile>;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+
+    using Checkpoint = typename bt::InsertBatchCommonPart<Ctx>::Checkpoint;
+    using ILeafProvider = typename bt::InsertBatchCommonPart<Ctx>::ILeafProvider;
 
 
 public:
@@ -49,7 +54,6 @@ public:
     public:
         InsertBatchResult(size_t idx, CtrSizeT size): idx_(idx), subtree_size_(size) {}
 
-        size_t local_pos() const {return idx_;}
         size_t idx() const {return idx_;}
         CtrSizeT subtree_size() const {return subtree_size_;}
     };
@@ -99,11 +103,14 @@ public:
         }
     };
 
-    InsertBatchResult ctr_insert_subtree(TreePathT& path, size_t level, size_t idx, ILeafProvider& provider, std::function<TreeNodePtr ()> child_fn, bool update_hierarchy)
+    Expected<InsertBatchResult> ctr_insert_subtree(this MyType& self, TreePathT& path, size_t level, size_t idx, ILeafProvider& provider, std::function<Expected<TreeNodePtr> ()> child_fn, bool update_hierarchy)
     {
-        auto& self = this->self();
 
         TreeNodeConstPtr node = path[level];
+        // The node gets new children: without CoW it is changed in place, and
+        // the store must know it (an LMDB writer writes only the blocks
+        // marked updated).
+        LOGOS_TRY_VOID(self.ctr_update_block_guard(node));
 
         auto capacity = self.ctr_get_branch_node_capacity(node);
         CtrSizeT provider_size0  = provider.size();
@@ -118,7 +125,7 @@ public:
             size_t i, batch_max = (c + batch_size) < capacity ? batch_size : (capacity - c);
             for (i = 0; i < batch_max && provider.size() > 0; i++)
             {
-                auto child = child_fn();
+                LOGOS_TRY(auto child, child_fn());
 
                 auto max = self.ctr_get_node_max_keys(child.as_immutable());
                 subtrees[i].accum()         = max;
@@ -137,41 +144,39 @@ public:
         }
 
         if (update_hierarchy){
-            self.ctr_update_path(path, level);
+            LOGOS_TRY_VOID(self.ctr_update_path(path, level));
         }
 
         return InsertBatchResult(max, provider_size0 - provider.size());
     }
 
 
-    TreeNodePtr ctr_build_subtree(ILeafProvider& provider, size_t level)
+    Expected<TreeNodePtr> ctr_build_subtree(this MyType& self, ILeafProvider& provider, size_t level)
     {
-        auto& self = this->self();
 
         if (provider.size() > 0)
         {
             if (level >= 1)
             {
-                auto node = self.ctr_create_node(level, false, false);
-                self.ctr_ref_block(node);
+                LOGOS_TRY(auto node, self.ctr_create_node(level, false, false));
+                LOGOS_TRY_VOID(self.ctr_ref_block(node));
 
                 self.ctr_layout_branch_node(node);
 
                 TreePathT path;
                 path.add_root(node.as_immutable());
 
-                self.ctr_insert_subtree(path, 0, 0, provider, [this, level, &provider]() {
-                    auto& self = this->self();
+                LOGOS_TRY_VOID(self.ctr_insert_subtree(path, 0, 0, provider, [&self, level, &provider]() {
                     return self.ctr_build_subtree(provider, level - 1);
-                }, false);
+                }, false));
 
 
                 return node;
             }
             else {
-                auto leaf = provider.get_leaf();
+                LOGOS_TRY(auto leaf, provider.get_leaf());
 
-                self.ctr_ref_block(leaf);
+                LOGOS_TRY_VOID(self.ctr_ref_block(leaf));
 
                 return leaf;
             }
@@ -183,80 +188,20 @@ public:
 
 
 
-    class ListLeafProvider: public ILeafProvider {
-        TreeNodePtr   head_;
-        CtrSizeT    size_ = 0;
-
-        MyType&     ctr_;
-
-    public:
-        ListLeafProvider(MyType& ctr, TreeNodePtr head, CtrSizeT size): head_(head),  size_(size), ctr_(ctr) {}
-
-        virtual CtrSizeT size() const
-        {
-            return size_;
-        }
-
-        virtual TreeNodePtr get_leaf()
-        {
-            if (head_.isSet())
-            {
-                auto node = head_;
-
-                auto block = ctr_.store().getBlock(head_->next_leaf_id(), ctr_.master_name());
-
-                head_ = block;
-                size_--;
-                return node;
-            }
-            else {
-                MEMORIA_MAKE_GENERIC_ERROR("Leaf List is empty").do_throw();
-            }
-        }
-
-
-        virtual Checkpoint checkpoint() {
-            return Checkpoint(head_, size_);
-        }
-
-
-        virtual void rollback(const Checkpoint& checkpoint)
-        {
-            size_   = checkpoint.size();
-            head_   = checkpoint.head();
-        }
-    };
-
-
-
-
-
-
-
-    InsertBatchResult ctr_insert_batch_to_node(
-            TreePathT& path,
+    Expected<InsertBatchResult> ctr_insert_batch_to_node(this MyType& self, TreePathT& path,
             size_t level,
             size_t idx,
             ILeafProvider& provider,
-            bool update_hierarchy = true
-    )
+            bool update_hierarchy = true)
     {
-        auto& self = this->self();
-        return self.ctr_insert_subtree(path, level, idx, provider, [&provider, level, this]() {
-            auto& self = this->self();
+        return self.ctr_insert_subtree(path, level, idx, provider, [&provider, level, &self]() {
             return self.ctr_build_subtree(provider, level - 1);
         },
         update_hierarchy);
     }
+};
 
-MEMORIA_V1_CONTAINER_PART_END
+} // namespace bt
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::InsertBatchFixedName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
-
-
-
-#undef M_TYPE
-#undef M_PARAMS
 
 }

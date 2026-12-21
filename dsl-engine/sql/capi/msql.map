@@ -1,0 +1,7 @@
+/* libmsql.so's exports: the C API (include/memoria/sql/capi.h) only. */
+{
+  global:
+    msql_*;
+  local:
+    *;
+};

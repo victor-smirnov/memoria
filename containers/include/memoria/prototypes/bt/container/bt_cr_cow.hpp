@@ -1,5 +1,6 @@
 
 // Copyright 2020 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,10 +18,9 @@
 #pragma once
 
 #include <memoria/prototypes/bt/tools/bt_tools.hpp>
-#include <memoria/prototypes/bt/bt_macros.hpp>
 #include <memoria/prototypes/bt/bt_names.hpp>
 
-#include <memoria/core/container/macros.hpp>
+#include <memoria/prototypes/bt/factory/assembly.hpp>
 
 
 #include <vector>
@@ -28,33 +28,54 @@
 
 namespace memoria {
 
-MEMORIA_V1_CONTAINER_PART_BEGIN(bt::CoWOpsRName)
+namespace bt {
 
-    using typename Base::ApiProfileT;
+template <typename Ctx>
+struct MEMORIA_PART(bt::Access::read, bt::When::cow) CoWOpsRPart {
+    using MyType = bt::ReadCtr<Ctx>;
 
-    using typename Base::TreeNodePtr;
-    using typename Base::TreeNodeConstPtr;
-    using typename Base::TreePathT;
-    using typename Base::SnapshotID;
-    using typename Base::BlockID;
-    using typename Base::Profile;
-    using typename Base::BlockType;
-    using typename Base::ContainerTypeName;
 
-    void ctr_unref_block(const BlockID& block_id)
+    using ApiProfileT = ApiProfile<typename Ctx::profile>;
+
+    using TreeNodePtr = typename Ctx::nodes::TreeNodePtr;
+    using TreeNodeConstPtr = typename Ctx::nodes::TreeNodeConstPtr;
+    using TreePathT = typename Ctx::nodes::TreePathT;
+    using SnapshotID = ProfileSnapshotID<typename Ctx::profile>;
+    using BlockID = ProfileBlockID<typename Ctx::profile>;
+    using Profile = typename Ctx::profile;
+    using BlockType = ProfileBlockType<typename Ctx::profile>;
+    using ContainerTypeName = typename Ctx::name;
+
+    Expected<void> ctr_unref_block(this MyType& self, const BlockID& block_id)
     {
-        auto& self = this->self();
-        self.store().unref_block(block_id);
+        return self.store().unref_block(block_id);
     }
 
-MEMORIA_V1_CONTAINER_PART_END
+    // A node merged into its sibling goes, without its children: the
+    // sibling has them (ctr_cow_ref_children_after_merge() referenced them
+    // for it).
+    Expected<void> ctr_remove_merged_node(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
 
-#define M_TYPE      MEMORIA_V1_CONTAINER_TYPE(bt::CoWOpsRName)
-#define M_PARAMS    MEMORIA_V1_CONTAINER_TEMPLATE_PARAMS
+    // A subtree built of new leaves (a batch insertion) that did not fit:
+    // its branch nodes go; the leaves, referenced by the provider's list
+    // too, stay.
+    Expected<void> ctr_remove_built_subtree(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
 
+    // Drops a reference taken with ctr_ref_block() by a holder outside the
+    // tree (a list of new leaves).
+    Expected<void> ctr_release_block_ref(this MyType& self, const BlockID& block_id)
+    {
+        return self.store().unref_block(block_id);
+    }
+};
 
+} // namespace bt
 
-#undef M_TYPE
-#undef M_PARAMS
 
 }

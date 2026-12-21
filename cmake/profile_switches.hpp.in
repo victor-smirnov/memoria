@@ -1,0 +1,14 @@
+// Written by CMake (CMakeLists.txt) from MEMORIA_DISABLED_PROFILES; do not
+// edit. memoria/generator/enabled.hpp checks the names against the profile
+// registry and gives the enabled profiles.
+
+#pragma once
+
+#include <array>
+#include <string_view>
+
+namespace memoria::generator::switches {
+
+inline constexpr std::array<std::string_view, @MEMORIA_DISABLED_PROFILES_COUNT@> disabled_profiles{@MEMORIA_DISABLED_PROFILES_CXX@};
+
+}

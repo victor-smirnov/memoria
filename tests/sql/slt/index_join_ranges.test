@@ -1,0 +1,307 @@
+# Index nested loops whose key is a range or an IN list of the rows joined
+# before (docs/sql-engine-design.md, 12.1, C5). The results are PostgreSQL's
+# (tests/sql/pg-oracle.sh).
+hash-threshold 100
+
+statement ok
+CREATE TABLE big(id integer PRIMARY KEY, g integer, s text)
+
+statement ok
+CREATE INDEX big_g ON big(g, id)
+
+statement ok
+INSERT INTO big WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5000) SELECT n, n % 50, 's' || n FROM r
+
+statement ok
+CREATE TABLE w(lo integer, hi integer, k integer, a integer, b integer)
+
+statement ok
+INSERT INTO w VALUES (10, 15, 3, 100, 200), (4990, 6000, 7, 4999, 5000), (-5, 2, 49, 1, 2), (20, 20, 0, NULL, 3), (30, 25, 1, 7, 7)
+
+query IIT rowsort
+SELECT w.lo, big.id, big.s FROM w JOIN big ON big.id BETWEEN w.lo AND w.hi
+----
+-5
+1
+s1
+-5
+2
+s2
+10
+10
+s10
+10
+11
+s11
+10
+12
+s12
+10
+13
+s13
+10
+14
+s14
+10
+15
+s15
+20
+20
+s20
+4990
+4990
+s4990
+4990
+4991
+s4991
+4990
+4992
+s4992
+4990
+4993
+s4993
+4990
+4994
+s4994
+4990
+4995
+s4995
+4990
+4996
+s4996
+4990
+4997
+s4997
+4990
+4998
+s4998
+4990
+4999
+s4999
+4990
+5000
+s5000
+
+query III rowsort
+SELECT w.lo, big.id, big.g FROM w JOIN big ON big.id > w.hi AND big.id < w.hi + 3
+----
+-5
+3
+3
+-5
+4
+4
+10
+16
+16
+10
+17
+17
+20
+21
+21
+20
+22
+22
+30
+26
+26
+30
+27
+27
+
+query II rowsort
+SELECT w.k, count(*) FROM w JOIN big ON big.g = w.k AND big.id >= w.lo AND big.id <= w.hi + 100 GROUP BY w.k
+----
+0
+2
+1
+2
+3
+2
+49
+2
+
+query II rowsort
+SELECT w.lo, big.id FROM w JOIN big ON big.id IN (w.a, w.b)
+----
+-5
+1
+-5
+2
+10
+100
+10
+200
+20
+3
+30
+7
+4990
+4999
+4990
+5000
+
+query II rowsort
+SELECT w.k, big.id FROM w JOIN big ON big.g = w.k AND big.id IN (w.a, w.b, 1000 + w.k)
+----
+0
+1000
+1
+1001
+3
+1003
+49
+1049
+7
+1007
+
+query II rowsort
+SELECT w.lo, count(big.id) FROM w LEFT JOIN big ON big.id BETWEEN w.lo AND w.hi GROUP BY w.lo
+----
+-5
+2
+10
+6
+20
+1
+30
+0
+4990
+11
+
+query I nosort
+SELECT count(*) FROM w, big WHERE big.id >= w.lo AND big.id < w.lo + 2 AND big.s LIKE 's1%'
+----
+2
+
+# LEFT joins by the index: rows without a match padded with NULLs; the ON's
+# conditions on either side checked after the read.
+query IIT rowsort
+SELECT w.lo, big.id, big.s FROM w LEFT JOIN big ON big.id = w.a
+----
+-5
+1
+s1
+10
+100
+s100
+20
+NULL
+NULL
+30
+7
+s7
+4990
+4999
+s4999
+
+query II rowsort
+SELECT w.lo, big.id FROM w LEFT JOIN big ON big.id BETWEEN w.lo AND w.hi AND w.k > 5
+----
+-5
+1
+-5
+2
+10
+NULL
+20
+NULL
+30
+NULL
+4990
+4990
+4990
+4991
+4990
+4992
+4990
+4993
+4990
+4994
+4990
+4995
+4990
+4996
+4990
+4997
+4990
+4998
+4990
+4999
+4990
+5000
+
+query II rowsort
+SELECT w.lo, big.id FROM w LEFT JOIN big ON big.g = w.k AND big.id < w.lo + 120 AND big.s LIKE 's1%'
+----
+-5
+NULL
+10
+103
+20
+100
+30
+1
+30
+101
+4990
+1007
+4990
+1057
+4990
+107
+4990
+1107
+4990
+1157
+4990
+1207
+4990
+1257
+4990
+1307
+4990
+1357
+4990
+1407
+4990
+1457
+4990
+1507
+4990
+1557
+4990
+157
+4990
+1607
+4990
+1657
+4990
+1707
+4990
+1757
+4990
+1807
+4990
+1857
+4990
+1907
+4990
+1957
+
+query II rowsort
+SELECT w.lo, big.id FROM w LEFT JOIN big ON big.id IN (w.a, w.b) WHERE big.id IS NULL OR big.id > 100
+----
+10
+200
+4990
+4999
+4990
+5000
+
+query I nosort
+SELECT count(*) FROM w LEFT JOIN big ON big.id = w.a + 10000
+----
+5
+

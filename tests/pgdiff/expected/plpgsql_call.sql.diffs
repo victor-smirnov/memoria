@@ -1,0 +1,2 @@
+# plpgsql_call.sql: the units known to differ from PostgreSQL 19 (docs/sql-functions-design.md, F2;
+# pl/plpgsql/src/sql/plpgsql_call.sql as it is).

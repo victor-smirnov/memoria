@@ -1,5 +1,6 @@
 
 // Copyright 2018 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,7 @@
 #include <memoria/core/strings/string.hpp>
 #include <memoria/core/exceptions/core.hpp>
 
-#include <boost/filesystem/path.hpp>
+#include <filesystem>
 
 #include <string>
 #include <sstream>
@@ -98,6 +99,10 @@ struct formatter<memoria::U8String> {
     }
 };
 
+// memoria::U8StringView derives from std::string_view, so fmt formats it
+// through its own string path. fmt 10 ignores a formatter specialization for
+// such a type, so none is declared here.
+
 template <>
 struct formatter<memoria::U16String> {
     constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
@@ -145,11 +150,11 @@ struct formatter<memoria::NamedTypedCode<T>> {
 };
 
 template <>
-struct formatter<boost::filesystem::path> {
+struct formatter<std::filesystem::path> {
     constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
 
     template <typename FormatContext>
-    auto format(const boost::filesystem::path& d, FormatContext& ctx) const {
+    auto format(const std::filesystem::path& d, FormatContext& ctx) const {
         return fmt::format_to(ctx.out(), "{}", d.string());
     }
 };

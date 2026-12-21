@@ -1,5 +1,6 @@
 
 // Copyright 2021-2025 Victor Smirnov
+// Copyright 2026 Ralph Montague
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +19,7 @@
 #include <memoria/api/set/set_api.hpp>
 #include <memoria/core/tools/time.hpp>
 #include <memoria/core/tools/random.hpp>
-#include <boost/filesystem/operations.hpp>
+#include <filesystem>
 #include <memoria/memoria.hpp>
 
 #include "store_tools.hpp"
@@ -60,9 +61,6 @@ int main(void) {
         bench.run_insertions();
 
         bench.run_queries();
-    }
-    catch (const MemoriaError& ee) {
-        ee.describe(std::cout);
     }
     catch (const MemoriaThrowable& ee) {
         ee.dump(std::cout);

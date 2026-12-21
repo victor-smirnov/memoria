@@ -1,0 +1,3 @@
+# triggers_effects_hostile.sql: the units known to differ from PostgreSQL 19 (docs/fk-functions-review.md, K-R7).
+5     # model: a row trigger's queries see the table as at the statement's start (the statement writes its rows at its end)
+31    # DROP TABLE in a trigger: PostgreSQL names the table's index first
