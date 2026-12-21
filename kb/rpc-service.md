@@ -34,7 +34,7 @@
     "runtime.hrpc.open_tcp_session": "30cceab2215f803a",
     "runtime.hrpc.endpoints": "154c738f0659a7e1"
   },
-  stamped_at: "4ccfbeed3",
+  stamped_at: "51d37406d",
   docs: ["docs/hrpc-transport.md", "docs/hrpc-quic.md"],
   examples: ["kb/examples/rpc-service/word_count.cpp"],
   related: ["structured-documents", "http-server"]

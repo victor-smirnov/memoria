@@ -30,7 +30,7 @@
     "runtime.http.server_config": "efa17597a911890d",
     "runtime.http.routes": "d196c6408b2c0bd8"
   },
-  stamped_at: "57bd51424",
+  stamped_at: "51d37406d",
   docs: ["docs/http-design.md#The server (`runtimes/http`)"],
   examples: ["kb/examples/http-server/routes.cpp"],
   related: ["rpc-service"]

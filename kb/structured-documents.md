@@ -41,7 +41,7 @@
     "core.writ_documents.image_mode": "64258dff783360f3",
     "core.writ_doc.view": "df25792c07df9557"
   },
-  stamped_at: "878ebe47c",
+  stamped_at: "51d37406d",
   examples: ["kb/examples/structured-documents/documents.cpp"],
   related: ["versioned-kv", "embedded-ordered-store", "rpc-service"]
 }

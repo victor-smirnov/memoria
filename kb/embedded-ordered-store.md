@@ -42,7 +42,7 @@
     "store.common.consistency_point": "c4d09590af74fc17",
     "tests.swmr.killed_writer": "f8fe4775bdf18177"
   },
-  stamped_at: "4ff15fb84",
+  stamped_at: "51d37406d",
   docs: ["docs/allocation-pool.md"],
   examples: ["kb/examples/embedded-ordered-store/file_store.cpp"],
   related: ["versioned-kv", "store-introspection", "embedded-sql"]

@@ -45,7 +45,7 @@
     "store.memory_cow.save_file": "83c5758023373415",
     "ctr.map.find": "9bc356449fe3a82d"
   },
-  stamped_at: "4ff15fb84",
+  stamped_at: "51d37406d",
   docs: ["docs/ctr-api-design.md", "docs/packed-performance.md#5.14. The walker's state: C++26's zeroed locals; the paths it did not need"],
   examples: ["kb/examples/versioned-kv/branches.cpp"],
   evidence: [

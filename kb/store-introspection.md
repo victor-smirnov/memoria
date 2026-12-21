@@ -26,7 +26,7 @@
     "tools.datascope.command_line": "63d1a6b13b583355",
     "tools.datascope.store_relations": "f97170777f852571"
   },
-  stamped_at: "965f4cb9a",
+  stamped_at: "51d37406d",
   docs: ["docs/datascope-design.md", "tools/datascope/README.md"],
   examples: ["kb/examples/store-introspection/query_store.cpp"],
   related: ["versioned-kv", "embedded-ordered-store"]
